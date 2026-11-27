@@ -3925,6 +3925,16 @@ mod mt_dict {
     /// the stock growing-grid twin is the stream that fills the cap, so
     /// its leg pins the cap's own recycle: one stock encode past the cap,
     /// roundtrip-clean through both decoders at a second worker count.
+    /// 32-bit targets ignore this test: its purpose is crossing the buffer
+    /// cap, so the peak — the 264 MiB fixture, the full-window deep-row
+    /// strip riding the 256 MiB-capped buffer, the decode output's 512 MiB
+    /// doubling growth and the pooled buffers retained mid-test — exceeds
+    /// the ~3 GiB user address space of a 32-bit process, and the
+    /// allocation-failure abort takes the whole serial run down with it.
+    #[cfg_attr(
+        target_pointer_width = "32",
+        ignore = "cap-scale peak exceeds the 32-bit address space"
+    )]
     #[test]
     fn deep_band_open_stream_past_the_buffer_cap() {
         const MIB: usize = 1024 * 1024;

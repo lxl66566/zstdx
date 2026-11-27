@@ -1280,9 +1280,17 @@ mod tests {
         assert_ne!(a, c, "different seeds must differ");
     }
 
-    /// The timed scheduler reports the fastest round and completes once the
-    /// budget is spent (mirrors BMK_benchTimedFn's shape): a round below
-    /// the reporting floor is re-measured with a larger loop count.
+    /// The timed scheduler reports the fastest floor-clearing round, and the
+    /// caller's re-invocation spends the phase budget (mirrors
+    /// BMK_benchTimedFn's shape): a round below the reporting floor is
+    /// re-measured with a larger loop count, one call reports one
+    /// floor-clearing round, and `run_bench`'s while-loop re-invokes until
+    /// the budget is spent. One call alone must not be asserted to spend
+    /// the budget: the loop-count estimate divides by the measured round-1
+    /// time, and a scheduler overshoot in a single busy-wait deflates it
+    /// enough for the call to land under the budget (observed as the
+    /// Windows CI flake; a 67 ms round-1 turns 17 loops into 15 and spends
+    /// 967 ms of the 1-second budget).
     #[test]
     fn timed_fn_reports_fastest_and_completes() {
         struct Spin {
@@ -1302,12 +1310,18 @@ mod tests {
         assert_eq!(sum, 42);
         assert!(ns_per_run > 0.0);
         assert!(
-            state.completed(),
-            "a 1-second budget is spent once a floor-clearing round lands"
-        );
-        assert!(
             pass.calls >= 2,
             "the loop must re-measure with a larger count"
+        );
+        // The caller-shaped budget loop, exactly `run_bench`'s: every call
+        // banks at least the reporting floor (run_budget / 2), so this
+        // terminates after at most one extra call however noisy the host is.
+        while !state.completed() {
+            bench_timed_fn(&mut state, &mut pass).unwrap();
+        }
+        assert!(
+            state.completed(),
+            "the re-invocation loop spends the 1-second budget"
         );
     }
 

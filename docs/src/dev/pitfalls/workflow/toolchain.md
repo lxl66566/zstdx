@@ -22,6 +22,10 @@ The same job's 190 test failures all traced to one idiom: `product_u64 as usize 
 
 
 `cross` needs a container runtime; a plain local loop needs only zig and the nix 32-bit glibc. Build with a wrapper as `CC_i686_unknown_linux_gnu` and `CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER` that strips `-m32` and `--target=…` and execs `zig cc -target x86-linux-gnu` (zig rejects the `i686` architecture name). zig's synthesized glibc links but cannot run — use the real loader from `pkgsi686Linux.glibc` as `CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUNNER="<store-path>/lib/ld-linux.so.2 --library-path <store-path>/lib"`. Run with `--test-threads=1`: parallel encoder-window tests overflow the 3 GiB address space and the failed allocation aborts the whole process.
+
+The nix 32-bit toolchain links directly without zig: `pkgsi686Linux.gcc`'s wrapper runs on an x86_64 host and links the real i686 glibc, so `CC_i686_unknown_linux_gnu` and `CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER` can point at it and the resulting binary runs natively (the x86_64 kernel executes i386 ELF) or under `qemu-i386`. With that wrapper's `cc` on PATH, cargo links the host build scripts as elf32 and the build dies on the first proc-macro, so `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` must pin the 64-bit host cc back.
+
+An address-space OOM is not reproducible under qemu-i386: qemu-user hands the guest nearly the full 4 GiB, while CI's `linux-runner` executes the i686 binary natively in the kernel's 3 GiB user half. The 2026-11-28 `deep_band_open_stream_past_the_buffer_cap` abort (a 512 MiB allocation on top of the serial suite's pooled residue) passed green under qemu-i386 and reproduced in seconds once the built binary ran natively. That test cannot fit the 3 GiB half at all — its purpose is crossing `BUF_CAP_MAX`, so the 264 MiB fixture, the 256 MiB-capped buffer, the decode output's 512 MiB doubling growth and the retained pools sum past 3 GiB — and takes `#[cfg_attr(target_pointer_width = "32", ignore)]`, the same 32-bit sanction the hugepage and parity arms use.
 ## Running the s390x suite under qemu-user
 
 
