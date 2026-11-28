@@ -4869,9 +4869,17 @@ impl MatchGeneratorDriver {
     /// a low-alphabet stream then armed LDM with no latch floor (quiet
     /// never counts inside the first window), and the wholesale consumer
     /// emits its structural candidates where the injection model merely
-    /// priced them (text.balanced stream +436 B). Binary heads pass with
-    /// margin (dll 209-231 sampled distinct); dll100's bytes are
-    /// unaffected.
+    /// priced them (text.balanced stream +436 B). The sample spans the
+    /// job's whole fed window, not the committed block alone, because the
+    /// split table the gate prices already covers that window: a
+    /// block-aligned narrow span (the low-alphabet region a concatenated
+    /// binary's job start lands in, 53 and 68 sampled distinct against
+    /// 225-240 over the same jobs' windows at the dll400 field shape)
+    /// parked `LdmState`s whose window carries the wide alphabet. The
+    /// union sample arms strictly more often than the block sample, runs
+    /// once per frame or job at the first LDM block, and stays cheap: the
+    /// strided walk takes at most 2048 samples whatever the span. dll100
+    /// and every corpus cell keep their bytes.
     fn ldm_alphabet_gate(&mut self) {
         if self.ldm_checked || self.ldm.is_none() {
             return;
@@ -4880,9 +4888,8 @@ impl MatchGeneratorDriver {
         let win = window_slice(&self.win, self.ext.as_ref());
         // The window holds the committed block, so the cursor pairs cannot
         // wrap.
-        let start = (self.block_start - self.win_base) as usize;
         let end = (self.block_end - self.win_base) as usize;
-        if sampled_distinct(win, start, end) < LDM_SYMS_MIN {
+        if sampled_distinct(win, 0, end) < LDM_SYMS_MIN {
             // Park, don't drop: the pooled state re-arms the same window
             // next frame, and the re-allocation churned megabytes on
             // low-alphabet shapes (the zeros regression's residue).

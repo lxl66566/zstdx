@@ -246,6 +246,45 @@ fn ldm_arming_bars() {
     assert_eq!(ldm_min_window(LdmArming::ProbeKeep), None);
 }
 
+/// The alphabet gate samples the job's whole fed window, not the committed
+/// block alone: a low-alphabet block opening a job whose window carries the
+/// wide alphabet keeps LDM armed (the dll400 field lattice's two
+/// delta-carrying jobs sample 53 and 68 distinct against 225-240 over their
+/// own windows), while a window that is narrow throughout still parks.
+#[cfg(feature = "std")]
+#[test]
+fn alphabet_gate_samples_the_fed_window() {
+    let mut s = 0x2468_ace0_1357_9bdfu64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let wide: Vec<u8> = (0..1024 * 1024).map(|_| (rand() & 0xff) as u8).collect();
+    let narrow: Vec<u8> = (0..128 * 1024)
+        .map(|i| b"abc0123456789xyz"[i % 16])
+        .collect();
+    let mut mixed = wide.clone();
+    mixed.extend_from_slice(&narrow);
+
+    let armed = |data: &[u8], start: usize| {
+        let mut driver = MatchGeneratorDriver::new_direct();
+        driver.set_ldm_arming(LdmArming::Job);
+        driver.set_ldm_mode(crate::LdmMode::Enable);
+        driver.reset(crate::Level::from_zstd(3));
+        driver.adopt_window(data, 0);
+        driver.set_block(start as u64, data.len() as u64);
+        driver.start_matching(|_| {});
+        driver.ldm.is_some()
+    };
+    assert!(
+        armed(&mixed, wide.len()),
+        "a wide window feeding a narrow block must keep LDM armed"
+    );
+    assert!(!armed(&narrow, 0), "a narrow window parks the state");
+}
+
 fn block_label(i: usize) -> Vec<u8> {
     // "block N filler text; " without needing format! in no_std tests
     let mut v = Vec::new();
