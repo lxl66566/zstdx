@@ -16,7 +16,10 @@ use crate::{EncoderOptions, Level, Result, io::Write};
 /// [`Encoder::flush`] and [`Encoder::finish`] produces exactly the
 /// [`write::Encoder`](super::write::Encoder) bytes: the frame-closing
 /// shapes read what the core has already handed out, and that cadence
-/// keeps the core's output empty at every entry, like the write drain.
+/// keeps the core's output empty at every entry, like the write drain. A
+/// caller may leave the undelivered remainder in the core across calls
+/// (both cores hold it natively) as long as it drains before
+/// [`Encoder::finish`].
 ///
 /// ```rust
 /// use zstdx::{Level, stream::raw::Encoder};
@@ -91,10 +94,11 @@ impl Encoder {
 
     /// Whether partial deliveries may span calls with bytes left pending
     /// in the encoder without moving its frame bytes: the multithreaded
-    /// core's delivery queue holds them natively, while the
-    /// single-threaded core's closing shape reads the delivery cadence —
-    /// a caller of that core keeps it empty between calls (the drain
-    /// cadence the FFI layer pins its single-threaded bytes to).
+    /// core's delivery queue holds them natively and no framing decision
+    /// reads the delivery state. The single-threaded core holds them too,
+    /// but its closing shape reads the delivery cadence, so a caller that
+    /// finishes with output still pending takes the shorter lagging form
+    /// (it drains before [`Encoder::finish`] to pin the write cadence).
     pub fn keeps_pending_output(&self) -> bool {
         self.core.keeps_pending_output()
     }

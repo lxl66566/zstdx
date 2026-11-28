@@ -1258,8 +1258,9 @@ impl FrameEncoderCore {
     /// calls without moving its frame bytes: the multithreaded queue arm
     /// holds partial deliveries natively. The single-threaded core's
     /// closing shape reads the delivery cadence (the in-place last-block
-    /// patch keys on `out_read`), so its callers drain it empty between
-    /// calls.
+    /// patch keys on `out_read`), so a caller that finishes with output
+    /// still pending takes the shorter lagging form; the FFI layer drains
+    /// the core before its `e_end`.
     pub(crate) fn keeps_pending_output(&self) -> bool {
         match self {
             Self::Single(_) => false,

@@ -537,6 +537,102 @@ fn stream_compress_flushy(input: &[u8], level: c_int, in_size: usize, out_size: 
     produced
 }
 
+/// `stream_compress` with a `ZSTD_c_srcSizeHint` set and no pledge, the
+/// field caller's parameter shape.
+fn stream_compress_hinted(input: &[u8], level: c_int, in_size: usize, out_size: usize) -> Vec<u8> {
+    let cctx = cctx_with(level, 0);
+    set_param(cctx, 1004, input.len() as c_int);
+    let mut in_buf = vec![0u8; in_size.max(1)];
+    let mut out_buf = vec![0u8; out_size.max(1)];
+    let mut produced = Vec::new();
+    let mut in_pos = 0usize;
+    loop {
+        let take = (input.len() - in_pos).min(in_size);
+        in_buf[..take].copy_from_slice(&input[in_pos..in_pos + take]);
+        let mut zin = zstd::ZSTD_inBuffer {
+            src: in_buf.as_ptr().cast(),
+            size: take,
+            pos: 0,
+        };
+        let end = if in_pos + take == input.len() {
+            2
+        } else {
+            0
+        };
+        loop {
+            let mut zout = zstd::ZSTD_outBuffer {
+                dst: out_buf.as_mut_ptr().cast(),
+                size: out_buf.len(),
+                pos: 0,
+            };
+            let r = unsafe { zstd::ZSTD_compressStream2(cctx, &raw mut zout, &raw mut zin, end) };
+            assert!(!is_error(r), "compressStream2 failed");
+            produced.extend_from_slice(&out_buf[..zout.pos]);
+            if zin.pos == zin.size && (end == 0 || r == 0) {
+                break;
+            }
+            assert!(
+                zout.pos > 0 || zin.pos < zin.size,
+                "no forward progress (in {}/{}, out {})",
+                zin.pos,
+                zin.size,
+                zout.pos
+            );
+        }
+        in_pos += take;
+        if in_pos == input.len() {
+            break;
+        }
+    }
+    unsafe { zstd::ZSTD_freeCCtx(cctx) };
+    produced
+}
+
+/// A hinted stream picks the stock capture, so its blocks leave the core
+/// mid-stream instead of at `e_end`. A slice below one block's burst leaves
+/// output pending in the core across calls: the frame must still be the
+/// covering slice's one, and every fed byte must land in it. The
+/// sink-staging form closed the frame at the first `e_end` call whose slice
+/// filled, dropping the input chunk it had not fed yet (a 128 KiB tail on
+/// this shape) and then opening a second frame over the rest.
+#[test]
+fn hinted_stream_small_slices_keep_the_frame() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let input: Vec<u8> = (0..3 * 1024 * 1024u32)
+        .map(|i| {
+            if i % 5 == 0 {
+                (rand() & 0xff) as u8
+            } else {
+                (i % 97) as u8
+            }
+        })
+        .collect();
+    for level in [1, 3] {
+        let reference =
+            stream_compress_hinted(&input, level, 128 * 1024, input.len() + 1024 * 1024);
+        let mut plain = vec![0u8; input.len()];
+        assert_eq!(
+            decompress(&mut plain, &reference),
+            input.len(),
+            "level {level} covering: the frame lost input"
+        );
+        assert_eq!(plain, input, "level {level} covering roundtrip");
+        for out_size in [977, 65_536, 131_072] {
+            let frame = stream_compress_hinted(&input, level, 128 * 1024, out_size);
+            assert_eq!(
+                frame, reference,
+                "level {level} out {out_size}: the delivery geometry moved the frame bytes"
+            );
+        }
+    }
+}
+
 #[test]
 fn delivery_slicing_never_moves_bytes() {
     // Mixed compressibility alternates block outputs across any out size,

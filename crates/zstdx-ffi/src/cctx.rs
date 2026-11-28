@@ -286,15 +286,6 @@ fn map_io(error: &std::io::Error) -> ErrorCode {
 /// Live streaming-encoder state inside a CCtx.
 struct StreamState {
     encoder: zstdx::stream::raw::Encoder,
-    /// Output the caller's slice could not take yet. The write-through
-    /// delivers the core's pending bytes straight into the caller's
-    /// buffer, so this stays empty whenever the slice covers the output;
-    /// an overflow lands here only from a core that must hold no output
-    /// between calls (the single-threaded closing shape) — the
-    /// multithreaded delivery queue keeps its own remainder.
-    sink: Vec<u8>,
-    /// Bytes of `sink` already handed to the caller.
-    delivered: usize,
     /// `ZSTD_getFrameProgression` counters for the running frame: the
     /// input bytes accepted (this layer stages no input of its own, so
     /// ingested equals consumed) and the output bytes delivered.
@@ -320,8 +311,6 @@ impl StreamState {
             zstdx::stream::raw::Encoder::with_options(options).map_err(|e| map_encode(&e))?;
         Ok(Self {
             encoder,
-            sink: Vec::new(),
-            delivered: 0,
             ingested: 0,
             flushed: 0,
             frame_closed: false,
@@ -330,58 +319,15 @@ impl StreamState {
     }
 
     fn pending(&self) -> usize {
-        self.sink.len() - self.delivered + self.encoder.pending_output()
+        self.encoder.pending_output()
     }
 
-    /// Deliver pending output to the caller. The sink's staged overflow
-    /// drains first (it precedes the core's bytes in stream order); once
-    /// it is gone, a core span the slice's remainder covers goes straight
-    /// into it — the write-through that skips the sink round-trip. A
-    /// larger burst the slice cannot take splits by the core's own
-    /// capability: the multithreaded delivery queue serves the slice off
-    /// its head and holds the remainder for the following calls, while a
-    /// core whose closing shape reads the delivery cadence (the
-    /// single-threaded one) stages the whole burst into the sink so it
-    /// holds no output between calls.
+    /// Deliver pending output into the caller's slice. The core serves the
+    /// slice off its head and keeps whatever the slice does not cover for
+    /// the following calls, so a burst larger than the slice costs no
+    /// staging copy.
     fn deliver(&mut self, out: &mut [u8], pos: &mut usize) {
-        let room = out.len() - *pos;
-        let take = self.serve_from_sink(out, pos, room);
-        if self.delivered < self.sink.len() {
-            // Older bytes still hold the slice; the core's newer bytes
-            // stage behind them.
-            self.spill_core_to_sink();
-            return;
-        }
-        let room = room - take;
-        if self.encoder.pending_output() > room && !self.encoder.keeps_pending_output() {
-            self.spill_core_to_sink();
-            self.serve_from_sink(out, pos, room);
-        } else {
-            let n = self.encoder.split_output(&mut out[*pos..]);
-            *pos += n;
-        }
-    }
-
-    /// Copy up to `room` staged bytes into the caller's slice; returns
-    /// the copied length.
-    fn serve_from_sink(&mut self, out: &mut [u8], pos: &mut usize, room: usize) -> usize {
-        let take = (self.sink.len() - self.delivered).min(room);
-        out[*pos..*pos + take].copy_from_slice(&self.sink[self.delivered..self.delivered + take]);
-        *pos += take;
-        self.delivered += take;
-        if self.delivered == self.sink.len() {
-            self.sink.clear();
-            self.delivered = 0;
-        }
-        take
-    }
-
-    /// Move every pending core byte into the sink, keeping the core's
-    /// next entry state empty.
-    fn spill_core_to_sink(&mut self) {
-        // The Vec writer accepts everything; the error type cannot occur.
-        let sink = &mut self.sink;
-        let _ = self.encoder.write_output_to(sink);
+        *pos += self.encoder.split_output(&mut out[*pos..]);
     }
 }
 
@@ -825,7 +771,13 @@ impl CCtx {
                 state.encoder.flush();
             },
             ZSTD_EndDirective::End => {
-                if !state.frame_closed {
+                // Close only over consumed input and an empty core: the
+                // single-threaded closing shape reads the delivery cadence
+                // (its in-place last-block patch keys on the undelivered
+                // prefix), and the bytes here are pinned to the eager
+                // cadence the write encoder ships. An undrained remainder
+                // waits for the caller's next call instead.
+                if !state.frame_closed && in_pos == input.size && state.pending() == 0 {
                     state.encoder.finish().map_err(|e| map_encode(&e))?;
                     state.frame_closed = true;
                 }
