@@ -13,17 +13,17 @@
 //! pledge the job size grows along the stream in equal-size epochs (see
 //! [`JobGrid::Growing`]).
 //!
-//! Buffer recycling is the pipelining hinge: the dead prefix wraps in place
-//! (an in-buffer move of the still-live tail) and the buffer grows at the
-//! same points — both only once every posted job has completed, because
-//! incomplete jobs hold resolved pointers into the buffer. The pump
-//! therefore stalls on the workers only when it has lapped the buffer's
-//! live data, which the epoch-scale sizing bounds to once per epoch. A
-//! pledged frame names its extent, so its decided schedule reserves the
-//! whole stream ([`PLEDGED_BUF_MAX`]) and laps nothing: the wrap's barrier
-//! prices at the in-flight batch's straggler lag (603 ms of the dll400 l9
-//! w16 write cell's 1654 ms), so a stream inside the ceiling runs one pass
-//! with zero recycle points.
+//! Buffer recycling is the pipelining hinge: the dead prefix retires as a
+//! buffer generation — the live tail copies into a spare generation and the
+//! old one frees once the jobs that froze views into it have published their
+//! bytes (see `MtEncoderCore::wrap_generation`) — so the pump never waits
+//! out the in-flight batch, while growth, which relocates the allocation,
+//! still runs only at quiescence. A pledged frame names its extent, so its
+//! decided schedule reserves the whole stream ([`PLEDGED_BUF_MAX`]) and laps
+//! nothing: a stream inside the ceiling runs one pass with zero recycle
+//! points. An open frame keeps the [`BUF_CAP_MAX`] cap and laps, at one live
+//! tail copy per lap instead of the batch's straggler lag (the open dll400
+//! l9 w16 write cell moved 250 to 288 MiB/s).
 //!
 //! The zero-copy feed (see `stream::read::OwnedEncoder`) deletes the buffer
 //! for fully-resident sources: the encoder owns the input in memory, jobs
@@ -108,7 +108,10 @@
 //! pre-existing divergence on the full-window band (the pledged frames
 //! below port it; the open-ended ones keep the stock grid).
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
     slice,
     sync::atomic::{AtomicU64, Ordering},
@@ -660,6 +663,20 @@ impl FrozenSrc {
     }
 }
 
+/// One retired accumulate-buffer generation: the allocation a wrap's
+/// generation swap superseded (see [`MtEncoderCore::wrap_generation`]).
+/// Jobs that froze views into it before the swap still read those bytes, so
+/// it frees once every reader has published its bytes; `readers` is the
+/// pending queue at the swap, which holds every job that can reach the old
+/// generation and no job that cannot.
+struct RetiredBuf {
+    buf: Vec<u8>,
+    /// The generation's ever-initialized extent at retirement (the buffer
+    /// pool's length convention).
+    init_len: usize,
+    readers: Vec<Weak<Job>>,
+}
+
 /// The zero-copy feed's resident source: the whole in-memory input an
 /// owned-source encoder hands the core (see `stream::read::OwnedEncoder`).
 /// The bytes live in the enclosing encoder's `OwnedSource`, whose field
@@ -762,7 +779,10 @@ fn initial_reserve(workers: u32, initial_job: usize, extra: usize) -> usize {
 
 // Take the pooled accumulate buffer, or a fresh one, with room for `want`
 // bytes (a larger pooled buffer is kept as-is — its spare capacity only
-// helps the growth reserve). The returned length is the buffer's
+// helps the growth reserve). Among the buffers with room, the warmest wins
+// (the longest ever-initialized extent): the pages are the cost the pool
+// exists to amortize, and a parked generation that never carried a stream
+// must not displace one that did. The returned length is that
 // ever-initialized extent: a returned buffer carries it as its Vec length,
 // so the direct pump can hand out spare bytes without re-zeroing them.
 fn take_pooled_buf(want: usize) -> (Vec<u8>, usize) {
@@ -770,7 +790,10 @@ fn take_pooled_buf(want: usize) -> (Vec<u8>, usize) {
         let mut pool = pool.borrow_mut();
         let best = pool
             .iter()
-            .rposition(|b| b.capacity() >= want)
+            .enumerate()
+            .filter(|(_, b)| b.capacity() >= want)
+            .max_by_key(|(_, b)| b.len())
+            .map(|(i, _)| i)
             .or_else(|| pool.iter().rposition(|_| true));
         match best {
             Some(i) => {
@@ -1325,6 +1348,14 @@ pub(crate) struct MtEncoderCore {
     /// offset.
     buf: Vec<u8>,
     buf_base: u64,
+    /// The spare generation a wrap's copy-on-swap moves the live tail into
+    /// (see [`Self::prepare_spare`]). Its length carries its ever-initialized
+    /// extent (the buffer pool's convention), so a retained buffer hands its
+    /// faulted pages to the next stream.
+    spare: Option<Vec<u8>>,
+    /// Generations a swap retired whose in-flight readers have not finished
+    /// (see [`RetiredBuf`] and [`Self::reap_generations`]).
+    retired: Vec<RetiredBuf>,
     /// The zero-copy feed's resident source (see [`OwnedView`]): when set,
     /// the whole input is in memory and every input read — head screens,
     /// the feed advance, job views, the checksum — comes from this view
@@ -1736,6 +1767,8 @@ impl MtEncoderCore {
             header: serialized,
             buf,
             buf_base: 0,
+            spare: None,
+            retired: Vec::new(),
             owned,
             init_len,
             pos: 0,
@@ -3111,6 +3144,106 @@ impl MtEncoderCore {
             // uninitialized.
             self.init_len = self.buf.len();
         }
+        self.prepare_spare();
+    }
+
+    /// Whether this frame can lap its buffer ceiling: an open stream names no
+    /// extent, while a pledge inside the single-pass ceiling holds its whole
+    /// stream and never wraps (see [`Self::reserve_decided`]).
+    fn may_lap(&self) -> bool {
+        self.pledged.is_none()
+    }
+
+    /// Park the spare generation a wrap's copy-on-swap moves the live tail
+    /// into (see [`Self::wrap_generation`]) once, at the decided reserve, so
+    /// the swap never allocates mid-stream. The pooled buffer arrives with
+    /// the pages of the stream that owned it already faulted; a fresh one
+    /// starts cold and the pool amortizes it from the next stream on.
+    fn prepare_spare(&mut self) {
+        if self.spare.is_some() || self.owned.is_some() || !self.may_lap() {
+            return;
+        }
+        let cap = self.buf_max();
+        let (mut buf, init) = take_pooled_buf(cap);
+        if buf.capacity() < cap {
+            buf.reserve_exact(cap - buf.len());
+            advise_hugepages(&buf);
+        }
+        // The length carries the pooled extent the stream that owned this
+        // buffer already faulted in, so the swap's copy finds warm pages (a
+        // fresh buffer starts cold; the pool amortizes it from the next
+        // stream on).
+        // SAFETY: [0, init) was initialized by the stream that owned the
+        // buffer before it returned to the pool.
+        unsafe { buf.set_len(init.min(buf.capacity())) };
+        self.spare = Some(buf);
+    }
+
+    /// The wrap's copy-on-swap: the pump has lapped the buffer and must drop
+    /// the dead prefix `[buf_base, keep)`, but the in-flight jobs hold frozen
+    /// views into the bytes an in-place move would overwrite. The live tail
+    /// `[keep, pos)` copies into the spare generation instead, the pump
+    /// appends there, and the old generation retires behind its readers (see
+    /// [`RetiredBuf`]). The pump pays a live-tail copy — 4.8 ms per 64 MiB —
+    /// instead of the in-flight batch's straggler lag (1250 ms of the open
+    /// dll400 l9 w16 write cell's 1636 ms wall).
+    fn wrap_generation(&mut self, keep: u64, drop_n: usize) {
+        #[cfg(feature = "job_trace")]
+        let r_t0 = std::time::Instant::now();
+        let mut next = self.spare.take().unwrap_or_default();
+        // The spare's length is its ever-initialized extent (see
+        // `prepare_spare`); the copy below leaves every one of those bytes
+        // initialized.
+        let warm = next.len();
+        next.clear();
+        if next.capacity() < self.buf_max() {
+            next.reserve_exact(self.buf_max() - next.len());
+            advise_hugepages(&next);
+        }
+        next.extend_from_slice(&self.buf[drop_n..]);
+        let live = next.len();
+        let init_len = self.init_len.min(self.buf.capacity());
+        let old = core::mem::replace(&mut self.buf, next);
+        self.buf_base = keep;
+        self.init_len = live.max(warm.min(self.buf.capacity()));
+        let readers = self.pending.iter().map(Arc::downgrade).collect();
+        self.retired.push(RetiredBuf {
+            buf: old,
+            init_len,
+            readers,
+        });
+        #[cfg(feature = "job_trace")]
+        crate::encoding::job_trace::add_wloop_recycle(r_t0, live);
+    }
+
+    /// Free every retired generation whose readers have finished: a job sets
+    /// its `done` flag after its last read of the frozen view and nothing
+    /// touches the view after that, so the reader set is the exact census. A
+    /// freed generation becomes the spare (its pages are already faulted)
+    /// unless one is parked, otherwise it returns to the buffer pool.
+    fn reap_generations(&mut self) {
+        let mut i = 0;
+        while i < self.retired.len() {
+            if !self.retired[i]
+                .readers
+                .iter()
+                .all(|w| w.upgrade().is_none_or(|job| job.is_done()))
+            {
+                i += 1;
+                continue;
+            }
+            let freed = self.retired.swap_remove(i);
+            let mut buf = freed.buf;
+            // SAFETY: [0, init_len) is initialized (the pump's zero-fill,
+            // reads and the swap's copy) and the extent never exceeds the
+            // capacity.
+            unsafe { buf.set_len(freed.init_len.min(buf.capacity())) };
+            if self.spare.is_none() {
+                self.spare = Some(buf);
+            } else {
+                return_pooled_buf(buf);
+            }
+        }
     }
 
     /// End offset of the job starting at absolute offset `start`.
@@ -4128,19 +4261,12 @@ impl MtEncoderCore {
         self.shared.n_incomplete.load(Ordering::Acquire) == 0
     }
 
-    /// Make room for `want` more bytes of appends. Recycling the dead
-    /// prefix (an in-buffer move of the live tail) and growth (which may
-    /// relocate the allocation) both invalidate the resolved pointers
-    /// incomplete jobs hold into the buffer, so they wait for the pool to
-    /// run out first. With the buffer sized per epoch this stalls the pump
-    /// at most once per epoch, behind the jobs it just fed.
-    fn make_space(&mut self, want: usize) {
-        // Nothing ever appends under the owned feed, so nothing recycles;
-        // a latent call must not grow an accumulator the input never uses.
-        if self.owned.is_some() {
-            debug_assert!(self.buf.is_empty());
-            return;
-        }
+    /// Wait out the in-flight batch: the growth realloc's precondition. The
+    /// windowed chain's publisher walks on every completion wake while the
+    /// pump idles here — the buffered bytes it waits on are exactly the
+    /// walk's input, and the walk only reads, so the in-flight views are
+    /// untouched.
+    fn wait_quiescence(&mut self) {
         #[cfg(feature = "job_trace")]
         let q_t0 = std::time::Instant::now();
         #[cfg(feature = "job_trace")]
@@ -4155,13 +4281,6 @@ impl MtEncoderCore {
                 // resumes from there and never returns here.
                 self.surface_poison();
             }
-            // The windowed chain's publisher walks while the pump waits
-            // here: the quiescence is the pump's longest idle, the
-            // buffered bytes it waits on are exactly the walk's input,
-            // and the walk only reads — the in-flight views are
-            // untouched. Each completion wake steps the walk, so the
-            // serial walk hides inside the wait instead of stretching
-            // the posts that follow it.
             self.advance_ldm_chain();
             self.wait_progress();
         }
@@ -4169,21 +4288,82 @@ impl MtEncoderCore {
         if waited {
             crate::encoding::job_trace::add_wloop_quiesce(q_t0);
         }
+    }
+
+    /// Wait until no generation is retired: a swap needs an empty generation
+    /// as its destination, and the live set stays at two. The wait ends with
+    /// the generation retired one lap ago, so its readers are a subset of the
+    /// batch the stock wrap waits for (a lap of input earlier).
+    fn await_retirements(&mut self) {
+        #[cfg(feature = "job_trace")]
+        let q_t0 = std::time::Instant::now();
+        #[cfg(feature = "job_trace")]
+        let mut waited = false;
+        while !self.retired.is_empty() {
+            #[cfg(feature = "job_trace")]
+            {
+                waited = true;
+            }
+            if self.shared.poisoned.load(Ordering::Acquire) {
+                self.surface_poison();
+            }
+            self.advance_ldm_chain();
+            self.wait_progress();
+            self.reap_generations();
+        }
+        #[cfg(feature = "job_trace")]
+        if waited {
+            crate::encoding::job_trace::add_wloop_quiesce(q_t0);
+        }
+    }
+
+    /// Make room for `want` more bytes of appends. Recycling the dead
+    /// prefix and growth (which may relocate the allocation) would both
+    /// invalidate the resolved pointers incomplete jobs hold into the buffer.
+    /// The wrap therefore moves the live tail in place only once the pool has
+    /// run out; while jobs are still reading it copies the tail into the
+    /// spare generation and retires the old one behind those readers (see
+    /// [`Self::wrap_generation`]). At most one generation stays retired, so
+    /// the live set is two, and a wrap that finds it still populated waits
+    /// that set out — a strict subset of the stock wait's in-flight batch.
+    /// Growth still waits the whole batch out.
+    fn make_space(&mut self, want: usize) {
+        // Nothing ever appends under the owned feed, so nothing recycles;
+        // a latent call must not grow an accumulator the input never uses.
+        if self.owned.is_some() {
+            debug_assert!(self.buf.is_empty());
+            return;
+        }
+        self.reap_generations();
+        // The windowed chain's publisher walk reads the buffered bytes the
+        // pump is about to recycle below `movable_lo`, so its resume point
+        // steps forward first (the steady post path advances it too).
+        self.advance_ldm_chain();
         let keep = self.movable_lo();
         debug_assert!(self.buf_base <= keep);
         let drop_n = (keep - self.buf_base) as usize;
         if drop_n > 0 {
-            #[cfg(feature = "job_trace")]
-            let r_t0 = std::time::Instant::now();
-            self.buf.copy_within(drop_n.., 0);
-            let live = self.buf.len() - drop_n;
-            self.buf.truncate(live);
-            self.buf_base = keep;
-            #[cfg(feature = "job_trace")]
-            crate::encoding::job_trace::add_wloop_recycle(r_t0, live);
+            if !self.quiescent() {
+                self.await_retirements();
+            }
+            if self.quiescent() {
+                #[cfg(feature = "job_trace")]
+                let r_t0 = std::time::Instant::now();
+                self.buf.copy_within(drop_n.., 0);
+                let live = self.buf.len() - drop_n;
+                self.buf.truncate(live);
+                self.buf_base = keep;
+                #[cfg(feature = "job_trace")]
+                crate::encoding::job_trace::add_wloop_recycle(r_t0, live);
+            } else {
+                self.wrap_generation(keep, drop_n);
+            }
         }
         let cap = self.buf_max();
         if self.buf.len() + want > self.buf.capacity() || self.buf.capacity() < cap {
+            // A realloc relocates the allocation under the in-flight views:
+            // growth waits the batch out (the wrap above no longer does).
+            self.wait_quiescence();
             // Doubling below the ceiling at every recycle point: an
             // epoch-sized buffer wraps (and waits) once per epoch because
             // the growing grid's posting gate holds a whole epoch live —
@@ -4335,6 +4515,18 @@ impl Drop for MtEncoderCore {
         // reads); the extent never exceeds the capacity.
         unsafe { buf.set_len(self.init_len.min(buf.capacity())) };
         return_pooled_buf(buf);
+        // Every retired generation's readers ran their last read before the
+        // leases above were joined, and the spare is parked only for this
+        // stream: all three hand their faulted pages to the pool.
+        if let Some(spare) = self.spare.take() {
+            return_pooled_buf(spare);
+        }
+        for retired in self.retired.drain(..) {
+            let mut buf = retired.buf;
+            // SAFETY: [0, init_len) is initialized (see `RetiredBuf`).
+            unsafe { buf.set_len(retired.init_len.min(buf.capacity())) };
+            return_pooled_buf(buf);
+        }
     }
 }
 
@@ -5183,7 +5375,22 @@ mod tests {
             cap <= BUF_CAP_MAX + PUMP_STEP_MAX + 64 * 1024,
             "single huge write grew the reserve to {cap}"
         );
+        // The wrap swaps generations instead of waiting, so the stream laps
+        // with at most one generation retired behind its readers and a spare
+        // parked for the next capture.
+        assert!(core.buf_base > 0, "the lapping stream never wrapped");
+        assert!(
+            core.retired.len() <= 1,
+            "retired {} generations",
+            core.retired.len()
+        );
         core.finish().unwrap();
+        core.reap_generations();
+        assert!(
+            core.retired.is_empty(),
+            "a drained stream kept a generation"
+        );
+        assert!(core.spare.is_some(), "the rotation parked no spare");
         let output = undelivered(&core);
         drop(core);
         let mut out = vec![1u8; len];
