@@ -18,7 +18,12 @@
 //! same points — both only once every posted job has completed, because
 //! incomplete jobs hold resolved pointers into the buffer. The pump
 //! therefore stalls on the workers only when it has lapped the buffer's
-//! live data, which the epoch-scale sizing bounds to once per epoch.
+//! live data, which the epoch-scale sizing bounds to once per epoch. A
+//! pledged frame names its extent, so its decided schedule reserves the
+//! whole stream ([`PLEDGED_BUF_MAX`]) and laps nothing: the wrap's barrier
+//! prices at the in-flight batch's straggler lag (603 ms of the dll400 l9
+//! w16 write cell's 1654 ms), so a stream inside the ceiling runs one pass
+//! with zero recycle points.
 //!
 //! The zero-copy feed (see `stream::read::OwnedEncoder`) deletes the buffer
 //! for fully-resident sources: the encoder owns the input in memory, jobs
@@ -697,13 +702,14 @@ std::thread_local! {
     static BUF_POOL: core::cell::RefCell<Vec<Vec<u8>>> =
         const { core::cell::RefCell::new(Vec::new()) };
 }
-// Largest buffer retained per thread. The full cap: a decided open stream
-// now reserves it (see `reserve_decided`), and dropping the returned
-// buffer would re-fault the whole first-touch cost every following
-// stream — exactly the bimodality this pool exists to remove. Buffers
-// only reach the cap on threads that ran a cap-scale stream, so the
-// parked set stays bounded by what was live anyway (depth 2).
-const BUF_POOL_KEEP_MAX: usize = BUF_CAP_MAX;
+// Largest buffer retained per thread: the single-pass reserve's own ceiling,
+// because a pledged stream reserves its declared extent (see
+// `reserve_decided`) and dropping the returned buffer would re-fault the
+// whole first-touch cost every following stream — exactly the bimodality
+// this pool exists to remove. Buffers only reach the ceiling on threads that
+// ran a stream of that extent, so the parked set stays bounded by what was
+// live anyway (depth 2).
+const BUF_POOL_KEEP_MAX: usize = PLEDGED_BUF_MAX;
 // Buffers retained per thread (a second one covers size-mismatched pairs).
 const BUF_POOL_DEPTH: usize = 2;
 
@@ -716,11 +722,21 @@ const BUF_POOL_DEPTH: usize = 2;
 #[cfg(feature = "std")]
 const PUMP_STEP_MAX: usize = 1024 * 1024;
 
-// Upper bound on the accumulate buffer's growth; past it the dead-prefix
-// wrap alone recycles space (a wait per ~BUF_CAP_MAX bytes of stream is
-// negligible). The old burst model reserved epoch-scale windows of the
-// same magnitude.
+// Upper bound on an open accumulate buffer's growth; past it the dead-prefix
+// wrap alone recycles space. The old burst model reserved epoch-scale
+// windows of the same magnitude.
 const BUF_CAP_MAX: usize = 256 * 1024 * 1024;
+
+// The pledged schedule's single-pass reserve ceiling. A wrap's compaction may
+// only move the live tail once every posted job has completed (incomplete
+// jobs hold resolved pointers into the buffer), so a stream that laps the cap
+// before its last post parks the pump behind the in-flight batch's slowest
+// job — dll400 l9 w16 pays 603 ms of one wait inside a 1654 ms wall, the
+// batch's whole straggler lag, because the plan's 385 MiB lattice cannot fit
+// the open cap. A pledge names the extent, so the decided schedule reserves
+// the whole stream instead and recycles zero times; past this ceiling the
+// stock wrap stands.
+const PLEDGED_BUF_MAX: usize = 1024 * 1024 * 1024;
 
 /// Lookahead for the spf build's snapshot publication (see `build_spf`):
 /// a freeze publishes when a tail job's start lies this close ahead, so
@@ -3043,6 +3059,16 @@ impl MtEncoderCore {
         }
     }
 
+    /// The accumulate buffer's ceiling for this frame's schedule: a decided
+    /// pledged fixed grid may reserve its whole extent (see
+    /// [`PLEDGED_BUF_MAX`]), every other schedule keeps [`BUF_CAP_MAX`].
+    fn buf_max(&self) -> usize {
+        match (&self.grid, self.pledged) {
+            (JobGrid::Fixed(_), Some(_)) => PLEDGED_BUF_MAX,
+            _ => BUF_CAP_MAX,
+        }
+    }
+
     /// Re-reserve the accumulate buffer for the decided schedule. Growth
     /// mid-stream is not free capacity: `make_space` may only grow at full
     /// quiescence (a realloc relocates the allocation under the resolved
@@ -3054,9 +3080,9 @@ impl MtEncoderCore {
     /// 100 of 176 ms and left the last 16 MiB job running alone; the deep
     /// rows' Growing reserve serialized whole epochs the same way). A
     /// pledged stream reserves its exact extent (the whole stream fits,
-    /// zero recycle points); an open stream reserves the cap — the
-    /// untouched tail costs address space only, and past it the wrap
-    /// recycle stands as before.
+    /// zero recycle points) up to [`PLEDGED_BUF_MAX`]; an open stream
+    /// reserves the cap — the untouched tail costs address space only, and
+    /// past it the wrap recycle stands as before.
     fn reserve_decided(&mut self) {
         // The owned feed holds its whole source: nothing to reserve.
         if self.owned.is_some() {
@@ -3068,9 +3094,11 @@ impl MtEncoderCore {
             (JobGrid::Fixed(_), Some(n)) => n.saturating_add(64 * 1024) as usize,
             _ => BUF_CAP_MAX,
         }
-        .min(BUF_CAP_MAX);
+        .min(self.buf_max());
         if self.buf.capacity() < want {
-            let target = want.max((self.buf.capacity() * 2).min(BUF_CAP_MAX));
+            // The decided extent is exact: unlike `make_space`'s growth this
+            // reserve needs no doubling, because the schedule is already final.
+            let target = want;
             #[cfg(feature = "job_trace")]
             let live = self.buf.len();
             #[cfg(feature = "job_trace")]
@@ -4154,15 +4182,16 @@ impl MtEncoderCore {
             #[cfg(feature = "job_trace")]
             crate::encoding::job_trace::add_wloop_recycle(r_t0, live);
         }
-        if self.buf.len() + want > self.buf.capacity() || self.buf.capacity() < BUF_CAP_MAX {
-            // Doubling below the cap at every recycle point: an epoch-sized
-            // buffer wraps (and waits) once per epoch because the growing
-            // grid's posting gate holds a whole epoch live — growing past
-            // that lets a stream fit without recycling at all. Past the cap
-            // the wrap alone recycles space, so growth tracks the live
-            // need.
+        let cap = self.buf_max();
+        if self.buf.len() + want > self.buf.capacity() || self.buf.capacity() < cap {
+            // Doubling below the ceiling at every recycle point: an
+            // epoch-sized buffer wraps (and waits) once per epoch because
+            // the growing grid's posting gate holds a whole epoch live —
+            // growing past that lets a stream fit without recycling at all.
+            // Past the ceiling the wrap alone recycles space, so growth
+            // tracks the live need.
             let target =
-                (self.buf.len() + want + 64 * 1024).max((self.buf.capacity() * 2).min(BUF_CAP_MAX));
+                (self.buf.len() + want + 64 * 1024).max((self.buf.capacity() * 2).min(cap));
             #[cfg(feature = "job_trace")]
             let live = self.buf.len();
             #[cfg(feature = "job_trace")]
@@ -4541,6 +4570,40 @@ mod tests {
         ));
         assert!(matches!(core.opt_feed, OptFeed::Engaged));
         assert!(core.feed.is_some());
+    }
+
+    /// A pledged fixed-grid frame reserves its whole declared extent up to
+    /// the single-pass ceiling (see `reserve_decided`): a wrap's compaction
+    /// may only run once every posted job completed, so a stream past the
+    /// open cap pays the in-flight batch's whole straggler lag for one
+    /// recycle. Past the ceiling the stock wrap stands, and an open stream
+    /// keeps the open cap.
+    #[test]
+    fn pledged_reserve_covers_the_single_pass_extent() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mib = 1024 * 1024u64;
+        let mut core = MtEncoderCore::new(
+            &EncoderOptions::new(Level::Balanced)
+                .workers(4)
+                .pledged_size(Some(BUF_CAP_MAX as u64 + 8 * mib)),
+        );
+        core.reserve_decided();
+        assert!(core.buf.capacity() >= BUF_CAP_MAX + 8 * mib as usize);
+        drop(core);
+        release_retained_buf_for_tests();
+        // Past the ceiling the ceiling itself is the reserve, and the wrap
+        // recycle stays available.
+        let past = MtEncoderCore::new(
+            &EncoderOptions::new(Level::Balanced)
+                .workers(4)
+                .pledged_size(Some(2 * PLEDGED_BUF_MAX as u64)),
+        );
+        assert_eq!(past.buf_max(), PLEDGED_BUF_MAX);
+        drop(past);
+        let mut open = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        assert_eq!(open.buf_max(), BUF_CAP_MAX);
+        open.reserve_decided();
+        assert_eq!(open.buf.capacity(), BUF_CAP_MAX);
     }
 
     /// The unpledged schedule keeps a burst's jobs equal while a pledged one
