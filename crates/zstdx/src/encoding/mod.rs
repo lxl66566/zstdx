@@ -45,6 +45,12 @@ pub(crate) use frame_compressor::{compress_slice_shaped_declared, compress_slice
 pub(crate) use frame_compressor::{compress_slice_shaped_ldm, compress_slice_with_dictionary_id};
 pub(crate) use levels::compress_fastest;
 pub use match_generator::MatchGeneratorDriver;
+
+/// Print and reset the `scan_census` event counters (census builds only).
+#[cfg(feature = "scan_census")]
+pub fn census_report() {
+    match_generator::census::report();
+}
 #[cfg(feature = "std")]
 #[doc(hidden)]
 pub use mt::{mt_frame_strip_for, mt_frame_window_for, mt_job_overlap_for, mt_job_size_for};

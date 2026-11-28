@@ -46,6 +46,8 @@ impl MatchGeneratorDriver {
         // itself is sliced forward to keep indexing non-negative.
         let shift = self.fast_shift;
         debug_assert!(self.pos >= shift && self.anchor >= shift && self.block_end >= shift);
+        #[cfg(feature = "scan_census")]
+        census::add(census::Ev::Blocks, 1);
         #[cfg(feature = "job_trace")]
         {
             use crate::encoding::job_trace::scan_capture;
@@ -271,6 +273,8 @@ impl MatchGeneratorDriver {
                 let h0 = hash5_log(v0, hash_log);
                 let prev0 = heads.get(h0);
                 let cur0 = v0 as u32;
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::Pairs, 1);
                 let mut pair_len = 1u64;
                 let mut idx1 = idx0;
                 let mut h1 = h0;
@@ -289,7 +293,12 @@ impl MatchGeneratorDriver {
                 heads.put(h0, pack_pos(pos));
                 if pair_len == 2 {
                     heads.put(h1, pack_pos(pos + 1));
+                } else {
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::TailPairs, 1);
                 }
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::InsScan, pair_len);
 
                 // Probe the first position. Repcode candidate first (mirrors
                 // zstd's fast strategy: rep[0] only); a repcode match needs
@@ -330,6 +339,8 @@ impl MatchGeneratorDriver {
                     // both the tail pair (idx1 falls back to idx0) and the
                     // second position sitting below the window bound.
                     if pidx >= rep[0] as usize {
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::RepGate, 1);
                         let r = rep[0] as usize;
                         let a = read4(win, pidx - r) ^ read4(win, pidx);
                         let b = if pair_len == 2 && idx1 >= r {
@@ -338,7 +349,11 @@ impl MatchGeneratorDriver {
                             1
                         };
                         if (a == 0) | (b == 0) {
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::RepFold, 1);
                             if a == 0 {
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::RepHit0, 1);
                                 let mut cand = pidx - r;
                                 // Gap bound (C's per-gap compressor call
                                 // counts to the gap end): no emission may
@@ -346,6 +361,8 @@ impl MatchGeneratorDriver {
                                 // emission there owns them. The bound rides
                                 // the extend (`extend_match_gap` is the
                                 // clamp folded in, byte-identical).
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::Extend0, 1);
                                 let mut ml = if $ldm {
                                     extend_match_gap(
                                         win,
@@ -356,6 +373,8 @@ impl MatchGeneratorDriver {
                                 } else {
                                     extend_match(win, pidx, cand)
                                 };
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::Extend0Bytes, ml as u64);
                                 if ml >= MIN_MATCH
                                     && !ramp_blocks::<RAMPED>(ramp, win_base + pidx as u64, win_base + cand as u64)
                                 {
@@ -370,6 +389,8 @@ impl MatchGeneratorDriver {
                                         cand -= 1;
                                         start -= 1;
                                         ml += 1;
+                                        #[cfg(feature = "scan_census")]
+                                        census::add(census::Ev::BackBytes, 1);
                                     }
                                     anchor = emit.emit(win, anchor, start, ml, 1, &mut rep);
                                     pos = emit.rep1_chain::<RAMPED>(win, None, anchor, end, &mut rep, ramp);
@@ -379,6 +400,8 @@ impl MatchGeneratorDriver {
                                     continue $restart;
                                 }
                             } else {
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::RepArm1, 1);
                                 rep1_armed = true;
                             }
                         }
@@ -400,6 +423,8 @@ impl MatchGeneratorDriver {
                     // probe's pos-advance can otherwise cancel a seed
                     // offset of one into a zero-offset self-compare (the
                     // pays gate's ilog2(0)).
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::SeedProbe, 1);
                     if ci < idx0 && read4(win, ci) == cur0 {
                         // Gap bound folded into the extend, as above.
                         let mut ml = if $ldm {
@@ -425,6 +450,8 @@ impl MatchGeneratorDriver {
                                 start -= 1;
                                 ml += 1;
                             }
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::SeedEmit, 1);
                             let of_value = (start - ci + 3) as u32;
                             anchor = emit.emit(win, anchor, start, ml, of_value, &mut rep);
                             rep_pending = rep_pending.saturating_sub(1);
@@ -494,14 +521,22 @@ impl MatchGeneratorDriver {
                         // the assert.
                         debug_assert!(!DENSE || MIN_ML == 6);
                         if !DENSE || win[cand0 + 5] == win[idx0 + 5] {
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::HashProbe0, 1);
                         // Gap bound folded into the extend (the match
                         // starts at `pos`), as above.
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::Extend0, 1);
                         let mut ml = if $ldm {
                             extend_match_gap(win, idx0, cand0, (end - pos) as usize)
                         } else {
                             extend_match(win, idx0, cand0)
                         };
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::Extend0Bytes, ml as u64);
                         if ml >= MIN_ML && !ramp_blocks::<RAMPED>(ramp, pos, win_base + cand0 as u64) {
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::HashBar0, 1);
                             let anchor_idx = (anchor - win_base) as usize;
                             let mut start = idx0;
                             let cfl = ramp_ext_floor::<RAMPED>(ramp, cand0, win_base);
@@ -514,6 +549,8 @@ impl MatchGeneratorDriver {
                                 cand0 -= 1;
                                 start -= 1;
                                 ml += 1;
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::BackBytes, 1);
                             }
                             // Dense-mode acceptance bar: decline a far
                             // match whose displaced literals, priced at the
@@ -529,6 +566,8 @@ impl MatchGeneratorDriver {
                                     win, start, ml, cand0, false, &lit_lens,
                                 );
                             if bar_ok {
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::HashEmit0, 1);
                                 let of_value = (start - cand0 + 3) as u32;
                                 anchor = emit.emit(win, anchor, start, ml, of_value, &mut rep);
                                 // A literal offset shifts the decoder's history
@@ -564,6 +603,8 @@ impl MatchGeneratorDriver {
                 // prefilter above (which also applies the window bound
                 // and the job-start gate), so it runs compare-free.
                 if rep1_armed {
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::RepExt1, 1);
                     let mut cand = idx1 - rep[0] as usize;
                     // Gap bound folded into the extend (the match starts
                     // at `pos1`), as above.
@@ -572,9 +613,15 @@ impl MatchGeneratorDriver {
                     } else {
                         extend_match(win, idx1, cand)
                     };
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::Extend1, 1);
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::Extend1Bytes, ml as u64);
                     if ml >= MIN_MATCH
                         && !ramp_blocks::<RAMPED>(ramp, win_base + idx1 as u64, win_base + cand as u64)
                     {
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::RepEmit1, 1);
                         let anchor_idx = (anchor - win_base) as usize;
                         let mut start = idx1;
                         let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
@@ -585,6 +632,8 @@ impl MatchGeneratorDriver {
                             cand -= 1;
                             start -= 1;
                             ml += 1;
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::BackBytes, 1);
                         }
                         anchor = emit.emit(win, anchor, start, ml, 1, &mut rep);
                         pos = emit.rep1_chain::<RAMPED>(win, None, anchor, end, &mut rep, ramp);
@@ -599,14 +648,22 @@ impl MatchGeneratorDriver {
                     // position above.
                     debug_assert!(!DENSE || MIN_ML == 6);
                     if !DENSE || win[cand1 + 5] == win[idx1 + 5] {
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::HashProbe1, 1);
                     // Gap bound folded into the extend (the match starts
                     // at `pos1`), as above.
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::Extend1, 1);
                     let mut ml = if $ldm {
                         extend_match_gap(win, idx1, cand1, (end - pos1) as usize)
                     } else {
                         extend_match(win, idx1, cand1)
                     };
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::Extend1Bytes, ml as u64);
                     if ml >= MIN_ML && !ramp_blocks::<RAMPED>(ramp, pos1, win_base + cand1 as u64) {
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::HashBar1, 1);
                         let anchor_idx = (anchor - win_base) as usize;
                         let mut start = idx1;
                         let cfl = ramp_ext_floor::<RAMPED>(ramp, cand1, win_base);
@@ -617,6 +674,8 @@ impl MatchGeneratorDriver {
                             cand1 -= 1;
                             start -= 1;
                             ml += 1;
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::BackBytes, 1);
                         }
                         // Dense-mode acceptance bar, second position;
                         // a decline falls to the miss ramp.
@@ -624,6 +683,8 @@ impl MatchGeneratorDriver {
                             || start - cand1 < DENSE_BAR_MIN_DIST
                             || pays_for_offset_lit(win, start, ml, cand1, false, &lit_lens);
                         if bar_ok {
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::HashEmit1, 1);
                             let of_value = (start - cand1 + 3) as u32;
                             anchor = emit.emit(win, anchor, start, ml, of_value, &mut rep);
                             // A literal offset shifts the decoder's history
@@ -666,6 +727,8 @@ impl MatchGeneratorDriver {
             // mid-run matches on match-dense parses are net-negative.
             // Folds to the stock step on plain blocks.
             let step = if DENSE && miss_count > DENSE_STEP_AFTER {
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::MissStep2, 1);
                 step * 2
             } else {
                 step

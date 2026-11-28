@@ -41,6 +41,7 @@ dict_builder = ["std"]
 fuzz_exports = []
 hash         = []
 job_trace    = ["std"]
+scan_census  = ["std"]
 seq_dump     = ["std"]
 std          = ["thiserror/std"]
 

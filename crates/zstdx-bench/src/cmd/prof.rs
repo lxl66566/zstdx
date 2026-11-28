@@ -115,6 +115,11 @@ fn run_enc(rest: &[String]) {
             raw.len(),
             raw.len() as f64 / 1024.0 / 1024.0 / (el / iters as f64)
         );
+        #[cfg(feature = "scan_census")]
+        {
+            std::println!("census {path}:");
+            zstdx::encoding::census_report();
+        }
     }
 }
 

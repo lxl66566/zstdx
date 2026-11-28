@@ -30,6 +30,7 @@ job_trace = ["zstdx/job_trace"]
 # Enables `seqstats --ref-frame` (decoder-side sequence dump). Off by
 # default: the dump hook sits in the decode hot loop, so it must never be
 # compiled into timing builds (`cargo run --release -p zstdx-bench --features seq_dump -- seqstats ...`).
+scan_census = ["zstdx/scan_census"]
 seq_dump  = ["zstdx/seq_dump"]
 
 [lints]

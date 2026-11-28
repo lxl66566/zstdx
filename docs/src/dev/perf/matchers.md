@@ -156,6 +156,71 @@ Dropping the dead mask in `hash5_log`, `hash_at_log` and `hash8_at_log` removed 
 
 The output bitstream uses u64-spelling bit writes, described on the [encoding page](encoding.md). Final ratio on json is 6.15 against zstd-1's 6.11.
 
+### Level-1 real-shape scan census
+
+The R129 decomposition read jsonreal.fastest at 856 against 1121 MiB/s (x1.309) and textreal.fastest at 246 against 450 (x1.829) while the same code reads synthetic text at x0.56 and synthetic json at x1.33. This census paired the scan's event counts with callgrind self-instruction attribution against libzstd's `ZSTD_compressBlock_fast` on all four shapes at level 1, bulk single-thread, 32 MiB inputs: jsonreal and textreal from `bench/gen_real.sh`, json and text from `bench/gen_corpus.sh`. It is probe-only; no encoder path changed.
+
+Event counts per encode (the `scan_census` counters, 32 MiB input):
+
+| Cell | pairs | positions | sequences | mean ML | mean LL |
+|---|---:|---:|---:|---:|---:|
+| jsonreal | 1,453,779 | 2,907,302 | 901,183 | 34.25 | 2.98 |
+| textreal | 5,187,110 | 10,374,220 | 2,434,333 | 9.57 | 4.22 |
+| json | 2,436,815 | 4,873,373 | 1,652,431 | 17.28 | 3.03 |
+| text | 43,312 | 86,489 | 28,376 | 621.65 | 1.93 |
+
+The sequence counts and means reproduce `seqstats` exactly on jsonreal and textreal, which is the census's own correctness gate.
+
+Probe rates per pair, and per-event work:
+
+| Cell | rep gate | rep fold | hash probe p0 | bar/emit p0 | hash probe p1 | emit p1 | extend p0 calls | mean extend p0 | extend p1 calls | mean extend p1 | back-extension bytes | scan inserts | covered inserts/seq | covered bytes/seq |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal | 1.000 | 0.046 | 0.516 | 0.441 | 0.127 | 0.094 | 0.554 | 29.40 | 0.130 | 23.95 | 0.168 | 2.000 | 5.87 | 34.25 |
+| textreal | 1.000 | 0.012 | 0.506 | 0.310 | 0.257 | 0.146 | 0.516 | 7.67 | 0.258 | 7.10 | 0.202 | 2.000 | 5.22 | 9.57 |
+| json | 1.000 | 0.198 | 0.332 | 0.331 | 0.102 | 0.101 | 0.524 | 16.25 | 0.103 | 20.50 | 0.221 | 2.000 | 9.45 | 17.28 |
+| text | 1.000 | 0.028 | 0.626 | 0.474 | 0.206 | 0.137 | 0.653 | 621.72 | 0.206 | 9.76 | 0.189 | 2.000 | 7.65 | 621.65 |
+
+The rep gate is the window-bound prefilter, the fold is the OR-folded repcode hit, `p0`/`p1` are the pair's two positions, and the extend columns count extend calls per pair with their mean forward length. Synthetic json is the only cell running the dense const-log instantiation (21.2 percent of its pairs take the doubled miss step, its fold fires on 19.8 percent against textreal's 1.2); the other three run the plain body. Insert volume is the scan's own head-table stores (2 per pair) plus the covered fill's, 10.4M scan stores and 12.7M covered stores on textreal.
+
+Callgrind self-instruction totals per encode, in M Ir. Ours is the `start_matching_fast` function split by inlined source file, `fill` is the outlined `insert_covered_fast`, `entropy` is the encode-sequences, bitwriter and table-build side:
+
+| Cell | spine | core arithmetic | hash/load primitives | of which extend | of which hash5 | head table + emit | pack | rep history | scan | fill | entropy | encode total |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal | 124.62 | 61.92 | 69.80 | 61.08 | 15.70 | 42.11 | 17.22 | 4.83 | 320.49 | 61.99 | 143.01 | 536.76 |
+| textreal | 475.39 | 205.67 | 179.63 | 148.50 | 44.82 | 128.71 | 44.81 | 16.11 | 1050.32 | 175.32 | 388.84 | 1643.41 |
+| json | 234.64 | 119.90 | 92.22 | 77.59 | 32.70 | 85.99 | 29.86 | 6.98 | 569.60 | 156.12 | 227.19 | 981.20 |
+| text | 3.86 | 1.91 | 16.93 | 16.67 | 0.51 | 1.33 | 0.47 | 0.16 | 24.66 | 2.38 | 4.23 | 41.27 |
+
+Libzstd, same inputs, its body and its `ZSTD_count`/`ZSTD_count_2segments` extends:
+
+| Cell | body | extends | scan | entropy | encode total | total Ir/byte ours | total Ir/byte libzstd |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal | 125.63 | 91.79 | 217.42 | 154.11 | 408.59 | 16.0 | 12.2 |
+| textreal | 423.10 | 203.99 | 627.09 | 419.26 | 1103.70 | 49.0 | 32.9 |
+| json | 202.47 | 134.91 | 337.39 | 261.66 | 647.37 | 29.2 | 19.3 |
+| text | 3.39 | 35.18 | 38.57 | 5.67 | 63.12 | 1.2 | 1.9 |
+
+The C side's own counters (patched throwaway build of `ZSTD_compressBlock_fast_noDict_generic` at the same commit, `/root/programs/fork/zstd` d9c0c7e2) read 2,205,645 iterations and 103,204 rep hits on jsonreal, 7,977,577 and 74,684 on textreal, 3,371,186 and 492,184 on json, 54,082 and 1,456 on text. The rep hit rate per pair lands at 4.68, 0.94, 14.6 and 2.7 percent against our fold's 4.6, 1.2, 19.8 and 2.8: the two loops select the same repcode class at the same rate, so the divergence is not a probe-rate difference.
+
+Per position (the pair's two probes), the attribution against the same C cells:
+
+| Cell | ours exec Ir/pos | libzstd body Ir/pos | ours extend Ir/pos | libzstd extend Ir/pos | ours excluding extends | libzstd body | ratio excluding extends |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal | 110.2 | 49.3 | 21.0 | 20.8 | 89.2 | 28.5 | 3.13 |
+| textreal | 101.2 | 39.3 | 14.3 | 12.8 | 86.9 | 26.5 | 3.28 |
+| json | 116.9 | 50.0 | 15.9 | 20.0 | 101.0 | 30.0 | 3.37 |
+| text | 285.1 | 356.6 | 192.7 | 325.2 | 92.4 | 31.4 | 2.94 |
+
+The census attributes the real-cell gap in two terms and the synthetic inversion in a third:
+
+- The per-position body is shape-invariant and about 3.1 to 3.4x libzstd once extends are excluded, on every cell including the one where we win. The 2.25x per-event figure recorded against libzstd at json 4 MiB is the jsonreal-class value, 2.24x per position and 1.47x per encode; textreal reads 2.57x per position and 1.67x per encode, and synthetic text reads 0.80x per position because its extends dominate. The excess is spread across spine (45 percent of the textreal scan) and core arithmetic (20 percent), not concentrated in one removable block: the pair-fixed prep, resolve and fold own it, the same regions every falsified island touched.
+- Extends are at parity per position on real text (ours 14.3 against C's 12.8) and cheaper on synthetic text (192.7 against 325.2), so the asm extend loop is not the gap on any shape.
+- The synthetic-text reading is a parse-volume effect, not a body effect: level 1 emits 28,376 sequences with mean ML 621.65 on 33.5 MB, 86K probed positions against textreal's 10.4M and 2.43M sequences at mean ML 9.57. On that cell the encode is 41.27M instructions against libzstd's 63.12M because the few positions and the cheap long extends dominate; the same body at 3.2x per position never gets to run enough positions to matter. Synthetic json sits between (4.87M positions, mean ML 17.28), which is why it reads x1.33 wall rather than x1.83: its volume is closer to the real text cell.
+
+Reproduction. Build the corpus with `bash bench/gen_corpus.sh` and `bash bench/gen_real.sh`. The census counters are the `scan_census` feature (`zstdx` and the bench crate): `cargo run --release -p zstdx-bench --features scan_census -- prof enc 1 1 bench/corpus/{jsonreal,textreal,json,text}.raw` prints one `census` block per file and resets between files. The wall reading uses the same command without the feature. The attribution builds twice with `CARGO_TARGET_DIR=/tmp/target-dbg RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench` (the wrapper adds `-C strip=debuginfo`, so `strip=none` must come last), then runs `valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=cg-ours.out <binary> prof enc 1 1 bench/corpus/<shape>.raw`; `callgrind_annotate --inclusive=no --threshold=100 cg-ours.out` prints the per-function self costs used above, split by the inlined file as `parse_fast.rs` (spine), the `core` source files (arithmetic), `hash.rs` (hash, loads and extends), `tables.rs` (head table and emit), `seq_codes.rs` (pack) and `sequence_execution.rs` (rep history). The libzstd side is a five-line C harness against a `-O2 -g` build of the same C tree (`make -C lib libzstd.a CFLAGS="-O2 -g -fPIC"`), one `ZSTD_compress(..., 1)` per input, run under the same `valgrind` command; libzstd's row is `zstd_fast.c:ZSTD_compressBlock_fast` plus `zstd_compress_internal.h:ZSTD_compressBlock_fast` (the count and match compare helpers). The C event counters come from the same throwaway patch: per-iteration, rep-hit and `_offset` counters in `ZSTD_compressBlock_fast_noDict_generic`, printed by the harness at exit. The `zstdx-gungraun` fastest group records the 1 MiB synthetic baseline at zstdx 31.33/17.52/8.84/2.14/0.56M Ir against libzstd 19.74/10.60/12.19/3.99/1.63M for json/text/skewed/random/zeros; the 32 MiB real cells cannot be read from the 1 MiB slices because the text tile benefit needs the tiled span.
+
+The geometry sweep this census armed (todo 53) read eleven one-knob builds on the same four cells. No point bought the real cells' wall inside their level-1 ratio verdicts: the closest point spends 0.85 points on jsonreal for 4.0 percent wall, ending 0.15 points under its 0.70-point verdict, and every other wall-positive point spends 3 to 8.5 points. The frontier, the probe-arrangement verdicts and the reopening condition are in the [matcher negative results](../negative/matchers.md), "Level-1 real-text geometry sweep".
+
 ## Fast
 
 ### Tier choice and skeleton

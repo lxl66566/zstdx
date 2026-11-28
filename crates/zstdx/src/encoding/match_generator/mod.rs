@@ -5139,6 +5139,8 @@ impl MatchGeneratorDriver {
     }
 }
 
+#[cfg(feature = "scan_census")]
+pub(crate) mod census;
 mod gates;
 mod hash;
 mod params;

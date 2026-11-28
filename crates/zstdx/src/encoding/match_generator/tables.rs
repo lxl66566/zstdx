@@ -783,10 +783,24 @@ impl TableEmit<'_> {
     /// match reaching the insert bound simply leaves them out.
     #[inline(never)]
     pub(super) fn insert_covered_fast(&self, win: &[u8], start: usize, match_len: usize) {
+        #[cfg(feature = "scan_census")]
+        {
+            use crate::encoding::match_generator::census;
+            census::add(census::Ev::CoveredCalls, 1);
+            census::add(census::Ev::CoveredBytes, match_len as u64);
+            if match_len > 16 {
+                census::add(census::Ev::CoveredLong, 1);
+            }
+        }
         // One plain head insert per covered position (the fast tables have
         // no links and no origin; their epoch shift is 0).
         macro_rules! put {
-            ($pos:expr) => {
+            ($pos:expr) => {{
+                #[cfg(feature = "scan_census")]
+                crate::encoding::match_generator::census::add(
+                    crate::encoding::match_generator::census::Ev::CoveredIns,
+                    1,
+                );
                 insert_at(
                     win,
                     self.table,
@@ -794,7 +808,7 @@ impl TableEmit<'_> {
                     0,
                     self.hash_log,
                 )
-            };
+            }};
         }
         if match_len <= 16 {
             let mut p = self.win_base + start as u64;
@@ -872,6 +886,18 @@ impl TableEmit<'_> {
         of_value: u32,
         rep: &mut [u32; 3],
     ) -> u64 {
+        #[cfg(feature = "scan_census")]
+        {
+            use crate::encoding::match_generator::census;
+            census::add(census::Ev::Seqs, 1);
+            census::add(census::Ev::MlSum, match_len as u64);
+            census::add(census::Ev::LitSum, start as u64 - (anchor - self.win_base));
+            if of_value == 1 {
+                census::add(census::Ev::RepSeqs, 1);
+            } else {
+                census::add(census::Ev::OffSeqs, 1);
+            }
+        }
         let (_ll, match_end) = push_seq_packed(
             win,
             self.win_base,
