@@ -1,12 +1,39 @@
 //! Encoding agnostic ways to read and write binary data
 
-mod bit_reader;
 mod bit_reader_reverse;
 mod bit_writer;
 
-pub(crate) use bit_reader::*;
 pub(crate) use bit_reader_reverse::*;
 pub(crate) use bit_writer::*;
+
+/// A bit read that the source cannot serve: the format's parsers report it as
+/// a truncated or malformed description.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum GetBitsError {
+    NotEnoughRemainingBits { requested: usize, remaining: usize },
+}
+
+// core::error::Error since 1.81; std re-exports the same trait, so one
+// unconditional impl serves both builds (the derive treats GetBitsError as
+// a source, which requires the Error trait even under no_std).
+impl core::error::Error for GetBitsError {}
+
+impl core::fmt::Display for GetBitsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            GetBitsError::NotEnoughRemainingBits {
+                requested,
+                remaining,
+            } => {
+                write!(
+                    f,
+                    "Can\'t read {requested} bits, only have {remaining} bits left"
+                )
+            },
+        }
+    }
+}
 
 /// Little-endian unaligned word load. The backward bitstreams (Huffman
 /// streams, FSE sequences) and the checksums consume from the word's low

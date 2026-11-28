@@ -1,6 +1,9 @@
 //! Utilities for decoding Huff0 encoded huffman data.
 
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
+// The macro is used only by the test-gated reference fills below.
+#[cfg(test)]
+use alloc::vec;
 
 use crate::{
     bit_io::BitReaderReversed,
@@ -462,11 +465,16 @@ impl HuffmanTable {
     /// Fill `packed` from `bits` and `bit_ranks` rank by rank, the port of
     /// libzstd's `HUF_readDTableX1_wksp` fill: a counting sort groups the
     /// symbols by code length, then each rank's spans are written in symbol
-    /// order with one constant-length fill per symbol. The layout is the rank
-    /// offsets' sum: rank `bits` owns its symbols' spans in ascending symbol
-    /// order. The previous scatter form interleaved span lengths 1 and 2^10
-    /// between adjacent symbols, and that interleaving was dll100's largest
-    /// decode branch-miss lump.
+    /// order. The layout is the rank offsets' sum: rank `bits` owns its
+    /// symbols' spans in ascending symbol order. The previous scatter form
+    /// interleaved span lengths 1 and 2^10 between adjacent symbols, and that
+    /// interleaving was dll100's largest decode branch-miss lump.
+    ///
+    /// A span's width depends only on its rank, so its store shape is
+    /// dispatched once per rank and not once per symbol: one 16-bit store at
+    /// width one, one 32-bit store at width two, 64-bit chunks up to width
+    /// eight and sixteen-entry chunks above it, the reference's own
+    /// `switch (length)` shape.
     fn fill_decode_tables(&mut self) {
         let max_bits = self.max_num_bits as usize;
 
@@ -489,24 +497,91 @@ impl HuffmanTable {
 
         self.packed.clear();
         // Every slot is written by the rank spans below: their lengths sum to
-        // 1 << max_bits by the Kraft equality, so the zero pre-fill is inert.
-        self.packed.resize(1 << max_bits, 0);
+        // 1 << max_bits by the Kraft equality, so the fill writes into spare
+        // capacity and publishes the length once the spans have tiled it.
+        self.packed.reserve(1 << max_bits);
+        let dst = self.packed.spare_capacity_mut().as_mut_ptr().cast::<u16>();
 
-        // longest codes first: the regions grow from index 0 in this order,
-        // so one running cursor covers the whole table
-        let mut idx = 0usize;
-        for bits in (1..=max_bits).rev() {
-            let len = 1usize << (max_bits - bits);
-            let begin = rank_begin[bits] as usize;
-            let end = rank_next[bits] as usize;
-            for &symbol in &sorted[begin..end] {
-                // the decode loops' one-load view: (symbol << 8) | num_bits
-                let packed = ((symbol as u16) << 8) | bits as u16;
-                self.packed[idx..idx + len].fill(packed);
-                idx += len;
+        // SAFETY: `dst` addresses the `1 << max_bits` spare slots reserved
+        // above, and the rank spans tile that window exactly (the Kraft
+        // equality `debug_assert`ed below), so every store lands inside it.
+        unsafe {
+            // longest codes first: the regions grow from index 0 in this
+            // order, so one running cursor covers the whole table
+            let mut idx = 0usize;
+            for bits in (1..=max_bits).rev() {
+                let len = 1usize << (max_bits - bits);
+                let num_bits = bits as u16;
+                let begin = rank_begin[bits] as usize;
+                let end = rank_next[bits] as usize;
+                let symbols = &sorted[begin..end];
+                match len {
+                    1 => {
+                        for &symbol in symbols {
+                            // the decode loops' one-load view: (symbol << 8) | num_bits
+                            dst.add(idx)
+                                .write_unaligned(((symbol as u16) << 8) | num_bits);
+                            idx += 1;
+                        }
+                    },
+                    2 => {
+                        for &symbol in symbols {
+                            let entry = ((symbol as u16) << 8) | num_bits;
+                            dst.add(idx)
+                                .cast::<u32>()
+                                .write_unaligned(fill_x1_pair(entry));
+                            idx += 2;
+                        }
+                    },
+                    4 => {
+                        for &symbol in symbols {
+                            let entry = ((symbol as u16) << 8) | num_bits;
+                            dst.add(idx)
+                                .cast::<u64>()
+                                .write_unaligned(fill_x1_quad(entry));
+                            idx += 4;
+                        }
+                    },
+                    8 => {
+                        for &symbol in symbols {
+                            let entry = ((symbol as u16) << 8) | num_bits;
+                            let quad = fill_x1_quad(entry);
+                            let p = dst.add(idx).cast::<u64>();
+                            p.write_unaligned(quad);
+                            p.add(1).write_unaligned(quad);
+                            idx += 8;
+                        }
+                    },
+                    _ => {
+                        // lengths are powers of two, so a wide rank holds a
+                        // whole number of sixteen-entry chunks
+                        debug_assert!(len >= 16);
+                        for &symbol in symbols {
+                            let entry = ((symbol as u16) << 8) | num_bits;
+                            let quad = fill_x1_quad(entry);
+                            let base = dst.add(idx).cast::<u64>();
+                            for u in (0..len).step_by(16) {
+                                let p = base.add(u / 4);
+                                p.write_unaligned(quad);
+                                p.add(1).write_unaligned(quad);
+                                p.add(2).write_unaligned(quad);
+                                p.add(3).write_unaligned(quad);
+                            }
+                            idx += len;
+                        }
+                    },
+                }
             }
+            // Kraft equality: the span lengths sum to the table size, which
+            // is what makes the spare-capacity write below publish only
+            // written slots. A malformed rank census fails here in debug
+            // builds.
+            debug_assert_eq!(idx, 1 << max_bits, "rank spans do not tile the table");
         }
-        debug_assert_eq!(idx, 1 << max_bits);
+        // SAFETY: the spans above tile `[0, 1 << max_bits)` exactly
+        // (`debug_assert_eq`), and every slot was written through
+        // `spare_capacity_mut`.
+        unsafe { self.packed.set_len(1 << max_bits) };
     }
 
     /// The per-symbol scatter fill this table used before the rank-grouped
@@ -642,17 +717,24 @@ impl HuffmanTable {
         }
 
         self.x2.clear();
-        self.x2.resize(1 << TARGET_LOG, 0);
+        // The class spans below tile the 2^11 window by the Kraft equality,
+        // so they write every entry: the fill runs over spare capacity and
+        // publishes the length once the spans are laid.
+        self.x2.reserve(1 << TARGET_LOG);
         let sorted_all = &sorted[..next as usize];
 
         // Fill through a raw cursor over the 2^11 window, the reference's own
         // shape: every span lands inside the window because the rank spans
         // sum to the table size by the Kraft equality asserted above, and the
         // span fills pair their stores per two entries.
-        // SAFETY: `dt` points at the 2^11-entry table just sized; every
-        // `dt.add(start + off)` base stays below it because each weight
+        let dt = self.x2.spare_capacity_mut().as_mut_ptr().cast::<u32>();
+        // Debug-only count of the slots the class spans actually write; the
+        // Kraft equality is what lets `set_len` publish them unchecked.
+        #[cfg(debug_assertions)]
+        let mut written = 0usize;
+        // SAFETY: `dt` points at the 2^11-entry spare capacity just reserved;
+        // every `dt.add(start + off)` base stays inside it because each weight
         // class's runs tile its own 2^11 span (rank_val0 construction).
-        let dt = self.x2.as_mut_ptr();
         unsafe {
             for w in 1..=max_w {
                 let nb_bits = nb_bits_baseline - w as i32;
@@ -692,19 +774,26 @@ impl HuffmanTable {
                             p.add(i).write_unaligned(seq | single_head);
                         }
                         for w2 in min_weight..=max_w {
-                            let span = span2[w2];
+                            let seconds = &sorted_all[starts[w2] as usize..ends[w2] as usize];
+                            let target = dt.add(start + off2[w2]);
                             let head = head2[w2];
-                            let mut base = start + off2[w2];
-                            let mut sec = starts[w2] as usize;
-                            let sec_end = ends[w2] as usize;
-                            while sec < sec_end {
-                                let double = seq | ((sorted_all[sec] as u32) << 8) | head;
-                                fill_x2_span(dt.add(base), span, double);
-                                base += span;
-                                sec += 1;
+                            let span = span2[w2];
+                            if span == 2 {
+                                // The dominant width: one 64-bit pair store
+                                // per second symbol, the span dispatch hoisted
+                                // out of the symbol loop.
+                                fill_x2_pair_span2(target, seq, head, seconds);
+                            } else {
+                                fill_x2_pair_span_dyn(target, span, seq, head, seconds);
                             }
                         }
                         start += length;
+                    }
+                    // one first symbol's runs plus its single-symbol head
+                    // cover exactly this class's `length`
+                    #[cfg(debug_assertions)]
+                    {
+                        written += length * (end - begin);
                     }
                 } else {
                     // no room for a second symbol: single-symbol entries
@@ -716,9 +805,21 @@ impl HuffmanTable {
                         fill_x2_span(dt.add(start), span, entry);
                         start += span;
                     }
+                    #[cfg(debug_assertions)]
+                    {
+                        written += span * (end - begin);
+                    }
                 }
             }
         }
+        // Kraft equality: the class spans tile the whole 2^11 window, so every
+        // slot `set_len` publishes below was written. A malformed rank census
+        // fails here in debug builds instead of exposing spare capacity.
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(written, 1 << TARGET_LOG, "rank spans do not tile the table");
+        // SAFETY: the spans above write every entry of the reserved window
+        // (`debug_assert_eq` above).
+        unsafe { self.x2.set_len(1 << TARGET_LOG) };
     }
 
     /// The per-symbol-pair fill this table used before the class-hoisted form,
@@ -856,16 +957,31 @@ impl Default for HuffmanTable {
     }
 }
 
+/// One X1 entry replicated across a 32-bit store (two table slots).
+#[inline]
+fn fill_x1_pair(entry: u16) -> u32 {
+    let b = entry.to_ne_bytes();
+    u32::from_ne_bytes([b[0], b[1], b[0], b[1]])
+}
+
+/// One X1 entry replicated across a 64-bit store (four table slots).
+#[inline]
+fn fill_x1_quad(entry: u16) -> u64 {
+    let b = fill_x1_pair(entry).to_ne_bytes();
+    u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[0], b[1], b[2], b[3]])
+}
+
 /// Fill `span` consecutive X2 entries with `entry`, the reference fill's own
 /// shape (`HUF_fillDTableX2ForWeight`): spans are powers of two, every even
-/// span rides one unaligned 64-bit store per entry pair, and wide spans
-/// double a seeded prefix instead of walking per entry.
+/// span rides one unaligned 64-bit store per entry pair, and wide spans write
+/// eight entries per iteration.
 ///
 /// # Safety
 /// The caller must guarantee `[p, p + span)` stays inside the table.
 #[inline(always)]
 unsafe fn fill_x2_span(p: *mut u32, span: usize, entry: u32) {
     let pair = (u64::from(entry) << 32) | u64::from(entry);
+    // SAFETY: the caller's `[p, p + span)` bound covers every store below.
     unsafe {
         match span {
             1 => p.write_unaligned(entry),
@@ -881,19 +997,57 @@ unsafe fn fill_x2_span(p: *mut u32, span: usize, entry: u32) {
                 p.add(6).cast::<u64>().write_unaligned(pair);
             },
             _ => {
-                // wide spans: seed eight entries, then double the filled prefix
-                let seeded = 8.min(span);
-                for i in 0..seeded {
-                    p.add(i).write_unaligned(entry);
-                }
-                let mut filled = seeded;
-                while filled < span {
-                    let copy = filled.min(span - filled);
-                    p.copy_to_nonoverlapping(p.add(filled), copy);
-                    filled += copy;
+                // spans above eight are powers of two, so the eight-entry
+                // iteration tiles them exactly
+                let end = p.add(span);
+                let mut q = p;
+                while q < end {
+                    q.cast::<u64>().write_unaligned(pair);
+                    q.add(2).cast::<u64>().write_unaligned(pair);
+                    q.add(4).cast::<u64>().write_unaligned(pair);
+                    q.add(6).cast::<u64>().write_unaligned(pair);
+                    q = q.add(8);
                 }
             },
         }
+    }
+}
+
+/// Dominant class-pair width: `first | (second << 8) | head` written as one
+/// 64-bit pair store per second symbol, the span dispatch hoisted out of the
+/// symbol loop.
+///
+/// # Safety
+/// The caller must guarantee `[p, p + 2 * seconds.len())` stays inside the
+/// table.
+#[inline(always)]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn fill_x2_pair_span2(p: *mut u32, first: u32, head: u32, seconds: &[u8]) {
+    let mut q = p.cast::<u64>();
+    for &second in seconds {
+        let entry = first | ((second as u32) << 8) | head;
+        let pair = (u64::from(entry) << 32) | u64::from(entry);
+        // SAFETY: the caller's bound covers this symbol's two slots.
+        unsafe {
+            q.write_unaligned(pair);
+            q = q.add(1);
+        }
+    }
+}
+
+/// Span widths other than two keep the runtime width.
+///
+/// # Safety
+/// The caller must guarantee `[p, p + span * seconds.len())` stays inside the
+/// table.
+#[inline(always)]
+unsafe fn fill_x2_pair_span_dyn(p: *mut u32, span: usize, first: u32, head: u32, seconds: &[u8]) {
+    let mut q = p;
+    for &second in seconds {
+        // SAFETY: the caller's bound covers this symbol's `span` slots.
+        unsafe { fill_x2_span(q, span, first | ((second as u32) << 8) | head) };
+        // SAFETY: one span stays inside the caller's region.
+        unsafe { q = q.add(span) };
     }
 }
 
@@ -1149,7 +1303,14 @@ mod tests {
     #[test]
     fn rank_grouped_fill_matches_scatter() {
         let mut state = 0x1234_5678_9abc_def0u64;
-        let mut sets: Vec<Vec<u8>> = vec![vec![1], vec![1, 1, 1, 1]];
+        let mut sets: Vec<Vec<u8>> = vec![
+            vec![1],
+            vec![1, 1, 1, 1],
+            // one set per span class in one table: weights 7/6/5/4/3/1/1/1
+            // tile 2^7 slots as spans 64/32/16/8/4 plus three single-slot
+            // ranks, so every store shape of the rank dispatch runs
+            vec![7, 6, 5, 4, 3, 1, 1, 1],
+        ];
         for mb in 1..=7u32 {
             sets.push(vec![1; (1 << mb) - 1]);
         }

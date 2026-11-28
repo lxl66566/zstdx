@@ -249,10 +249,16 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
     // for `-1`), the value pass two increments per occurrence.
     let mut state = [0u16; 256];
     let mut negative_idx = table_size;
+    // Raw cursor for the spread stores: `negative_idx` and `position` only
+    // ever hold masked positions inside `[0, table_size)`, so the bound the
+    // slice index would re-check on every stored slot is elided here.
+    let dst = slots.as_mut_ptr();
     for (symbol, &prob) in table.symbol_probabilities.iter().enumerate() {
         if prob == -1 {
             negative_idx -= 1;
-            slots[negative_idx] = staged_symbol(symbol as u8);
+            // SAFETY: one slot per `-1` symbol, counted off the table's top,
+            // and a distribution never carries more than `table_size` of them.
+            unsafe { dst.add(negative_idx).write(staged_symbol(symbol as u8)) };
             state[symbol] = 1;
         }
     }
@@ -264,7 +270,8 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
         state[symbol] = prob as u16;
         // for each probability point the symbol gets on slot
         for _ in 0..prob {
-            slots[position] = staged_symbol(symbol as u8);
+            // SAFETY: `position` comes off the masked `next_position` walk.
+            unsafe { dst.add(position).write(staged_symbol(symbol as u8)) };
 
             position = next_position(position, table_size);
             while position >= negative_idx {
@@ -285,7 +292,11 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
         let symbol = (entry_base(*slot) & 0xff) as usize;
         let running = state[symbol];
         state[symbol] = running + 1;
-        let (base, add) = codes[symbol];
+        debug_assert!(symbol < codes.len());
+        // SAFETY: the staged byte is a symbol index from the distribution,
+        // whose length the description reader caps at this stream's code count
+        // (`max_symbol + 1`).
+        let (base, add) = unsafe { *codes.get_unchecked(symbol) };
         let (base_line, nb_bits) = occurrence_from_state(running as u32, table.accuracy_log);
         *slot = pack_entry(base, add, base_line as u16, nb_bits);
     }

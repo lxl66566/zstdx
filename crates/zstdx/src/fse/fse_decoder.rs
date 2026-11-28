@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use super::ACC_LOG_OFFSET;
 use crate::{
-    bit_io::{BitReader, BitReaderReversed, GetBitsError},
+    bit_io::{BitReaderReversed, GetBitsError},
     decoding::errors::{FSEDecoderError, FSETableError},
 };
 
@@ -322,8 +322,18 @@ impl FSETable {
     fn read_probabilities(&mut self, source: &[u8], max_log: u8) -> Result<usize, FSETableError> {
         self.symbol_probabilities.clear(); //just clear, we will fill a probability for each entry anyways. No need to force new allocs here
 
-        let mut br = BitReader::new(source);
-        self.accuracy_log = ACC_LOG_OFFSET + (br.get_bits(4)? as u8);
+        let bits_available = source.len() * 8;
+        if bits_available < 4 {
+            return Err(FSETableError::GetBitsError(
+                GetBitsError::NotEnoughRemainingBits {
+                    requested: 4,
+                    remaining: bits_available,
+                },
+            ));
+        }
+        let mut win = NCountWindow::new(source);
+        self.accuracy_log = ACC_LOG_OFFSET + (win.peek(4) as u8);
+        win.advance(4);
         if self.accuracy_log > max_log {
             return Err(FSETableError::AccLogTooBig {
                 got: self.accuracy_log,
@@ -339,35 +349,43 @@ impl FSETable {
 
         while probability_counter < probability_sum {
             let max_remaining_value = probability_sum - probability_counter + 1;
-            let bits_to_read = highest_bit_set(max_remaining_value);
+            let bits_to_read = highest_bit_set(max_remaining_value) as usize;
 
             // The final symbol may legally be serialized in the short form,
             // its read looking one bit past the end of the stream before the
-            // branch below unreads that bit (libzstd's reader zero-pads its
-            // read window the same way), so tolerate a one-bit shortfall.
-            let unchecked_value = br.get_bits_zero_padded(bits_to_read as usize, 1)? as u32;
-
-            let low_threshold = ((1 << bits_to_read) - 1) - (max_remaining_value);
-            let mask = (1 << (bits_to_read - 1)) - 1;
-            let small_value = unchecked_value & mask;
-
-            let value = if small_value < low_threshold {
-                br.return_bits(1);
-                small_value
-            } else if unchecked_value > mask {
-                unchecked_value - low_threshold
-            } else {
-                unchecked_value
-            };
-
-            // Only the short form's returned lookahead may touch the zero
-            // padding; if the index is still past the end here, a long-form
-            // or mid-form read consumed padding bits: a truncated stream.
-            if br.bits_read() > source.len() * 8 {
+            // branch below unreads that bit (the window zero-pads that bit the
+            // same way libzstd's reader does), so tolerate a one-bit shortfall.
+            if win.bits_read() + bits_to_read > bits_available + 1 {
                 return Err(FSETableError::GetBitsError(
                     GetBitsError::NotEnoughRemainingBits {
-                        requested: bits_to_read as usize,
-                        remaining: bits_to_read as usize - 1,
+                        requested: bits_to_read,
+                        remaining: bits_to_read - 1,
+                    },
+                ));
+            }
+            let unchecked_value = win.peek(bits_to_read);
+
+            let low_threshold = ((1u32 << bits_to_read) - 1) - max_remaining_value;
+            let mask = (1u32 << (bits_to_read - 1)) - 1;
+            let small_value = unchecked_value & mask;
+
+            let (value, consumed) = if small_value < low_threshold {
+                (small_value, bits_to_read - 1)
+            } else if unchecked_value > mask {
+                (unchecked_value - low_threshold, bits_to_read)
+            } else {
+                (unchecked_value, bits_to_read)
+            };
+            win.advance(consumed);
+
+            // Only the short form's returned lookahead may touch the zero
+            // padding; if the cursor is still past the end here, a long-form
+            // or mid-form read consumed padding bits: a truncated stream.
+            if win.bits_read() > bits_available {
+                return Err(FSETableError::GetBitsError(
+                    GetBitsError::NotEnoughRemainingBits {
+                        requested: bits_to_read,
+                        remaining: bits_to_read - 1,
                     },
                 ));
             }
@@ -386,7 +404,17 @@ impl FSETable {
             } else {
                 // fast skip further zero probabilities
                 loop {
-                    let skip_amount = br.get_bits(2)? as usize;
+                    let left = bits_available - win.bits_read();
+                    if left < 2 {
+                        return Err(FSETableError::GetBitsError(
+                            GetBitsError::NotEnoughRemainingBits {
+                                requested: 2,
+                                remaining: left,
+                            },
+                        ));
+                    }
+                    let skip_amount = win.peek(2) as usize;
+                    win.advance(2);
 
                     self.symbol_probabilities
                         .resize(self.symbol_probabilities.len() + skip_amount, 0);
@@ -416,14 +444,69 @@ impl FSETable {
             });
         }
 
-        let bytes_read = if br.bits_read().is_multiple_of(8) {
-            br.bits_read() / 8
+        let bytes_read = if win.bits_read().is_multiple_of(8) {
+            win.bits_read() / 8
         } else {
-            (br.bits_read() / 8) + 1
+            (win.bits_read() / 8) + 1
         };
 
         Ok(bytes_read)
     }
+}
+
+/// Forward window over one NCount description, the shape of libzstd's
+/// `FSE_readNCount_body` reader: the next bits always start at the window's
+/// low bit, crossing a byte boundary refills it, and bits past the end of the
+/// description read as zeros (see `read_probabilities` on the one-bit
+/// tolerance that relies on).
+struct NCountWindow<'s> {
+    source: &'s [u8],
+    /// Byte offset the window was loaded from.
+    ip: usize,
+    /// Bits already consumed inside `ip`.
+    bit: usize,
+    win: u64,
+}
+
+impl<'s> NCountWindow<'s> {
+    fn new(source: &'s [u8]) -> Self {
+        Self {
+            source,
+            ip: 0,
+            bit: 0,
+            win: load_window(source, 0),
+        }
+    }
+
+    /// The next `n` bits, zero padded past the end of the description.
+    #[inline]
+    fn peek(&self, n: usize) -> u32 {
+        (self.win & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline]
+    fn advance(&mut self, n: usize) {
+        self.win >>= n;
+        self.bit += n;
+        if self.bit >= 8 {
+            self.ip += self.bit / 8;
+            self.bit %= 8;
+            self.win = load_window(self.source, self.ip) >> self.bit;
+        }
+    }
+
+    fn bits_read(&self) -> usize {
+        self.ip * 8 + self.bit
+    }
+}
+
+/// Little-endian 8-byte window at `byte`, zero padded past the end.
+#[inline]
+fn load_window(source: &[u8], byte: usize) -> u64 {
+    let mut buf = [0u8; 8];
+    let len = source.len().saturating_sub(byte).min(8);
+    buf[..len].copy_from_slice(&source[byte..byte + len]);
+    u64::from_le_bytes(buf)
 }
 
 /// A single entry in an FSE table.
@@ -639,6 +722,155 @@ mod tests {
             }
             // A `-1` symbol owns one state reading the whole accuracy log.
             assert_eq!(occurrence_from_state(1, log), (0, log));
+        }
+    }
+
+    /// Bit-at-a-time reference for the NCount description read: the format's
+    /// rules (table-log nibble, then per-symbol `nb_bits` reads with the
+    /// short-form lookahead) against a cursor that serves one bit per step and
+    /// zero pads past the end. Independent of the window reader the decoder
+    /// runs, so `ncount_parse_matches_bit_reference` pins the fast form.
+    fn read_ncount_reference(source: &[u8], max_log: u8) -> Result<(u8, Vec<i32>), ()> {
+        struct Cursor<'s> {
+            src: &'s [u8],
+            pos: usize,
+        }
+
+        impl Cursor<'_> {
+            fn peek(&self, n: usize) -> u32 {
+                let mut v = 0u32;
+                for i in 0..n {
+                    let p = self.pos + i;
+                    if p < self.src.len() * 8 {
+                        v |= u32::from((self.src[p / 8] >> (p % 8)) & 1) << i;
+                    }
+                }
+                v
+            }
+        }
+
+        if source.len() * 8 < 4 {
+            return Err(());
+        }
+        let mut cur = Cursor {
+            src: source,
+            pos: 0,
+        };
+        let acc_log = ACC_LOG_OFFSET + cur.peek(4) as u8;
+        cur.pos += 4;
+        if acc_log > max_log || acc_log == 0 {
+            return Err(());
+        }
+        let probability_sum = 1u32 << acc_log;
+        let mut counter = 0u32;
+        let mut probs = Vec::new();
+        while counter < probability_sum {
+            let max_remaining = probability_sum - counter + 1;
+            let n = highest_bit_set(max_remaining) as usize;
+            if cur.pos + n > source.len() * 8 + 1 {
+                return Err(());
+            }
+            let low_threshold = ((1u32 << n) - 1) - max_remaining;
+            let mask = (1u32 << (n - 1)) - 1;
+            let unchecked = cur.peek(n);
+            let small = unchecked & mask;
+            let (value, consumed) = if small < low_threshold {
+                (small, n - 1)
+            } else if unchecked > mask {
+                (unchecked - low_threshold, n)
+            } else {
+                (unchecked, n)
+            };
+            cur.pos += consumed;
+            if cur.pos > source.len() * 8 {
+                return Err(());
+            }
+            let prob = value as i32 - 1;
+            probs.push(prob);
+            if prob > 0 {
+                counter += prob as u32;
+            } else if prob == -1 {
+                counter += 1;
+            } else {
+                loop {
+                    if source.len() * 8 - cur.pos < 2 {
+                        return Err(());
+                    }
+                    let skip = cur.peek(2) as usize;
+                    cur.pos += 2;
+                    probs.resize(probs.len() + skip, 0);
+                    if skip != 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok((acc_log, probs))
+    }
+
+    /// The window reader must reproduce the reference form's outcome on every
+    /// description the encoder emits and on every truncation of it: equality
+    /// of the distribution and table log when the parse succeeds, and the same
+    /// rejection when it fails.
+    #[test]
+    fn ncount_parse_matches_bit_reference() {
+        let distributions: [&[i32]; 5] = [
+            &[0, 0, -1, 3, 2, 2, 0, 0, 10, 15, 0, 31],
+            &[0, 33, 0, 31],
+            &[1, 1, 30],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 1, 31],
+            &[0, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31],
+        ];
+        for log in 5u8..=9 {
+            let mut scaled: Vec<Vec<i32>> = Vec::new();
+            for probs in distributions {
+                let total: i32 = probs
+                    .iter()
+                    .map(|&p| {
+                        if p == -1 {
+                            1
+                        } else {
+                            p.max(0)
+                        }
+                    })
+                    .sum();
+                if total == 1 << log {
+                    scaled.push(probs.to_vec());
+                }
+            }
+            for probs in scaled {
+                let mut writer = crate::bit_io::BitWriter::new();
+                crate::fse::fse_encoder::write_ncount(&probs, log, &mut writer);
+                let bytes = writer.dump();
+                let want = read_ncount_reference(&bytes, 9).expect("reference parse");
+                let mut table = FSETable::new(255);
+                table.read_description(&bytes, 9).expect("window parse");
+                assert_eq!(
+                    (table.accuracy_log, table.symbol_probabilities.clone()),
+                    want
+                );
+
+                // Every truncation, one byte in: the reader's one-bit tail
+                // tolerance and its rejection point must match the reference.
+                for cut in 0..bytes.len() {
+                    let got = {
+                        let mut t = FSETable::new(255);
+                        t.read_description(&bytes[..cut], 9)
+                            .map(|_| (t.accuracy_log, t.symbol_probabilities.clone()))
+                    };
+                    let reference = read_ncount_reference(&bytes[..cut], 9);
+                    match (got, reference) {
+                        (Ok(g), Ok(r)) => assert_eq!(g, r, "log {log} cut {cut}"),
+                        (Ok(_), Err(())) => {
+                            panic!("log {log} cut {cut}: window accepts a truncated description")
+                        },
+                        (Err(_), Ok(_)) => {
+                            panic!("log {log} cut {cut}: window rejects a parseable description")
+                        },
+                        (Err(_), Err(())) => {},
+                    }
+                }
+            }
         }
     }
 }
