@@ -138,6 +138,8 @@ pub struct JobRecord {
 }
 
 /// The MT frame's job geometry (`compress_slice_mt`'s resolution).
+// Every flag is an independent recorded verdict.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug)]
 pub struct FrameRecord {
     pub strip: u64,

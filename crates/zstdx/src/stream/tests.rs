@@ -1760,11 +1760,12 @@ mod mt {
             } else {
                 tail_len
             };
-            for i in 0..up {
-                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                    unit[i] ^ 0x5a
+            let flip = (copy as usize * 1024) % 4096;
+            for (i, &b) in unit[..up].iter().enumerate() {
+                data.push(if i % 4096 == flip {
+                    b ^ 0x5a
                 } else {
-                    unit[i]
+                    b
                 });
             }
         }
@@ -1835,8 +1836,8 @@ mod mt {
     /// publisher's walk between posts.
     #[test]
     fn stream_windowed_midstream_adoption_matches_bulk() {
-        let _mem = heavy_mem(HeavyMem::CapScale);
         const MIB: usize = 1024 * 1024;
+        let _mem = heavy_mem(HeavyMem::CapScale);
         let unit_len = 5 * MIB;
         let mut unit = lcg(unit_len);
         let head_len = 256 * 1024;

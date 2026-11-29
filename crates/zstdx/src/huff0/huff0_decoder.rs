@@ -1,9 +1,9 @@
 //! Utilities for decoding Huff0 encoded huffman data.
 
-use alloc::vec::Vec;
 // The macro is used only by the test-gated reference fills below.
 #[cfg(test)]
 use alloc::vec;
+use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitReaderReversed,
@@ -546,6 +546,8 @@ impl HuffmanTable {
                         for &symbol in symbols {
                             let entry = ((symbol as u16) << 8) | num_bits;
                             let quad = fill_x1_quad(entry);
+                            // every store through `p` is unaligned
+                            #[allow(clippy::cast_ptr_alignment)]
                             let p = dst.add(idx).cast::<u64>();
                             p.write_unaligned(quad);
                             p.add(1).write_unaligned(quad);
@@ -559,6 +561,8 @@ impl HuffmanTable {
                         for &symbol in symbols {
                             let entry = ((symbol as u16) << 8) | num_bits;
                             let quad = fill_x1_quad(entry);
+                            // every store through `base` is unaligned
+                            #[allow(clippy::cast_ptr_alignment)]
                             let base = dst.add(idx).cast::<u64>();
                             for u in (0..len).step_by(16) {
                                 let p = base.add(u / 4);
@@ -629,6 +633,10 @@ impl HuffmanTable {
     /// come off the `bit_ranks` that call filled. A weight set the pairing
     /// threshold rejects clears the X2 table, and the caller falls back to
     /// the single-symbol table.
+    // The rank walks index by `n`, `w` and `s`, and the iterator forms
+    // re-roll this per-block rebuild's codegen: the census feeds `n` and
+    // `w` into the arithmetic beside the lookup.
+    #[allow(clippy::needless_range_loop)]
     pub(crate) fn build_x2_table(&mut self) {
         /// X2 entries are indexed by the top 11 bits of the bit window.
         const TARGET_LOG: i32 = 11;

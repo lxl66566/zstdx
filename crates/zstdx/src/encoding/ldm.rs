@@ -1017,6 +1017,9 @@ impl LdmState {
     /// A probe reads the state exactly where it sits — at a freeze point,
     /// the one boundary kind a fill resumes exactly — and never advances
     /// it.
+    // the only caller (`MatchGeneratorDriver::ldm_probe_freeze`) is
+    // std-gated with the stream publisher
+    #[cfg(feature = "std")]
     pub(super) fn probe_freeze(
         &self,
         win: &[u8],

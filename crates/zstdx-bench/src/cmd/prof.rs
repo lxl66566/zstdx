@@ -184,7 +184,7 @@ fn run_enc_stream_read(rest: &[String]) {
     // swaps the Read pump for the zero-copy in-memory feed
     // (`read::OwnedEncoder`), `pledged` declares the source's length as
     // the frame's pledge; the loop shape is unchanged.
-    let flags = rest.get(4).map_or(String::new(), |w| w.clone());
+    let flags = rest.get(4).cloned().unwrap_or_default();
     let owned = flags.split(',').any(|f| f == "owned");
     let pledged = flags.split(',').any(|f| f == "pledged");
     let raw = fs::read(path).unwrap();

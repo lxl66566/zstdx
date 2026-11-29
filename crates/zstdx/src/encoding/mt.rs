@@ -488,7 +488,7 @@ pub fn compress_slice_mt(
     let shared_row_strip = shared_row_strip_arms(
         bal_store,
         donated,
-        &spf,
+        spf.as_ref(),
         deep_ldm,
         opt_feed,
         dict.is_some(),
@@ -650,15 +650,12 @@ pub fn compress_slice_mt(
                         // final table snapshot plus its own strip replay.
                         if id == 0 {
                             JobSpfOwned::None
+                        } else if let Some(s) = wait_shared_row_strip(gate, &poison) {
+                            JobSpfOwned::Shared(s, strip)
                         } else {
-                            match wait_shared_row_strip(gate, &poison) {
-                                Some(s) => JobSpfOwned::Shared(s, strip),
-                                None => {
-                                    *slots[id].lock() = Some(Vec::new());
-                                    broadcast_poison();
-                                    break;
-                                },
-                            }
+                            *slots[id].lock() = Some(Vec::new());
+                            broadcast_poison();
+                            break;
                         }
                     } else {
                         match spf.as_ref() {
@@ -941,7 +938,7 @@ pub(crate) fn head_predicts_keep(head: &[u8]) -> bool {
 fn shared_row_strip_arms(
     bal_store: BalancedStore,
     donated: bool,
-    spf: &Option<PrefixPlan>,
+    spf: Option<&PrefixPlan>,
     deep_ldm: Option<u64>,
     opt_feed: Option<u64>,
     dict: bool,
@@ -2497,10 +2494,10 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        CAPTURE_JOB_CAP, MIN_JOB_SIZE, PrefixPlan, capture_grid, capture_job_size,
-        compress_slice_mt, dict_job_arming, donation_arming, fast_capture_schedule,
-        head_predicts_keep, job_size_for, plain_job_balanced_store, plan_prefix_ldm,
-        prefix_last_job, shared_row_strip_arms, take_slice_state,
+        CAPTURE_JOB_CAP, MIN_JOB_SIZE, capture_grid, capture_job_size, compress_slice_mt,
+        dict_job_arming, donation_arming, fast_capture_schedule, head_predicts_keep, job_size_for,
+        plain_job_balanced_store, plan_prefix_ldm, prefix_last_job, shared_row_strip_arms,
+        take_slice_state,
     };
     use crate::{
         Level,
@@ -2779,21 +2776,20 @@ mod tests {
     fn shared_row_strip_arms_only_the_plain_lattice_class() {
         let row = BalancedStore::Row;
         let chain = BalancedStore::Chain;
-        let spf_none: Option<PrefixPlan> = None;
         assert!(shared_row_strip_arms(
-            row, false, &spf_none, None, None, false, 8
+            row, false, None, None, None, false, 8
         ));
         // Every disjunct alone keeps the stock strips.
         assert!(!shared_row_strip_arms(
-            chain, false, &spf_none, None, None, false, 8
+            chain, false, None, None, None, false, 8
         ));
         assert!(!shared_row_strip_arms(
-            row, true, &spf_none, None, None, false, 8
+            row, true, None, None, None, false, 8
         ));
         assert!(!shared_row_strip_arms(
             row,
             false,
-            &spf_none,
+            None,
             Some(4),
             None,
             false,
@@ -2802,22 +2798,22 @@ mod tests {
         assert!(!shared_row_strip_arms(
             row,
             false,
-            &spf_none,
+            None,
             None,
             Some(4),
             false,
             8
         ));
         assert!(!shared_row_strip_arms(
-            row, false, &spf_none, None, None, true, 8
+            row, false, None, None, None, true, 8
         ));
         assert!(!shared_row_strip_arms(
-            row, false, &spf_none, None, None, false, 2
+            row, false, None, None, None, false, 2
         ));
         // The lone adopter in a two-job frame reads the same geometry as
         // the substitution itself: the class keeps its stock strip there.
         assert!(shared_row_strip_arms(
-            row, false, &spf_none, None, None, false, 3
+            row, false, None, None, None, false, 3
         ));
     }
 

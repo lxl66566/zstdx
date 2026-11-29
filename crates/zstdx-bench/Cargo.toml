@@ -22,16 +22,16 @@ zstdx = { workspace = true, features = ["dict_builder", "fuzz_exports"] }
 # default: the reset hooks ride the state-preparation paths, so they stay
 # out of timing builds (`cargo run --release -p zstdx-bench --features
 # seq_dump,cfg_dump -- stmdiff ...`).
-cfg_dump  = ["zstdx/cfg_dump"]
+cfg_dump    = ["zstdx/cfg_dump"]
 # Enables `jobdecomp` (encoder-side per-job cost spans). Off by default:
 # the span hooks ride the job paths (`cargo run --release -p zstdx-bench
 # --features job_trace -- jobdecomp ...`).
-job_trace = ["zstdx/job_trace"]
+job_trace   = ["zstdx/job_trace"]
 # Enables `seqstats --ref-frame` (decoder-side sequence dump). Off by
 # default: the dump hook sits in the decode hot loop, so it must never be
 # compiled into timing builds (`cargo run --release -p zstdx-bench --features seq_dump -- seqstats ...`).
 scan_census = ["zstdx/scan_census"]
-seq_dump  = ["zstdx/seq_dump"]
+seq_dump    = ["zstdx/seq_dump"]
 
 [lints]
 workspace = true

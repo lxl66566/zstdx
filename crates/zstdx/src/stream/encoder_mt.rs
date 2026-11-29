@@ -2976,44 +2976,40 @@ impl MtEncoderCore {
             debug_assert!(chain.upto >= *buf_base);
             let data = &input[..(end - *buf_base) as usize];
             let from = chain.upto - *buf_base;
-            match chain
+            if let Some(freeze) = chain
                 .state
                 .matcher
                 .ldm_probe_freeze(data, *buf_base, from, soft)
             {
-                Some(freeze) => {
-                    chain.parked = None;
-                    let filled = chain
-                        .state
-                        .matcher
-                        .ldm_fill_segment(data, *buf_base, from, soft);
-                    debug_assert_eq!(
-                        filled,
-                        Some(freeze),
-                        "the probe's freeze is the one the inserted fill lands on"
-                    );
-                    chain.upto = freeze;
-                    if chain.upto >= chain.next_pub && chain.upto <= chain.stop {
-                        chain
-                            .publishes
-                            .push(Arc::new(chain.state.matcher.ldm_snapshot(chain.upto)));
-                        chain.next_pub = chain.upto + chain.cadence;
-                    }
-                },
-                None => {
-                    if *pos >= cap {
-                        // The bulk build's terminal `None`: the walk is
-                        // done, and uncovered adopters take its fallback.
-                        chain.done = true;
-                    } else {
-                        // The data runs short of the next freeze: the probe
-                        // consumed nothing, so wait for the buffer to grow
-                        // past the scanned span before re-probing (see
-                        // [`LdmChain`]).
-                        chain.parked = Some((*pos, end - chain.upto));
-                    }
-                    break;
-                },
+                chain.parked = None;
+                let filled = chain
+                    .state
+                    .matcher
+                    .ldm_fill_segment(data, *buf_base, from, soft);
+                debug_assert_eq!(
+                    filled,
+                    Some(freeze),
+                    "the probe's freeze is the one the inserted fill lands on"
+                );
+                chain.upto = freeze;
+                if chain.upto >= chain.next_pub && chain.upto <= chain.stop {
+                    chain
+                        .publishes
+                        .push(Arc::new(chain.state.matcher.ldm_snapshot(chain.upto)));
+                    chain.next_pub = chain.upto + chain.cadence;
+                }
+            } else if *pos >= cap {
+                // The bulk build's terminal `None`: the walk is
+                // done, and uncovered adopters take its fallback.
+                chain.done = true;
+                break;
+            } else {
+                // The data runs short of the next freeze: the probe
+                // consumed nothing, so wait for the buffer to grow
+                // past the scanned span before re-probing (see
+                // [`LdmChain`]).
+                chain.parked = Some((*pos, end - chain.upto));
+                break;
             }
         }
         if chain.upto >= chain.stop {
