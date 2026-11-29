@@ -1,0 +1,47 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes zeros.l1  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l1                    44831      9907  x 0.222 ±0.012  [0.124..0.356]  n=151
+sizes zeros.l2  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l2                    44712      9966  x 0.223 ±0.011  [0.150..0.413]  n=152
+sizes zeros.l3  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l3                    43517      8366  x 0.186 ±0.010  [0.110..1.134]  n=125
+sizes zeros.l4  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l4                    47622      8447  x 0.178 ±0.003  [0.113..0.657]  n=130
+sizes zeros.l5  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l5                    45503      6288  x 0.138 ±0.005  [0.090..0.718]  n=97
+sizes zeros.l6  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l6                    45040      2769  x 0.062 ±0.003  [0.047..0.090]  n=43
+sizes zeros.l7  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l7                    44874      2744  x 0.061 ±0.002  [0.047..0.308]  n=43
+sizes zeros.l8  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l8                    41526      1762  x 0.042 ±0.004  [0.034..0.087]  n=37
+sizes zeros.l9  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l9                    30920      1734  x 0.055 ±0.003  [0.041..0.076]  n=30
+sizes zeros.l10  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l10                   39935      1661  x 0.041 ±0.003  [0.031..0.080]  n=38
+sizes zeros.l11  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l11                   42718      1678  x 0.039 ±0.001  [0.036..0.045]  n=42
+sizes zeros.l12  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l12                   41335       900  x 0.022 ±0.001  [0.021..0.036]  n=39
+sizes zeros.l13  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l13                   31641       626  x 0.020 ±0.001  [0.018..0.039]  n=29
+sizes zeros.l14  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l14                   30647       544  x 0.018 ±0.001  [0.017..0.093]  n=25
+sizes zeros.l15  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.l15                   30606       482  x 0.016 ±0.001  [0.014..0.023]  n=29
+sizes zeros.l16  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l16                   43196       987  x 0.023 ±0.001  [0.021..0.117]  n=37
+sizes zeros.l17  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l17                   37617       810  x 0.022 ±0.002  [0.018..0.276]  n=18
+sizes zeros.l18  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l18                   33636       793  x 0.023 ±0.002  [0.018..0.277]  n=16
+sizes zeros.l19  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.l19                   30957       592  x 0.019 ±0.001  [0.013..0.049]  n=31
+sizes zeros.l20  ruz      1030 (r 32577.12)   zstd      1041 (r 32232.88)
+zeros.l20                   30882       356  x 0.011 ±0.002  [0.009..0.069]  n=15
+sizes zeros.l21  ruz      1030 (r 32577.12)   zstd      1041 (r 32232.88)
+zeros.l21                   27125       203  x 0.008 ±0.001  [0.006..0.152]  n=21
+sizes zeros.l22  ruz      1030 (r 32577.12)   zstd      1041 (r 32232.88)
+zeros.l22                   26272       174  x 0.007 ±0.001  [0.005..0.102]  n=12
+-- checksum overhead (ours; A/B = off/on time ratio) --

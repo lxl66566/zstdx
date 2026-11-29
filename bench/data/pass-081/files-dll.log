@@ -1,0 +1,5 @@
+bench/big/dll100.zst3: 100.00 MiB raw, 1735 MiB/s (med; min 1724)
+  mt2: 2464 MiB/s (med; min 2253)
+  mt4: 2878 MiB/s (med; min 2654)
+  mt8: 3086 MiB/s (med; min 2991)
+  mt16: 3085 MiB/s (med; min 2776)

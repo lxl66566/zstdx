@@ -1,0 +1,39 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes jsonreal.fastest  ruz   4224162 (r    7.94)   zstd   4253671 (r    7.89)
+jsonreal.fastest              842      1116  x 1.325 ±0.003  [1.313..1.339]  n=14
+sizes jsonreal.fast  ruz   3684504 (r    9.11)   zstd   3691265 (r    9.09)
+jsonreal.fast                 753       855  x 1.139 ±0.007  [1.127..1.151]  n=12
+sizes jsonreal.balanced  ruz   2828334 (r   11.86)   zstd   3139622 (r   10.69)
+jsonreal.balanced             192       217  x 1.112 ±0.006  [1.106..1.132]  n=3
+sizes jsonreal.best  ruz   2749265 (r   12.20)   zstd   3105113 (r   10.81)
+jsonreal.best                  35        43  x 1.218 ±0.047  [1.164..1.265]  n=3
+sizes jsonreal.opt  ruz   2758683 (r   12.16)   zstd   2751723 (r   12.19)
+jsonreal.opt                   14        13  x 0.920 ±0.048  [0.872..0.968]  n=2
+sizes jsonreal.ultra  ruz   2631253 (r   12.75)   zstd   2630370 (r   12.76)
+jsonreal.ultra                  8         7  x 0.802 ±0.027  [0.775..0.829]  n=2
+sizes textreal.fastest  ruz  13561072 (r    2.47)   zstd  13687841 (r    2.45)
+textreal.fastest              243       451  x 1.856 ±0.005  [1.842..1.865]  n=4
+sizes textreal.fast  ruz  11896929 (r    2.82)   zstd  11895743 (r    2.82)
+textreal.fast                 244       260  x 1.065 ±0.001  [1.062..1.073]  n=4
+sizes textreal.balanced  ruz  10379907 (r    3.23)   zstd  10442826 (r    3.21)
+textreal.balanced              51        72  x 1.403 ±0.008  [1.374..1.411]  n=3
+sizes textreal.best  ruz   9746812 (r    3.44)   zstd  10076215 (r    3.33)
+textreal.best                   6        10  x 1.813 ±0.181  [1.632..1.994]  n=2
+sizes textreal.opt  ruz   9410389 (r    3.57)   zstd   9341776 (r    3.59)
+textreal.opt                    5         4  x 0.836 ±0.016  [0.820..0.852]  n=2
+sizes textreal.ultra  ruz   9111221 (r    3.68)   zstd   9111253 (r    3.68)
+textreal.ultra                  3         3  x 0.986 ±0.022  [0.964..1.008]  n=2
+sizes dll100.fastest  ruz  24066444 (r    4.36)   zstd  47922691 (r    2.19)
+dll100.fastest                475       516  x 1.084 ±0.006  [1.078..1.134]  n=3
+sizes dll100.fast  ruz  21047602 (r    4.98)   zstd  30874173 (r    3.40)
+dll100.fast                   416       416  x 0.995 ±0.017  [0.978..1.030]  n=3
+sizes dll100.balanced  ruz  19570844 (r    5.36)   zstd  22701602 (r    4.62)
+dll100.balanced               136       138  x 1.013 ±0.004  [1.009..1.023]  n=3
+sizes dll100.best  ruz  19565854 (r    5.36)   zstd  22456971 (r    4.67)
+dll100.best                    26        29  x 1.112 ±0.041  [1.072..1.153]  n=2
+sizes dll100.opt  ruz  17398450 (r    6.03)   zstd  20729963 (r    5.06)
+dll100.opt                     13        11  x 0.859 ±0.006  [0.853..0.865]  n=2
+sizes dll100.ultra  ruz  16584145 (r    6.32)   zstd  19875939 (r    5.28)
+dll100.ultra                    9         8  x 0.912 ±0.008  [0.904..0.920]  n=2
+-- checksum overhead (ours; A/B = off/on time ratio) --

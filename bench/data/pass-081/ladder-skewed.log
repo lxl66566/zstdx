@@ -1,0 +1,47 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes skewed.l1  ruz  16782185 (r    2.00)   zstd  16782141 (r    2.00)
+skewed.l1                    2587      1194  x 0.462 ±0.001  [0.456..0.479]  n=19
+sizes skewed.l2  ruz  16782185 (r    2.00)   zstd  16808468 (r    2.00)
+skewed.l2                    2556       850  x 0.332 ±0.001  [0.329..0.343]  n=14
+sizes skewed.l3  ruz  17467510 (r    1.92)   zstd  17471754 (r    1.92)
+skewed.l3                     199       216  x 1.085 ±0.001  [1.084..1.091]  n=4
+sizes skewed.l4  ruz  18519733 (r    1.81)   zstd  18516936 (r    1.81)
+skewed.l4                     148       160  x 1.080 ±0.002  [1.070..1.082]  n=3
+sizes skewed.l5  ruz  16782178 (r    2.00)   zstd  18060455 (r    1.86)
+skewed.l5                    2106       125  x 0.059 ±0.001  [0.058..0.060]  n=3
+sizes skewed.l6  ruz  16782178 (r    2.00)   zstd  18045761 (r    1.86)
+skewed.l6                    1941       105  x 0.054 ±0.001  [0.048..0.055]  n=3
+sizes skewed.l7  ruz  16782178 (r    2.00)   zstd  18209357 (r    1.84)
+skewed.l7                    1959        98  x 0.051 ±0.003  [0.044..0.054]  n=3
+sizes skewed.l8  ruz  16782178 (r    2.00)   zstd  18206388 (r    1.84)
+skewed.l8                    1837        80  x 0.043 ±0.000  [0.041..0.044]  n=3
+sizes skewed.l9  ruz  16782193 (r    2.00)   zstd  18263376 (r    1.84)
+skewed.l9                    1713        69  x 0.041 ±0.000  [0.040..0.043]  n=3
+sizes skewed.l10  ruz  16782193 (r    2.00)   zstd  18222355 (r    1.84)
+skewed.l10                   1644        54  x 0.032 ±0.000  [0.031..0.033]  n=3
+sizes skewed.l11  ruz  16782193 (r    2.00)   zstd  18215208 (r    1.84)
+skewed.l11                   1684        32  x 0.019 ±0.001  [0.019..0.024]  n=3
+sizes skewed.l12  ruz  16782193 (r    2.00)   zstd  18197895 (r    1.84)
+skewed.l12                   1449        20  x 0.014 ±0.000  [0.014..0.015]  n=3
+sizes skewed.l13  ruz  16786735 (r    2.00)   zstd  18210558 (r    1.84)
+skewed.l13                    468         8  x 0.018 ±0.001  [0.016..0.040]  n=3
+sizes skewed.l14  ruz  16786735 (r    2.00)   zstd  18208756 (r    1.84)
+skewed.l14                    160         8  x 0.048 ±0.000  [0.048..0.048]  n=2
+sizes skewed.l15  ruz  16786735 (r    2.00)   zstd  18192116 (r    1.84)
+skewed.l15                    164         6  x 0.036 ±0.001  [0.036..0.037]  n=2
+sizes skewed.l16  ruz  16810627 (r    2.00)   zstd  16805362 (r    2.00)
+skewed.l16                      3         4  x 1.614 ±0.115  [1.499..1.729]  n=2
+sizes skewed.l17  ruz  16812178 (r    2.00)   zstd  16802359 (r    2.00)
+skewed.l17                      3         2  x 0.702 ±0.017  [0.686..0.719]  n=2
+sizes skewed.l18  ruz  16814561 (r    2.00)   zstd  16806974 (r    2.00)
+skewed.l18                      2         2  x 0.967 ±0.030  [0.936..0.997]  n=2
+sizes skewed.l19  ruz  16814561 (r    2.00)   zstd  16807639 (r    2.00)
+skewed.l19                      2         1  x 0.816 ±0.023  [0.793..0.839]  n=2
+sizes skewed.l20  ruz  16815588 (r    2.00)   zstd  16808255 (r    2.00)
+skewed.l20                      2         1  x 0.744 ±0.036  [0.707..0.780]  n=2
+sizes skewed.l21  ruz  16814347 (r    2.00)   zstd  16808252 (r    2.00)
+skewed.l21                      1         1  x 0.878 ±0.022  [0.856..0.900]  n=2
+sizes skewed.l22  ruz  16814347 (r    2.00)   zstd  16808252 (r    2.00)
+skewed.l22                      1         1  x 0.888 ±0.004  [0.885..0.892]  n=2
+-- checksum overhead (ours; A/B = off/on time ratio) --

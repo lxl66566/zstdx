@@ -11,6 +11,18 @@ The interleaved A/B protects against clock drift, but it cannot protect against 
 The MiB/s formula once forgot to multiply by rounds, so `raw.len()/elapsed` was used where `raw.len()*n/elapsed` belonged. A filter-argument substring mismatch silently runs an empty process, with utime near 0 as the signal.
 
 The x factor's `%.3f` format is unreadable at extreme values, so look at the MiB/s column. zeros is a free noise-calibration cell. seqstats hardcodes `Level::Fastest`, which makes it useless for non-Fastest work, and a `--level` flag is the real fix.
+## A speedup axis takes the inverse of x
+
+The harness prints `x = ours_time / zstd_time`, so a cell below 1 has zstdx ahead. The README decode figure plots libzstd time over zstdx time, and its table was refilled with the printed `x` values on 2026-11-26. Jsonreal then drew ahead at 1.03 to 1.08 while its log rows read 2716 against 2894 MiB/s, and the README prose repeated the figure.
+
+Fill a speedup table from the logs in one script step that inverts at the source. `bench/plot_literals.py` prints both literal blocks of `bench/plot_readme.py` from a pass directory. Then read one row back against its throughput columns before committing: the side with the larger MiB/s column lands on the zstdx side.
+## Cross-pass deltas on few-round cells are noise until re-budgeted
+
+
+The text opt and ultra stream-mt8 cells stop at 4 to 6 rounds under the stock 500 ms budget, and their per-round x is bimodal at roughly 0.47 to 0.55 or 1.1 to 1.3, so the median swings between passes with no code change. The 2026-11-30 pass read text.ultra.stream-mt8 at 306 MiB/s against the previous 406, and the v0.7.2 binary run the same day read 287. At a 3000 ms budget both binaries read alike.
+
+Read the round count and the x range before calling a cross-pass move. A cell under 6 rounds with a range that spans both sides of parity needs `--budget-ms 3000`, and a same-day run of the previous release's binary in the same section shape settles whether the code moved it.
+
 ## Parameter sweeps must print back
 
 

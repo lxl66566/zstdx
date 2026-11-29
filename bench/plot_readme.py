@@ -6,17 +6,17 @@ the synthetic json/text corpus shapes stay in the recorded ratio sweep
 for regression comparability but no longer feed a README figure.
 
 Data sources, all raw `matrix` logs tracked under bench/data/:
-- `pass-080/dec-st-real.log` (`matrix --mode dec-st --pull
+- `pass-081/dec-st-real.log` (`matrix --mode dec-st --pull
   4k,16k,64k,256k,1m` over jsonreal/textreal plus the four dll100 .zst
-  files) for the streaming-decode rows, `pass-080/dec-mt-real.log` and
-  `pass-080/files-dll.log` for the MT-decode rows (against the zstd ST
+  files) for the streaming-decode rows, `pass-081/dec-mt-real.log` and
+  `pass-081/files-dll.log` for the MT-decode rows (against the zstd ST
   streaming reference)
-- `stream-ladder-20261126/stream-ladder.log` (`matrix --mode enc-stream
+- `stream-ladder-20261130/stream-ladder.log` (`matrix --mode enc-stream
   --full-ladder --no-mt --parallel 1 --shape json,text,jsonreal,textreal
   --file bench/big/dll100.raw`, the `stream-ladder` section of
   bench/pass.sh) for the encode pareto, read cell by cell: levels 1-22 on
   both sides at 64 KiB pulls
-- `pass-080/enc-stream-mt8.log` (`matrix --mode enc-stream --mt-workers 8
+- `pass-081/enc-stream-mt8-real.log` (`matrix --mode enc-stream --mt-workers 8
   --shape json,text,jsonreal,textreal --file bench/big/dll100.raw`) for
   the stream-mt8 figure
 
@@ -35,8 +35,10 @@ that carries their range. Every level is a marker; the six tier levels
 always carry their number, and any other level carries its number when the
 panel has room.
 
-Speedups are libzstd_time / ours_time: >1 we are faster. Run from the repo
-root: uv run --with matplotlib bench/plot_readme.py
+Speedups are libzstd_time / ours_time: >1 we are faster. ENCODE_MT and
+DECODE print from the same logs by `python3 bench/plot_literals.py
+<pass_dir>`. Run from the repo root: uv run --with matplotlib
+bench/plot_readme.py
 """
 import math
 import re
@@ -107,32 +109,36 @@ NUMBER_SLOTS = ((7, 0), (7, 7), (7, -7), (0, 8), (0, -8), (-7, 0), (-7, 7), (-7,
 # The best row carries the Dense-class verdict round: the binary payload's
 # wide ring collapsed the tier 27x before it (see matchers.md).
 ENCODE_MT = {
-    "fastest": {"jsonreal": 0.61, "textreal": 0.40, "dll100": 0.53},
-    "fast": {"jsonreal": 1.73, "textreal": 2.58, "dll100": 2.00},
-    "balanced": {"jsonreal": 2.11, "textreal": 0.88, "dll100": 0.84},
-    "best": {"jsonreal": 1.31, "textreal": 1.15, "dll100": 0.71},
-    "opt": {"jsonreal": 4.50, "textreal": 3.62, "dll100": 2.11},
-    "ultra": {"jsonreal": 3.80, "textreal": 2.87, "dll100": 1.60},
+    "fastest": {"jsonreal": 0.62, "textreal": 0.43, "dll100": 0.56},
+    "fast": {"jsonreal": 1.76, "textreal": 2.58, "dll100": 2.08},
+    "balanced": {"jsonreal": 2.29, "textreal": 0.90, "dll100": 0.80},
+    "best": {"jsonreal": 1.20, "textreal": 1.10, "dll100": 0.61},
+    "opt": {"jsonreal": 4.17, "textreal": 3.31, "dll100": 2.15},
+    "ultra": {"jsonreal": 3.61, "textreal": 2.74, "dll100": 1.55},
 }
 
 # Streaming-decode speedup (libzstd_time/ours_time) per corpus cell:
 # (label, (min, at-64KiB, max) across the 4 KiB-1 MiB pull sweep,
 # mt16-vs-zstd-stream or None). Both sides single-threaded; the reader loop
 # pulls `pull` bytes per read. >1 = zstdx faster.
+#
+# The logs print x = ours_time / zstd_time, so every value here is 1 / x,
+# taken at the source. Before 7f9ce148 these literals held x itself and the
+# figure drew the sides swapped.
 DECODE = [
-    ("jsonreal zst1", (1.066, 1.070, 1.077), None),
-    ("jsonreal zst3", (1.028, 1.035, 1.042), None),
-    ("jsonreal zst9", (1.029, 1.036, 1.039), None),
-    ("textreal zst1", (0.983, 0.985, 0.989), None),
-    ("textreal zst3", (0.896, 0.899, 0.903), None),
-    ("textreal zst9", (0.887, 0.893, 0.895), None),
-    ("dll100 zst1", (1.007, 1.015, 1.023), None),
-    ("dll100 zst3", (0.976, 0.980, 0.986), None),
-    ("dll100 zst9", (0.971, 0.976, 0.982), None),
-    ("dll100 zst19", (0.965, 0.970, 0.973), None),
-    ("jsonreal zst3 · 16 threads", (None, 1.45, None), True),
-    ("textreal zst3 · 16 threads", (None, 2.17, None), True),
-    ("dll100 zst3 · 16 threads", (None, 1.88, None), True),
+    ("jsonreal zst1", (0.964, 0.973, 0.981), None),
+    ("jsonreal zst3", (0.992, 0.998, 0.998), None),
+    ("jsonreal zst9", (0.984, 0.985, 0.993), None),
+    ("textreal zst1", (1.037, 1.048, 1.052), None),
+    ("textreal zst3", (1.135, 1.135, 1.140), None),
+    ("textreal zst9", (1.104, 1.116, 1.116), None),
+    ("dll100 zst1", (0.983, 0.988, 0.993), None),
+    ("dll100 zst3", (1.031, 1.031, 1.035), None),
+    ("dll100 zst9", (1.033, 1.034, 1.040), None),
+    ("dll100 zst19", (1.038, 1.043, 1.046), None),
+    ("jsonreal zst3 · 16 threads", (None, 1.44, None), True),
+    ("textreal zst3 · 16 threads", (None, 1.98, None), True),
+    ("dll100 zst3 · 16 threads", (None, 1.89, None), True),
 ]
 
 
@@ -174,7 +180,7 @@ def read_cells(*logs: Path) -> dict[str, Cell]:
 
 def load_encode() -> None:
     """Fill each encode panel with (ratio, MiB/s) per level, both sides."""
-    cells = read_cells(*sorted((DATA / "stream-ladder-20261126").glob("*.log")))
+    cells = read_cells(*sorted((DATA / "stream-ladder-20261130").glob("*.log")))
     for payload, cfg in ENCODE.items():
         cfg["zstdx"], cfg["libzstd"] = {}, {}
         raw = RAW_BYTES[payload]
