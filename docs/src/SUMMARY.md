@@ -21,6 +21,7 @@
 - [Performance snapshot](dev/bench/snapshot.md)
 - [Bench matrix](dev/bench/matrix.md)
 - [Benchmark methodology](dev/bench/methodology.md)
+- [Tourbillon micro bench](dev/bench/tourbillon.md)
 - [Decode gap against libzstd](dev/bench/dec-gap.md)
 - [Encode dll100 gap against libzstd](dev/bench/enc-dll-gap.md)
 - [FFI streaming gap against libzstd](dev/bench/ffi-stream-gap.md)

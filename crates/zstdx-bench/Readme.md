@@ -13,6 +13,10 @@ This page answers how to run each benchmark, which flags select corpus shapes an
 
 Level vocabulary is the same everywhere. The six ladder levels are `fastest`, `fast`, `balanced`, `best`, `opt` and `ultra`, paired in benchmarks with libzstd at numeric levels 1, 3, 9, 13, 17 and 19. `--shape` selects corpus shapes and `--level` selects levels from a comma-separated list. Omit either flag to mean all values. `matrix --level` also accepts numeric levels from 1 to 22.
 
+## Tourbillon bench target
+
+Beside the `cargo run` subcommands, `cargo bench -p zstdx-bench --bench micro` runs the tourbillon-harness suite: the `prefill` micros plus 30 zstdx-vs-libzstd cells (`dec-st` bulk, 4 MiB `enc-st` strips, `small` payloads) registered as cross-implementation A/B pairs that interleave both sides in-process, so frequency drift cancels and the pair ratio is the verdict. The harness caches arm results by binary fingerprint, so unchanged code re-runs in seconds, and a regressed pair exits 1, so the suite can gate a commit. See [docs/src/dev/bench/tourbillon.md](../../docs/src/dev/bench/tourbillon.md) for the contract, the trust rules and the landing calibration.
+
 ## Subcommands
 
 ### `ratio`: compression ratio sweep

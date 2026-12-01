@@ -6,6 +6,10 @@ rust-version = "1.89"
 description  = "Benchmark and dev-tool harness for the zstdx crate"
 publish      = false
 
+[[bench]]
+harness = false
+name    = "micro"
+
 [dependencies]
 clap  = { version = "4.6", features = ["derive"] }
 rayon = "1.12.0"
@@ -16,6 +20,9 @@ zstd  = { version = "0.14", features = ["experimental", "zstdmt"] }
 # fuzz_exports: the shared handcrafted-frame constructors of the
 # parity subcommand corpus (zstdx::parity).
 zstdx = { workspace = true, features = ["dict_builder", "fuzz_exports"] }
+
+[dev-dependencies]
+tourbillon = "0.2"
 
 [features]
 # Enables `stmdiff --config` (encoder-side configuration dump). Off by
