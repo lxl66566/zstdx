@@ -22,7 +22,7 @@ zstd  = { version = "0.14", features = ["experimental", "zstdmt"] }
 zstdx = { workspace = true, features = ["dict_builder", "fuzz_exports"] }
 
 [dev-dependencies]
-tourbillon = "0.2"
+tourbillon = "0.3.1"
 
 [features]
 # Enables `stmdiff --config` (encoder-side configuration dump). Off by

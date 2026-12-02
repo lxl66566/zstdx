@@ -16,11 +16,14 @@
 //! reuse their decoder and exact-size output buffer through `RefCell`
 //! (dec-st bulk semantics); encode arms allocate the frame per call on
 //! both sides (enc-st/small semantics). Bodies must stay deterministic:
-//! pair verdicts assume identical work.
+//! pair verdicts assume identical work. Every registration carries its
+//! byte volume, so the report derives a per-side throughput.
 
 use std::{cell::RefCell, fs, path::PathBuf, sync::LazyLock};
 
-use tourbillon::{AbPairSpec, BenchSpec, RegistryBuilder, ab_pair, bench_fn, main_with};
+use tourbillon::{
+    AbPairSpec, BenchSpec, RegistryBuilder, Throughput, ab_pair, bench_fn, main_with,
+};
 use zstdx::{
     EncoderOptions, Level, bulk,
     decoding::FrameDecoder,
@@ -35,6 +38,14 @@ fn corpus_dir() -> PathBuf {
 
 fn read_corpus(name: &str) -> Vec<u8> {
     fs::read(corpus_dir().join(name)).unwrap_or_else(|e| panic!("corpus {name}: {e}"))
+}
+
+/// Byte length of a corpus file, read from metadata so registration never
+/// loads the payload.
+fn corpus_len(name: &str) -> u64 {
+    fs::metadata(corpus_dir().join(name))
+        .unwrap_or_else(|e| panic!("corpus {name}: {e}"))
+        .len()
 }
 
 macro_rules! corpus {
@@ -70,8 +81,8 @@ fn frame_of(shape: &str) -> &'static LazyLock<Vec<u8>> {
     }
 }
 
-fn bench_in(group: &str, id: &str, body: impl FnMut() + 'static) -> BenchSpec {
-    let mut spec = bench_fn(id, body);
+fn bench_in(group: &str, id: &str, bytes: u64, body: impl FnMut() + 'static) -> BenchSpec {
+    let mut spec = bench_fn(id, body).throughput(Throughput::Bytes(bytes));
     spec.group = vec![group.to_owned()];
     spec
 }
@@ -79,11 +90,12 @@ fn bench_in(group: &str, id: &str, body: impl FnMut() + 'static) -> BenchSpec {
 fn pair_in<I: 'static>(
     group: &str,
     id: &str,
+    bytes: u64,
     setup: impl FnOnce() -> I + 'static,
     candidate: impl Fn(&I) + 'static,
     baseline: impl Fn(&I) + 'static,
 ) -> AbPairSpec {
-    let mut spec = ab_pair(id, setup, candidate, baseline);
+    let mut spec = ab_pair(id, setup, candidate, baseline).throughput(Throughput::Bytes(bytes));
     spec.group = vec![group.to_owned()];
     spec
 }
@@ -95,17 +107,22 @@ fn pair_in<I: 'static>(
 fn prefill_spec(shape: &'static str, level: Level) -> BenchSpec {
     let driver = RefCell::new(None);
     let tag = level.as_i32();
-    bench_in("prefill", &format!("prefill/{shape}/l{tag}"), move || {
-        let raw = raw_of(shape);
-        let strip = &raw[raw.len() - (1 << 20) - 8..raw.len() - 8];
-        let mut cell = driver.borrow_mut();
-        let m = cell.get_or_insert_with(|| {
-            let mut m = MatchGeneratorDriver::new_direct();
-            m.reset(level);
-            m
-        });
-        m.prefill_window(strip, 0);
-    })
+    bench_in(
+        "prefill",
+        &format!("prefill/{shape}/l{tag}"),
+        1 << 20,
+        move || {
+            let raw = raw_of(shape);
+            let strip = &raw[raw.len() - (1 << 20) - 8..raw.len() - 8];
+            let mut cell = driver.borrow_mut();
+            let m = cell.get_or_insert_with(|| {
+                let mut m = MatchGeneratorDriver::new_direct();
+                m.reset(level);
+                m
+            });
+            m.prefill_window(strip, 0);
+        },
+    )
 }
 
 /// Shared decode input: the level-3 corpus frame plus the raw output.
@@ -124,6 +141,7 @@ fn dec_pair(shape: &'static str) -> AbPairSpec {
     pair_in(
         "dec",
         &format!("dec/{shape}"),
+        corpus_len(&format!("{shape}.raw")),
         move || {
             let frame = frame_of(shape).to_vec();
             let raw = raw_of(shape).to_vec();
@@ -185,6 +203,7 @@ fn enc_pair(group: &str, shape: &'static str, size: usize, level: Level) -> AbPa
     pair_in(
         group,
         &id,
+        size as u64,
         move || {
             let raw = raw_of(shape);
             let data = raw[..size].to_vec();
