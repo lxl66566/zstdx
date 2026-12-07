@@ -1,12 +1,13 @@
 ---
 id: dubt-null-link-phantom-band
 description: The DUBT null link passes the distance range check within max_window below a 4 GiB boundary
-status: open
+status: done
 priority: 3
 type: task
 tags: [encode, matchers]
 created_at: 2026-12-07T09:02:52.735838846Z
-updated_at: 2026-12-07T09:02:52.735838846Z
+updated_at: 2026-12-07T10:40:11.361775527Z
+done_at: 2026-12-07T10:40:11.361775527Z
 ---
 Item: the DUBT null link is live by arithmetic in a thin band.
 

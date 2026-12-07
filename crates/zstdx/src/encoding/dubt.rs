@@ -146,14 +146,29 @@ impl PackedPos {
     /// the true distance. Candidates are window-bounded (far below 4 GiB
     /// away), so the entry's high bits are implied by `pos`; a stale entry
     /// from an earlier 4 GiB period rebuilds as a phantom inside that band,
-    /// which the range checks reject or the byte compare verifies — it can
-    /// only waste work. The descent keeps the whole resolve in this domain
-    /// (one subtract, the chain tables' form), so no absolute position or
-    /// window index is ever rebuilt per step.
+    /// which the byte compare verifies — it can only waste work. The descent
+    /// keeps the whole resolve in this domain (one subtract, the chain
+    /// tables' form), so no absolute position or window index is ever rebuilt
+    /// per step.
     #[inline(always)]
     fn dist(self, pos: u64) -> u64 {
         let low = pos.wrapping_add(POS_BIAS) as u32;
         low.wrapping_sub(self.0) as u64
+    }
+
+    /// The distance when the stored form may be admitted as a candidate at
+    /// `pos` with span `span_d`: strictly inside it and not the null link.
+    /// The null link is rejected by its stored form alone, because the
+    /// distance cannot tell it apart: its 0 rebuilds as `pos`'s distance to
+    /// the 4 GiB floor this period, a live in-window distance once a frame
+    /// passes a 4 GiB boundary, and position 0's packed form is that same 0.
+    #[inline(always)]
+    fn admit(self, pos: u64, span_d: u64) -> Option<u64> {
+        let d = self.dist(pos);
+        if self.0 == 0 || d.wrapping_sub(1) >= span_d.wrapping_sub(1) {
+            return None;
+        }
+        Some(d)
     }
 }
 
@@ -298,17 +313,16 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut larger: *mut u32 = own.add(1);
             let mut v: u32 = *smaller; // the fill-time chain link
             // Fused range check `floor < cand < curr` in the distance
-            // domain: one subtract and one compare, `0 < d < span_d`.
+            // domain, `0 < d < span_d`, with the null link rejected.
             let span_d = (curr_idx - floor_idx) as u64;
             // The chain's range check admitted only `d < span_d`, so `curr`
             // sits above `unsort_limit` and the difference cannot wrap.
             debug_assert!(curr > unsort_limit);
             let unsort_d = curr - unsort_limit;
             while nb > 0 {
-                let d = PackedPos::from_slot(v).dist(curr);
-                if d.wrapping_sub(1) >= span_d.wrapping_sub(1) {
+                let Some(d) = PackedPos::from_slot(v).admit(curr, span_d) else {
                     break;
-                }
+                };
                 nb -= 1;
                 let cidx = curr_idx - d as usize;
                 let mut ml = common_smaller.min(common_larger);
@@ -510,14 +524,13 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut cand = PackedPos::from_slot(*self.table.as_ptr().add(h));
             let mut prev = PackedPos::NULL;
             // Fused `unsort_limit < cand < pos` range check in the
-            // distance domain: one subtract and one compare.
+            // distance domain, with the null link rejected.
             // `find_best` runs at `idx >= 1` (the first frame position has
             // nothing behind it), so `ring_half >= 1` and the window floor
             // both leave `unsort_limit < pos` and the difference cannot wrap.
             let unsort_span_d = pos - unsort_limit;
             loop {
-                let d = cand.dist(pos);
-                if d.wrapping_sub(1) >= unsort_span_d.wrapping_sub(1) {
+                if cand.admit(pos, unsort_span_d).is_none() {
                     break;
                 }
                 debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
@@ -534,11 +547,9 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // leaf and everything older in this bucket is orphaned —
             // libzstd's deliberate ratio-for-speed trade.
             {
-                // The null link (cand == 0) resolves to a distance of zero
-                // or past the span and fails this range check, so it skips
-                // the nullify block too.
-                let d = cand.dist(pos);
-                if d.wrapping_sub(1) < unsort_span_d.wrapping_sub(1) {
+                // The admission rejects the null link by its stored form, so
+                // it skips the nullify block too.
+                if cand.admit(pos, unsort_span_d).is_some() {
                     debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
                     let node = bt.add(cand.ring_base(self.bt_mask));
                     if *node.add(1) == UNSORTED {
@@ -577,13 +588,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
             // Fused range check as in insert_dubt1: `floor < cand < pos` in
-            // the distance domain, one subtract and one compare.
+            // the distance domain, with the null link rejected.
             let span_d = pos - floor;
             while nb > 0 {
-                let d = cand.dist(pos);
-                if d.wrapping_sub(1) >= span_d.wrapping_sub(1) {
+                let Some(d) = cand.admit(pos, span_d) else {
                     break;
-                }
+                };
                 nb -= 1;
                 let cidx = idx - d as usize;
                 let mut ml = common_smaller.min(common_larger);
@@ -714,11 +724,9 @@ mod tests {
     use super::*;
 
     /// A stored value read while scanning `pos` resolves to the exact
-    /// distance it was packed at, across 4 GiB wraps on both sides; the
-    /// null link resolves to the scan position's 4 GiB floor — outside
-    /// `(floor, pos)` for any live window, so the range checks reject it by
-    /// arithmetic alone. `ring_base` masks the stored form onto the ring,
-    /// two slots per position.
+    /// distance it was packed at, across 4 GiB wraps on both sides;
+    /// `ring_base` masks the stored form onto the ring, two slots per
+    /// position.
     #[test]
     fn packed_pos_roundtrip_across_cycles() {
         for abs in [
@@ -742,5 +750,38 @@ mod tests {
         assert_eq!(PackedPos::NULL.dist(1000), 1000);
         assert_eq!(PackedPos::from_slot(7).ring_base(0xff), 14);
         assert_eq!(PackedPos::from_slot(0x100).ring_base(0xff), 0);
+    }
+
+    /// The null link's 4 GiB floor distance is a live in-window distance once
+    /// a frame passes a boundary, so the distance alone admits the sentinel and
+    /// the admission has to reject it by stored form. Synthetic span at the
+    /// true boundary scale: no 4 GiB frame is built, the scan position is
+    /// injected.
+    #[test]
+    fn null_link_is_dead_at_the_4_gib_boundary() {
+        const SPAN_D: u64 = 1 << 20;
+        // Exactly on a boundary the distance form rejects too (`d == 0`
+        // wraps), so only the positions just above it are the phantom band.
+        assert_eq!(PackedPos::NULL.admit(0x1_0000_0000, SPAN_D), None);
+        for pos in [
+            0x1_0000_0001u64,
+            0x1_0000_1000,
+            0x2_0000_0001,
+            0x0100_0000_8000,
+        ] {
+            let d = PackedPos::NULL.dist(pos);
+            assert_eq!(d, pos as u32 as u64, "pos {pos:#x}");
+            // The phantom: the distance form admits the null link.
+            assert!(d.wrapping_sub(1) < SPAN_D.wrapping_sub(1), "pos {pos:#x}");
+            assert_eq!(PackedPos::NULL.admit(pos, SPAN_D), None, "pos {pos:#x}");
+            // A real position at a distance inside the span stays admitted
+            // (an offset of 4096 would land on the boundary position itself,
+            // whose packed form is the null link's 0).
+            assert_eq!(
+                PackedPos::pack(pos - 2).admit(pos, SPAN_D),
+                Some(2),
+                "pos {pos:#x}"
+            );
+        }
     }
 }

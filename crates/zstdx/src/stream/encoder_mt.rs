@@ -4607,34 +4607,64 @@ fn uncovered_spans(base: u64, len: u64, covered: (u64, u64)) -> (usize, usize) {
     ((lo - base) as usize, (len - (hi - base)) as usize)
 }
 
+/// The kernel's page size, resolved once per process. `madvise` accepts only
+/// page-aligned ranges, and the size is not the 4 KiB the x86-64 target runs:
+/// 16 and 64 KiB page kernels reject every 4 KiB-rounded range with `EINVAL`.
+#[cfg(target_os = "linux")]
+fn page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `_SC_PAGESIZE` is a constant query and `sysconf` is
+        // thread-safe.
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        // A failed query leaves 0, and `rounded_span` rounds every span away
+        // on it: a release needs the granularity the kernel honors.
+        usize::try_from(size).unwrap_or(0)
+    })
+}
+
+/// The page-aligned part of `[lo, hi)`: both ends round inward, so a page that
+/// is only partly inside the span stays resident. `None` when less than one
+/// page is inside, and for a `page` that cannot be a page size (0 from a failed
+/// query).
+#[cfg(target_os = "linux")]
+fn rounded_span(lo: usize, hi: usize, page: usize) -> Option<(usize, usize)> {
+    if !page.is_power_of_two() {
+        return None;
+    }
+    let mask = page - 1;
+    let lo = lo.wrapping_add(mask) & !mask;
+    let hi = hi & !mask;
+    (lo < hi).then_some((lo, hi))
+}
+
 /// Drop the resident pages of the first `head` and the last `tail` bytes of
 /// `buf`: the retired generation's spans outside its readers' coverage (see
-/// `MtEncoderCore::frozen_coverage`). `MADV_DONTNEED` zeroes a page range or
-/// nothing, so both ranges round inward and a partially covered boundary page
-/// stays mapped. The mask is the 4 KiB page the target runs: a kernel with
-/// wider pages rejects the unaligned range and the release is a no-op there.
+/// `MtEncoderCore::frozen_coverage`). `MADV_DONTNEED` zeroes whole pages, so
+/// both spans round inward to the kernel's page size ([`page_size`]) and a
+/// partially covered boundary page stays mapped. A rejected advice releases
+/// nothing, which is why the rounding has to match the size the kernel
+/// honors; the debug check reports a rejection.
 #[cfg(target_os = "linux")]
 fn release_uncovered(buf: &[u8], head: usize, tail: usize) {
-    const MADV_DONTNEED: u32 = 4;
-    unsafe extern "C" {
-        fn madvise(addr: *mut u8, len: usize, advice: u32) -> i32;
-    }
-    const PAGE_MASK: usize = 0xfff;
     debug_assert!(head + tail <= buf.len(), "release past the generation");
+    let page = page_size();
     let base = buf.as_ptr() as usize;
-    let head_lo = (base + PAGE_MASK) & !PAGE_MASK;
-    let head_hi = (base + head) & !PAGE_MASK;
-    if head_hi > head_lo {
-        // SAFETY: [head_lo, head_hi) lies inside the allocation below every
-        // frozen view, and the advice only zeroes those pages.
-        unsafe { madvise(head_lo as *mut u8, head_hi - head_lo, MADV_DONTNEED) };
-    }
-    let tail_lo = (base + buf.len() - tail + PAGE_MASK) & !PAGE_MASK;
-    let tail_hi = (base + buf.len()) & !PAGE_MASK;
-    if tail_hi > tail_lo {
-        // SAFETY: [tail_lo, tail_hi) lies inside the allocation above every
-        // frozen view, and the advice only zeroes those pages.
-        unsafe { madvise(tail_lo as *mut u8, tail_hi - tail_lo, MADV_DONTNEED) };
+    let end = base + buf.len();
+    let spans = [
+        rounded_span(base, base + head, page),
+        rounded_span(end - tail, end, page),
+    ];
+    for (lo, hi) in spans.into_iter().flatten() {
+        // SAFETY: [lo, hi) lies inside the allocation (the caller clamps both
+        // spans into it) and outside every frozen view, and the advice only
+        // zeroes those pages.
+        let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
+        let rc = unsafe { libc::madvise(addr, hi - lo, libc::MADV_DONTNEED) };
+        // A page-aligned span inside the mapping is accepted; a rejection
+        // means the alignment differs from `page_size` and the release is a
+        // silent no-op there.
+        debug_assert_eq!(rc, 0, "madvise rejected the release {lo:#x}..{hi:#x}");
     }
 }
 
@@ -5503,6 +5533,45 @@ mod tests {
         let mut past = MtEncoderCore::new(&EncoderOptions::new(Level::Fastest).workers(1));
         past.pending.push_back(view_job(&backing, 40, 8, false));
         assert_eq!(past.frozen_coverage(0, 32), None);
+    }
+
+    /// The release rounds its spans to the kernel's page size: a constant
+    /// 4 KiB mask is rejected outright on 16 and 64 KiB page kernels, which
+    /// made the whole release a silent no-op there. The sizes are injected so
+    /// the pin does not read the host's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_spans_round_inward_to_the_page_size() {
+        let base = 0x1_0000;
+        for page in [4096usize, 16384, 65536] {
+            // A span shorter than one page releases nothing; one page and a
+            // partial page keep the page entirely inside them.
+            assert_eq!(rounded_span(base, base + page / 2, page), None);
+            assert_eq!(
+                rounded_span(base, base + page, page),
+                Some((base, base + page))
+            );
+            assert_eq!(
+                rounded_span(base, base + page + 1, page),
+                Some((base, base + page))
+            );
+            assert_eq!(
+                rounded_span(base + page / 2, base + 2 * page, page),
+                Some((base + page, base + 2 * page))
+            );
+            // The tail span rounds the same way from its own ends.
+            assert_eq!(
+                rounded_span(base + 2 * page, base + 3 * page - 1, page),
+                None
+            );
+            assert_eq!(
+                rounded_span(base + 2 * page, base + 3 * page, page),
+                Some((base + 2 * page, base + 3 * page))
+            );
+            // An unusable size releases nothing rather than misrounding.
+            assert_eq!(rounded_span(base, base + page, 0), None);
+            assert_eq!(rounded_span(base, base + page, page + 1), None);
+        }
     }
 
     /// One write_all far above the buffer cap must not size the reserve to

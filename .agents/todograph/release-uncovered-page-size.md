@@ -1,12 +1,13 @@
 ---
 id: release-uncovered-page-size
 description: "The retired generation's release rounds to a 4 KiB mask: a 16 or 64 KiB-page kernel rejects the unaligned madvise and the release silently no-ops"
-status: open
+status: done
 priority: 3
 type: task
 tags: [memory, stream, portability]
 created_at: 2026-12-07T09:02:49.141994261Z
-updated_at: 2026-12-07T09:02:49.141994261Z
+updated_at: 2026-12-07T10:40:11.361409286Z
+done_at: 2026-12-07T10:40:11.361409286Z
 ---
 Item: the retired generation's uncovered-page release is page-size blind.
 
