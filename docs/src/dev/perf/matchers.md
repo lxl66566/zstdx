@@ -589,6 +589,30 @@ The line split then names the class: across the textreal finder, the Rust-level 
 
 The driver's 0.23G is not redundant re-derivation either, and the in-file lines price what it is: `lit_scale`'s four clamped literal lookups 52.4M (1.4% of the encode, the literal-aware lazy margins that are a ratio feature), the `pays_for_offset_lit` store gate 22.0M, the driver's own rep probe 20.2M, the packed-sequence push 14.9M, the ordering and clamp compares 13.1M, the `LazyStep`/`RepProbes`/`LongCompare` dispatch under 2M, and its own loop line 10.9M. Against C's `ZSTD_compressBlock_btlazy2` at 147.0M plus `ZSTD_updateDUBT` at 162.8M, the port's 479.7M driver-plus-fill is +54.8% spread across those items rather than any single term, and the fill half is cheaper than C's.
 
+### The tree descent's distance-domain resolve
+
+The lane F decomposition left the descent bodies' non-count volume as the textreal residue and named the carrier: every step rebuilt the candidate's absolute position from the packed low-32 slot (two u64 wrapping subs) and then its window index (a third), because C addresses `base + matchIndex` off one stored u32. The entry domain also carries the tree's sentinel collisions, the null link as position 0's stored form and `UNSORTED` as position 1's, so any change of the stored form moves bytes at some base; the landed form keeps the store side untouched and moves only the resolve.
+
+The packed slot is the scanning position's truncated low 32 bits, so `d = pos_low - slot` is the candidate's true distance for any window-bounded candidate, which is the chain tables' own resolve domain. `floor < cand < pos` then folds into `d - 1 < span_d - 1` with `span_d = pos - floor`, the window index is `idx - d`, the off-base is `d + 3`, the ring pruning bound `cand <= bt_low` is `d >= ring_half`, and `cand + ml` is rebuilt only on the improving branch. No absolute position is reconstructed in the descent, and the same transformation covers `insert_dubt1` (the batch-sort descent) with `span_d = curr_idx - floor_idx` and `unsort_d = curr - unsort_limit`.
+
+Whole-encode Ir on the lane F slices, one `prof enc 13 1` pass per build: textreal 3,826,458,279 to 3,551,556,134 (-7.18%) and jsonreal 1,407,420,282 to 1,328,219,451 (-5.62%). The finder-attributed total moves 3,238,592,227 to 2,963,581,453 (-8.49%), and the source groups split:
+
+<!-- prettier-ignore -->
+| finder group, textreal 8 MiB l13 | base | dist |
+|---|---:|---:|
+| `dubt.rs` self | 1,746,626,209 | 1,607,392,124 |
+| `num/uint_macros.rs` (the `wrapping_sub` chain) | 424,432,410 | 237,288,488 |
+| `opt.rs` (the compare primitives) | 496,601,934 | 502,557,866 |
+| `ptr/mut_ptr.rs` | 162,561,269 | 196,677,848 |
+| `core/cmp.rs` | 139,529,920 | 154,813,687 |
+| `ptr/const_ptr.rs`, `ptr/mod.rs` | 122,041,252 | 122,033,796 |
+| `iter/range.rs`, `option.rs`, `hash.rs` | 80,142,927 | 80,539,185 |
+| total | 3,238,592,227 | 2,963,581,453 |
+
+The removed 187M is the resolve's own wrapping-sub row, and the +34M on `ptr::mut_ptr` and +15M on `core::cmp` are the ring and order arithmetic restated on the lines the removal exposed, so the step bodies now pay one u32 subtract and one compare where they paid three 64-bit subtracts plus two address rebuilds. Events stay pinned: the output is byte-identical on the 42-frame bulk and 168-frame stream ladders, and the call counts read the same 2,053,025 + 476,473 + 56,306 `find_best` calls, 98,878 `count_from` calls, 37,103 `count_from_avx2` calls and bit-identical compare self Ir (2,344,430 and 1,126,861) on both builds.
+
+Locked position-alternating A/B, four rounds a side on one pinned core, `prof enc` at three iterations, medians: textreal.best 13.187 to 12.885 s (-2.29%), jsonreal.best 2.571 to 2.485 s (-3.32%), with textreal.balanced 1.661 to 1.658 (-0.2%), jsonreal.balanced 0.479 to 0.474 (-1.0%), textreal.opt 4.921 to 4.946 (+0.5%) and jsonreal.opt 1.912 to 1.919 (+0.3%) over six rounds a side. Gates were the empty `diff -r` on both ladders, and the suites green at 596 debug, 591 release, 596 paranoid and 324 no-default-features. The finder's remaining textreal lines are the compare primitives 502.6M, `dubt.rs` self 1,607.4M, `ptr::mut_ptr` 196.7M and `core::cmp` 154.8M, tracked as todograph item `tree-row-descent-codegen`.
+
 ### R32 phase-proof count loop
 
 The 2026-10-25 pass found dll100.best single-thread at minus 10 percent, bulk 31 to 28 MiB/s and stream 32 to 28, at byte-identical output and a flat MT ceiling. A bisect against the v0.2.1 release pinned the first bad commit to the nbSeq emit fix `93c84b22`, and perf stat read the disturbed build at plus 12.9 percent cycles with identical instruction, branch and miss counts, IPC 2.16 to 1.91. The disassembly showed the two builds' `find_best` byte-identical apart from a uniform 0x20 shift: the emit fix grew `FrameCompressor::compress` by 44 bytes and shrank `encode_staged_block` by 18, and the net 0x20 after alignment moved every dubt instantiation, rolling the inlined count loop's 16-byte-aligned head from phase 16 to phase 48 modulo 64 so that the 24-to-27-byte loop straddled a 64-byte I-cache and uop-cache line. This is the same mechanism as the dfast extend chase recorded in the [workflow pitfalls](../pitfalls/workflow/measurement.md), arrived at through an unrelated function's code growth rather than a wrapper.

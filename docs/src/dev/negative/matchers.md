@@ -738,6 +738,32 @@ The decomposition falsifies the premise's "seed-local" framing: the frame-start 
 
 Falsified: every seed-local cut. The seed's cost carriers are the shared tier's — the descent's per-compare class (fused u32 resolve, raw-pointer ring discipline; the chain-tier precedent measured -13% Ir) and the DP mlen scan — so seed-side wall moves only when those tranches move. Re-evaluate only if the seed's purpose or placement changes.
 
+### Per-block measured price seeding
+
+Premise: the opt rows' DP prices every candidate from statistics carried over from the previous block (`ZSTD_rescaleFreqs`' downscale) or from the fixed first-block seed, so a block is priced one block late. Deriving the price tables from the current block instead — a fast-row pre-parse, or a second DP pass that prices from the first pass's own emission — was to close the recorded opt ratio residues against the reference (text.opt −0.29% to −0.31%, json.opt −0.11% to −0.13%, skewed.opt −0.06%).
+
+The ceiling was priced before any build, on `ada7e7ce`, 32 MiB bulk-st and dll100 single-thread, checksums off, sizes deterministic. Each block's DP runs twice, over a snapshot of the hash, tree and hash3 tables so the second pass differs only in its prices; every number below is the second pass's size against stock. Two seeding forms: (A) `OptState::reset()` ahead of both passes, so pass 1 prices from the block's byte histogram and pass 2 from pass 1's emission — C's `ZSTD_initStats_ultra` shape applied per block; (C) pass 1 on the stock carried prices, with its per-block emission delta installed as the price tables for pass 2, so the measured table comes from a well-priced parse; on the ultra rows (A) also replaced `ZSTD_initStats_ultra` at the first block, so their (A) deltas carry both effects. A self-check build runs pass 1, restores the state and the index, and reads byte-identical to stock on json, text and skewed at l17 and l19, which pins the harness and leaves the deltas as the price tables alone.
+
+<!-- prettier-ignore -->
+| cell | stock | (A) | (C) |
+|---|---|---|---|
+| json.opt | 4,487,001 | +7,312 (+0.163%) | +5,686 (+0.127%) |
+| json.ultra | 4,519,442 | +75,905 (+1.679%) | +40,420 (+0.895%) |
+| text.opt | 82,073 | −82 (−0.100%) | +6 (+0.007%) |
+| text.ultra | 81,025 | −69 (−0.085%) | +71 (+0.088%) |
+| jsonreal.opt | 2,758,683 | +1,829 (+0.066%) | +12,021 (+0.436%) |
+| jsonreal.ultra | 2,631,253 | +4,442 (+0.169%) | +46,206 (+1.756%) |
+| skewed.opt | 16,812,178 | not run | +594,034 (+3.533%) |
+| skewed.ultra | 16,814,561 | not run | +665,108 (+3.955%) |
+| dll100 l17 | 17,398,454 | −7,107 (−0.041%) | +60,113 (+0.346%) |
+| dll100 l19 | 16,584,149 | −13,399 (−0.081%) | +68,668 (+0.414%) |
+
+No form is a superset of stock, so no per-cell gate can arm one: the only gains are text at −0.10% and dll100 at −0.04% to −0.08%, and the same mechanism costs +0.13% on json.opt, +0.44% on jsonreal.opt and +3.5% on skewed.opt. The mechanism is coverage, not staleness. A 128 KiB block leaves most ll, ml and offset codes at zero, and `weight` is log-based, so a zero count prices an unemitted code at its cheapest and the DP then buys lengths and offsets the block never emits. Shapes whose per-block code alphabet is sparse against the accumulated table pay the most, in that order: skewed, the ELF payload, the real JSON records and the synthetic JSON; text is the only shape where a block's own sample prices better.
+
+Falsified: the per-block measured price table as a ratio lever, and with it the premise that the opt rows' residues are price-lag artifacts — the ceiling is under 0.2 percent on every cell that gains and negative on every other, so the recorded text.opt residue is not in the price tables. The wall is a secondary non-starter: a second DP pass doubles the parse, which the frame-start seed decomposition prices at 96 percent of a block parse's Ir (54.4 percent `get_all_matches`, 41.9 percent `run_once`). No timing A/B ran, because the size gate closed first, and no source changed.
+
+Reopening needs the opposite structure: the accumulated table as the prior for unemitted codes and a bounded block weight on the emitted ones, since this measurement says the carry's smoothing is worth more than the block's own sample.
+
 ## LDM integration
 
 ### Distance-keyed extension memoization

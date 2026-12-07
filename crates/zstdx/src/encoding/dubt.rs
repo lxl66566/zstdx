@@ -105,11 +105,11 @@ const UNSORTED: u32 = 1;
 const POS_BIAS: u64 = 0;
 
 /// A window position in its stored u32 form — the type of every value the
-/// hash heads and tree ring hold. Ring indexing and the position rebuild
+/// hash heads and tree ring hold. Ring indexing and the distance resolve
 /// go through its methods, so a stored value can never silently stand in
-/// for a ring index or an absolute position, and neither can flow back
-/// into a slot. The domain includes the sentinels: under POS_BIAS 0 the
-/// null link is position 0's stored form and [`UNSORTED`] position 1's.
+/// for a ring index or a distance, and neither can flow back into a slot.
+/// The domain includes the sentinels: under POS_BIAS 0 the null link is
+/// position 0's stored form and [`UNSORTED`] position 1's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PackedPos(u32);
 
@@ -141,15 +141,19 @@ impl PackedPos {
         2 * (self.0 as usize & bt_mask)
     }
 
-    /// Rebuild the absolute position of this entry read while scanning
-    /// `pos`. Candidates are window-bounded (far below 4 GiB away), so the
-    /// entry's high bits are implied by `pos`; a stale entry from an earlier
-    /// 4 GiB period rebuilds as a phantom inside that band, which the range
-    /// checks reject or the byte compare verifies — it can only waste work.
+    /// The candidate's distance from the position `pos` it is read at: the
+    /// stored value is `pos`'s low 32 bits, so the wrapping difference is
+    /// the true distance. Candidates are window-bounded (far below 4 GiB
+    /// away), so the entry's high bits are implied by `pos`; a stale entry
+    /// from an earlier 4 GiB period rebuilds as a phantom inside that band,
+    /// which the range checks reject or the byte compare verifies — it can
+    /// only waste work. The descent keeps the whole resolve in this domain
+    /// (one subtract, the chain tables' form), so no absolute position or
+    /// window index is ever rebuilt per step.
     #[inline(always)]
-    fn unpack(self, pos: u64) -> u64 {
-        pos.wrapping_sub((pos as u32).wrapping_sub(self.0) as u64)
-            .wrapping_sub(POS_BIAS)
+    fn dist(self, pos: u64) -> u64 {
+        let low = pos.wrapping_add(POS_BIAS) as u32;
+        low.wrapping_sub(self.0) as u64
     }
 }
 
@@ -270,9 +274,9 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
     /// the node's smaller/larger pointers down through the sorted nodes and
     /// nulls the trailing links (pruning the subtree below the budget).
     fn insert_dubt1(&mut self, curr: u64, mut nb: usize, unsort_limit: u64) {
-        let floor = self.cand_floor(curr);
         let curr_idx = (curr - self.win_base) as usize;
-        // The null link rebuilds as a huge position, so the range checks
+        let floor_idx = curr_idx.saturating_sub(self.max_window as usize);
+        // The null link rebuilds as a huge distance, so the range checks
         // below reject it without a separate test.
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
@@ -282,7 +286,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         // caps at block_end and the equal-tail break precedes the ordering
         // byte compare).
         // The chain-link local keeps the raw slot value with only its
-        // pack/unpack crossings typed: the fully-typed local re-rolls this
+        // pack/dist crossings typed: the fully-typed local re-rolls this
         // inlined body's register allocation and costs json.best +1.4% Ir,
         // while the crossings alone are codegen-identical to the base form.
         unsafe {
@@ -293,16 +297,18 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
             let mut v: u32 = *smaller; // the fill-time chain link
-            // Fused range check: `floor < cand < curr` as one unsigned
-            // compare (`floor < curr` always holds, so the span is the bound).
-            let span = curr - (floor + 1);
+            // Fused range check `floor < cand < curr` in the distance
+            // domain: one subtract and one compare, `0 < d < span_d`.
+            let span_d = (curr_idx - floor_idx) as u64;
+            debug_assert!(curr > unsort_limit);
+            let unsort_d = curr - unsort_limit;
             while nb > 0 {
-                let cand = PackedPos::from_slot(v).unpack(curr);
-                if cand.wrapping_sub(floor + 1) >= span {
+                let d = PackedPos::from_slot(v).dist(curr);
+                if d.wrapping_sub(1) >= span_d.wrapping_sub(1) {
                     break;
                 }
                 nb -= 1;
-                let cidx = (cand - self.win_base) as usize;
+                let cidx = curr_idx - d as usize;
                 let mut ml = common_smaller.min(common_larger);
                 ml = Self::count(self.win, curr_idx, cidx, ml, self.block_end_idx);
                 // An equal tail cannot order the candidate; stop to keep
@@ -316,7 +322,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(curr_idx + ml) {
                     *smaller = v;
                     common_smaller = ml;
-                    if cand <= unsort_limit {
+                    if d >= unsort_d {
                         smaller = &raw mut dummy;
                         break;
                     }
@@ -325,7 +331,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 } else {
                     *larger = v;
                     common_larger = ml;
-                    if cand <= unsort_limit {
+                    if d >= unsort_d {
                         larger = &raw mut dummy;
                         break;
                     }
@@ -483,7 +489,10 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             }
         }
 
-        let bt_low = pos.saturating_sub((self.bt.len() / 2) as u64);
+        // Ring reach, the smallest candidate the tree keeps: `cand <= bt_low`
+        // is `d >= ring_half` in the distance domain.
+        let ring_half = (self.bt.len() / 2) as u64;
+        let bt_low = pos.saturating_sub(ring_half);
         let unsort_limit = bt_low.max(floor);
         let mut nb_candidates = self.nb_compares;
 
@@ -498,11 +507,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             debug_assert!(h < self.table.len());
             let mut cand = PackedPos::from_slot(*self.table.as_ptr().add(h));
             let mut prev = PackedPos::NULL;
-            // Fused `unsort_limit < cand < pos` range check (one compare).
-            let unsort_span = pos - (unsort_limit + 1);
+            // Fused `unsort_limit < cand < pos` range check in the
+            // distance domain: one subtract and one compare.
+            let unsort_span_d = pos - unsort_limit;
             loop {
-                let cand_abs = cand.unpack(pos);
-                if cand_abs.wrapping_sub(unsort_limit + 1) >= unsort_span {
+                let d = cand.dist(pos);
+                if d.wrapping_sub(1) >= unsort_span_d.wrapping_sub(1) {
                     break;
                 }
                 debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
@@ -519,10 +529,11 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // leaf and everything older in this bucket is orphaned —
             // libzstd's deliberate ratio-for-speed trade.
             {
-                // The null link (cand == 0) rebuilds huge and fails this
-                // range check, so it skips the nullify block too.
-                let cand_abs = cand.unpack(pos);
-                if cand_abs > unsort_limit && cand_abs < pos {
+                // The null link (cand == 0) resolves to a distance of zero
+                // or past the span and fails this range check, so it skips
+                // the nullify block too.
+                let d = cand.dist(pos);
+                if d.wrapping_sub(1) < unsort_span_d.wrapping_sub(1) {
                     debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
                     let node = bt.add(cand.ring_base(self.bt_mask));
                     if *node.add(1) == UNSORTED {
@@ -538,7 +549,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 debug_assert!(m.ring_base(self.bt_mask) + 1 < self.bt.len());
                 let node = bt.add(m.ring_base(self.bt_mask));
                 let newer = PackedPos::from_slot(*node.add(1));
-                self.insert_dubt1(m.unpack(pos), nb_candidates, unsort_limit);
+                self.insert_dubt1(pos - m.dist(pos), nb_candidates, unsort_limit);
                 m = newer;
                 nb_candidates += 1;
             }
@@ -559,24 +570,24 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
             // Fused range check as in insert_dubt1: `floor < cand < pos` in
-            // one unsigned compare.
-            let span = pos - (floor + 1);
+            // the distance domain, one subtract and one compare.
+            let span_d = pos - floor;
             while nb > 0 {
-                let cand_abs = cand.unpack(pos);
-                if cand_abs.wrapping_sub(floor + 1) >= span {
+                let d = cand.dist(pos);
+                if d.wrapping_sub(1) >= span_d.wrapping_sub(1) {
                     break;
                 }
                 nb -= 1;
-                let cidx = (cand_abs - self.win_base) as usize;
+                let cidx = idx - d as usize;
                 let mut ml = common_smaller.min(common_larger);
                 ml = Self::count(self.win, idx, cidx, ml, self.block_end_idx);
                 let at_end = idx + ml >= self.block_end_idx;
                 if ml > best_len {
-                    if cand_abs + ml as u64 > match_end {
-                        match_end = cand_abs + ml as u64;
+                    if pos - d + ml as u64 > match_end {
+                        match_end = pos - d + ml as u64;
                     }
                     best_len = ml;
-                    let off = (pos - cand_abs + 3) as u32;
+                    let off = d as u32 + 3;
                     let score = scale_value(scale, ml) - lazy_price(off);
                     if score > found.cand.map_or(i32::MIN, |c| c.score) {
                         found.cand = Some(Scored {
@@ -600,7 +611,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(idx + ml) {
                     *smaller = cand.slot();
                     common_smaller = ml;
-                    if cand_abs <= bt_low {
+                    if d >= ring_half {
                         smaller = &raw mut dummy;
                         break;
                     }
@@ -609,7 +620,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 } else {
                     *larger = cand.slot();
                     common_larger = ml;
-                    if cand_abs <= bt_low {
+                    if d >= ring_half {
                         larger = &raw mut dummy;
                         break;
                     }
@@ -695,12 +706,12 @@ fn fill_range<const MLS: usize>(
 mod tests {
     use super::*;
 
-    /// A stored value read while scanning `pos` rebuilds the exact position
-    /// it packed, across 4 GiB wraps on both sides; the null link rebuilds
-    /// to the scan position's 4 GiB floor — outside `(floor, pos)` for any
-    /// live window, so the range checks reject it by arithmetic alone.
-    /// `ring_base` masks the stored form onto the ring, two slots per
-    /// position.
+    /// A stored value read while scanning `pos` resolves to the exact
+    /// distance it was packed at, across 4 GiB wraps on both sides; the
+    /// null link resolves to the scan position's 4 GiB floor — outside
+    /// `(floor, pos)` for any live window, so the range checks reject it by
+    /// arithmetic alone. `ring_base` masks the stored form onto the ring,
+    /// two slots per position.
     #[test]
     fn packed_pos_roundtrip_across_cycles() {
         for abs in [
@@ -715,12 +726,13 @@ mod tests {
             let v = PackedPos::pack(abs);
             for delta in [1u64, 64, 4096, 0xffff_ffff] {
                 let pos = abs + delta;
-                assert_eq!(v.unpack(pos), abs, "abs {abs:#x} read at {pos:#x}");
+                assert_eq!(v.dist(pos), delta, "abs {abs:#x} read at {pos:#x}");
             }
         }
-        // The null link is position 0's stored form under POS_BIAS 0.
-        assert_eq!(PackedPos::NULL.unpack(0x1_0000_1000), 0x1_0000_0000);
-        assert_eq!(PackedPos::NULL.unpack(1000), 0);
+        // The null link is position 0's stored form under POS_BIAS 0, so it
+        // resolves to the scan position's 4 GiB floor.
+        assert_eq!(PackedPos::NULL.dist(0x1_0000_1000), 0x1000);
+        assert_eq!(PackedPos::NULL.dist(1000), 1000);
         assert_eq!(PackedPos::from_slot(7).ring_base(0xff), 14);
         assert_eq!(PackedPos::from_slot(0x100).ring_base(0xff), 0);
     }
