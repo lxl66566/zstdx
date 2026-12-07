@@ -59,6 +59,13 @@ pub struct ZSTD_CCtx_params {
     _opaque: [u8; 0],
 }
 
+/// Opaque caller-pool handle (`ZSTD_threadPool`). No entry creates one: the
+/// worker threads are leased from a process-global parked pool.
+#[repr(C)]
+pub struct ZSTD_threadPool {
+    _opaque: [u8; 0],
+}
+
 /// The create/free pair for one opaque handle type: `create` boxes a fresh
 /// state behind the opaque pointer, `free` takes it back (a null free is a
 /// no-op, the libzstd convention). The state type is spelled per pair, so
@@ -630,6 +637,31 @@ pub unsafe extern "C" fn ZSTD_CCtx_refCDict(
     // SAFETY: the handle came from handle_pair's box round-trip and is still
     // live.
     match unsafe { cctx_mut(cctx) }.ref_cdict(attach) {
+        Ok(()) => 0,
+        Err(e) => ret(e),
+    }
+}
+
+/// `ZSTD_CCtx_refThreadPool`: the NULL re-attach (the internal pool) is a
+/// stage-gated no-op, since the engine leases its workers from a
+/// process-global parked pool. A caller pool would have to own and cap the
+/// encoder's leases, which the engine cannot express, so a non-NULL pool is
+/// refused with `parameter_unsupported` (the reference's own code for a
+/// worker feature this build lacks) instead of being stored and ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_CCtx_refThreadPool(
+    cctx: *mut ZSTD_CCtx,
+    pool: *mut ZSTD_threadPool,
+) -> usize {
+    if cctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    if !pool.is_null() {
+        return ret(ErrorCode::ParameterUnsupported);
+    }
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    match unsafe { cctx_mut(cctx) }.ref_thread_pool() {
         Ok(()) => 0,
         Err(e) => ret(e),
     }

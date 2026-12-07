@@ -4348,6 +4348,51 @@ fn streaming_transcript_dict_and_wlogmax_pins() {
     unsafe { zstd::ZSTD_freeDStream(zds) };
 }
 
+/// `ZSTD_CCtx_refThreadPool`: only the NULL re-attach (this layer's
+/// process-global worker pool) has an engine counterpart, so it is a
+/// stage-gated no-op; a caller-owned pool is refused with
+/// `parameter_unsupported` instead of being stored and ignored.
+#[test]
+fn ref_thread_pool_null_only() {
+    let cctx = zstd::ZSTD_createCCtx();
+    assert_eq!(0, unsafe {
+        zstd::ZSTD_CCtx_refThreadPool(cctx, core::ptr::null_mut())
+    });
+    let cookie = 0u8;
+    let pool = (&raw const cookie)
+        .cast::<zstd::ZSTD_threadPool>()
+        .cast_mut();
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_CCtx_refThreadPool(cctx, pool) }),
+        zstd::ErrorCode::ParameterUnsupported as u32
+    );
+
+    // Mid-frame the entry is stage-gated, as in the reference.
+    let src: Vec<u8> = (0..4096u32).map(|i| (i % 61) as u8).collect();
+    let mut dst = vec![0u8; 64];
+    let mut zin = zstd::ZSTD_inBuffer {
+        src: src.as_ptr().cast(),
+        size: src.len(),
+        pos: 0,
+    };
+    let mut zout = zstd::ZSTD_outBuffer {
+        dst: dst.as_mut_ptr().cast(),
+        size: dst.len(),
+        pos: 0,
+    };
+    let r = unsafe { zstd::ZSTD_compressStream2(cctx, &raw mut zout, &raw mut zin, 0) };
+    assert!(!is_error(r));
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_CCtx_refThreadPool(cctx, core::ptr::null_mut()) }),
+        zstd::ErrorCode::StageWrong as u32
+    );
+    assert_eq!(0, unsafe { zstd::ZSTD_CCtx_reset(cctx, 1) });
+    assert_eq!(0, unsafe {
+        zstd::ZSTD_CCtx_refThreadPool(cctx, core::ptr::null_mut())
+    });
+    unsafe { zstd::ZSTD_freeCCtx(cctx) };
+}
+
 /// The advanced context constructors and `refCDict`: the null-default
 /// `customMem` shape works, anything else is refused (the recorded
 /// deviation where the reference honors a matched allocator pair), and

@@ -8301,6 +8301,33 @@ static void test_advanced_constructors_refcdict(void) {
     ZSTD_freeDStream(zds);
 }
 
+/* `ZSTD_CCtx_refThreadPool`: the NULL re-attach is a stage-gated no-op on
+ * both libraries. A caller pool has no counterpart here and is covered on the
+ * Rust side; this configuration's reference build has no constructor for
+ * one (tests/static-pool-probe.c pins that gap). */
+static void test_ref_thread_pool(void) {
+    static unsigned char buf[1 << 14];
+    static const char *w[] = {"the ", "quick ", "brown ", "fox ", "jumps ", "over ", "lazy "};
+    static unsigned char cmpbuf[1 << 16];
+    size_t p = 0, s = 7;
+    while (p < sizeof(buf)) {
+        s = s * 1103515245 + 12345;
+        const char *x = w[(s >> 16) % 7];
+        for (size_t i = 0; i < strlen(x) && p < sizeof(buf); i++) buf[p++] = (unsigned char)x[i];
+    }
+    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+    CHECK(ZSTD_CCtx_refThreadPool(cctx, NULL) == 0, "refThreadPool(NULL) accepted");
+    ZSTD_outBuffer ob = { cmpbuf, sizeof(cmpbuf), 0 };
+    ZSTD_inBuffer ib = { buf, sizeof(buf), 0 };
+    size_t r = ZSTD_compressStream2(cctx, &ob, &ib, ZSTD_e_continue);
+    CHECK(!ZSTD_isError(r), "refThreadPool stream opens");
+    CHECK(ZSTD_getErrorCode(ZSTD_CCtx_refThreadPool(cctx, NULL)) == ZSTD_error_stage_wrong,
+          "refThreadPool mid-frame is stage_wrong");
+    CHECK(ZSTD_CCtx_reset(cctx, ZSTD_reset_session_only) == 0, "refThreadPool session reset");
+    CHECK(ZSTD_CCtx_refThreadPool(cctx, NULL) == 0, "refThreadPool after reset accepted");
+    ZSTD_freeCCtx(cctx);
+}
+
 static void test_cctx_params_and_cdict_advanced(void) {
     static unsigned char buf[1 << 17];
     for (size_t i = 0; i < sizeof(buf); i++) buf[i] = (unsigned char)('a' + (i % 23));
@@ -8607,6 +8634,7 @@ int main(int argc, char **argv) {
     test_parameter_readback();
     test_prefix_family();
     test_advanced_constructors_refcdict();
+    test_ref_thread_pool();
     test_cctx_params_and_cdict_advanced();
     test_introspection();
     test_stream_transcripts();

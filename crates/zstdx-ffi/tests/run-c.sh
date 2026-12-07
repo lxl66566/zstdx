@@ -39,6 +39,21 @@ gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/block-probe.c" -o "$work/blo
     "$reflib/lib/libzstd.a" -lpthread -lm
 "$work/block-probe"
 
+# The static-workspace and thread-pool families stay out, except the NULL
+# re-attach of ZSTD_CCtx_refThreadPool. The probe pins the reference contract
+# those verdicts rest on (docs/src/dev/ffi.md's Estimates section).
+echo "== static-workspace and thread-pool probe (reference contract) =="
+gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/static-pool-probe.c" -o "$work/static-pool-probe" \
+    "$reflib/lib/libzstd.a" -lpthread -lm
+"$work/static-pool-probe"
+# The single-thread build compiles pool.c without the public constructors, so
+# no caller can obtain a pool to reference on this configuration.
+if nm "$reflib/lib/libzstd.a" | rg -q " T ZSTD_(create|free)ThreadPool$"; then
+    echo "thread-pool constructors unexpectedly present in the single-thread reference archive"
+    exit 1
+fi
+echo "thread-pool create/free absent from the single-thread reference archive"
+
 gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/harness.c" -o "$work/self" \
     -L "$root/target/release" -l:libzstd.so
 gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/harness.c" -o "$work/ref" \

@@ -582,6 +582,16 @@ impl CCtx {
         Ok(())
     }
 
+    /// `ZSTD_CCtx_refThreadPool` with the internal pool (NULL): only the
+    /// init-stage gate applies, as the engine's worker pool is
+    /// process-global and holds no caller-owned handle.
+    pub fn ref_thread_pool(&mut self) -> Result<(), ErrorCode> {
+        if self.stream.as_ref().is_some_and(|s| !s.finished) {
+            return Err(ErrorCode::StageWrong);
+        }
+        Ok(())
+    }
+
     /// The frame's block size for `ZSTD_getBlockSize` (the reference's
     /// appliedParams snapshot).
     fn applied_block_size_snapshot(&self, pledged: Option<u64>) -> usize {
