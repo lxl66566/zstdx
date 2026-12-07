@@ -170,34 +170,38 @@ impl MatchGeneratorDriver {
         }
 
         // Resolve a table entry to a window index. The truncated
-        // (epoch-rebased, see `fast_shift`) position is rebuilt as a
-        // *distance* from the scanning position:
-        // `dist = pos - (entry - 1)` wraps to a huge u64 for both the empty
-        // sentinel (dist = pos + 1 > reach) and candidates from the previous
-        // 4 GiB cycle, so the window-range check `dist <= reach` (reach =
-        // min(pos - win_base, max_window), i.e. `pos - lo`) rejects all
-        // three failure modes in one compare. Invalid entries alias the
-        // scanning position itself, whose bytes always compare equal — the
-        // byte compare plus `cand != ip` then rejects them with one
-        // predictable branch instead of a three-way check per probe
-        // (libzstd's selectAddr trick).
+        // (epoch-rebased, see `fast_shift`) position is admitted in the
+        // entry domain: a live entry sits above the window base, at or
+        // before the position whose store wrote it, and inside
+        // `max_window` of the scanning position. In distance form
+        // (`dist = pos - entry + 1`, `reach = min(pos - win_base,
+        // max_window)`) both bars are entry compares, and the candidate's
+        // window index is `pos - dist - win_base` = `entry - lo` with
+        // `lo = win_base + 1`. Invalid entries alias the scanning position
+        // itself, whose bytes always compare equal — the byte compare plus
+        // `cand != ip` then rejects them with one predictable branch
+        // instead of a three-way check per probe (libzstd's selectAddr
+        // trick).
         //
-        // The zero-extended entry subtraction keeps dist >= pos + 1 - 2^32,
-        // so a live in-window candidate needs the epoch span to hold (see
+        // The wrapping index compare rejects three failure modes at once:
+        // the empty sentinel (entry 0 wraps below `lo`), candidates from
+        // the previous 4 GiB cycle, and entries past the scanning position
+        // (the pair's own stores write `pos + 1`; a larger one would index
+        // outside the window). The zero-extended entry arithmetic keeps a
+        // live in-window candidate inside the epoch span (see
         // `FAST_EPOCH_SPAN`) — the coordinate rebase above supplies that at
         // any stream size without touching this arithmetic. The u32
-        // wrap-domain resolve that would admit in-window candidates in raw
-        // absolute coordinates costs hot-path instructions here — measured
-        // out four ways, see the negative notes before retrying.
+        // wrap-domain resolve that would admit candidates in raw absolute
+        // coordinates costs hot-path instructions here — measured out four
+        // ways, see the negative notes before retrying.
         //
         // SAFETY: none needed — the select keeps the index inside the
         // window either way.
-        let resolve = |entry: u32, pos_abs: u64, reach: u64, ip: usize| -> usize {
-            // dist = pos - entry + 1 without a debug panic on entry == 0
-            // (the empty sentinel wraps to dist = pos + 1 > reach).
-            let dist = pos_abs.wrapping_sub(entry as u64).wrapping_add(1);
-            if dist <= reach {
-                (pos_abs - win_base) as usize - dist as usize
+        let lo = win_base + 1;
+        let resolve = |entry: u32, pos_abs: u64, idx: usize, ip: usize| -> usize {
+            let entry = entry as u64;
+            if entry.wrapping_sub(lo) <= idx as u64 && entry + max_window > pos_abs {
+                (entry - lo) as usize
             } else {
                 ip
             }
@@ -493,12 +497,10 @@ impl MatchGeneratorDriver {
                 // spilled byte load on the hot branch input (a measured
                 // json-64K regression), so the armed-but-no-hash-hit case
                 // enters through its own rarely-taken branch instead.
-                let reach = (pos - win_base).min(max_window);
-                let mut cand0 = resolve(prev0, pos, reach, idx0);
+                let mut cand0 = resolve(prev0, pos, idx0, idx0);
                 let m0 = (cand0 == idx0) as u32 | (read4(win, cand0) ^ cur0);
                 let pos1 = win_base + idx1 as u64;
-                let reach1 = (pos1 - win_base).min(max_window);
-                let mut cand1 = resolve(prev1, pos1, reach1, idx1);
+                let mut cand1 = resolve(prev1, pos1, idx1, idx1);
                 let m1 = (cand1 == idx1) as u32 | (read4(win, cand1) ^ cur1);
                 'probes: {
                 if (m0 == 0) | (m1 == 0) {

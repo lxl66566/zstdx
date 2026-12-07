@@ -221,6 +221,32 @@ Reproduction. Build the corpus with `bash bench/gen_corpus.sh` and `bash bench/g
 
 The geometry sweep this census armed (todo 53) read eleven one-knob builds on the same four cells. No point bought the real cells' wall inside their level-1 ratio verdicts: the closest point spends 0.85 points on jsonreal for 4.0 percent wall, ending 0.15 points under its 0.70-point verdict, and every other wall-positive point spends 3 to 8.5 points. The frontier, the probe-arrangement verdicts and the reopening condition are in the [matcher negative results](../negative/matchers.md), "Level-1 real-text geometry sweep".
 
+### Level-1 real-shape per-symbol split
+
+The R130 census stopped at source-region granularity. This split went per symbol on the same method Lane F used on the tree rows: whole-program `valgrind --tool=callgrind --dump-instr=yes` on 8 MiB prefixes of `jsonreal` and `textreal` at level 1, bulk single-thread, `callgrind_annotate --inclusive=no --threshold=100` reading the inlined-frame `file:function` self costs, against libzstd 1.6.0 built from the `zstd-sys` 2.2.0 sources (`-O2 -g`, one `ZSTD_compress(..., 1)` per input). The 8 MiB slice reproduces the 32 MiB census's per-sequence volume to about 1 percent, so it is the affordable probe cell.
+
+Reference scan (M Ir, textreal/jsonreal 8 MiB): `zstd_fast.c` 112.31 / 35.86, `zstd_compress_internal.h` (the inlined hash, `ZSTD_count` extends and `ZSTD_storeSeq`) 39.16 / 19.04, `mem.h` (the `MEM_read*` primitives) 10.65 / 4.46, `emmintrin.h` 1.15 / 0.52, `bits.h` 0.90 / 0.30 and `zstd_internal.h` 0.77 / 0.32, i.e. 164.94 / 60.50M. Ours before the change, split by inline symbol:
+
+| Symbol | textreal | jsonreal |
+|---|---:|---:|
+| `parse_fast.rs` spine (pair pipeline, probes, folds) | 119.30 | 33.73 |
+| `hash.rs` (hash5, 8/4-byte loads, the extend asm) | 44.86 | 18.10 |
+| `tables.rs` (head get/put, emit, `rep1_chain`) | 32.25 | 11.25 |
+| `core::num::uint_macros` (the resolve and ramp arithmetic) | 28.35 | 9.31 |
+| `seq_codes.rs` (pack) | 11.22 | 4.60 |
+| `core::cmp` (`min` on the reach and the miss step) | 8.55 | 2.49 |
+| `core::ptr::mod` (`read_via_copy`/`write_via_move` table slots) | 6.91 | 2.17 |
+| `sequence_execution.rs` (rep history) | 4.03 | 1.29 |
+| `alloc::vec` + `alloc::raw_vec` (literal copy and sequence push) | 5.27 | 1.87 |
+| `core::ptr::mut_ptr`, `const_ptr`, `nonzero` | 2.50 | 0.82 |
+| scan total | 264.55 | 86.02 |
+
+Per emitted sequence the scan reads 434.7 against libzstd's 271.0 on textreal and 381.8 against 268.5 on jsonreal. The spine, hash, extends, head-table slots and the sequence store are at or below C's per-event volume; the port's extra volume is the Rust-core arithmetic the C body pays inline, and the largest single owner inside it is the candidate resolve: `uint_macros` plus `cmp` is 36.90M on textreal and 11.80M on jsonreal, 14 percent of the scan on both shapes.
+
+The landed change is that resolve in the entry domain (`parse_fast.rs`, `resolve`). Distance form computed `dist = pos - entry + 1`, clamped a `reach = min(pos - win_base, max_window)`, tested `dist <= reach` and rebuilt the index as `(pos - win_base) - dist`. Both bars are entry compares instead: `1 <= dist <= pos - win_base` is `entry - (win_base + 1) <= pos - win_base` in wrapping u64 (which rejects the empty sentinel, stale epochs and entries past the scanning position), `dist <= max_window` is `entry + max_window > pos`, and the window index is `entry - (win_base + 1)`, so no distance and no clamped reach stay live. Byte-identical by construction and measured (the Fastest corpus dump over all seven shapes `diff -r` empty). Per-symbol Ir at unchanged event counts (M Ir, textreal -> jsonreal): `core::cmp` 8.55 -> 2.10 and 2.49 -> 0.58, `uint_macros` 28.35 -> 25.25 and 9.31 -> 8.29, `core::ptr::mod` 6.91 -> 5.60 and 2.17 -> 1.78, spine 119.30 -> 114.31 and 33.73 -> 32.55, against the displaced `tables.rs` +3.8 / +2.6 percent, `seq_codes.rs` +2.1 / +1.5 and `hash.rs` +1.3 / +0.8. The scan moves 264.55 -> 249.68M (-5.62 percent) on textreal and 86.02 -> 81.74M (-4.97) on jsonreal, and the whole encode 408.25 -> 393.28M (-3.66) and 142.66 -> 138.36M (-3.01).
+
+Locked position-balanced interleaved A/B, one core, eight rounds a side at a 250 ms cell budget, medians of `matrix --mode enc-st --parallel 1`: jsonreal.fastest 850.5 -> 860 MiB/s (+1.1 percent, per-round ranges 847-855 against 854-862) and textreal.fastest 246 -> 248 (+0.8, 245-247 against 247-250), with the fast cells flat (jsonreal.fast +0.6 inside overlapping ranges, textreal.fast -0.2), the balanced controls flat (jsonreal 197 -> 197.5, textreal 56 -> 56) and the libzstd column flat on every row (1103-1119 and 445-452).
+
 ## Fast
 
 ### Tier choice and skeleton
