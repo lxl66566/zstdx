@@ -3184,10 +3184,16 @@ impl MtEncoderCore {
     /// appends there, and the old generation retires behind its readers (see
     /// [`RetiredBuf`]). The pump pays a live-tail copy — 4.8 ms per 64 MiB —
     /// instead of the in-flight batch's straggler lag (1250 ms of the open
-    /// dll400 l9 w16 write cell's 1636 ms wall).
+    /// dll400 l9 w16 write cell's 1636 ms wall). The readers reach below the
+    /// copy source, so the retired allocation keeps the spans they cover and
+    /// releases the rest to the kernel for the whole retirement
+    /// ([`release_uncovered`]).
     fn wrap_generation(&mut self, keep: u64, drop_n: usize) {
         #[cfg(feature = "job_trace")]
         let r_t0 = std::time::Instant::now();
+        let old_base = self.buf_base;
+        let old_len = self.buf.len();
+        let covered = self.frozen_coverage(old_base, old_len as u64);
         let mut next = self.spare.take().unwrap_or_default();
         // The spare's length is its ever-initialized extent (see
         // `prepare_spare`); the copy below leaves every one of those bytes
@@ -3205,6 +3211,13 @@ impl MtEncoderCore {
         self.buf_base = keep;
         self.init_len = live.max(warm.min(self.buf.capacity()));
         let readers = self.pending.iter().map(Arc::downgrade).collect();
+        if let Some((lo, hi)) = covered {
+            release_uncovered(
+                &old,
+                (lo - old_base) as usize,
+                old_len.saturating_sub((hi - old_base) as usize),
+            );
+        }
         self.retired.push(RetiredBuf {
             buf: old,
             init_len,
@@ -3212,6 +3225,31 @@ impl MtEncoderCore {
         });
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_wloop_recycle(r_t0, live);
+    }
+
+    /// The absolute span the unfinished jobs' frozen views cover inside the
+    /// generation `[base, base + len)`: a job reads exactly its
+    /// `[view_base, view_base + src.end)` and nothing else, so this is the
+    /// retired allocation's live part at a wrap and the spans outside it are
+    /// dead (see [`Self::wrap_generation`]). A done job has read its view
+    /// last, and a view below `base` belongs to an older generation, so
+    /// neither holds this one's pages. `None` when no view reaches it.
+    fn frozen_coverage(&self, base: u64, len: u64) -> Option<(u64, u64)> {
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for job in &self.pending {
+            if job.is_done() {
+                continue;
+            }
+            if let JobKind::Encode { src, view_base, .. } = &job.kind {
+                if *view_base < base {
+                    continue;
+                }
+                lo = lo.min(*view_base);
+                hi = hi.max(*view_base + src.end as u64);
+            }
+        }
+        (lo <= hi).then_some((lo, hi.min(base + len)))
     }
 
     /// Free every retired generation whose readers have finished: a job sets
@@ -4552,6 +4590,38 @@ fn advise_hugepages(buf: &Vec<u8>) {
 #[cfg(not(target_os = "linux"))]
 fn advise_hugepages(_buf: &Vec<u8>) {}
 
+/// Drop the resident pages of the first `head` and the last `tail` bytes of
+/// `buf`: the retired generation's spans outside its readers' coverage (see
+/// `MtEncoderCore::frozen_coverage`). `MADV_DONTNEED` zeroes a page range or
+/// nothing, so both ranges round inward and a partially covered boundary page
+/// stays mapped.
+#[cfg(target_os = "linux")]
+fn release_uncovered(buf: &[u8], head: usize, tail: usize) {
+    const MADV_DONTNEED: u32 = 4;
+    unsafe extern "C" {
+        fn madvise(addr: *mut u8, len: usize, advice: u32) -> i32;
+    }
+    const PAGE: usize = 0xfff;
+    let base = buf.as_ptr() as usize;
+    let head_lo = (base + PAGE) & !PAGE;
+    let head_hi = (base + head) & !PAGE;
+    if head_hi > head_lo {
+        // SAFETY: [head_lo, head_hi) lies inside the allocation below every
+        // frozen view, and the advice only zeroes those pages.
+        unsafe { madvise(head_lo as *mut u8, head_hi - head_lo, MADV_DONTNEED) };
+    }
+    let tail_lo = (base + buf.len() - tail + PAGE) & !PAGE;
+    let tail_hi = (base + buf.len()) & !PAGE;
+    if tail_hi > tail_lo {
+        // SAFETY: [tail_lo, tail_hi) lies inside the allocation above every
+        // frozen view, and the advice only zeroes those pages.
+        unsafe { madvise(tail_lo as *mut u8, tail_hi - tail_lo, MADV_DONTNEED) };
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn release_uncovered(_buf: &[u8], _head: usize, _tail: usize) {}
+
 #[cfg(test)]
 mod tests {
     use alloc::{vec, vec::Vec};
@@ -5355,6 +5425,52 @@ mod tests {
                 None => reference = Some(undelivered(&core)),
             }
         }
+    }
+
+    /// The retired generation's release covers exactly the spans no
+    /// unfinished view reaches (see `MtEncoderCore::frozen_coverage`): a done
+    /// job has read its view last, and a view into an older generation holds
+    /// none of this one.
+    #[test]
+    fn frozen_coverage_spans_the_unfinished_views() {
+        fn view_job(backing: &[u8], base: u64, end: usize, done: bool) -> Arc<Job> {
+            Arc::new(Job {
+                level: Level::Fastest,
+                choice: ReachChoice::Keep,
+                bt_domain: BtDomain::Far,
+                shape: InputShape {
+                    len: None,
+                    window_log: None,
+                },
+                dict: None,
+                ldm_mode: crate::LdmMode::Auto,
+                head: None,
+                kind: JobKind::Encode {
+                    src: FrozenSrc {
+                        ptr: backing.as_ptr(),
+                        end,
+                    },
+                    first: 0,
+                    last_frame_block: false,
+                    overlap: 0,
+                    ldm: LdmArming::Job,
+                    spf: Mutex::new(JobSpfStream::None),
+                    donation: Mutex::new(None),
+                    view_base: base,
+                    out: Mutex::new(None),
+                    done: core::sync::atomic::AtomicBool::new(done),
+                },
+            })
+        }
+        let backing = [0u8; 32];
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Fastest).workers(1));
+        core.pending.push_back(view_job(&backing, 2, 6, false));
+        core.pending.push_back(view_job(&backing, 8, 4, false));
+        // A done job reaching lower must not widen the retired allocation.
+        core.pending.push_back(view_job(&backing, 1, 30, true));
+        assert_eq!(core.frozen_coverage(0, 32), Some((2, 12)));
+        assert_eq!(core.frozen_coverage(4, 32), Some((8, 12)));
+        assert_eq!(core.frozen_coverage(12, 32), None);
     }
 
     /// One write_all far above the buffer cap must not size the reserve to
