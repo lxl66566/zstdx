@@ -129,10 +129,12 @@ fn records(rng: &mut Rng, len: usize) -> Vec<u8> {
             _ => "login",
         };
         let payload_len = ((state >> 25) % 24) as usize;
+        // Split in two: rustfmt's `format_strings` folds a longer escaped
+        // literal into a `\\` continuation, which does not compile.
+        out.extend_from_slice(format!("{{\"id\":{id},\"user\":\"user_{user},").as_bytes());
         out.extend_from_slice(
             format!(
-                "{{\"id\":{id},\"user\":\"user_{user}\",\"event\":\"{event}\",\"ts\":{},\"payload\\
-                 ":\"",
+                "\"event\":\"{event}\",\"ts\":{},\"payload\":\"",
                 1700000000 + id
             )
             .as_bytes(),

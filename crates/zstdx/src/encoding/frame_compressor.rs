@@ -790,7 +790,7 @@ pub(crate) fn compress_with_state_dictionary(
     checksum: bool,
     declared: Option<u64>,
 ) -> Vec<u8> {
-    let mut hasher = SliceChecksum::new(src.len(), checksum);
+    let mut hasher = SliceChecksum::new_staged(checksum);
     let block_size = state.matcher.block_size();
     let block_overhead = 3 * (src.len() / block_size.min(pre_split::SPLIT_MIN) + 1);
     let mut output = Vec::with_capacity(src.len() + block_overhead + 32);
@@ -1934,5 +1934,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A dictionary frame stages every block through the matcher's own
+    /// window, which grows and compacts (`copy_within`) between posts, so its
+    /// checksum runs inline (see `SliceChecksum::new_staged`).
+    #[test]
+    fn staged_checksum_backend_stays_inline() {
+        use crate::encoding::checksum::SliceChecksum;
+
+        assert!(matches!(
+            SliceChecksum::new_staged(false),
+            SliceChecksum::Off
+        ));
+        #[cfg(feature = "hash")]
+        assert!(matches!(
+            SliceChecksum::new_staged(true),
+            SliceChecksum::Inline(_)
+        ));
+    }
+
+    /// The R132 campaign read a dictionary frame whose content bytes were
+    /// right and whose stored content checksum was not: the offload had been
+    /// handed spans of the owned window across a wrap. A verifying decode
+    /// pins the staged path's checksum over several blocks and a wrap.
+    #[cfg(feature = "hash")]
+    #[test]
+    fn dict_frame_checksum_covers_the_staged_blocks() {
+        // The dictionary rides the owned window the blocks are staged into,
+        // and it is large enough that the window compacts mid-frame.
+        let dict: Vec<u8> = (0..192 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut payload = Vec::with_capacity(640 * 1024);
+        let words = [
+            &b"the quick brown fox "[..],
+            &b"jumps over the lazy dog "[..],
+            &b"\x00\x01\x02\x03 structured noise "[..],
+        ];
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while payload.len() < 640 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            payload.extend_from_slice(words[(state as usize) % words.len()]);
+        }
+        payload.truncate(640 * 1024);
+
+        let parsed = crate::EncoderDictionary::parse(&dict).unwrap();
+        let frame = super::compress_slice_with_dictionary(
+            &payload,
+            crate::Level::from_zstd(9),
+            true,
+            crate::InputShape {
+                len: Some(payload.len() as u64),
+                window_log: None,
+            },
+            &parsed.shared(),
+            None,
+        );
+        let back = crate::bulk::decompress_with(
+            &frame,
+            0,
+            &crate::DecoderOptions::new().dictionary(&dict),
+        )
+        .unwrap();
+        assert_eq!(back, payload, "stored checksum rejected or content differs");
     }
 }

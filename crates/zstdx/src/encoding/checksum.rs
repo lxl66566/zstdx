@@ -177,6 +177,26 @@ impl SliceChecksum {
             Self::Off
         }
     }
+
+    /// Backend for blocks the caller stages through a buffer the matcher keeps
+    /// mutating: the offload requires every posted span to stay valid until
+    /// its `finish`, and the owned window grows and compacts (`copy_within`)
+    /// between posts, so those frames hash inline. The R132 campaign read a
+    /// dictionary frame whose stored checksum was computed over the moved
+    /// window.
+    pub(crate) fn new_staged(checksum: bool) -> Self {
+        if !checksum {
+            return Self::Off;
+        }
+        #[cfg(feature = "hash")]
+        {
+            Self::Inline(FrameHasher::new())
+        }
+        #[cfg(not(feature = "hash"))]
+        {
+            Self::Off
+        }
+    }
 }
 
 #[cfg(feature = "hash")]
