@@ -215,6 +215,13 @@ mod trace {
             ms(s.row_build_ns),
         );
         println!(
+            "  row adopt: clone {:>7.2} ms  ldm {:>7.2} ms  gate {:>7.2} ms  replay {:>7.2} ms",
+            ms(s.row_clone_ns),
+            ms(s.row_ldm_ns),
+            ms(s.row_gate_ns),
+            ms(s.row_replay_ns),
+        );
+        println!(
             "  probe      {:>8.2} ms (caller-side, pre-jobs; the reach donation's keep/shrink \
              parses and verdict)",
             ms(s.probe_ns),
@@ -337,6 +344,10 @@ mod trace {
             ldm_insert_ns,
             spf_build_ns,
             row_build_ns,
+            row_clone_ns,
+            row_ldm_ns,
+            row_gate_ns,
+            row_replay_ns,
             probe_ns,
             spf_ldm_ns,
             spf_chain_ns,
@@ -372,6 +383,10 @@ mod trace {
         acc.job_ns += job_ns;
         acc.spf_build_ns += spf_build_ns;
         acc.row_build_ns += row_build_ns;
+        acc.row_clone_ns += row_clone_ns;
+        acc.row_ldm_ns += row_ldm_ns;
+        acc.row_gate_ns += row_gate_ns;
+        acc.row_replay_ns += row_replay_ns;
         acc.probe_ns += probe_ns;
         acc.prefill_ns += prefill_ns;
         acc.reset_ns += reset_ns;

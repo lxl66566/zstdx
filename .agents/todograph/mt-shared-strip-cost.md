@@ -1,43 +1,30 @@
 ---
 id: mt-shared-strip-cost
-description: "Shared strip build on the balanced row's MT jobs costs 22 percent on text.balanced.mt8: gate its arming or restructure the adoption"
+description: "Shared strip build on the balanced row's MT jobs: the pre-wait split landed, the build's serialization is the residue"
 status: open
 priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-11-29T18:19:42.227843984Z
+updated_at: 2026-12-07T12:12:04.088895749Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
-## Mechanism: lost parallelism
+## Mechanism: the build's serialization, not the adoption
 
-Measured on HEAD with a same-binary latch, armed against disarmed, interleaved and locked, 32 MiB in 8 jobs of 4 MiB on 8 workers.
+R132 decomposed the cell (32 MiB in eight 4 MiB jobs on eight workers, `jobdecomp` with the new `row adopt` spans) and re-measured the same-binary latch. The armed wall reads 34.2 ms against 30.3 disarmed and splits as the 20.4 ms calling-thread union build (60 percent) plus, per adopter, a 3.83 ms table clone (10 MiB: the 8 MiB packed entry table plus the 2 MiB cycling heads), a 3.75 ms LDM strip ingest, a 0.17 ms gate replay and a 3.17 ms grid replay, then the job's own 3.2 ms parse. The per-job fixed cost reads 10.52 ms armed against 10.68 disarmed, so the adoption replaces a stock job's own fill volume one for one and the loss is the build's serialization plus the chain that waits behind it. Json and textreal split the same way at 22.8 and 24.5 ms of build and 16.4 and 19.5 ms of adopters and pay only 2 and 6 percent, because their 33.5 and 133 ms per-job parses swallow the chain.
 
-- **Stock schedule:** jobs 1 to 7 clear and fill their own 4 MiB strip in parallel at about 11 ms per job and finish 11 to 15 ms after claim. Job zero's cold parse sets the wall: about 27 ms on text, 60 ms on jsonreal, 175 ms on textreal.
-- **Shared schedule:** the calling thread fills 28 MiB sequentially in 18 to 26 ms, and jobs 1 to 7 block until the one final snapshot. Each adopter then pays 12 to 17 ms: clone 3 to 4, LDM ingest 4 to 6, gate 0.3, grid replay 4.5 ms on text and 8 to 13 ms on textreal. The chain lands past the stock wall on text and jsonreal.
-- **Why it loses:** the adopter costs about what the stock fill it replaced cost, so the serialization has no per-job saving to show for it.
+The form buys nothing at all on the text cell: the armed and disarmed frames are byte-identical, 87,251 B, where jsonreal reads 2,852,302 against 3,012,779 and textreal 10,434,290 against 10,480,753.
 
-| cell, ours MiB/s | armed | disarmed |
-| --- | --- | --- |
-| text.balanced.mt8, enc-mt harness | 998 / 1013 / 1001 | 1175 / 1177 / 1208 |
-| jsonreal.balanced bulk mt8 ceiling | 458 / 423 | 548 / 557 |
-| textreal.balanced bulk mt8 ceiling | 162 / 160 | 174 / 175 |
+## Landed 2026-12-07: the adopters' pre-wait split
 
-Json and skewed are Chain frames at balanced and never arm. The stream MT core (`stream/encoder_mt.rs`) has no `JobSpf::Shared` arm, so the open-stream cells never run the shared strip.
+`JobSpf::Shared` carries a `SharedRowStripGate` (the publishing monitor plus the pool's poison, with the wait as its own method) instead of the snapshot, and `prefill_row_strip_shared` runs the state resets, the LDM strip ingest, the uniform scan and the gate replay while the calling thread builds; `adopt_row_strip_shared` keeps the clone and the grid replay and runs after the wait. Byte-neutral by construction and by measurement. The build stretches under the concurrent ingest (20.4 to 22.7 ms on text, 22.8 to 28.7 on jsonreal, 24.5 to 27.0 on textreal) while the adopters' post-build chain loses 3.9, 5.0 and 5.6 ms. Cells: text.balanced.mt8 958 to 1024 MiB/s in the locked six-round position-balanced enc-mt A/B and 978 to 1030 on the `--file` ceiling (+5.0 percent), jsonreal.balanced bulk-mt8 453.5 to 462 (+1.9) and textreal.balanced 167 to 168 (flat).
 
-## Candidates, byte-identical output
+## Residue and the priced forms
 
-The landed armed frames are the bytes to hold, which pins the order: build over the union, one final snapshot, then per job clone, LDM ingest, gate replay, grid replay and seed scan over the job's own strip span.
+- The build's serialization stays: no byte-identical adoption form removes it, because the clone and the replay are the population the ratio depends on (the single-snapshot form inverted textreal).
+- The parallel union build closes: rows are shared across position chunks, so chunk tables start every row head at 0 and overwrite each other's slots; merging needs each row's insert count per chunk, and a 2^21-row merge per chunk pair costs more than the 20.4 ms fill. The R125 1.0 to 4.8 ms probe read a racy, unfinished table.
+- The gate closes: the text cell's frame is byte-identical armed and disarmed, so the arming predicate cannot key on the head verdict (text 69 distinct head bytes, jsonreal 63, textreal 77, all inside the admitting band), and the property that separates the classes, 8-byte repetition at previous-occurrence distances in (4, 16] MiB, reads 0.0 percent of stride-3 positions on text, 2.4 on jsonreal and 9.2 on textreal but needs the whole window indexed: the read half alone is 2.85 ms per 28 MiB pass, which is the build's own pass. A stride-64 sample reads 0.35 ms and resolves a repetition pair one time in 64, so it reports zero for every class at the sample counts these frames afford.
+- The 16 MiB per-job strip stays priced at +37 percent wall on the one-wave w8 wall.
 
-1. Hoist the LDM ingest, the uniform check and the gate replay ahead of the snapshot wait. They touch only the LDM state and the probe table. Estimated chain 28.5 ms on text against the 27 ms stock wall.
-2. Build the union by position chunks on the waiting workers plus the caller, then merge. Each chunk fills a private zeroed table from head 0. For one row the merge walks chunks newest first and takes the last 16 entries of the concatenation, and the final head is the sum of the chunk heads mod 16. An inexact timing probe read 1.0 to 4.8 ms against 18 ms sequential. Together with 1 the chain drops under job zero's parse.
-3. Disarm the class. Restores every wall and gives back the ratio gain (jsonreal 2,852,298 B back to 3,012,775 B). The unit test at `mt.rs` asserting that the row class arms would need its expectation flipped.
-
-## Evidence missing
-
-- Neither candidate 1 nor 2 is implemented. Worktree `/root/programs/fork/zstdx-ab-strip` on branch `ab-shared-strip-fix` holds only the experiment: an env latch, trace prints and a racy chunked-build probe. Logs under `/tmp/zstdx-ab-strip/`.
-- No gate ran on a fix: dump gate, ratio-real, paranoid tests, nextest, fmt, clippy, codegen diff.
-- The w16 arm and the jsonreal and textreal walls in the matrix tool are unmeasured with the latch.
-
-Arm predicate `shared_row_strip_arms` in `crates/zstdx/src/encoding/mt.rs`, waiter `wait_shared_row_strip`, build and adopt in `crates/zstdx/src/encoding/match_generator/mod.rs` (`RowSharedStrip`), consumed in `crates/zstdx/src/encoding/frame_compressor.rs`. The 2026-11-30 release pass records the cost in `docs/src/dev/bench/matrix.md` under Encode multi-thread bulk.
+Arm predicate `shared_row_strip_arms` in `crates/zstdx/src/encoding/mt.rs`, waiter `SharedRowStripGate::wait`, pre-wait half `prefill_row_strip_shared`, build and table half `fill_row_strip_shared_build` and `adopt_row_strip_shared` (`RowSharedStrip`) in `crates/zstdx/src/encoding/match_generator/mod.rs`, consumed in `crates/zstdx/src/encoding/frame_compressor.rs`. Records: `docs/src/dev/perf/mt-stream.md` (the decomposition and the landing), `docs/src/dev/negative/mt-stream.md` (the gate and the parallel build), the 2026-11-30 release pass in `docs/src/dev/bench/matrix.md`.

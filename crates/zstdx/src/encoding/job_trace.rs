@@ -79,6 +79,15 @@ pub struct Snapshot {
     /// sub-span of `prefill_ns` — it runs on the posting thread, the
     /// same reason `spf_build_ns` carries its own span.
     pub row_build_ns: u64,
+    /// The shared row-strip adopter's table clone (`adopt_row_strip_shared`'s
+    /// `clone_from` of the entry table and the cycling heads).
+    pub row_clone_ns: u64,
+    /// The same adopter's LDM restart plus strip ingest.
+    pub row_ldm_ns: u64,
+    /// The same adopter's gate replay (`seed_gate_probe` over the strip).
+    pub row_gate_ns: u64,
+    /// The same adopter's grid replay of its own stock strip span.
+    pub row_replay_ns: u64,
     /// The adopters' LDM remainder fills (`strip_fill_continue`).
     pub adopt_ldm_ns: u64,
     /// The adopters' chain grid remainders (`strip_fill_continue`).
@@ -201,6 +210,10 @@ counters! {
     ldm_insert_ns,
     spf_build_ns,
     row_build_ns,
+    row_clone_ns,
+    row_ldm_ns,
+    row_gate_ns,
+    row_replay_ns,
     job_ns,
     prefill_ns,
     clear_ns,
@@ -370,6 +383,27 @@ pub fn add_spf_build(started: Instant) {
 #[inline]
 pub fn add_row_build(started: Instant) {
     add_ns(&C.row_build_ns, started.elapsed());
+}
+
+/// Record one shared row-strip adopter phase span (`clone`, `ldm`, `gate`,
+/// `replay` — see [`Snapshot::row_clone_ns`]).
+#[inline]
+pub fn add_row_adopt(phase: RowAdoptPhase, started: Instant) {
+    let field = match phase {
+        RowAdoptPhase::Clone => &C.row_clone_ns,
+        RowAdoptPhase::Ldm => &C.row_ldm_ns,
+        RowAdoptPhase::Gate => &C.row_gate_ns,
+        RowAdoptPhase::Replay => &C.row_replay_ns,
+    };
+    add_ns(field, started.elapsed());
+}
+
+/// The shared row-strip adopter's phases, each its own span.
+pub enum RowAdoptPhase {
+    Clone,
+    Ldm,
+    Gate,
+    Replay,
 }
 
 /// Record one builder LDM segment span (`strip_fill_segment`'s

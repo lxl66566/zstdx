@@ -2458,28 +2458,17 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// The shared strip's adopter half: take the shared build's tables in
-    /// place of the per-job clear-plus-fill, replay the job's own stock
-    /// strip span's grid inserts on top (the shared table's newest-16
-    /// per row are tail-dominated, so without the replay a job's near
-    /// history is evicted — the single-snapshot form's textreal
-    /// inversion), then run exactly the stock job's LDM ingest, gate
-    /// replay and seed scan over the same span, so every non-table state
-    /// matches a stock job bit for bit.
+    /// The shared strip's adopter, table-independent half: reset the state
+    /// flags a stock job's clear leaves, then run exactly the stock job's
+    /// LDM strip ingest, uniform scan, gate replay and seed scan over the
+    /// job's own stock strip span. None of it reads the row tables, so it
+    /// runs against the shared build instead of behind it (the wait is
+    /// [`Self::adopt_row_strip_shared`]'s).
     #[cfg(feature = "std")]
-    pub(crate) fn adopt_row_strip_shared(
-        &mut self,
-        shared: &RowSharedStrip,
-        strip_win: &[u8],
-        strip_base: u64,
-    ) {
+    pub(crate) fn prefill_row_strip_shared(&mut self, strip_win: &[u8], strip_base: u64) {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        debug_assert_eq!(self.tables.len(), shared.tables.len());
-        self.dubt_head = HeadPhase::Off;
-        self.bt_step = BtStepPhase::Off;
-        self.dict_prefix = false;
-        self.tables.clone_from(&shared.tables);
-        self.row_heads.clone_from_slice(&shared.row_heads);
+        #[cfg(feature = "job_trace")]
+        let trace_ldm = std::time::Instant::now();
         self.gap_start = u64::MAX;
         self.gate_hold = false;
         self.strip_parse = true;
@@ -2497,8 +2486,42 @@ impl MatchGeneratorDriver {
                 );
             }
         }
+        #[cfg(feature = "job_trace")]
+        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Ldm, trace_ldm);
         let uniform = strip_is_uniform(strip_win);
+        #[cfg(feature = "job_trace")]
+        let trace_gate = std::time::Instant::now();
         self.seed_gate_probe(strip_win, uniform);
+        #[cfg(feature = "job_trace")]
+        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Gate, trace_gate);
+    }
+
+    /// The shared strip's adopter, table half: take the shared build's
+    /// tables in place of the per-job clear-plus-fill and replay the job's
+    /// own stock strip span's grid inserts on top (the shared table's
+    /// newest-16 per row are tail-dominated, so without the replay a job's
+    /// near history is evicted — the single-snapshot form's textreal
+    /// inversion), so the table state matches a stock job bit for bit.
+    #[cfg(feature = "std")]
+    pub(crate) fn adopt_row_strip_shared(
+        &mut self,
+        shared: &RowSharedStrip,
+        strip_win: &[u8],
+        strip_base: u64,
+    ) {
+        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        debug_assert_eq!(self.tables.len(), shared.tables.len());
+        #[cfg(feature = "job_trace")]
+        let trace_clone = std::time::Instant::now();
+        self.dubt_head = HeadPhase::Off;
+        self.bt_step = BtStepPhase::Off;
+        self.dict_prefix = false;
+        self.tables.clone_from(&shared.tables);
+        self.row_heads.clone_from_slice(&shared.row_heads);
+        #[cfg(feature = "job_trace")]
+        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Clone, trace_clone);
+        #[cfg(feature = "job_trace")]
+        let trace_replay = std::time::Instant::now();
         if strip_win.len() >= HASH_READ {
             // The replay: the stock Row fill's insert loop over the same
             // stride grid, continuing the build's cycling heads (any
@@ -2528,6 +2551,8 @@ impl MatchGeneratorDriver {
             }
             self.acquire_seed(strip_win, last);
         }
+        #[cfg(feature = "job_trace")]
+        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Replay, trace_replay);
     }
 
     /// Continue this driver's own strip fill from `[base, base + from)`

@@ -30,8 +30,8 @@ use super::{
     checksum::SliceChecksum,
     compress_fastest, far_screen,
     frame_compressor::{
-        CompressState, JobSpf, compress_job_blocks_inner, new_owned_state, new_slice_state,
-        reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
+        CompressState, JobSpf, SharedRowStripGate, compress_job_blocks_inner, new_owned_state,
+        new_slice_state, reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
         take_pooled_slice_state, take_slice_state,
     },
     frame_header::FrameHeader,
@@ -645,17 +645,21 @@ pub fn compress_slice_mt(
                         JobSpfOwned::Windowed(None)
                     } else if let Some(gate) = shared_gate.as_ref() {
                         // The shared strip: job zero keeps the stock
-                        // empty-strip start; every later job waits for the
-                        // calling thread's shared build and adopts its
-                        // final table snapshot plus its own strip replay.
+                        // empty-strip start; every later job hands its
+                        // prefill the build's gate and adopts the final
+                        // table snapshot plus its own strip replay (the
+                        // wait happens there, after the table-independent
+                        // half — see `JobSpf::Shared`).
                         if id == 0 {
                             JobSpfOwned::None
-                        } else if let Some(s) = wait_shared_row_strip(gate, &poison) {
-                            JobSpfOwned::Shared(s, strip)
                         } else {
-                            *slots[id].lock() = Some(Vec::new());
-                            broadcast_poison();
-                            break;
+                            JobSpfOwned::Shared(
+                                SharedRowStripGate {
+                                    share: gate.as_ref(),
+                                    poison: &poison,
+                                },
+                                strip,
+                            )
                         }
                     } else {
                         match spf.as_ref() {
@@ -1584,7 +1588,7 @@ fn plan_med(plan: &PrefixPlan) -> u64 {
 
 /// The job-side artifact of the shared prefix fill: what `run_job` hands
 /// down as the job's [`JobSpf`].
-enum JobSpfOwned {
+enum JobSpfOwned<'a> {
     None,
     Whole(Option<Arc<StripSnapshot>>),
     Windowed(Option<Arc<LdmPrefixSnapshot>>),
@@ -1593,12 +1597,15 @@ enum JobSpfOwned {
         window: u64,
     },
     /// The reach-band shared row-strip adoption (see [`RowSharedStrip`]):
-    /// the shared build's snapshot plus the stock strip span the job's
-    /// own LDM ingest and grid replay cover.
-    Shared(Arc<RowSharedStrip>, usize),
+    /// the build's gate plus the stock strip span the job's own LDM ingest
+    /// and grid replay cover. The job waits the build out inside its
+    /// prefill, after the table-independent half (see
+    /// [`JobSpf::Shared`]), so the wait never blocks a worker that could
+    /// already be running its LDM ingest and gate replay.
+    Shared(SharedRowStripGate<'a>, usize),
 }
 
-impl JobSpfOwned {
+impl JobSpfOwned<'_> {
     fn job_spf(&self) -> JobSpf<'_> {
         match self {
             JobSpfOwned::None => JobSpf::None,
@@ -1610,7 +1617,7 @@ impl JobSpfOwned {
             },
             JobSpfOwned::Windowed(snap) => JobSpf::Windowed(snap.as_deref()),
             JobSpfOwned::Feed { span, window } => JobSpf::Feed(span, *window),
-            JobSpfOwned::Shared(snap, ldm_span) => JobSpf::Shared(snap, *ldm_span),
+            JobSpfOwned::Shared(gate, ldm_span) => JobSpf::Shared(*gate, *ldm_span),
         }
     }
 }
@@ -2203,26 +2210,6 @@ fn build_prefix_snapshot(
 /// the build publishes through the share's own monitor, the poison through
 /// the pool's broadcast. Lock order share→poison is one-sided, like
 /// the assembly's slot→poison.
-/// Block until the calling thread publishes the reach-band shared
-/// row-strip build (or a poisoned pool aborts the wait). `None` under
-/// poison (the caller releases the slot and broadcasts so the ordered
-/// assembly drains before the panic resumes).
-fn wait_shared_row_strip(
-    share: &Monitor<Option<Arc<RowSharedStrip>>>,
-    poison: &Mutex<Option<alloc::boxed::Box<dyn std::any::Any + Send>>>,
-) -> Option<Arc<RowSharedStrip>> {
-    let mut guard = share.lock();
-    loop {
-        if let Some(shared) = guard.as_ref() {
-            return Some(Arc::clone(shared));
-        }
-        if poison.lock().unwrap().is_some() {
-            return None;
-        }
-        guard = share.wait(guard);
-    }
-}
-
 fn wait_prefix_build(
     share: &Arc<Monitor<Option<PrefixBuild>>>,
     poison: &Mutex<Option<alloc::boxed::Box<dyn std::any::Any + Send>>>,

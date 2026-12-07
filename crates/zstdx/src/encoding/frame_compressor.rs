@@ -1,7 +1,11 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use alloc::{boxed::Box, sync::Arc};
 use core::convert::TryInto;
+#[cfg(feature = "std")]
+use std::sync::Mutex;
 
 #[cfg(feature = "std")]
 use super::ldm::LdmSeq;
@@ -990,8 +994,39 @@ pub(crate) enum JobSpf<'a> {
     /// of the job's own stock strip span's grid inserts, while the LDM
     /// state, gate replay and seed scan still run the stock per-job path
     /// over the same span (every non-table state matches a stock job
-    /// exactly).
-    Shared(&'a RowSharedStrip, usize),
+    /// exactly). The job waits the build out itself, after its
+    /// table-independent prefill (see [`SharedRowStripGate`]).
+    Shared(SharedRowStripGate<'a>, usize),
+}
+
+/// The gate a reach-band adopter waits on: the calling thread's shared
+/// row-strip build publishes into `share` while the workers encode, and
+/// `poison` aborts the wait when the pool is already unwinding.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+pub(crate) struct SharedRowStripGate<'a> {
+    pub(crate) share: &'a crate::common::monitor::Monitor<Option<Arc<RowSharedStrip>>>,
+    pub(crate) poison: &'a Mutex<Option<Box<dyn core::any::Any + Send>>>,
+}
+
+#[cfg(feature = "std")]
+impl SharedRowStripGate<'_> {
+    /// Block until the calling thread publishes the shared row-strip build,
+    /// or `None` once the pool's poison is up (the caller's frame is
+    /// already unwinding: the bulk driver parks the payload before it wakes
+    /// the waiters, and the ordered assembly resumes the panic).
+    pub(crate) fn wait(&self) -> Option<Arc<RowSharedStrip>> {
+        let mut guard = self.share.lock();
+        loop {
+            if let Some(shared) = guard.as_ref() {
+                return Some(Arc::clone(shared));
+            }
+            if self.poison.lock().unwrap().is_some() {
+                return None;
+            }
+            guard = self.share.wait(guard);
+        }
+    }
 }
 
 /// [`compress_job_blocks`] with a donated prefix: `start_cursor` blocks of
@@ -1099,14 +1134,24 @@ pub(crate) fn compress_job_blocks_inner(
                 state.matcher.seed_gate_span(&src[win_base..job.start]);
             }
         },
-        JobSpf::Shared(shared, ldm_span) => {
+        JobSpf::Shared(gate, ldm_span) => {
             if start_cursor <= job.start {
                 let ldm_base = job.start.saturating_sub(ldm_span);
-                state.matcher.adopt_row_strip_shared(
-                    shared,
-                    &src[ldm_base..job.start],
-                    ldm_base as u64,
-                );
+                let strip_win = &src[ldm_base..job.start];
+                // The table-independent half runs against the build instead
+                // of behind it: the LDM strip ingest, the uniform scan and
+                // the gate replay touch no table state.
+                state
+                    .matcher
+                    .prefill_row_strip_shared(strip_win, ldm_base as u64);
+                let Some(shared) = gate.wait() else {
+                    // Poisoned pool: the frame is aborting, and the ordered
+                    // assembly resumes the parked panic.
+                    return Vec::new();
+                };
+                state
+                    .matcher
+                    .adopt_row_strip_shared(&shared, strip_win, ldm_base as u64);
             }
         },
     }
