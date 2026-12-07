@@ -1033,6 +1033,7 @@ impl LdmState {
         debug_assert_eq!(self.fed, base);
         let floor = self.arm.max(win_base);
         let mut splits = [0u64; BATCH_SIZE];
+        let rolling = self.rolling;
         let mut hash = self.rolling;
         let mut pos = base;
         staged.clear();
@@ -1047,14 +1048,26 @@ impl LdmState {
                 &mut hash,
                 &mut splits,
             );
+            // Re-arm the batch wall past the staged count, as the inserted
+            // fill does (see `gear_feed`): the array is reused per batch.
+            #[cfg(debug_assertions)]
+            batch_poison::fill(&mut splits, count);
             pos += n as u64;
             staged.extend_from_slice(&splits[..count]);
+            #[cfg(debug_assertions)]
+            batch_poison::assert(&splits, count, "ldm seek_freeze batch");
             if count == BATCH_SIZE && pos >= soft {
                 self.rolling = hash;
                 self.fed = pos;
                 return Some(pos);
             }
         }
+        // A scan that found no freeze leaves the fill state exactly where it
+        // was: the walk parks and re-runs it from the same `base` once the
+        // buffer grew, so a consumed position or an advanced rolling hash
+        // here would misalign the segment that later commits.
+        debug_assert_eq!(self.fed, base);
+        debug_assert_eq!(self.rolling, rolling);
         staged.clear();
         None
     }
@@ -1707,6 +1720,63 @@ mod tests {
                         ser.snapshot().same_as(&par.snapshot()),
                         "continuation diverged: seed {seed:x} base {end}"
                     );
+                }
+            }
+        }
+    }
+
+    /// The staged fill pair equals the inline fill on the span it commits:
+    /// [`LdmState::seek_freeze`] stages the splits and reports the freeze
+    /// [`LdmState::fill_to_freeze`] lands on, and [`LdmState::insert_splits`]
+    /// inserts them into the same table state. The parked shape (no freeze
+    /// before the end) stages nothing and leaves the fill state at the base
+    /// the walk re-scans from.
+    #[cfg(feature = "std")]
+    #[test]
+    fn seek_freeze_stages_the_inline_fills_segment() {
+        for seed in [0x00dd_ba11, 0x5eed_5eed] {
+            let data = rand_bytes(1 << 18, seed);
+            for (win_base, base) in [(0u64, 0u64), (0, 4096), (32768, 65536)] {
+                let win = &data[win_base as usize..];
+                let max_span = win.len() - (base - win_base) as usize - 4096;
+                for span in [1 << 14, (1 << 17) + 123].map(|sp| sp.min(max_span)) {
+                    let end = base + span as u64;
+                    let soft = base + span as u64 / 2;
+                    let mut inline = LdmState::new(20, 1 << 20);
+                    inline.restart(base);
+                    let mut staged = LdmState::new(20, 1 << 20);
+                    staged.restart(base);
+                    let mut splits = Vec::new();
+                    let want = inline.fill_to_freeze(win, win_base, base, end, soft);
+                    let got = staged.seek_freeze(&mut splits, win, win_base, base, end, soft);
+                    assert_eq!(want, got, "freeze diverged: seed {seed:x} base {base}");
+                    assert!(got.is_some(), "no freeze in {span} bytes");
+                    staged.insert_splits(win, win_base, &splits);
+                    assert!(
+                        inline.snapshot().same_as(&staged.snapshot()),
+                        "staged fill diverged: seed {seed:x} base {base} span {span}"
+                    );
+                    assert_eq!(inline.fed, staged.fed);
+                    assert_eq!(inline.rolling, staged.rolling);
+                    // Parked: a span short of one full batch.
+                    let mut parked = LdmState::new(20, 1 << 20);
+                    parked.restart(base);
+                    let short = base + 256;
+                    assert_eq!(
+                        parked.seek_freeze(&mut splits, win, win_base, base, short, short),
+                        None
+                    );
+                    let before = parked.snapshot();
+                    assert_eq!(
+                        parked.seek_freeze(&mut splits, win, win_base, base, short, short),
+                        None
+                    );
+                    assert!(
+                        parked.snapshot().same_as(&before),
+                        "the parked scan consumed: seed {seed:x} base {base}"
+                    );
+                    assert_eq!(parked.fed, base);
+                    assert!(splits.is_empty(), "the parked scan staged splits");
                 }
             }
         }

@@ -300,6 +300,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // Fused range check `floor < cand < curr` in the distance
             // domain: one subtract and one compare, `0 < d < span_d`.
             let span_d = (curr_idx - floor_idx) as u64;
+            // The chain's range check admitted only `d < span_d`, so `curr`
+            // sits above `unsort_limit` and the difference cannot wrap.
             debug_assert!(curr > unsort_limit);
             let unsort_d = curr - unsort_limit;
             while nb > 0 {
@@ -509,6 +511,9 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut prev = PackedPos::NULL;
             // Fused `unsort_limit < cand < pos` range check in the
             // distance domain: one subtract and one compare.
+            // `find_best` runs at `idx >= 1` (the first frame position has
+            // nothing behind it), so `ring_half >= 1` and the window floor
+            // both leave `unsort_limit < pos` and the difference cannot wrap.
             let unsort_span_d = pos - unsort_limit;
             loop {
                 let d = cand.dist(pos);
@@ -549,6 +554,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 debug_assert!(m.ring_base(self.bt_mask) + 1 < self.bt.len());
                 let node = bt.add(m.ring_base(self.bt_mask));
                 let newer = PackedPos::from_slot(*node.add(1));
+                // `m` passed the range check above, so its distance is below
+                // `span_d` and `pos - m.dist(pos)` cannot wrap.
                 self.insert_dubt1(pos - m.dist(pos), nb_candidates, unsort_limit);
                 m = newer;
                 nb_candidates += 1;

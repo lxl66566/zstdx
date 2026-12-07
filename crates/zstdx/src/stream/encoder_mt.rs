@@ -633,10 +633,13 @@ impl Job {
     }
 }
 
-// SAFETY: the pointer is dereferenced only while the posting thread
-// guarantees the backing allocation and bytes stable: buffer moves (wrap)
-// and reallocations happen only at quiescence, after every job reading the
-// buffer has completed.
+// SAFETY: the pointer is dereferenced only while the posting thread keeps the
+// backing allocation alive and the reader's bytes frozen: a wrap retires the
+// generation behind its readers instead of moving it (see
+// `MtEncoderCore::wrap_generation`), a realloc waits quiescence, and the
+// wrap-time release drops only the pages outside every unfinished view's span
+// (`frozen_coverage`), so the bytes below `end` stay as posted until the job
+// completes.
 unsafe impl Send for FrozenSrc {}
 // SAFETY: same contract as `Send` — the view's bytes are frozen for the
 // job's lifetime and never mutated through a shared reference.
@@ -3211,12 +3214,9 @@ impl MtEncoderCore {
         self.buf_base = keep;
         self.init_len = live.max(warm.min(self.buf.capacity()));
         let readers = self.pending.iter().map(Arc::downgrade).collect();
-        if let Some((lo, hi)) = covered {
-            release_uncovered(
-                &old,
-                (lo - old_base) as usize,
-                old_len.saturating_sub((hi - old_base) as usize),
-            );
+        if let Some(covered) = covered {
+            let (head, tail) = uncovered_spans(old_base, old_len as u64, covered);
+            release_uncovered(&old, head, tail);
         }
         self.retired.push(RetiredBuf {
             buf: old,
@@ -3233,7 +3233,11 @@ impl MtEncoderCore {
     /// retired allocation's live part at a wrap and the spans outside it are
     /// dead (see [`Self::wrap_generation`]). A done job has read its view
     /// last, and a view below `base` belongs to an older generation, so
-    /// neither holds this one's pages. `None` when no view reaches it.
+    /// neither holds this one's pages. `None` when no view reaches it, and
+    /// when the census falls outside the generation entirely: the release
+    /// derives its byte offsets from this pair, and a range the allocation
+    /// does not own is never handed to `madvise`. Both ends clamp into the
+    /// generation for the same reason.
     fn frozen_coverage(&self, base: u64, len: u64) -> Option<(u64, u64)> {
         let mut lo = u64::MAX;
         let mut hi = 0u64;
@@ -3249,7 +3253,10 @@ impl MtEncoderCore {
                 hi = hi.max(*view_base + src.end as u64);
             }
         }
-        (lo <= hi).then_some((lo, hi.min(base + len)))
+        let end = base + len;
+        // A pair outside the generation cannot name a range the allocation
+        // owns, so a bogus census retains rather than releasing everything.
+        (lo <= hi && lo < end && hi > base).then(|| (lo.max(base), hi.min(end)))
     }
 
     /// Free every retired generation whose readers have finished: a job sets
@@ -4590,28 +4597,40 @@ fn advise_hugepages(buf: &Vec<u8>) {
 #[cfg(not(target_os = "linux"))]
 fn advise_hugepages(_buf: &Vec<u8>) {}
 
+/// The retired generation's byte spans outside `covered`: the head below its
+/// lowest reader and the tail above its newest one. `covered` is
+/// [`MtEncoderCore::frozen_coverage`]'s pair, clamped into the generation, so
+/// neither difference wraps and `head + tail <= len`.
+fn uncovered_spans(base: u64, len: u64, covered: (u64, u64)) -> (usize, usize) {
+    let (lo, hi) = covered;
+    debug_assert!(base <= lo && lo <= hi && hi <= base + len);
+    ((lo - base) as usize, (len - (hi - base)) as usize)
+}
+
 /// Drop the resident pages of the first `head` and the last `tail` bytes of
 /// `buf`: the retired generation's spans outside its readers' coverage (see
 /// `MtEncoderCore::frozen_coverage`). `MADV_DONTNEED` zeroes a page range or
 /// nothing, so both ranges round inward and a partially covered boundary page
-/// stays mapped.
+/// stays mapped. The mask is the 4 KiB page the target runs: a kernel with
+/// wider pages rejects the unaligned range and the release is a no-op there.
 #[cfg(target_os = "linux")]
 fn release_uncovered(buf: &[u8], head: usize, tail: usize) {
     const MADV_DONTNEED: u32 = 4;
     unsafe extern "C" {
         fn madvise(addr: *mut u8, len: usize, advice: u32) -> i32;
     }
-    const PAGE: usize = 0xfff;
+    const PAGE_MASK: usize = 0xfff;
+    debug_assert!(head + tail <= buf.len(), "release past the generation");
     let base = buf.as_ptr() as usize;
-    let head_lo = (base + PAGE) & !PAGE;
-    let head_hi = (base + head) & !PAGE;
+    let head_lo = (base + PAGE_MASK) & !PAGE_MASK;
+    let head_hi = (base + head) & !PAGE_MASK;
     if head_hi > head_lo {
         // SAFETY: [head_lo, head_hi) lies inside the allocation below every
         // frozen view, and the advice only zeroes those pages.
         unsafe { madvise(head_lo as *mut u8, head_hi - head_lo, MADV_DONTNEED) };
     }
-    let tail_lo = (base + buf.len() - tail + PAGE) & !PAGE;
-    let tail_hi = (base + buf.len()) & !PAGE;
+    let tail_lo = (base + buf.len() - tail + PAGE_MASK) & !PAGE_MASK;
+    let tail_hi = (base + buf.len()) & !PAGE_MASK;
     if tail_hi > tail_lo {
         // SAFETY: [tail_lo, tail_hi) lies inside the allocation above every
         // frozen view, and the advice only zeroes those pages.
@@ -5471,6 +5490,19 @@ mod tests {
         assert_eq!(core.frozen_coverage(0, 32), Some((2, 12)));
         assert_eq!(core.frozen_coverage(4, 32), Some((8, 12)));
         assert_eq!(core.frozen_coverage(12, 32), None);
+        // The release's byte spans are derived from the pair: the head below
+        // the lowest view and the tail above the newest one.
+        assert_eq!(uncovered_spans(0, 32, (2, 12)), (2, 20));
+        assert_eq!(uncovered_spans(4, 32, (8, 12)), (4, 24));
+        // A view past the generation's end clamps to it instead of naming a
+        // range outside the allocation.
+        core.pending.push_back(view_job(&backing, 40, 8, false));
+        assert_eq!(core.frozen_coverage(0, 32), Some((2, 32)));
+        assert_eq!(uncovered_spans(0, 32, (2, 32)), (2, 0));
+        // A census wholly outside the generation releases nothing.
+        let mut past = MtEncoderCore::new(&EncoderOptions::new(Level::Fastest).workers(1));
+        past.pending.push_back(view_job(&backing, 40, 8, false));
+        assert_eq!(past.frozen_coverage(0, 32), None);
     }
 
     /// One write_all far above the buffer cap must not size the reserve to
@@ -5482,8 +5514,12 @@ mod tests {
     fn huge_single_write_bounds_reserve() {
         let _mem = heavy_mem(HeavyMem::CapScale);
         let len = BUF_CAP_MAX + BUF_CAP_MAX / 4;
+        // A repeating ramp rather than zeros: a wrap releases the retired
+        // generation's uncovered pages, and a zeroed live span would decode
+        // equal to an all-zero payload.
+        let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Fastest).workers(4));
-        core.write(&vec![0u8; len]).unwrap();
+        core.write(&input).unwrap();
         let cap = core.buf.capacity();
         assert!(
             cap <= BUF_CAP_MAX + PUMP_STEP_MAX + 64 * 1024,
@@ -5511,7 +5547,7 @@ mod tests {
         let mut decoder = FrameDecoder::new();
         let n = decoder.decode_all(&output, &mut out).unwrap();
         assert_eq!(n, len);
-        assert!(out.iter().all(|&b| b == 0), "decoded content diverged");
+        assert_eq!(out, input, "decoded content diverged");
     }
 
     /// A published poison observed by a drain must resume the unwind: the
