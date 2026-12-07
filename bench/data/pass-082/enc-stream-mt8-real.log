@@ -1,0 +1,153 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T5 encode streaming ST, checksums off (interleaved A/B; 64 KiB pulls) ==
+sizes json.fastest.stream  ruz 5232182   zstd 5495184
+json.fastest.stream           646       744  x 1.153 ±0.004  [1.142..1.160]  n=11
+sizes json.fast.stream  ruz 6336103   zstd 6389264
+json.fast.stream              453       429  x 0.948 ±0.002  [0.944..0.952]  n=7
+sizes json.balanced.stream  ruz 4661008   zstd 5639351
+json.balanced.stream          151        98  x 0.647 ±0.005  [0.638..0.652]  n=3
+sizes json.best.stream  ruz 4635395   zstd 5500578
+json.best.stream               75        29  x 0.386 ±0.002  [0.383..0.388]  n=3
+sizes json.opt.stream  ruz 4487001   zstd 4482274
+json.opt.stream                 7         5  x 0.743 ±0.013  [0.729..0.756]  n=2
+sizes json.ultra.stream  ruz 4519442   zstd 4524530
+json.ultra.stream               3         2  x 0.885 ±0.010  [0.874..0.895]  n=2
+sizes text.fastest.stream  ruz 108512   zstd 1838306
+text.fastest.stream          6818      1700  x 0.250 ±0.002  [0.244..0.258]  n=27
+sizes text.fast.stream  ruz 100758   zstd 100794
+text.fast.stream             6556      5048  x 0.769 ±0.006  [0.747..0.801]  n=79
+sizes text.balanced.stream  ruz 89439   zstd 88722
+text.balanced.stream         3093      1594  x 0.515 ±0.002  [0.511..0.558]  n=25
+sizes text.best.stream  ruz 86919   zstd 87011
+text.best.stream             1001       874  x 0.872 ±0.012  [0.827..0.917]  n=14
+sizes text.opt.stream  ruz 82076   zstd 81841
+text.opt.stream               876       405  x 0.463 ±0.001  [0.461..0.465]  n=7
+sizes text.ultra.stream  ruz 81028   zstd 81076
+text.ultra.stream             470       246  x 0.524 ±0.002  [0.521..0.528]  n=4
+sizes jsonreal.fastest.stream  ruz 4224165   zstd 4254361
+jsonreal.fastest.stream       815      1003  x 1.230 ±0.004  [1.226..1.248]  n=13
+sizes jsonreal.fast.stream  ruz 3684507   zstd 3698550
+jsonreal.fast.stream          751       737  x 0.981 ±0.001  [0.979..0.986]  n=12
+sizes jsonreal.balanced.stream  ruz 2829988   zstd 3141701
+jsonreal.balanced.stream      205       195  x 0.951 ±0.001  [0.939..0.952]  n=4
+sizes jsonreal.best.stream  ruz 2749268   zstd 3106348
+jsonreal.best.stream           33        42  x 1.265 ±0.014  [1.252..1.312]  n=3
+sizes jsonreal.opt.stream  ruz 2758686   zstd 2753306
+jsonreal.opt.stream            14        12  x 0.814 ±0.006  [0.808..0.820]  n=2
+sizes jsonreal.ultra.stream  ruz 2631256   zstd 2632504
+jsonreal.ultra.stream           7         6  x 0.807 ±0.004  [0.802..0.811]  n=2
+sizes textreal.fastest.stream  ruz 13561075   zstd 13688287
+textreal.fastest.stream       252       425  x 1.692 ±0.001  [1.691..1.694]  n=4
+sizes textreal.fast.stream  ruz 11896932   zstd 11945274
+textreal.fast.stream          257       251  x 0.976 ±0.000  [0.975..0.977]  n=4
+sizes textreal.balanced.stream  ruz 10388178   zstd 10445453
+textreal.balanced.stream       56        63  x 1.139 ±0.006  [1.124..1.145]  n=3
+sizes textreal.best.stream  ruz 9746815   zstd 10078955
+textreal.best.stream            6        11  x 1.877 ±0.001  [1.876..1.878]  n=2
+sizes textreal.opt.stream  ruz 9410392   zstd 9342835
+textreal.opt.stream             5         4  x 0.756 ±0.050  [0.706..0.806]  n=2
+sizes textreal.ultra.stream  ruz 9111224   zstd 9112317
+textreal.ultra.stream           3         3  x 0.966 ±0.005  [0.961..0.971]  n=2
+sizes dll100.fastest.stream  ruz 24066447   zstd 47915177
+dll100.fastest.stream         504       497  x 0.984 ±0.001  [0.929..0.985]  n=3
+sizes dll100.fast.stream  ruz 21047605   zstd 30594727
+dll100.fast.stream            435       393  x 0.905 ±0.001  [0.903..0.906]  n=3
+sizes dll100.balanced.stream  ruz 19570847   zstd 22832690
+dll100.balanced.stream        148       131  x 0.890 ±0.002  [0.878..0.892]  n=3
+sizes dll100.best.stream  ruz 19565857   zstd 22575243
+dll100.best.stream             29        30  x 1.052 ±0.002  [1.050..1.054]  n=2
+sizes dll100.opt.stream  ruz 17398453   zstd 20746472
+dll100.opt.stream              14        11  x 0.781 ±0.002  [0.779..0.784]  n=2
+sizes dll100.ultra.stream  ruz 16584148   zstd 19889926
+dll100.ultra.stream             9         9  x 0.954 ±0.039  [0.915..0.993]  n=2
+== T5b encode streaming MT(8), checksums off (interleaved A/B; 64 KiB pulls) ==
+sizes json.fastest.stream-mt8  ruz 5270507   zstd 5488119
+json.fastest.stream-mt8      3583      1746  x 0.485 ±0.032  [0.412..0.573]  n=27
+sizes json.fast.stream-mt8  ruz 6331355   zstd 6324934
+json.fast.stream-mt8         2336       389  x 0.166 ±0.001  [0.164..0.212]  n=7
+sizes json.balanced.stream-mt8  ruz 4666485   zstd 5636749
+json.balanced.stream-mt8      384       111  x 0.292 ±0.007  [0.285..0.318]  n=3
+sizes json.best.stream-mt8  ruz 4635764   zstd 5498839
+json.best.stream-mt8          358        51  x 0.143 ±0.001  [0.141..0.143]  n=3
+sizes json.opt.stream-mt8  ruz 4473206   zstd 4481375
+json.opt.stream-mt8            32         7  x 0.209 ±0.005  [0.204..0.215]  n=2
+sizes json.ultra.stream-mt8  ruz 4526397   zstd 4522542
+json.ultra.stream-mt8          12         3  x 0.272 ±0.002  [0.270..0.274]  n=2
+ref                                 3886  (zstdx json.fastest bulk mt8 ceiling)
+ref                                 2385  (zstdx json.fast bulk mt8 ceiling)
+ref                                  437  (zstdx json.balanced bulk mt8 ceiling)
+ref                                   77  (zstdx json.best bulk mt8 ceiling)
+ref                                   20  (zstdx json.opt bulk mt8 ceiling)
+ref                                    8  (zstdx json.ultra bulk mt8 ceiling)
+sizes text.fastest.stream-mt8  ruz 108545   zstd 843554
+text.fastest.stream-mt8      7900      3812  x 0.485 ±0.037  [0.369..0.633]  n=60
+sizes text.fast.stream-mt8  ruz 100779   zstd 177384
+text.fast.stream-mt8         5940      1614  x 0.270 ±0.014  [0.227..0.346]  n=26
+sizes text.balanced.stream-mt8  ruz 87243   zstd 88698
+text.balanced.stream-mt8     1247       938  x 0.759 ±0.014  [0.714..0.948]  n=15
+sizes text.best.stream-mt8  ruz 86946   zstd 86976
+text.best.stream-mt8          248       306  x 1.236 ±0.299  [0.861..1.944]  n=4
+sizes text.opt.stream-mt8  ruz 82112   zstd 81839
+text.opt.stream-mt8           760       361  x 0.476 ±0.008  [0.467..0.531]  n=6
+sizes text.ultra.stream-mt8  ruz 81071   zstd 81074
+text.ultra.stream-mt8         361       233  x 0.646 ±0.112  [0.530..0.909]  n=4
+ref                                20405  (zstdx text.fastest bulk mt8 ceiling)
+ref                                13729  (zstdx text.fast bulk mt8 ceiling)
+ref                                  758  (zstdx text.balanced bulk mt8 ceiling)
+ref                                  884  (zstdx text.best bulk mt8 ceiling)
+ref                                  662  (zstdx text.opt bulk mt8 ceiling)
+ref                                  395  (zstdx text.ultra bulk mt8 ceiling)
+sizes jsonreal.fastest.stream-mt8  ruz 4239270   zstd 4276812
+jsonreal.fastest.stream-mt8     1198      1865  x 1.557 ±0.096  [1.300..1.754]  n=19
+sizes jsonreal.fast.stream-mt8  ruz 3681521   zstd 3711853
+jsonreal.fast.stream-mt8     1096       602  x 0.554 ±0.009  [0.533..0.570]  n=10
+sizes jsonreal.balanced.stream-mt8  ruz 3134386   zstd 3163413
+jsonreal.balanced.stream-mt8      441       196  x 0.441 ±0.006  [0.432..0.464]  n=4
+sizes jsonreal.best.stream-mt8  ruz 2758476   zstd 3127129
+jsonreal.best.stream-mt8       96        74  x 0.781 ±0.058  [0.722..1.022]  n=3
+sizes jsonreal.opt.stream-mt8  ruz 2841222   zstd 2752562
+jsonreal.opt.stream-mt8        59        14  x 0.237 ±0.008  [0.200..0.245]  n=3
+sizes jsonreal.ultra.stream-mt8  ruz 2661585   zstd 2630970
+jsonreal.ultra.stream-mt8       25         7  x 0.269 ±0.008  [0.261..0.277]  n=2
+ref                                 1261  (zstdx jsonreal.fastest bulk mt8 ceiling)
+ref                                 1158  (zstdx jsonreal.fast bulk mt8 ceiling)
+ref                                  414  (zstdx jsonreal.balanced bulk mt8 ceiling)
+ref                                   35  (zstdx jsonreal.best bulk mt8 ceiling)
+ref                                   42  (zstdx jsonreal.opt bulk mt8 ceiling)
+ref                                   19  (zstdx jsonreal.ultra bulk mt8 ceiling)
+sizes textreal.fastest.stream-mt8  ruz 13565964   zstd 13691620
+textreal.fastest.stream-mt8      625      1410  x 2.255 ±0.339  [1.837..2.986]  n=10
+sizes textreal.fast.stream-mt8  ruz 11900067   zstd 11903904
+textreal.fast.stream-mt8      617       246  x 0.395 ±0.010  [0.364..0.411]  n=4
+sizes textreal.balanced.stream-mt8  ruz 10713397   zstd 10452953
+textreal.balanced.stream-mt8      109       128  x 1.198 ±0.037  [1.090..1.235]  n=3
+sizes textreal.best.stream-mt8  ruz 9907818   zstd 10089033
+textreal.best.stream-mt8       25        21  x 0.854 ±0.032  [0.822..0.998]  n=3
+sizes textreal.opt.stream-mt8  ruz 9601091   zstd 9342973
+textreal.opt.stream-mt8        18         5  x 0.297 ±0.012  [0.285..0.309]  n=2
+sizes textreal.ultra.stream-mt8  ruz 9319545   zstd 9112395
+textreal.ultra.stream-mt8       10         4  x 0.365 ±0.007  [0.358..0.372]  n=2
+ref                                  806  (zstdx textreal.fastest bulk mt8 ceiling)
+ref                                  780  (zstdx textreal.fast bulk mt8 ceiling)
+ref                                  186  (zstdx textreal.balanced bulk mt8 ceiling)
+ref                                    7  (zstdx textreal.best bulk mt8 ceiling)
+ref                                   13  (zstdx textreal.opt bulk mt8 ceiling)
+ref                                    8  (zstdx textreal.ultra bulk mt8 ceiling)
+sizes dll100.fastest.stream-mt8  ruz 24088252   zstd 47941003
+dll100.fastest.stream-mt8     1011      1919  x 1.884 ±0.037  [1.825..2.119]  n=5
+sizes dll100.fast.stream-mt8  ruz 21043523   zstd 32860966
+dll100.fast.stream-mt8        841       412  x 0.487 ±0.022  [0.446..0.508]  n=3
+sizes dll100.balanced.stream-mt8  ruz 19751407   zstd 23781496
+dll100.balanced.stream-mt8      160       201  x 1.255 ±0.021  [1.216..1.276]  n=3
+sizes dll100.best.stream-mt8  ruz 19554291   zstd 23526330
+dll100.best.stream-mt8         51        84  x 1.664 ±0.008  [1.629..1.672]  n=3
+sizes dll100.opt.stream-mt8  ruz 20282928   zstd 20734497
+dll100.opt.stream-mt8          51        24  x 0.474 ±0.004  [0.470..0.477]  n=2
+sizes dll100.ultra.stream-mt8  ruz 19371298   zstd 19875808
+dll100.ultra.stream-mt8        27        17  x 0.632 ±0.000  [0.632..0.633]  n=2
+ref                                 1008  (zstdx dll100.fastest bulk mt8 ceiling)
+ref                                  889  (zstdx dll100.fast bulk mt8 ceiling)
+ref                                  198  (zstdx dll100.balanced bulk mt8 ceiling)
+ref                                   52  (zstdx dll100.best bulk mt8 ceiling)
+ref                                   56  (zstdx dll100.opt bulk mt8 ceiling)
+ref                                   30  (zstdx dll100.ultra bulk mt8 ceiling)

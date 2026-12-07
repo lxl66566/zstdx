@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-07T12:12:04.088895749Z
+updated_at: 2026-12-07T14:23:29.074344275Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -28,3 +28,7 @@ The form buys nothing at all on the text cell: the armed and disarmed frames are
 - The 16 MiB per-job strip stays priced at +37 percent wall on the one-wave w8 wall.
 
 Arm predicate `shared_row_strip_arms` in `crates/zstdx/src/encoding/mt.rs`, waiter `SharedRowStripGate::wait`, pre-wait half `prefill_row_strip_shared`, build and table half `fill_row_strip_shared_build` and `adopt_row_strip_shared` (`RowSharedStrip`) in `crates/zstdx/src/encoding/match_generator/mod.rs`, consumed in `crates/zstdx/src/encoding/frame_compressor.rs`. Records: `docs/src/dev/perf/mt-stream.md` (the decomposition and the landing), `docs/src/dev/negative/mt-stream.md` (the gate and the parallel build), the 2026-11-30 release pass in `docs/src/dev/bench/matrix.md`.
+
+## Pass reading 2026-12-07
+
+The measurement pass reads text.balanced.mt8 at 1078 MiB/s, x1.09 against the 2026-11-30 pass's 980 at 1.23, and mt16 1055 at 1.12 against 992 at 1.24, over the head cut's 2.53 percent larger frame (89,452 B against 87,247). The cell is +10 percent pass to pass and stays 9 percent behind libzstd-mt8 at the 8-worker shape, so the residue listed above is what remains: the build's serialization, which no byte-identical adoption form removes.

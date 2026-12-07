@@ -1,0 +1,14 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T2 decode MT scaling (solo; MiB/s; zstd has no MT decode counterpart) ==
+jsonreal.zst3.st1           3041  (ours ST bulk)
+jsonreal.zst3.zstdref       2869  (zstd ST stream reference)
+jsonreal.zst3.mt2           3829  (1.26x ours ST, 1.33x zstd stream ST)
+jsonreal.zst3.mt4           4216  (1.39x ours ST, 1.47x zstd stream ST)
+jsonreal.zst3.mt8           4320  (1.42x ours ST, 1.51x zstd stream ST)
+jsonreal.zst3.mt16          4210  (1.38x ours ST, 1.47x zstd stream ST)
+textreal.zst3.st1           1634  (ours ST bulk)
+textreal.zst3.zstdref       1305  (zstd ST stream reference)
+textreal.zst3.mt2           1925  (1.18x ours ST, 1.48x zstd stream ST)
+textreal.zst3.mt4           2237  (1.37x ours ST, 1.72x zstd stream ST)
+textreal.zst3.mt8           2511  (1.54x ours ST, 1.92x zstd stream ST)
+textreal.zst3.mt16          2567  (1.57x ours ST, 1.97x zstd stream ST)
