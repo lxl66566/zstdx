@@ -4573,25 +4573,33 @@ impl Drop for MtEncoderCore {
     }
 }
 
+/// The page-aligned part of the whole capacity of a buffer at `base`: the range
+/// the hugepage advice covers. Same inward rounding as the release's spans
+/// ([`rounded_span`]), and the page size is injected so the grid can pin it.
+#[cfg(target_os = "linux")]
+fn hugepage_advice_span(base: usize, capacity: usize, page: usize) -> Option<(usize, usize)> {
+    rounded_span(base, base + capacity, page)
+}
+
 /// Advise MADV_HUGEPAGE over the buffer's whole capacity: the accumulate
 /// buffer is written densely at burst scale, and on THP=madvise machines its
-/// first touch otherwise pays one 4 KiB fault per page — milliseconds at
-/// the spans the growing grid reaches. Pure advice: THP=always machines map it
-/// huge anyway, THP=never ignores it, and a failing syscall is too.
+/// first touch otherwise pays one fault per page — milliseconds at the spans
+/// the growing grid reaches. `madvise` requires a page-aligned range, so the
+/// advice rounds to the kernel's page size ([`page_size`]); 16 and 64 KiB page
+/// kernels reject a 4 KiB-rounded range with `EINVAL`. Pure placement hint:
+/// THP=always machines map it huge anyway, THP=never ignores it, and a kernel
+/// built without THP rejects `MADV_HUGEPAGE` outright, so the return stays
+/// unchecked (unlike the release, which drops resident pages).
 #[cfg(target_os = "linux")]
 fn advise_hugepages(buf: &Vec<u8>) {
-    const MADV_HUGEPAGE: u32 = 14;
-    unsafe extern "C" {
-        fn madvise(addr: *mut u8, len: usize, advice: u32) -> i32;
-    }
-    let lo = (buf.as_ptr() as usize) & !0xfff;
-    let hi = buf.as_ptr() as usize + buf.capacity();
-    if hi > lo {
-        // SAFETY: lo..hi spans the pages backing the buffer's capacity,
-        // and madvise is advisory — a failing call leaves the mapping
-        // untouched.
-        unsafe { madvise(lo as *mut u8, hi - lo, MADV_HUGEPAGE) };
-    }
+    let base = buf.as_ptr() as usize;
+    let Some((lo, hi)) = hugepage_advice_span(base, buf.capacity(), page_size()) else {
+        return;
+    };
+    // SAFETY: lo..hi spans the pages backing the buffer's capacity, and
+    // madvise is advisory — a failing call leaves the mapping untouched.
+    let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
+    unsafe { libc::madvise(addr, hi - lo, libc::MADV_HUGEPAGE) };
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -5533,6 +5541,32 @@ mod tests {
         let mut past = MtEncoderCore::new(&EncoderOptions::new(Level::Fastest).workers(1));
         past.pending.push_back(view_job(&backing, 40, 8, false));
         assert_eq!(past.frozen_coverage(0, 32), None);
+    }
+
+    /// The hugepage advice rounds its range like the release's spans: a
+    /// constant 4 KiB mask is rejected with `EINVAL` on 16 and 64 KiB page
+    /// kernels, where the placement hint then does nothing. The sizes are
+    /// injected so the pin does not read the host's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hugepage_advice_rounds_to_the_injected_page_size() {
+        // A 4 KiB-aligned base that lands inside the first 64 KiB page, and a
+        // capacity of eight 64 KiB pages: the 4 KiB mask would advise
+        // 0x2000..0x42000, which no wider-page kernel accepts.
+        let base = 0x2000;
+        let capacity = 0x4_0000;
+        for page in [4096usize, 16384, 65536] {
+            let (lo, hi) = hugepage_advice_span(base, capacity, page).unwrap();
+            assert_eq!(lo % page, 0, "advice start is not page-aligned");
+            assert_eq!(hi % page, 0, "advice end is not page-aligned");
+            assert_eq!(lo, base.next_multiple_of(page));
+            assert_eq!(hi, (base + capacity) / page * page);
+        }
+        // Less than one page inside the capacity, and an unusable page size,
+        // advise nothing rather than a misrounded range.
+        assert_eq!(hugepage_advice_span(base, 0x1000, 65536), None);
+        assert_eq!(hugepage_advice_span(base, capacity, 0), None);
+        assert_eq!(hugepage_advice_span(base, capacity, 65536 + 1), None);
     }
 
     /// The release rounds its spans to the kernel's page size: a constant
