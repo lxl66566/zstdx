@@ -639,6 +639,33 @@ The removed 187M is the resolve's own wrapping-sub row, and the +34M on `ptr::mu
 
 Locked position-alternating A/B, four rounds a side on one pinned core, `prof enc` at three iterations, medians: textreal.best 13.187 to 12.885 s (-2.29%), jsonreal.best 2.571 to 2.485 s (-3.32%), with textreal.balanced 1.661 to 1.658 (-0.2%), jsonreal.balanced 0.479 to 0.474 (-1.0%), textreal.opt 4.921 to 4.946 (+0.5%) and jsonreal.opt 1.912 to 1.919 (+0.3%) over six rounds a side. Gates were the empty `diff -r` on both ladders, and the suites green at 596 debug, 591 release, 596 paranoid and 324 no-default-features. The finder's remaining textreal lines are the compare primitives 502.6M, `dubt.rs` self 1,607.4M, `ptr::mut_ptr` 196.7M and `core::cmp` 154.8M, tracked as todograph item `tree-row-descent-codegen`.
 
+### The tree descent's entry-domain admission (R132)
+
+The lane H landing left the descent's per-step non-count volume on the two sites that still rebuilt the resolve under the check: `admit` computed the candidate's distance only to test it (`d.wrapping_sub(1) >= span_d.wrapping_sub(1)` in the u64 domain, 159.8M Ir at 8 MiB l13 on textreal) and the `insert_dubt1` sort descent re-derived its span per call from `curr_idx - floor_idx` (40.8M over 4.08M calls) and its prune bound from `curr - unsort_limit`. Both are the entry encoding's job: the stored form is the candidate's absolute position, so the range test and the window index resolve in that same domain and no distance lives across the step. `Admit` now carries the loop-invariant window `[pos_low - (span_d - 1), pos_low)` and tests the raw slot value with one u32 subtract and one compare (`v != 0 && v.wrapping_sub(lo) < span_d - 1`, equal to `1 <= pos_low - v <= span_d - 1` by arithmetic, so the null link's 4 GiB phantom band stays rejected by its stored form alone), the window index is `v - win_base`, and the two prune bounds are window-index compares: `cidx <= idx - ring_half` in the sorted descent and `cidx <= unsort_idx` in the sort descent, which is why `insert_dubt1` takes indices instead of an absolute position.
+
+Whole-encode Ir on the R131 slices, one `prof enc 13 1` pass per build: textreal 3,741,231,717 to 3,586,465,196 (-4.14%) and jsonreal 1,380,238,921 to 1,335,217,737 (-3.26%). Events are pinned: the same 2,053,025 + 476,473 + 56,306 `find_best` calls, the same 98,878 `count_from` calls and the same output bytes, and the per-site lines move:
+
+<!-- prettier-ignore -->
+| line, textreal 8 MiB l13 | base | entry domain |
+|---|---:|---:|
+| admission test (was `d.wrapping_sub(1) >= span_d.wrapping_sub(1)`) | 159,765,735 | 153,576,248 |
+| `2 * (self.0 as usize & bt_mask)` (`ring_base`, `own`, batch sort) | 65,133,049 | 37,246,562 |
+| `insert_dubt1` loop vertex (`while nb > 0`) | 54,510,876 | 34,181,162 |
+| `insert_dubt1` span (was `(curr_idx - floor_idx) as u64` per call) | 40,777,920 | 0 |
+| `insert_dubt1` window index (was `curr_idx - d as usize`) | 26,003,692 | 0 |
+| batch-sort walk vertex (`while m != PackedPos::NULL`) | 16,449,986 | 6,231,020 |
+| improving candidate's end (`pos - d + ml`) | 22,148,520 | 17,081,571 |
+| improving candidate's off-base (was `d as u32 + 3`) | 4,259,241 | 12,777,723 |
+| `dubt.rs` self `<5,true>` | 1,577,401,192 | 1,348,479,411 |
+| `opt.rs` (count primitives) | 411,481,764 | 349,338,265 |
+| `dubt.rs` self `<5,true,false>` | 327,376,146 | 299,569,744 |
+| `core::num::uint_macros` / `core::cmp` / `ptr::mut_ptr` | 119.7M / 113.3M / 154.0M | 222.8M / 150.0M / 138.1M |
+| total | 3,741,231,717 | 3,586,465,196 |
+
+The two core rows rise because the entry-domain subtract and compare are `wrapping_sub` and `<` on raw u32s, which callgrind attributes to the Rust-core lines rather than to the `dubt.rs` statement the distance form sat on; the net is -154.8M Ir over the two rows' +139.8M. The single regression is the improving candidate's off-base: with no distance live it is `idx - cidx` where the distance form read the register it had just computed, +8.5M at 4.26M executions. The finder's remaining textreal lines are the compare primitives 349.3M, `dubt.rs` self 1,348.5M, the entry-domain subtract row 222.8M and the order arithmetic, tracked as todograph item `tree-row-descent-codegen`.
+
+Gates: the 42-cell bulk ladder, the 168-cell stream ladder and the 42-cell bulk-mt4 grid are all `diff -r` empty against the base binary, and the suites are green at 601 debug, 596 release, 601 paranoid and 326 no-default-features. The locked position-alternating A/B on one pinned core, `prof enc` at three iterations (two on dll100), medians over six rounds a side on a quiet host: textreal.best 13.692 to 13.538 s (-1.1%), jsonreal.best 2.634 to 2.615 (-0.8%), textreal.balanced 1.605 to 1.599 (-0.4%), jsonreal.balanced 0.450 to 0.450 (flat), textreal.opt 16.504 to 16.342 (-1.0%), the jsonreal.fastest control 0.131 to 0.129 (-1.2%) and the dll100.best control 6.258 to 6.142 (-1.8%). Two earlier sessions read the same direction but wider: a four-round session read textreal.best -3.35% and jsonreal.best -0.7%, and a five-round session under co-tenant load swung the deep cells +4.6% and +6.0% on both sides of the pair with every light control flat, so the wall claim is the quiet session's -0.8% to -1.1% on the two landed cells at a -4.14%/-3.26% instruction cut, which is the compare prime's one-cycle-per-2.6-removed conversion.
+
 ### R32 phase-proof count loop
 
 The 2026-10-25 pass found dll100.best single-thread at minus 10 percent, bulk 31 to 28 MiB/s and stream 32 to 28, at byte-identical output and a flat MT ceiling. A bisect against the v0.2.1 release pinned the first bad commit to the nbSeq emit fix `93c84b22`, and perf stat read the disturbed build at plus 12.9 percent cycles with identical instruction, branch and miss counts, IPC 2.16 to 1.91. The disassembly showed the two builds' `find_best` byte-identical apart from a uniform 0x20 shift: the emit fix grew `FrameCompressor::compress` by 44 bytes and shrank `encode_staged_block` by 18, and the net 0x20 after alignment moved every dubt instantiation, rolling the inlined count loop's 16-byte-aligned head from phase 16 to phase 48 modulo 64 so that the 24-to-27-byte loop straddled a 64-byte I-cache and uop-cache line. This is the same mechanism as the dfast extend chase recorded in the [workflow pitfalls](../pitfalls/workflow/measurement.md), arrived at through an unrelated function's code growth rather than a wrapper.
