@@ -577,6 +577,9 @@ pub fn compress_slice_mt(
         if let Some(gate) = &feed_gate {
             gate.notify_all();
         }
+        if let Some(gate) = &shared_gate {
+            gate.notify_all();
+        }
         match spf.as_ref() {
             Some(PrefixPlan::Whole { share, .. }) => share.notify_all(),
             Some(PrefixPlan::Windowed(w)) => w.share.notify_all(),

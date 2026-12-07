@@ -102,9 +102,9 @@ const UNSORTED: u32 = 1;
 /// Storage bias (kept at zero so outputs stay byte-identical to the u64
 /// form: position 0's entry reads as the null link and position 1's as the
 /// unsorted mark, exactly the sentinel collisions the u64 port carried).
-/// The descent resolves the ring slot and the window index off the raw
-/// stored form, so a nonzero bias would have to move those two sites with
-/// it.
+/// The descent resolves the ring slot, the window index and the admission
+/// window off the raw stored form, so a nonzero bias would have to move
+/// every one of those sites with it.
 const POS_BIAS: u64 = 0;
 
 /// A window position in its stored u32 form — the type of every value the
@@ -315,8 +315,13 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         let win_low = self.win_base as u32;
         let curr_low = win_low.wrapping_add(curr_idx as u32);
         let admit = Admit::new(curr_low, span_d as u32);
-        // The null link rebuilds as a huge distance, so the range checks
-        // below reject it without a separate test.
+        // The argument is the chain walk's window index, and that walk
+        // admitted only nodes above `unsort_limit`: the prune bound is a
+        // lower floor of the node being inserted.
+        debug_assert!(
+            unsort_idx < curr_idx,
+            "the prune bound must be a window index below the node"
+        );
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
         let mut dummy = 0u32;
@@ -584,7 +589,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 let node = bt.add(m.ring_base(self.bt_mask));
                 let newer = PackedPos::from_slot(*node.add(1));
                 // `m` passed the admission above, so it sits inside the
-                // window.
+                // window; `unsort_limit >= floor >= win_base` (see
+                // `cand_floor`), so the prune index cannot wrap.
                 self.insert_dubt1(
                     m.index(win_low),
                     nb_candidates,
@@ -630,6 +636,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                         match_end = self.win_base + cidx as u64 + ml as u64;
                     }
                     best_len = ml;
+                    // The admission window ends at `pos - 1`, so `cidx < idx`
+                    // and the distance fits the entry domain.
                     let off = (idx - cidx) as u32 + 3;
                     let score = scale_value(scale, ml) - lazy_price(off);
                     if score > found.cand.map_or(i32::MIN, |c| c.score) {

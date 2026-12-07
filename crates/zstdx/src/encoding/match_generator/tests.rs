@@ -1869,9 +1869,10 @@ fn balanced_store_heads() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 }
 
 /// The balanced row's storage verdict: a narrow head keeps the chain row
-/// (json 38-39 sampled distinct, skewed 16), a text-class head takes the
-/// row twin plus the DUBT cold head (66-79), a dll-class head the bare
-/// row twin (108-213, where the head's btlazy parse is pure wall cost).
+/// (json 38-39 sampled distinct, skewed 16), a text-class head (66-79) the
+/// row twin with the stock attempts budget, a dll-class head (108-213) the
+/// row twin with the dieted budget. The cold-start head is behind
+/// `BALANCED_ROW_HEAD_COLD_START`, off for both row bands.
 #[test]
 fn balanced_store_verdict_separates_head_classes() {
     let (narrow, textish, wide) = balanced_store_heads();
@@ -1972,8 +1973,8 @@ fn row_to_chain_table_transition_rebuilds() {
 /// The dll class's attempts diet resolves per class from the same head
 /// sample the storage verdict reads: the bare-row class takes
 /// [`RowAttempts::Light`] with the twin's reduced budget, the text-class
-/// head keeps the stock budget behind its cold-start head, and the
-/// narrow class keeps the stock chain row and stock state.
+/// head keeps the stock budget, and the narrow class keeps the stock chain
+/// row and stock state.
 #[test]
 fn balanced_row_diet_separates_head_classes() {
     let (narrow, textish, wide) = balanced_store_heads();

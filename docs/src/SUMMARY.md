@@ -68,6 +68,7 @@
 - [R100 MT/streaming machinery review](dev/review/r100-mt-review.md)
 - [R131 review: the engine landings against the invariants](dev/review/r131-invariants.md)
 - [R132 lane C: the retired release's page size and the DUBT null link](dev/review/r132-edges.md)
+- [R132 review: the round's engine landings against the invariants](dev/review/r132-invariants.md)
 
 ## Falsified Directions
 

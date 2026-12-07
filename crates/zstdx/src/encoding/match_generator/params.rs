@@ -663,7 +663,8 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
     // Wide-alphabet frames take the row-storage twin through
     // [`BalancedStore`] (see `balanced_row_params`): the chain walk's
     // link chase is the tier's latency wall, and the twin keeps this
-    // row's window, LDM far domain and cold-start head.
+    // row's window and LDM far domain; its cold-start head is behind
+    // [`BALANCED_ROW_HEAD_COLD_START`].
     // The cold-start head parses the first HEAD_LIMIT bytes through the
     // DUBT tree: the chain's newest-first selection accepts nearer-shorter
     // candidates while no cross-tile history exists yet (the text
