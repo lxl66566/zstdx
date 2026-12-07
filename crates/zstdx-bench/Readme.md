@@ -244,6 +244,14 @@ cargo run --release -p zstdx-bench --features seq_dump,cfg_dump -- stmdiff \
     bench/big/dll100.raw --level 1,3,9,19 --workers 8,16 --dump-dir /tmp/stmdiff
 ```
 
+### `memat`: field-feed peak resident set
+
+Feeds one raw payload through the FFI caller shape, the hinted 128 KiB-continue write pump with the output discarded, and prints the process peak RSS. Discarding the sink keeps the caller's output buffer out of the process footprint, so the number prices the encoder's own memory: the payload plus the accumulate buffer, the retired generation, the out queue, the in-flight job outputs and the tables. It is the reproducer for the streaming memory deficit against libzstd at the light levels (todograph 35), and `--iters` above 1 reuses the thread-local pool to show the long-run term.
+
+```bash
+cargo run --release -p zstdx-bench -- memat --file bench/big/dll400.raw --level 1 --workers 16
+```
+
 ### `prefill`: `prefill_window` micro-benchmark
 
 Times the matcher's window prefill per strategy on window-sized corpus strips. `--shape` defaults to `random,text,json`, and `--level` selects strategies.

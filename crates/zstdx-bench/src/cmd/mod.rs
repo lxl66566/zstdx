@@ -6,6 +6,7 @@ pub mod files;
 pub mod jobdecomp;
 pub mod jobrestart;
 pub mod matrix;
+pub mod memat;
 pub mod mtcheck;
 pub mod offhist;
 pub mod parity;

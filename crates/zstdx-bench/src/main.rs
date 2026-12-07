@@ -97,6 +97,9 @@ enum Command {
     /// against the multithreaded frame's; with cfg_dump, the resolved
     /// matcher configuration of both entries side by side.
     Stmdiff(cmd::stmdiff::Args),
+    /// Peak-memory cell for the field write-feed caller shape, output
+    /// discarded (see `cmd::memat`).
+    Memat(cmd::memat::MematArgs),
 }
 
 fn main() {
@@ -122,5 +125,6 @@ fn main() {
         Command::Twinspect(args) => cmd::twinspect::run(&args),
         Command::Jobrestart(args) => cmd::jobrestart::run(&args),
         Command::Stmdiff(args) => cmd::stmdiff::run(&args),
+        Command::Memat(args) => cmd::memat::run(&args),
     }
 }
