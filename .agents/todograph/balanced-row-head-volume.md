@@ -1,13 +1,14 @@
 ---
 id: balanced-row-head-volume
-description: "The balanced cells' instruction residue is the RowHead cold-start head, not the row matcher"
-status: open
+description: "The RowHead cold-start head is priced per phase and cut: the band parses its head span with the row twin"
+status: done
 priority: 2
 type: task
 tags: [encode, matchers, balanced]
-created_at: 2026-12-07T18:10:00.000000000Z
-updated_at: 2026-12-07T18:10:00.000000000Z
+created_at: 2026-12-07T18:10:00Z
+updated_at: 2026-12-07T11:06:00.787016519Z
+done_at: 2026-12-07T11:05:59.250048294Z
 ---
-The R131 lane N per-symbol split of 8 MiB `bench/corpus/jsonreal.raw` and `textreal.raw` slices at level 9 (libzstd 1.6.0 from the `zstd-sys` 2.2.0 sources, events pinned by throwaway counter builds on both sides) puts the row matcher at or below C's per-event cost: 392 against 534 Ir per search and 50 against 88 per verified candidate on jsonreal, 439 against 503 and 44 against 56 on textreal, at 0.5-0.8x its searches, with the entropy side also cheaper. The whole-encode excess is the `BalancedStore::RowHead` cold-start head, 184.3M Ir on jsonreal (24.7% of the encode) and 417.5M on textreal (18.6%), which libzstd does not run at all. The head is the class verdict's ratio buyer (+2.5% textreal size without it), so the item is not "remove the head" but "price the head per byte and per emitted byte against the row's own scan".
+The R131 lane N split put the balanced cells' whole encode excess on the `BalancedStore::RowHead` cold-start head, 184.3M Ir on jsonreal (24.7%) and 417.5M on textreal (18.6%), and the R132 lane B price resolved its phases on the same 8 MiB level-9 slices: the DUBT search is 70.4% and 76.0% of the nine-block head pass, the S4 fill 6.6% and 4.0%, the block driver plus seq emit 8.4% and 11.3%, and the handoff another 26.0M (22.0 Ir per position) on both shapes. The fill is already lazy and the handoff removal moves the encode by only -15.8M and -46.2M including its knock-on, so the two history-sharing forms cannot pay and the residue is the tree's per-search volume at the ratio-pinned S4 depth.
 
-The lane landed only the candidate buffer's per-search zeroing (-0.68% and -0.87% whole-encode Ir, wall flat) and falsified the rest of the row-body candidates, so the reopening condition is a head-side accounting: the head parses the first 1.125 MiB through the DUBT tree at 156 and 354 Ir per byte on jsonreal and textreal against the row's 59, and the catch-up fill it hands over costs the same 26.0M on both shapes. A candidate has to show which share of that is the tree's search depth, the S4 ladder's fill, or the handoff, on the same counter build so the events stay pinned. The tables are in docs/src/dev/perf/matchers.md and the falsified row-body shapes in docs/src/dev/negative/matchers.md.
+The head's ratio value is the generated `text` shape (+2.53% size without it), against +0.058% jsonreal and +0.080% textreal, and no exact-twin scan separates the shapes, so the band now resolves `BALANCED_ROW_HEAD_COLD_START = false` and parses its head span with the row twin, with the head's code kept behind that const. Whole-encode Ir moves -16.31% on jsonreal and -7.75% on textreal, the locked A/B moves jsonreal.balanced x1.103 and textreal.balanced x1.069 with the controls flat, and the 120-cell geometric mean moves +9.51% to +9.45%. The tables, per-cell ratio deltas and gates are in docs/src/dev/perf/matchers.md; the bounded forms are in docs/src/dev/negative/matchers.md. The reopen condition is a head discriminator that separates the tiled `text` shape from textreal, or a band policy keyed on something other than the content class.

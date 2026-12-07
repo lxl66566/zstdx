@@ -1046,10 +1046,103 @@ The per-symbol split of the same pass (Ir, targets' whole encode first):
 | head catch-up fill | 26.0M | absent | 26.0M | absent |
 | entropy emit | 28.6M | 39.7M | 91.3M | 117.9M |
 
-Per event the row matcher is at or below libzstd's cost: 392 Ir per search and 50 per verified candidate on jsonreal against 534 and 88, and 439 and 44 on textreal against 503 and 56 (our search symbol carries the extend, libzstd's `ZSTD_count` sits outside its search symbol at 71.9M and 236.6M). The whole-encode excess is the cold-start head: 184.3M on jsonreal (24.7% of the encode, 158.3M of tree plus 26.0M of catch-up fill) and 417.5M on textreal (18.6%), where libzstd runs no head. The head is the class verdict's ratio buyer (+2.5% textreal size without it, recorded above), so the balanced row's wall gap is not removable volume inside the row body.
+Per event the row matcher is at or below libzstd's cost: 392 Ir per search and 50 per verified candidate on jsonreal against 534 and 88, and 439 and 44 on textreal against 503 and 56 (our search symbol carries the extend, libzstd's `ZSTD_count` sits outside its search symbol at 71.9M and 236.6M). The whole-encode excess is the cold-start head: 184.3M on jsonreal (24.7% of the encode, 158.3M of tree plus 26.0M of catch-up fill) and 417.5M on textreal (18.6%), where libzstd runs no head. The head is a class verdict's ratio buyer, and the shape that pays for it is the generated `text` shape (+2.53% size without it; the real textreal and jsonreal cells read +0.080% and +0.058%, corrected in the head's own section below), so the balanced row's wall gap is not removable volume inside the row body.
 
 The one fixed per-search cost the split still named is the candidate buffer's initialization. `row_search_cap` opened with `[0u32; CAND_CAP]`, a 64-256 B stack store per search that no read touches: phase 1 writes slots `[0, n)` and phase 2 reads exactly that prefix. The landed form builds the buffer out of `MaybeUninit` slots, writes each admitted candidate with `MaybeUninit::write`, and reads the prefix back as a `u32` slice through `from_raw_parts`, with the write-before-read invariant stated at both ends. No arithmetic changes, so the output is byte-identical by construction and measured: `dump --all-levels` over 42 frames and `dump --stream --all-levels` over 168 diff empty against the 28caeeae baseline, and the suites are green.
 
 Whole-encode Ir on the same slices and pass: jsonreal 746,791,301 to 741,741,039 (-0.68%) and textreal 2,249,053,379 to 2,229,373,782 (-0.87%). The locked position-balanced interleaved A/B, eight rounds a side on 32 MiB `jsonreal.raw` and `textreal.raw` at level 9 (three and two encode iterations per round): jsonreal.balanced 198 to 199 MiB/s, median x 0.9951 with six of eight rounds at or below 1.000, and textreal.balanced 57 to 57 MiB/s, median x 1.0000 within a 0.91-1.06 round spread. The cut is below the wall's resolution, so it lands on the instruction count with the wall flat, the same shape as the fastest tier's emit split.
 
 The first form of the same change, reading the prefix back with `for i in 0..n { cands[i].assume_init() }`, cost 767,780,697 (+2.81%) and 2,346,594,470 (+4.34%): the index loop kept the bounds check and the per-slot load, which outran the removed zeroing by 3-4x. It is recorded in the [matcher negative results](../negative/matchers.md) with the register re-roll note.
+
+### The balanced row's cold-start head: priced and cut
+
+R132 lane B priced the `BalancedStore::RowHead` head that the R131 lane N split left as the balanced cells' whole excess, then cut it. Method is the round's: whole-program callgrind (`--dump-instr=yes`, `--cache-sim=no`, one `prof enc 9 1` pass per build) on 8 MiB slices of `bench/corpus/jsonreal.raw` and `textreal.raw` at level 9, with the head's DUBT events counted in a throwaway `--features scan_census` build on the same pass. The head parses the frame's first `HEAD_LIMIT` = 1.125 MiB (1,179,648 B, nine 128 KiB blocks) through the btlazy2 driver at `HEAD_KNOBS = bt_knobs(4, 20)`, then hands the whole span to the row tables through one `catch_up_insertions` pass. The pricing build reads the head's block pass at 180.2M Ir on jsonreal and 408.1M on textreal, i.e. 152.8 and 346.0 Ir per byte of head span (the `find_best_inner` plus `run_block_lazy` self sums at 162.2M and 392.0M reproduce the R131 lane N figures of 158.3M and 391.5M; the inclusive form below adds the inlined count primitives and the seq emit).
+
+<!-- prettier-ignore -->
+| head phase, 8 MiB l9 | jsonreal Ir | jsonreal Ir/B | textreal Ir | textreal Ir/B | share json | share text |
+|---|---:|---:|---:|---:|---:|---:|
+| DUBT search (`find_best_inner`, inclusive) | 145.1M | 123.0 | 329.8M | 279.6 | 70.4% | 76.0% |
+| S4 fill (`fill_range`, inlined) | 13.6M | 11.5 | 17.3M | 14.7 | 6.6% | 4.0% |
+| block driver plus seq emit (self) | 17.3M | 14.7 | 49.0M | 41.5 | 8.4% | 11.3% |
+| head pass total (9 blocks, inclusive) | 180.2M | 152.8 | 408.1M | 346.0 | | |
+| handoff (`catch_up_insertions`) | 26.0M | 22.0 | 26.0M | 22.0 | 12.6% | 6.0% |
+| head plus handoff share of the encode | 206.2M | | 434.0M | | 27.4% | 19.1% |
+
+The census prices the search share per event. The head runs 119,667 searches on jsonreal (one per 9.9 B) and 398,209 on textreal (one per 3.0 B) at 2.81 and 3.48 descent compares per search (mean compare 22.9 and 7.7 B), 2.43 and 2.12 unsorted-walk steps and 1.44 and 1.12 batch-sort descents per search, over 1.06M and 0.78M filled positions. The third and fourth rows are what any parse of those bytes pays, so the head-specific work is the search plus the fill plus the handoff, and two of the three documented forms are bounded by this table before any code moves: the fill is already lazy (bounded by the last search position) at 11.5-14.7 Ir per byte, and the handoff is one dense scan-equivalent row fill at 22.0 Ir per position. Sharing the row's history cannot remove either insert, because the tree's `hash5` heads and the row's `row_hash_at` buckets are different tables, so a fused pass saves only the loop overhead on top of the same stores; an ablation that drops the handoff entirely (bytes change, pricing only) moves the encode by -15.8M on jsonreal and -46.2M on textreal, of which the 26.0M symbol is the direct term and the rest is the knock-on parse difference. The measured split therefore names the search: 70-76% of the head is the tree's per-search volume at the ratio-pinned S4 depth, whose per-event codegen is the R131 lanes B and F class and is not reopened here.
+
+The landed form is the class cut, not a parse change. `BalancedStore::RowHead` keeps its alphabet bar and its own `RowAttempts::Stock` budget, but `balanced_row_params` now resolves the band through `BALANCED_ROW_HEAD_COLD_START = false`, which drops the `with_head` parameter for the band alone: those frames parse the head span with the row twin, whose history the scan builds itself. The head's code (`HEAD_LIMIT`, `HEAD_KNOBS`, `head_eligible`, the btlazy bridge and the handoff) stays in place behind that one const, so a future band policy is a one-line re-key, and the row-9 chain ladder entry keeps its runtime `HEAD_SYMS_MIN` gate untouched (the same 48-symbol bar as the storage verdict, so its flag stays inert on the class it serves).
+
+Whole-encode Ir on the pricing slices: jsonreal 752,600,447 to 629,813,400 (-16.31%) and textreal 2,268,735,058 to 2,092,916,293 (-7.75%). Single-shot `prof enc 9 5` reads on the same slices move 148 to 205 MiB/s and 49 to 63. The locked position-balanced interleaved A/B (eight rounds a side, one pinned core, three and two encode iterations per round, exclusive machine lock; `prof enc` seconds, ratio = new/base per round):
+
+<!-- prettier-ignore -->
+| cell | base median | new median | median ratio ±MAD | speed |
+|---|---:|---:|---:|---:|
+| jsonreal.balanced | 0.488 s | 0.445 s | 0.9065 ±0.0084 | x1.103 |
+| textreal.balanced | 1.140 s | 1.056 s | 0.9357 ±0.0210 | x1.069 |
+| json.fastest (control) | 0.144 s | 0.144 s | 0.9966 ±0.0104 | flat |
+| dll100.fastest (control) | 0.577 s | 0.565 s | 0.9930 ±0.0096 | flat |
+| dll100.balanced (control) | 0.659 s | 0.663 s | 0.9993 ±0.0149 | flat |
+| json.opt (control) | 3.843 s | 3.937 s | 1.0210 ±0.0293 | see below |
+
+The `json.opt` control shares no code path with the change (level 17 never sets `dubt_head`) and is the only cell whose median leaves 1.00: a first session read 1.0649 ±0.0834 and a re-run 1.0210 ±0.0293 over the same eight-round shape, with rounds spanning 0.88 to 1.24, so the reading is the slowest cell's drift and the placement lottery at this machine's three-lane load rather than the swap. The two fastest cells and both dll100 controls are flat. The wall conversion again trails the instructions: jsonreal's 16.31% Ir cut buys 9.4% of wall and textreal's 7.75% buys 6.4%, because the removed DUBT walk is the latency-tolerant path.
+
+The ratio is priced per cell, and the names are load-bearing: `text` is the generated source-tree tile shape (`bench/corpus/text.raw`) and `textreal` the real English-prose payload (`bench/corpus/textreal.raw`). Sizes are the `ratio` sweep's one-pass cells on the 32 MiB payloads (ours first, against the same zstd 1.6.0 reference on both builds):
+
+<!-- prettier-ignore -->
+| cell, balanced | base B | new B | delta | vs zstd |
+|---|---:|---:|---:|---:|
+| jsonreal.bulk-st | 2,828,334 | 2,829,985 | +1,651 (+0.058%) | -9.915% to -9.862% |
+| jsonreal.bulk-mt4 | 2,852,298 | 2,853,955 | +1,657 (+0.058%) | -9.835% to -9.782% |
+| jsonreal.stream-st | 2,828,337 | 2,828,988 | +1,651 (+0.058%) | -9.974% to -9.922% |
+| textreal.bulk-st | 10,379,907 | 10,388,175 | +8,268 (+0.080%) | -0.603% to -0.523% |
+| textreal.bulk-mt4 | 10,434,286 | 10,442,320 | +8,034 (+0.077%) | -0.179% to -0.102% |
+| textreal.stream-st | 10,379,910 | 10,388,178 | +8,268 (+0.080%) | -0.627% to -0.548% |
+| text.bulk-st | 87,231 | 89,436 | +2,205 (+2.528%) | +1.653% to -0.853% |
+| text.bulk-mt4 | 87,247 | 89,452 | +2,205 (+2.527%) | +1.664% to -0.842% |
+| text.stream-st | 87,234 | 89,439 | +2,205 (+2.528%) | +1.706% to -0.802% |
+
+The open stream-mt cells of all three shapes are unchanged: the stream MT side runs no storage substitution, so it never carried the head (todograph item 42). The full 120-cell sweep's geometric mean over the zstd reference moves +9.51% to +9.45%, i.e. -0.06 points, and the swept cells are exactly the three `text.balanced` ST/bulk-write cells above, with the worst cell moving from `text.opt.stream-mt` (-0.31%) to `text.balanced.bulk-st` (-0.85%).
+
+The attribution the R131 record carried is corrected here: the head's ratio buyer is the generated `text` shape at +2.53%, not textreal, which reads +0.080% and jsonreal +0.058%. The `text` frame compresses 32 MiB to 87 KiB and its whole parse is the cold-start selection, so the tree's oldest-first order is worth a percent there and almost nothing on the real payloads; the trade is the two flagship real cells' 9-7% wall for that one cell's size. No byte-level discriminator separates the two: an exact-twin scan over the first 128 KiB (latest-wins 8-byte keys at 64-byte stride, forward common length >= 512 B) reads 0 on both `text` and textreal, the 64-byte form reads 0.05% against 0, and the denser class is jsonreal at 0.24%, so the cut is per class by construction and is recorded rather than screened.
+
+Gates: `dump --all-levels` 42 frames differs in exactly the three level-9 frames (`jsonreal`, `text`, `textreal`), `dump --stream --all-levels` 168 frames in exactly six (`{jsonreal,text,textreal}` x `{.stream,.stream-pledged}` at level 9, the MT cells follow their storage substitution and are unchanged), and the mt4 bulk grid 42 frames in the same three. Both dumpers roundtrip, the `ratio` sweep roundtrips every cell through both decoders, and the zstd CLI decodes every one of the nine changed frames to its byte-identical raw payload. Suites: 599 debug, 594 release, 325 no-default-features and 599 paranoid.
+
+The reopen condition is a head discriminator that separates the tiled `text` shape from textreal (or a band policy keyed on something other than the content class, with the ratio delta priced per cell first).
+
+### The ladder's cold-start bands: roster and pricing (R132)
+
+R132 lane B priced and cut the `BalancedStore::RowHead` head, and this lane asked the same question of every other row. Read against the ladder, the roster is smaller than the round map assumed: the DUBT head matcher is row 9's alone, and the ladder's only other cold-start band is the Best tier's probe step. `LEVEL_PARAMS` reaches `dubt_head` through `with_head` on row 9 only; `head_eligible` then requires a chain or row strategy, a non-shrunk reach verdict and a declared length at or above `HEAD_MIN_TOTAL` (4 MiB), and `fill_window_grid` arms the head on an empty strip alone, so a dictionary frame's prefilled start is warm and the `SmallDictRow` band's <= 16 KiB frames never qualify. The opt and ultra rows (16-22) carry no head and no cold-start phase at all: their frame-head work is class verdicts (storage, attempts, `BtDomain`, LDM arming). Row 9 itself separates three ways, and only one still runs a head: the chain class (fewer than 48 sampled symbols, json 39 and skewed 16) keeps `dubt_head` true but `head_block` reads the same 48-symbol bar, so it is inert; the `Row` class (96 and above, dll 108-213) runs no head; the `RowHead` twin (48-96, text 66-79, textreal 82, jsonreal 76) is lane B's cut. The stream MT entry runs no storage substitution at all (todograph item 42).
+
+The Best tier (rows 13-15) carries the ladder's remaining cold-start band, and it is a probe step rather than a second parse: `bt_lazy_step` puts the frame's first four blocks (`BT_DENSE_LIMIT` = 512 KiB) on libzstd's exact lazy step (`1 + (pos - anchor) >> 8`, a literal run under 256 bytes probes every position), behind the same 48-symbol gate, and the steady miss ramp (`1 + miss >> 2`) elsewhere. The band is the row's own tree, fill and emit; unlike lane B's head there is no separate matcher, no handoff and no second table fill.
+
+Method is lane B's: whole-program callgrind (`--dump-instr=yes --auto=no --cache-sim=no`, one `prof enc 13 1` pass per binary) on 8 MiB slices of `bench/corpus/{jsonreal,textreal}.raw` for the band's share of the cell, and on 512 KiB prefixes (exactly the band's four blocks) for the phase split, with the cut built as `BEST_ROW_HEAD_DENSE_STEP` (one early `LazyStep::Ramp` return in `bt_lazy_step`, every band branch kept behind it).
+
+| band, 512 KiB span, level 13 | jsonreal | textreal |
+|---|---:|---:|
+| band-only prefix Ir, stock | 92.97M | 180.14M |
+| band-only prefix Ir, cut | 86.71M (-6.73%) | 176.40M (-2.07%) |
+| removed Ir per head byte | 11.9 | 7.1 |
+| band's share of the 8 MiB encode | 5.39M, 0.395% | 2.87M, 0.078% |
+| phase split, search `find_best_inner` | 70.3% (65.38M) | 74.9% (134.90M) |
+| phase split, driver plus seq emit `run_block_lazy` | 17.6% (16.36M) | 18.4% (33.16M) |
+| phase split, extends `count_from*` | 7.3% (6.77M) | 1.8% (3.24M) |
+| phase split, entropy emit | 1.8% (1.63M) | 2.7% (4.82M) |
+| removed: search / driver plus emit / extends | -4.52M / -1.54M / -0.14M | -2.58M / -1.00M / -0.06M |
+
+The band's price is an order of magnitude below lane B's head: 11.9 and 7.1 Ir per head byte against 152.8 and 346.0, because the tree's search, fill and emit are the row's own parse and the band only pays the probe step's finer granularity. Its phase split is nonetheless the same shape, search 70-75% and driver plus emit 18%, i.e. the per-search volume R131 lanes B and F closed, so no band-specific codegen sits in it.
+
+The cut ends sparser on every cell it touches, and buys no wall on the row's real cells. Per-cell deltas over the 32 MiB payloads (`bulk-st` shown; the other three modes carry the same delta, +316, +263 and +770 B):
+
+| cell, level 13 | stock B | cut B | delta | vs zstd |
+|---|---:|---:|---:|---:|
+| text.best.bulk-st | 86,916 | 87,232 | +316 (+0.364%) | +0.04% to -0.32% |
+| jsonreal.best.bulk-st | 2,749,265 | 2,749,528 | +263 (+0.0096%) | +12.94% to +12.93% |
+| textreal.best.bulk-st | 9,746,812 | 9,747,582 | +770 (+0.0079%) | +3.38% to +3.37% |
+
+Every other cell is byte-identical, because the 48-symbol gate already routes the json (39) and skewed (16) classes to the ramp: the 120-cell sweep's geometric mean moves +9.45% to +9.43% (-0.02 points) on exactly the four `text.best` cells, the eight real-cell comparisons move +8.12% to +8.11%, and the full-ladder bulk dump moves 3 of its 42 frames (`jsonreal`, `text`, `textreal` at level 13 only).
+
+The locked position-balanced interleaved A/B (eight rounds a side, one pinned core, exclusive machine lock, ratio = cut/stock per round) reads the band as wall-neutral: jsonreal.best 2.472 against 2.469 s median (median ratio 1.0053), textreal.best 4.334 against 4.365 s (0.9981), text.best 0.578 against 0.579 (0.9983), with the controls flat at json.fastest 0.9974 and json.opt 0.9906 over six rounds. A first, single-shot session read text.best at 612 to 714 MiB/s (+17%); the interleaved rounds do not reproduce it, so that reading was a cold-cache artifact of the first pass.
+
+The verdict is keep. The cut ends sparser on all three cells it moves and the row's real cells read flat wall, so the class rule (denser or equal preferred) refuses it, and the band's own budget at 0.4% and 0.08% of the encode bounds the Best tier's x1.9 textreal gap as not a cold-start term. A band policy on rows 16-22 has nothing to act on, and the dictionary-armed and stream-MT entries never arm a head.
+
+The cut was gated as a landing candidate even though it was refused: the bulk dumper roundtrips every frame, the ratio sweep roundtrips every cell through zstdx's `FrameDecoder` and the zstd CLI decoder, and the reverted tree rebuilds byte-identical to the base under `dump --all-levels` (42 of 42 frames).

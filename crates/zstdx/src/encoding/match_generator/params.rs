@@ -1025,10 +1025,9 @@ pub(crate) enum BalancedStore {
     /// [`BalancedStore::Row`] plus the DUBT cold-start head (text-class
     /// heads): the row shares the chain's newest-first cold-start
     /// deficit — nearer-shorter candidates while no cross-tile history
-    /// exists — which the tree's oldest-first order closes (text
-    /// measured +2.5% size without it; dll paid the head's btlazy parse
-    /// as pure wall cost for +0.07% size, so the head rides the narrower
-    /// wide class only).
+    /// exists — which the tree's oldest-first order closes. The band
+    /// keeps the head's code but not its parse
+    /// ([`BALANCED_ROW_HEAD_COLD_START`]).
     RowHead,
 }
 
@@ -1059,6 +1058,19 @@ pub(crate) fn balanced_store(head: &[u8]) -> BalancedStore {
     }
 }
 
+/// Whether the [`BalancedStore::RowHead`] band runs the cold-start DUBT
+/// head. The class verdict keeps the band (its alphabet separates it from
+/// the dll class's [`BalancedStore::Row`], which takes the dieted attempts
+/// budget), but the head's parse is a per-frame cost the band's own
+/// content does not repay: on 8 MiB level-9 slices the head plus its
+/// handoff is 27.4% (jsonreal) and 19.1% (textreal) of the encode for
+/// +0.058% and +0.080% size on the 32 MiB cells, while the tiled `text`
+/// shape is its one real buyer at +2.53%. The head's code stays behind
+/// this switch so a future band policy can re-key it without re-deriving
+/// the parse. No head-byte discriminator separates `text` from textreal
+/// (the exact-twin scans read 0 on both), so the choice is per class.
+const BALANCED_ROW_HEAD_COLD_START: bool = false;
+
 /// The balanced row's row-storage twin (see [`BalancedStore`]): libzstd's
 /// own L9 geometry (H21 at rowLog 4, 15 attempts, lazy2) at this ladder's
 /// W26 window and LDM far domain, with the search domain capped at W24 —
@@ -1069,7 +1081,7 @@ pub(crate) fn balanced_store(head: &[u8]) -> BalancedStore {
 const fn balanced_row_params(store: BalancedStore) -> LevelParams {
     let p = with_ldm(with_chain_reach(row(21, 4, 1 << 26, 16, 2), 1 << 24));
     match store {
-        BalancedStore::RowHead => with_head(p),
+        BalancedStore::RowHead if BALANCED_ROW_HEAD_COLD_START => with_head(p),
         _ => p,
     }
 }
