@@ -34,7 +34,7 @@ The decoder side's offset resolution carries `NonZero` since 2026-11-03. `do_off
 
 ### Compile-time constant proof
 
-The ladder geometry in `params_for_*` and `adjust_params` is `const fn`. A `const _` walk over level 0..=22 and src_log 2^10..=2^27 asserts every relation that `resize_tables` relies on. A pair walk pins `LADDER_ROW_COLLISIONS == 132`, which is the same row count at different hash logs, the precondition of the third defect in the [encoder edges](encparity.md) review, and the Row arm cites it. A bad ladder edit now fails the build. This was verified live with a corrupted row and a shifted hash, and both trip it.
+The ladder geometry in `params_for_*` and `adjust_params` is `const fn`. A `const _` walk over level 0..=22 and src_log 2^10..=2^27 asserts every relation that `resize_tables` relies on. A pair walk pins `LADDER_ROW_COLLISIONS`, which is the same row count at different hash logs, the precondition of the third defect in the [encoder edges](encparity.md) review, and the Row arm cites it. A bad ladder edit now fails the build. The walk covers distinct geometry only (36,570 cells, one length representative per class and the windows that class can clamp), which keeps it inside the const evaluator's `long_running_const_eval` budget; [matchers](../perf/matchers.md) prices the grid. This was verified live with a corrupted row and a shifted hash, and both trip it.
 
 ### Debug detection
 

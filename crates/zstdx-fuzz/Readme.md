@@ -4,6 +4,14 @@ cargo-fuzz targets over the zstdx codecs. They use cargo-fuzz 0.13 on nightly, a
 
 This page answers which fuzz targets exist, how to run a bounded smoke test, how to keep the seed corpus small, and how to run a long campaign over large payloads.
 
+## Build gate
+
+```sh
+cargo check --manifest-path crates/zstdx-fuzz/Cargo.toml --bins
+```
+
+The crate is its own workspace, so `cargo build`, `cargo test`, clippy and the tag-push CI jobs never compile it. This check parses and type-checks all ten targets, and `bench/pass.sh` runs it before its release build, because that is the local driver a contributor runs; `smoke.sh` stays a campaign tool, instrumented and minutes per target. It needs no nightly: the targets compile on stable without `--cfg fuzzing`, `-Zsanitizer` or coverage flags, and one `cargo fuzz build <target>` remains the check for the instrumented form, which does need nightly. Cost is 0.6 s on a warm compiler cache and 26 s cold, and a folded string literal fails it in 0.2 s.
+
 ## Targets
 
 | target | surface |

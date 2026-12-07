@@ -1457,15 +1457,17 @@ fn small_dict_opt_row(level: i32, window: usize, shape: InputShape) -> Option<Le
 /// same-row-count/different-head-span row-level pairs found (the R68
 /// rows-kept lockstep precondition — see `resize_tables`'s Row arm).
 ///
-/// The grid is the full cross product the runtime can reach through
+/// The grid is the distinct-geometry cross product reachable through
 /// `params_for_row`: every level 0..=22, every head-verdict axis
-/// (`SmallSrcRow` × `RowAttempts` × `BtDomain`), every source-length cell that changes
-/// the geometry — `Some(1 << src_log)` for src_log 10..=27 (the exact
-/// powers of two, whose `ceil_log2` is the log itself) plus the
-/// unknown-length cell — and, since todo 26, the forced-window axis
-/// (`None` plus 10..=27): the geometry clamp runs on the unknown length
-/// too, so every (len × window) cell must keep the domain/geometry
-/// relations below.
+/// (`SmallSrcRow` × `RowAttempts` × `BtDomain`), one source-length
+/// representative per class the geometry reads (the unknown length plus the
+/// largest power of two at or below each of [`SMALL_SRC_CLASS_L4_MAX`] and
+/// [`SMALL_SRC_MAX`], and the format's widest length) and, since todo 26, the
+/// forced-window axis (`None` plus 10..=27 up to the representative's own
+/// log): the geometry clamp runs on the unknown length too, so every
+/// (len × window) cell must keep the domain/geometry relations below. Cells
+/// a class or the clamp makes identical are walked once; that is what keeps
+/// the evaluation inside the const evaluator's step budget.
 ///
 /// Relations proven per cell (a violation fails the build):
 /// - `hash_log` stays within 10..=30, so `1 << hash_log` fits a usize head span on every target;
@@ -1675,21 +1677,38 @@ const fn prove_ladder_geometry() -> usize {
     let mut variant = 0usize;
     while variant < VARIANTS.len() {
         let (row, attempts, store, bt_domain) = VARIANTS[variant];
-        // Axis value 0 is the unknown cell (`None`); 10..=27 the known
-        // powers/clamps. Every axis value pairs with every other.
-        let mut w_axis = 0u32;
-        while w_axis <= 18 {
-            let window_log = if w_axis == 0 {
-                None
-            } else {
-                Some(w_axis + 9)
+        // Source-length axis: `params_for_row` reads the length only through
+        // the small-src threshold, the level-4 class threshold and the source
+        // log clamp, so one representative per class covers every cell the
+        // runtime can reach — the unknown length, each class's largest power of
+        // two, and the format's widest length.
+        const SOURCE_CELLS: [Option<u64>; 4] = [
+            None,
+            Some(1 << SMALL_SRC_CLASS_L4_MAX.trailing_zeros()),
+            Some(1 << SMALL_SRC_MAX.trailing_zeros()),
+            Some(1 << 27),
+        ];
+        let mut src_axis = 0usize;
+        while src_axis < SOURCE_CELLS.len() {
+            let len = SOURCE_CELLS[src_axis];
+            // Window-axis value 0 is the natural window (`None`), the rest a
+            // forced log 10..=27. A known length clamps a forced window down
+            // to `min(window_log, src_log)` (`adjust_params`), so a window
+            // above the cell's own log reproduces the saturated cell exactly
+            // and the walk stops there. The unknown-length row has no source
+            // clamp, and level 0 skips the adjustment entirely but keeps
+            // window-independent relations and row geometry, so those cells
+            // walk every window.
+            let w_max = match len {
+                None => 18,
+                Some(n) => n.trailing_zeros() - 9,
             };
-            let mut src_axis = 0u32;
-            while src_axis <= 18 {
-                let len = if src_axis == 0 {
+            let mut w_axis = 0u32;
+            while w_axis <= w_max {
+                let window_log = if w_axis == 0 {
                     None
                 } else {
-                    Some(1u64 << (src_axis + 9))
+                    Some(w_axis + 9)
                 };
                 let shape = InputShape { len, window_log };
                 // The cell's row-family geometry, for the pair walk below.
@@ -1770,9 +1789,9 @@ const fn prove_ladder_geometry() -> usize {
                     }
                     i += 1;
                 }
-                src_axis += 1;
+                w_axis += 1;
             }
-            w_axis += 1;
+            src_axis += 1;
         }
         variant += 1;
     }
@@ -1784,15 +1803,16 @@ const fn prove_ladder_geometry() -> usize {
 /// rehead branch. A ladder edit that moves this number fails the build —
 /// re-verify the lockstep branch in `resize_tables` (the R68 bug #3
 /// precondition: same row count at different hash logs).
-// The verdict axes grew to thirty cells (the btlazy domain verdict's
-// dense class tripled them; BtDomain cannot change row-strategy
-// geometry — the Near and Dense substitutions only touch
-// Strategy::BtLazy rows — so the count tripled exactly, 3 x 4148),
-// pushing the full-grid walk past the lint's step budget; the proof
-// itself is finite and completes.
-#[allow(long_running_const_eval)]
+// The verdict axes are thirty cells (the btlazy domain verdict's dense
+// class tripled them; BtDomain cannot change row-strategy geometry — the
+// Near and Dense substitutions only touch Strategy::BtLazy rows — so the
+// count tripled exactly, 3 x 840). The walk is 30 x 53 x 23 cells: one
+// representative per source-length class times the windows that class can
+// clamp, so every cell with distinct geometry is walked once. The undeduped
+// 30 x 361 x 23 grid is what overran the const evaluator's
+// long_running_const_eval budget.
 const LADDER_ROW_COLLISIONS: usize = prove_ladder_geometry();
 const _: () = assert!(
-    LADDER_ROW_COLLISIONS == 12444,
+    LADDER_ROW_COLLISIONS == 2520,
     "row-geometry collision count moved: re-verify resize_tables' rows-kept lockstep branch"
 );

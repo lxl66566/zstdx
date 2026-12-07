@@ -12,7 +12,7 @@ This page maps the test suites, lists the gate commands, and records the flake, 
 | FFI C harness | `crates/zstdx-ffi/tests/run-c.sh` + `harness.c` | parity against the reference `libzstd.a` itself, including estimate sizes that embed reference struct layouts |
 | CLI end-to-end | `crates/zstdx-cli/tests/` | zstd 1.5.7 observable behavior through the real binary: exit codes, diagnostic lines byte for byte, default names, stdin/stdout flows (`cli.rs`), `-l` parity against the system zstd (`list.rs`), `--train` (`train.rs`), `--patch-from` interop (`patch.rs`), `--adapt` (`adapt.rs`); shared harness in `tests/common/mod.rs` |
 | bench tool unit tests | next to their code in `crates/zstdx-bench/src/` | the numeric surface the gates read: stats median/MAD (`common.rs`), the ratio-verdict delta and geo-mean math (`cmd/ratio.rs`), level parsing (`cmd/emitframe.rs`), band filters (`cmd/offhist.rs`, feature-gated) |
-| fuzz | `crates/zstdx-fuzz/` (own workspace) | ten cargo-fuzz targets over codecs and interop; not part of `cargo test` at all |
+| fuzz | `crates/zstdx-fuzz/` (own workspace) | ten cargo-fuzz targets over codecs and interop; not part of `cargo test` at all, its compile gate is the `cargo check --manifest-path crates/zstdx-fuzz/Cargo.toml --bins` below |
 
 The zstdx lib suite is where MT and streaming coverage lives: `stream::tests::mt*`, `encoding::mt`, `decoding::mt` and the `mt_piece_decode` binary are the thread-heavy subset referenced below.
 
@@ -34,9 +34,15 @@ cargo test --profile paranoid -p zstdx
 
 # doctests (25 in the zstdx lib; nextest does not run them)
 cargo test --doc --workspace --exclude zstdx-gungraun
+
+# fuzz targets: own workspace, so every gate above skips them; parses and
+# type-checks all ten without instrumentation flags
+cargo check --manifest-path crates/zstdx-fuzz/Cargo.toml --bins
 ```
 
 CI runs the workspace, doctest and no-default-features gates through nextest plus the doctest companion on ubuntu (`.github/workflows/test.yml`), the paranoid gate on a separate workflow, and the FFI C harness against a pinned reference checkout.
+
+The fuzz crate is outside every gate above, and the workflows fire on tag pushes only, so a workflow job would report a broken target at release time instead of at the commit that broke it. Its check is wired as `bench/pass.sh`'s preflight, which runs it under the shared lock before the release build: 0.6 s on a warm compiler cache, 26 s cold.
 
 ### nextest
 

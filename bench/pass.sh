@@ -63,6 +63,13 @@ for f in bench/big/multi.zst3 bench/big/multi_small.zst3 bench/big/multi_balance
 done
 
 mkdir -p "$out"
+# crates/zstdx-fuzz is its own workspace, so no workspace gate reaches it, and
+# a rustfmt fold once left a target unparseable for eleven days. Parse and
+# type-check every target here, without instrumentation flags: the instrumented
+# form stays `cargo fuzz build <target>`, minutes per target under nightly.
+echo "== checking the fuzz targets (own workspace) =="
+flock -s "$LOCK" cargo check --manifest-path crates/zstdx-fuzz/Cargo.toml --bins --target-dir target
+
 echo "== building (release, one build for every section) =="
 CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8} cargo build --release -p zstdx-bench
 
