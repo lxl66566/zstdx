@@ -46,10 +46,11 @@ impl io::Write for Discard {
 fn hwm_mib() -> f64 {
     if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(kb) = rest.split_whitespace().next() {
-                    return kb.parse::<f64>().map_or(0.0, |kb| kb / 1024.0);
-                }
+            if let Some(kb) = line
+                .strip_prefix("VmHWM:")
+                .and_then(|rest| rest.split_whitespace().next())
+            {
+                return kb.parse::<f64>().map_or(0.0, |kb| kb / 1024.0);
             }
         }
     }

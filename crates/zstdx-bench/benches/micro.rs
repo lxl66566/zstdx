@@ -82,9 +82,9 @@ fn frame_of(shape: &str) -> &'static LazyLock<Vec<u8>> {
 }
 
 fn bench_in(group: &str, id: &str, bytes: u64, body: impl FnMut() + 'static) -> BenchSpec {
-    let mut spec = bench_fn(id, body).throughput(Throughput::Bytes(bytes));
-    spec.group = vec![group.to_owned()];
-    spec
+    bench_fn(id, body)
+        .throughput(Throughput::Bytes(bytes))
+        .group([group])
 }
 
 fn pair_in<I: 'static>(
@@ -95,9 +95,10 @@ fn pair_in<I: 'static>(
     candidate: impl Fn(&I) + 'static,
     baseline: impl Fn(&I) + 'static,
 ) -> AbPairSpec {
-    let mut spec = ab_pair(id, setup, candidate, baseline).throughput(Throughput::Bytes(bytes));
-    spec.group = vec![group.to_owned()];
-    spec
+    ab_pair(id, setup, candidate, baseline)
+        .throughput(Throughput::Bytes(bytes))
+        .group([group])
+        .with_arm_names("zstdx", "zstd")
 }
 
 /// `prefill_window` on the 1 MiB corpus tail, mirroring the `prefill`

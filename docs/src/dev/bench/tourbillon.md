@@ -44,6 +44,14 @@ The landing run's pair table, recorded as the gate's starting baseline. Decode: 
 
 The tourbillon 0.3.1 re-landing reproduced this table within the noise band: decode json -9.5%, skewed -4.2%, text -4.4%, encode json/4m +26%/+4.9%/+31% at l1/l3/l9, text/4m +15% at l1 against -13% at l3, json/64k/l9 -32% and text/64k/l9 +183%. The decode text cell widened into `inconclusive (placement)`, so the recorded figures stand and no calibration refresh is due.
 
+## tourbillon 0.4.1 (2026-12-07)
+
+The upgrade moves three things. Programmatic registrations set their group path through the `group` builder, which replaces the direct field assignment the 0.3.1 release allowed. `AbPairSpec::with_arm_names` exists, so the pair arms report as `<id>/zstdx` and `<id>/zstd` instead of `candidate` and `baseline`, and the suite adopts it. `--no-ab` exists for a solo-only run.
+
+A harness upgrade rebuilds the bench binary, so the fingerprint changes and the stored history no longer describes the same code. The cache is per workspace under `~/.cache/tourbillon/workspaces`, and the stale workspace has to be removed before the first run of the new harness, or every pair reports a delta against numbers the old binary produced.
+
+The first run under 0.4.1 reproduces the recorded table within its spread: decode json -9.5 percent, skewed -4.2, text -4.4, encode json/4m +24.5, +4.8, +34.3 percent at l1, l3 and l9, text/4m +14.3 percent at l1 against -11.9 at l3, json/64k/l9 -29.6 and text/64k/l9 +173.8. The suite's exit code still reads 1 on these synthetic regressions, which is the recorded state of the gate rather than a break.
+
 ## Relationship to the other tools
 
 The subcommands remain the wide instruments: `matrix` sweeps the full level ladder, streaming and MT shapes, and `ratio` owns the compression-rate gate. The tourbillon suite is the fast daily A/B whose verdicts and caching make it cheap to run after every encoder change, and its exit code can fail a job without parsing any table. Follow-ups live in todograph: widening the pair grid to more shapes and the full ladder, and adopting the upstream arm-name and `--no-ab` ergonomics once tourbillon ships them.

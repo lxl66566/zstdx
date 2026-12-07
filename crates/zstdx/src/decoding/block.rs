@@ -84,7 +84,7 @@ impl BlockDecoder {
         };
         let before = self.scratch.buffer.len();
         BlockReader::decode_block_content(&header, &mut self.scratch, body)
-            .map_err(|e| FrameDecoderError::FailedToReadBlockBody(e.into()))?;
+            .map_err(FrameDecoderError::FailedToReadBlockBody)?;
         let written = self.scratch.buffer.len() - before;
         if written > target.len() {
             // The caller cannot take the block. Drop the decoded bytes so
