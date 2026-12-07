@@ -63,7 +63,7 @@ The `Send`/`Sync` note read "buffer moves (wrap) and reallocations happen only a
 The fixes are non-hot-path arithmetic, a debug-only wall and tests; the only engine-touching one (the clamp and `uncovered_spans`) is byte-identical by construction and measured:
 
 - `dump --all-levels` over 42 frames and `dump --stream --all-levels` over 168, `diff -r` empty against the base build `4f37aef7` (the base binary was built and dumped before the edits, both ladders then diffed again).
-- `cargo test -p zstdx` in debug (`598` lib), `--release` (`593`), `--no-default-features` (`324`) and `--profile paranoid` (`598`), every wall armed, plus the workspace's 2 + 14 + 25 auxiliary tests in each std profile. The two added tests are the only count change (`596` to `598` debug).
+- `cargo test -p zstdx` in debug (`599` lib), `--release` (`594`), `--no-default-features` (`325`) and `--profile paranoid` (`599`), every wall armed, plus the workspace's 2 + 14 + 25 auxiliary tests in each std profile. The three added tests are the only count change (`596` to `599` debug), the block-stream pin landing after this record.
 - No fuzz smoke: no hot-path semantic changed (the release and the staging are exercised by the 168-cell pledge ladder and the heavy wrap test), and the new debug walls cannot fire in a release build.
 
 ## Residuals and todos

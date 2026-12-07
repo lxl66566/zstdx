@@ -26,7 +26,7 @@
 //! position admits the unique candidate in `[pos - 2^24, pos)`, which the
 //! window check (≤ 4 MiB) arbitrates.
 
-use core::num::NonZero;
+use core::{mem::MaybeUninit, num::NonZero};
 
 use super::*;
 
@@ -307,8 +307,11 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     let reach = (pos_abs - win_base).min(max_window) as u32;
     let pos32 = (idx as u32).wrapping_add(win_base as u32).wrapping_add(1);
     // Phase 1: collect the row's in-window tag matches, prefetching each
-    // candidate's window line as it is found.
-    let mut cands = [0u32; CAND_CAP];
+    // candidate's window line as it is found. Every slot below `n` is
+    // written before the phase-2 read, so the buffer starts
+    // uninitialized: zeroing `CAND_CAP` slots first is a 64-256 B stack
+    // store per search that nothing reads.
+    let mut cands = [const { MaybeUninit::<u32>::uninit() }; CAND_CAP];
     let mut n = 0usize;
     let mut remaining = attempts.min(CAND_CAP);
     while matches != 0 && remaining > 0 {
@@ -337,7 +340,7 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
         // scan's HASH_READ margin above; prefetch tolerates any address
         // regardless.
         unsafe { prefetch_l1(win.as_ptr().add(cand as usize).cast()) };
-        cands[n] = cand;
+        cands[n].write(cand);
         n += 1;
         remaining -= 1;
     }
@@ -351,7 +354,10 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     // improvements (ml > best_len >= 4 there), so every probe update is a
     // plain subtract and the unimproved path keeps the last value.
     let mut probe = 0usize;
-    for &cand in &cands[..n] {
+    // SAFETY: phase 1 wrote every slot below `n`, and `MaybeUninit<u32>`
+    // shares its layout with `u32`.
+    let filled = unsafe { core::slice::from_raw_parts(cands.as_ptr().cast::<u32>(), n) };
+    for &cand in filled {
         let cand = cand as usize;
         // Beat-check (the chain walk's "potentially better" read): the 4
         // bytes ending at best_len+1 reject most tag collisions on one

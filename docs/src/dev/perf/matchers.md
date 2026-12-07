@@ -1013,3 +1013,43 @@ The verdict reads `sampled_distinct` over the first 8 KiB of the frame head, abo
 The small-payload residue's json l9 1K and 4K cells sat at x1.13 and 0.95 with the exact sequence-selection arm still active on the band, and on the stock chain row its measured size delta is ±1 byte. On 2026-10-17 the row-conditional exemption landed. `compress_fastest` resolves the pending verdict before taking the frame's entropy state through `Matcher::kept_stock_small_src_row`, which reports after resolving, and the exact arm's 128 KiB-or-less band is a single block, so the window holds the whole head at both sites and the early resolution is verdict-identical. It downgrades `SeqCostMode::Exact` to `Stock` when the verdict kept the stock row, because the arm's three-way comparison is per-block fixed work that dominates exactly the per-call-bound 1 KiB cells. Firing was verified by probe, with json l9 and l10 narrow cells exempt and text or wide cells and l6 or l12 not. Json l9 and l10 1K moved +5.8% and +4.0% absolute at 139 to 147 and 98 to 102 MiB/s in the interleaved small bench with the zstd control at ±1.4%, and 4K-128K stayed flat because the work amortizes. Sizes stayed byte-identical on every corpus slice from 1K to 128K across json, skewed and text at l9 and l10 because the arm's choice coincides with the heuristic's on this corpus, and the ±1-byte class from the earlier fixtures remains the trade. Gates were a byte-identical full-ladder dump, with the 32 MiB corpus outside the band, 301 and 300 tests, and libzstd roundtrips on the exempted cells.
 
 The policy's ratio results, in per-mille against the zstd CLI on slices at offsets 0 and 1M, moved text l1 +101 to +143 to -8 to -25, text l3 +14 to +26 to 0 to +1, text l9 +85 to +102 to -10 to +5, and text l19 +1 to +23 to 0 to +11. Json 16K-64K at l1, l3 and l9 already sat at parity or winning and stays there, with l9 at -38 to -86 per mille, and skewed is unchanged. Residues are json l1 at 1-4K, +29 to +112 per mille from the entropy-side tail, and text 1K l19 at +9 to +11 per mille. Speed keeps json and skewed within 2%. Text l1 pays the dense scan's density at -17% to -22% wall, the same per-position coverage libzstd's small rows buy ratio with, and text-1K l3 pays 7.5% for the MM4 short hash. Calibrations that lost are in the [matcher negative results](../negative/matchers.md). The 2026-09-27 pass kept the ratio wins but inverted small-payload speed: the level-9 band went from ahead to behind with json at x1.07-2.04 and text at x1.08-2.78, worst at 64K, and level 1 slid at 1K-4K and text-64K. Attribution candidates were recorded as the small-frame entropy tails and the mid-band pre-header far-class screen, both per-call costs on exactly this band; the 2026-11-04 decomposition priced them and closed the band as floor at the current shape, the component table in [encoding](encoding.md). Current cells are in the [snapshot](../bench/snapshot.md) small-payload table, and the row is tracked as todograph item 4 (`todograph show 4`).
+
+### The balanced row's per-symbol split
+
+R131 lane N decomposed the balanced cells (jsonreal.balanced x1.09 and textreal.balanced x1.30 behind libzstd) at the row path's own level with whole-program callgrind (`--dump-instr=yes`, `--cache-sim=no`, one `prof enc 9 1` pass per binary) on 8 MiB slices of `bench/corpus/jsonreal.raw` and `textreal.raw`, plus throwaway counter builds of both sides on the same pass. Level 9 runs the balanced row's row-storage twin on both real shapes: `balanced_store` samples 76 distinct bytes in jsonreal's and 82 in textreal's first 8 KiB, above the 48-symbol bar, so both take `BalancedStore::RowHead` (the row twin plus the tree's cold-start head over the frame's first `HEAD_LIMIT` = 1.125 MiB). The libzstd side is 1.6.0 built from the `zstd-sys` 2.2.0 sources at `-O2 -g` behind a five-line `ZSTD_compressCCtx` harness; its level 9 resolves to `ZSTD_compressBlock_lazy2_row` over `ZSTD_RowFindBestMatch`, so the two sides run the same row storage over the same bytes.
+
+The counters, one relaxed atomic per event, print after the pass on both sides:
+
+<!-- prettier-ignore -->
+| event, 8 MiB slice l9 | jsonreal zstdx | jsonreal libzstd | textreal zstdx | textreal libzstd |
+|---|---:|---:|---:|---:|
+| row searches | 671,431 | 965,026 | 2,409,498 | 2,860,626 |
+| tag-mask bits consumed | 5,274,309 | 5,881,623 | 23,775,376 | 25,654,160 |
+| candidates collected | 5,264,216 | 5,840,092 | 23,761,880 | 25,567,091 |
+| candidates verified | 5,263,488 | 5,838,918 | 23,761,719 | 25,566,826 |
+| beat-check hits (full extends) | 734,456 | 879,295 | 3,249,976 | 3,731,110 |
+| table positions inserted | 6,669,806 | 6,509,121 | 8,794,417 | 8,380,668 |
+
+The per-symbol split of the same pass (Ir, targets' whole encode first):
+
+<!-- prettier-ignore -->
+| symbol, 8 MiB l9 | jsonreal zstdx | jsonreal libzstd | textreal zstdx | textreal libzstd |
+|---|---:|---:|---:|---:|
+| whole encode | 746,791,301 | 644,377,436 | 2,249,053,379 | 1,755,489,454 |
+| row search (`row_search_cap` + `row_search` + `row_match_mask`) | 232.9M | 515.7M (`ZSTD_RowFindBestMatch`, mask, hash cache and prefetch inlined) | 980.7M | 1,439.9M |
+| covered fill (`RowEmit::emit`, `rep1_row`) | 80.9M | — (fills ride the search symbol's update) | 127.2M | — |
+| row inserts plus entry pack | 29.7M | — | 48.1M | — |
+| row hash | 23.4M | 57.6M (`ZSTD_hash5`, its own inlined copies) | 49.8M | 74.9M |
+| row prefetch | 6.8M | 27.0M | 28.5M | 36.4M |
+| driver scan body | 98.0M | 56.1M plus 9.8M (`ZSTD_compressBlock_lazy2_row` and its `fpDistance`) | 333.6M | 164.8M |
+| DUBT cold-start head (`find_best_inner`, `run_block_lazy`) | 158.3M | absent | 391.5M | absent |
+| head catch-up fill | 26.0M | absent | 26.0M | absent |
+| entropy emit | 28.6M | 39.7M | 91.3M | 117.9M |
+
+Per event the row matcher is at or below libzstd's cost: 392 Ir per search and 50 per verified candidate on jsonreal against 534 and 88, and 439 and 44 on textreal against 503 and 56 (our search symbol carries the extend, libzstd's `ZSTD_count` sits outside its search symbol at 71.9M and 236.6M). The whole-encode excess is the cold-start head: 184.3M on jsonreal (24.7% of the encode, 158.3M of tree plus 26.0M of catch-up fill) and 417.5M on textreal (18.6%), where libzstd runs no head. The head is the class verdict's ratio buyer (+2.5% textreal size without it, recorded above), so the balanced row's wall gap is not removable volume inside the row body.
+
+The one fixed per-search cost the split still named is the candidate buffer's initialization. `row_search_cap` opened with `[0u32; CAND_CAP]`, a 64-256 B stack store per search that no read touches: phase 1 writes slots `[0, n)` and phase 2 reads exactly that prefix. The landed form builds the buffer out of `MaybeUninit` slots, writes each admitted candidate with `MaybeUninit::write`, and reads the prefix back as a `u32` slice through `from_raw_parts`, with the write-before-read invariant stated at both ends. No arithmetic changes, so the output is byte-identical by construction and measured: `dump --all-levels` over 42 frames and `dump --stream --all-levels` over 168 diff empty against the 28caeeae baseline, and the suites are green.
+
+Whole-encode Ir on the same slices and pass: jsonreal 746,791,301 to 741,741,039 (-0.68%) and textreal 2,249,053,379 to 2,229,373,782 (-0.87%). The locked position-balanced interleaved A/B, eight rounds a side on 32 MiB `jsonreal.raw` and `textreal.raw` at level 9 (three and two encode iterations per round): jsonreal.balanced 198 to 199 MiB/s, median x 0.9951 with six of eight rounds at or below 1.000, and textreal.balanced 57 to 57 MiB/s, median x 1.0000 within a 0.91-1.06 round spread. The cut is below the wall's resolution, so it lands on the instruction count with the wall flat, the same shape as the fastest tier's emit split.
+
+The first form of the same change, reading the prefix back with `for i in 0..n { cands[i].assume_init() }`, cost 767,780,697 (+2.81%) and 2,346,594,470 (+4.34%): the index loop kept the bounds check and the per-slot load, which outran the removed zeroing by 3-4x. It is recorded in the [matcher negative results](../negative/matchers.md) with the register re-roll note.
