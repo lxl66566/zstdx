@@ -1008,31 +1008,34 @@ impl LdmState {
         None
     }
 
-    /// [`Self::fill_to_freeze`]'s scan without the inserts: the windowed
-    /// chain publisher probes for the next freeze before running the
-    /// inserted fill — the split set is position-pure (see
-    /// [`Self::fill_parallel`]), so the freeze the probe finds is the one
-    /// the inserted fill lands on, while a probe whose data runs short
-    /// leaves the state untouched (nothing consumed, no rewind needed).
-    /// A probe reads the state exactly where it sits — at a freeze point,
-    /// the one boundary kind a fill resumes exactly — and never advances
-    /// it.
-    // the only caller (`MatchGeneratorDriver::ldm_probe_freeze`) is
+    /// [`Self::fill_to_freeze`] split by phase: this scan stages the split
+    /// positions the inserted fill would consume and reports the freeze it
+    /// lands on, leaving the state untouched when no freeze lies before
+    /// `end` (the parked class: nothing consumed, no rewind).
+    /// [`Self::insert_splits`] then runs the same inserts on the same
+    /// splits, so the pair is [`Self::fill_to_freeze`] at one scan instead
+    /// of two: the split set is position-pure (see [`Self::fill_parallel`]),
+    /// and a segment resumes only at a freeze point, the one boundary kind
+    /// a fill resumes exactly.
+    // the only caller (`MatchGeneratorDriver::ldm_seek_freeze`) is
     // std-gated with the stream publisher
     #[cfg(feature = "std")]
-    pub(super) fn probe_freeze(
-        &self,
+    pub(super) fn seek_freeze(
+        &mut self,
+        staged: &mut Vec<u64>,
         win: &[u8],
         win_base: u64,
         base: u64,
         end: u64,
         soft: u64,
     ) -> Option<u64> {
+        self.ensure_fresh();
         debug_assert_eq!(self.fed, base);
         let floor = self.arm.max(win_base);
         let mut splits = [0u64; BATCH_SIZE];
         let mut hash = self.rolling;
         let mut pos = base;
+        staged.clear();
         while pos < end {
             let (n, count) = gear_scan(
                 win,
@@ -1045,11 +1048,26 @@ impl LdmState {
                 &mut splits,
             );
             pos += n as u64;
+            staged.extend_from_slice(&splits[..count]);
             if count == BATCH_SIZE && pos >= soft {
+                self.rolling = hash;
+                self.fed = pos;
                 return Some(pos);
             }
         }
+        staged.clear();
         None
+    }
+
+    /// [`Self::seek_freeze`]'s insert run: the splits and the order
+    /// [`Self::fill_to_freeze`] inserts as it scans, once the state sits at
+    /// the segment's freeze.
+    #[cfg(feature = "std")]
+    pub(super) fn insert_splits(&mut self, win: &[u8], win_base: u64, staged: &[u64]) {
+        for &split in staged {
+            let (hash, checksum) = self.window_hash(win, (split - win_base) as usize);
+            self.insert(hash, split, checksum);
+        }
     }
 
     /// Generate candidates over `[base, end)`: every split is inserted,

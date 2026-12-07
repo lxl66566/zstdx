@@ -906,3 +906,15 @@ Two recorded candidate terms close at the light rows: the per-worker LDM tables 
 ### Open row
 
 Todo 35 stays open at the same shape: the peak is the job grid's, because the Growing ceiling `(BUF_CAP_MAX - overlap) / burst_jobs` makes an epoch fill the 256 MiB cap at w16, so the live extent and one retired generation each reach cap scale. Re-keying it moves the frame bytes and the job-size ramp falsification already closed that from the wall side; a reopen needs a byte-preserving form, an epoch that restarts at cap scale with the accumulate extent at a fraction of it, or a retired generation whose readers can be re-pointed off it.
+
+
+### The pledged publisher's single-scan segment
+
+The delivery budget's publish walk ran every segment's `gear_scan` twice: the parked class must not consume, so `probe_freeze` proved a freeze existed and `fill_to_freeze` re-scanned the same `upto + SPF_SEG` span with the inserts. Instrumentation reads the pair at 154 ms of probe over 391 calls against 214 to 222 ms of fill over 384 on the dll400 l9 w16 `jobdecomp --hint --pledge` cell, so 7 probes ran short and the duplicate is by construction. `seek_freeze` stages the segment's split positions and reports the freeze, `insert_splits` runs the fill's own insert sequence, and a committed segment costs one pass: the walk reads 398.8 to 259.4 ms medians, the `jobdecomp` mean wall 1272.5 to 1241.0 and the field cell 312.5 to 320.5 MiB/s (+2.6%) in the locked position-balanced interleaved A/B, with the LDM-disarmed control flat and the 168-cell stream ladder, the 42-cell bulk mt4 ladder and the 24 dll `emitframe --stream --pledge` cells byte-empty. The wall gain trails the walk's because the tail is the schedule's, not the write span's, [mt-stream](perf/mt-stream.md).
+
+The capture grid's partial wave was the round's structural candidate and is falsified whole: a count rounded to a whole number of wave widths (32 jobs of 12.5 MiB here) reads the stream wall at 1487 ms and the bulk at 1498 against 1241 to 1272 and 1178 to 1187, because a 12.5 MiB job keeps 513 to 560 ms of job time at a 36 percent dearer per-job fixed cost, so the summed job work rises 13.7 to 16.4-17.9 s and the finer grid outruns the wave balance on a bandwidth-shared pool. The size gate moves only -0.37 percent, [negative MT](negative/mt-stream.md).
+
+### Open rows
+
+- Todo 43: the pledged write cell now spends its span on the schedule rather than the walk. The write span reads 412 to 444 ms of a 1241 ms wall, and the nine second-wave jobs post over its last 200 ms with the last completion at the wall, so the remaining lever is the post gate's ordering (a job adopts the snapshot covering its window base at post time, and the determinism contract forbids a worker-side wait on an unpublished snapshot), not the walk's CPU.
+- Todo 54, 55 and 33 keep the R130 attributions.

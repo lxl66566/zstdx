@@ -2956,26 +2956,42 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// The windowed chain publisher's freeze probe (see
-    /// [`LdmChain`]): the same scan [`Self::ldm_fill_segment`] runs,
-    /// without the inserts, so the walk can see the next freeze before
-    /// committing a fill and leave the state untouched when the buffered
-    /// data runs short of it.
+    /// The windowed chain publisher's staged fill (see [`LdmChain`]): the
+    /// scan [`Self::ldm_fill_segment`] runs, staging the segment's split
+    /// positions instead of inserting them. `None` when the buffered data
+    /// runs short of the next freeze, with the state untouched (nothing
+    /// consumed, no rewind); [`Self::ldm_insert_splits`] then runs the
+    /// inserts on the staged splits.
     #[cfg(feature = "std")]
-    pub(crate) fn ldm_probe_freeze(
-        &self,
+    pub(crate) fn ldm_seek_freeze(
+        &mut self,
+        staged: &mut Vec<u64>,
         data: &[u8],
         base: u64,
         from: u64,
         soft: u64,
     ) -> Option<u64> {
-        let ldm = self.ldm.as_ref()?;
+        let ldm = self.ldm.as_mut()?;
         debug_assert_eq!(ldm.fed(), base + from);
         if data.len() as u64 > from {
-            ldm.probe_freeze(data, base, base + from, base + data.len() as u64, soft)
+            ldm.seek_freeze(
+                staged,
+                data,
+                base,
+                base + from,
+                base + data.len() as u64,
+                soft,
+            )
         } else {
             None
         }
+    }
+
+    /// [`Self::ldm_seek_freeze`]'s insert run over the staged splits.
+    #[cfg(feature = "std")]
+    pub(crate) fn ldm_insert_splits(&mut self, data: &[u8], base: u64, staged: &[u64]) {
+        let ldm = self.ldm.as_mut().expect("the capture class arms LDM");
+        ldm.insert_splits(data, base, staged);
     }
 
     /// Index a history window into the search tables under one of the two

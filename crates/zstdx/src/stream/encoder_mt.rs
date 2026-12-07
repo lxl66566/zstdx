@@ -470,12 +470,13 @@ fn chain_capture_band(
 /// the source), so the publish list is the bulk build's own and the
 /// frame bytes match the bulk path's at every worker count. A segment
 /// whose buffered data runs short of the next freeze parks without
-/// consuming anything: the walk probes for the freeze first (the
-/// table-free scan, see [`MatchGeneratorDriver::ldm_probe_freeze`]) and
-/// only the probe that finds one runs the inserted fill, so the fill
-/// state always sits at a freeze point across parks and the probe's
-/// re-attempt cost is bounded by waiting for the buffer to grow past
-/// the scanned span. Jobs adopt at post time (see
+/// consuming anything: one staged scan finds the freeze and stages the
+/// segment's split positions (`ldm_seek_freeze`), and only a scan that
+/// finds one commits them (`ldm_insert_splits`), so the fill state
+/// always sits at a freeze point across parks, the park's re-attempt
+/// cost is bounded by waiting for the buffer to grow past the scanned
+/// span, and a segment costs one pass over its bytes rather than the
+/// probe-plus-fill pair's two. Jobs adopt at post time (see
 /// [`MtEncoderCore::chain_snapshot`]) behind a post gate that holds them
 /// until their covering publish exists, so no worker ever waits on the
 /// pump and every pick is a fixed element of the deterministic publish
@@ -506,6 +507,10 @@ struct LdmChain {
     /// re-attempts only once the buffer grew by the span it already
     /// scanned, bounding the parked class's probe rescan work.
     parked: Option<(u64, u64)>,
+    /// The segment's split positions, staged by `ldm_seek_freeze` for the
+    /// insert run: reused across segments, so the walk's scan and its
+    /// inserts cost one pass over the bytes instead of two.
+    staged: Vec<u64>,
 }
 
 /// One posted job: the frozen source view (see the recycling rules in
@@ -2599,6 +2604,7 @@ impl MtEncoderCore {
                         next_pub: med,
                         done: false,
                         parked: None,
+                        staged: Vec::new(),
                     })
                 },
                 None => return,
@@ -2976,21 +2982,17 @@ impl MtEncoderCore {
             debug_assert!(chain.upto >= *buf_base);
             let data = &input[..(end - *buf_base) as usize];
             let from = chain.upto - *buf_base;
-            if let Some(freeze) = chain
-                .state
-                .matcher
-                .ldm_probe_freeze(data, *buf_base, from, soft)
-            {
-                chain.parked = None;
-                let filled = chain
+            let sought =
+                chain
                     .state
                     .matcher
-                    .ldm_fill_segment(data, *buf_base, from, soft);
-                debug_assert_eq!(
-                    filled,
-                    Some(freeze),
-                    "the probe's freeze is the one the inserted fill lands on"
-                );
+                    .ldm_seek_freeze(&mut chain.staged, data, *buf_base, from, soft);
+            if let Some(freeze) = sought {
+                chain.parked = None;
+                chain
+                    .state
+                    .matcher
+                    .ldm_insert_splits(data, *buf_base, &chain.staged);
                 chain.upto = freeze;
                 if chain.upto >= chain.next_pub && chain.upto <= chain.stop {
                     chain
