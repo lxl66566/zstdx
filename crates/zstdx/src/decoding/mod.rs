@@ -1,5 +1,6 @@
 //! Structures and utilities used for decoding zstd formatted data
 
+mod block;
 pub mod errors;
 #[cfg(all(feature = "std", feature = "hash"))]
 mod frame_checksum;
@@ -8,6 +9,7 @@ mod frame_decoder;
 pub mod seq_dump;
 mod streaming_decoder;
 
+pub use block::BlockDecoder;
 pub use dictionary::Dictionary;
 pub use frame_decoder::{BlockDecodingStrategy, DEFAULT_MAX_WINDOW_SIZE, FrameDecoder};
 #[cfg(feature = "std")]

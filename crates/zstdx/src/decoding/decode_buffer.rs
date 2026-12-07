@@ -285,6 +285,35 @@ impl DecodeBuffer {
         }
     }
 
+    /// Copy the bytes appended since `mark` (a previous [`DecodeBuffer::len`])
+    /// into `target` without draining them: the window keeps them as decode
+    /// history. Returns the copied length; a short `target` copies nothing.
+    pub fn copy_appended(&self, mark: usize, target: &mut [u8]) -> usize {
+        let (first, second) = self.buffer.as_slices();
+        let len = first.len() + second.len();
+        debug_assert!(mark <= len, "mark {mark} trails the window's {len} bytes");
+        let appended = len - mark;
+        if target.len() < appended {
+            return 0;
+        }
+        let (tail_first, tail_second) = if mark < first.len() {
+            (&first[mark..], second)
+        } else {
+            (&[][..], &second[mark - first.len()..])
+        };
+        target[..tail_first.len()].copy_from_slice(tail_first);
+        target[tail_first.len()..appended].copy_from_slice(tail_second);
+        appended
+    }
+
+    /// Drop the oldest bytes beyond the retained window size, without the
+    /// allocation [`DecodeBuffer::drain_to_window_size`] makes.
+    pub fn trim_to_window(&mut self) {
+        if let Some(excess) = self.can_drain_to_window_size() {
+            self.buffer.drop_first_n(excess);
+        }
+    }
+
     /// Check if and how many bytes can currently be drawn from the buffer
     pub fn can_drain_to_window_size(&self) -> Option<usize> {
         if self.buffer.len() > self.window_size {

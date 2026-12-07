@@ -1424,6 +1424,8 @@ fn ldm_override_roundtrips_every_family() {
 
 pub mod bit_reader;
 pub mod block_output_cap;
+#[cfg(test)]
+pub mod block_stream;
 pub mod decode_corpus;
 pub mod decode_edges;
 pub mod decode_window_semantics;

@@ -203,6 +203,101 @@ static void test_contexts(void) {
     free(dict);
 }
 
+/* Raw block stream over a frame: 128 KiB of incompressible bytes followed by
+ * the same bytes again. The frame stores the first block raw and encodes the
+ * second as one far back-reference into it, so the block walk only resolves
+ * when the caller histories the stored span with ZSTD_insertBlock. */
+static void test_block_family(void) {
+    enum { BLOCK_MAX = 128 * 1024, SRC_LEN = 2 * BLOCK_MAX };
+    static unsigned char src[SRC_LEN];
+    static unsigned char frame[1 << 20];
+    static unsigned char out[1 << 20];
+    static unsigned char blk_src[4096];
+    static unsigned char blk_frame[1 << 16];
+    for (size_t i = 0; i < BLOCK_MAX; i++) src[i] = (unsigned char)(rnd() & 0xff);
+    memcpy(src + BLOCK_MAX, src, BLOCK_MAX);
+
+    size_t const cs = ZSTD_compress(frame, sizeof frame, src, sizeof src, 3);
+    CHECK(!ZSTD_isError(cs), "block frame: %s", ZSTD_getErrorName(cs));
+    ZSTD_frameHeader fh;
+    CHECK(ZSTD_getFrameHeader(&fh, frame, cs) == 0, "block frame header");
+
+    /* Pin the block layout the walk depends on: one stored block, then one
+     * compressed block whose single sequence reaches into it. */
+    size_t off = fh.headerSize;
+    unsigned h0 = frame[off] | (frame[off + 1] << 8) | (frame[off + 2] << 16);
+    CHECK(((h0 >> 1) & 3) == 0 && (h0 >> 3) == BLOCK_MAX, "block 0 is stored");
+    size_t const raw_at = off + 3;
+    off = raw_at + (h0 >> 3);
+    unsigned h1 = frame[off] | (frame[off + 1] << 8) | (frame[off + 2] << 16);
+    CHECK(((h1 >> 1) & 3) == 2 && (h1 & 1) == 1, "block 1 is the last compressed");
+    size_t const cmp_at = off + 3;
+    size_t const cmp_len = h1 >> 3;
+
+    /* The block walk: ZSTD_decompressBegin primes the stream, the stored
+     * span goes through ZSTD_insertBlock, the compressed one through
+     * ZSTD_decompressBlock, and the result is the source. */
+    ZSTD_DCtx *d = ZSTD_createDCtx();
+    CHECK(ZSTD_decompressBegin(d) == 0, "decompressBegin");
+    memcpy(out, frame + raw_at, BLOCK_MAX);
+    size_t written = ZSTD_insertBlock(d, out, BLOCK_MAX);
+    CHECK(written == BLOCK_MAX, "insertBlock recorded %zu", written);
+    size_t const r = ZSTD_decompressBlock(d, out + written, sizeof out - written,
+                                          frame + cmp_at, cmp_len);
+    CHECK(!ZSTD_isError(r), "decompressBlock: %s", ZSTD_getErrorName(r));
+    written += ZSTD_isError(r) ? 0 : r;
+    CHECK(written == SRC_LEN && memcmp(out, src, SRC_LEN) == 0,
+          "block walk wrote %zu of %u", written, SRC_LEN);
+
+    /* Without the insert the same block cannot resolve its back-reference. */
+    ZSTD_DCtx *cold = ZSTD_createDCtx();
+    CHECK(ZSTD_decompressBegin(cold) == 0, "cold decompressBegin");
+    size_t const miss = ZSTD_decompressBlock(cold, out, sizeof out, frame + cmp_at, cmp_len);
+    CHECK(ZSTD_getErrorCode(miss) == ZSTD_error_corruption_detected,
+          "cold block: %s", ZSTD_getErrorName(miss));
+
+    /* Error cells over a self-contained block (a patterned 4 KiB input
+     * compresses to one block), each on a freshly begun context: the
+     * reference's decoder state after a corrupt body is undefined. */
+    for (size_t i = 0; i < sizeof blk_src; i++) blk_src[i] = (unsigned char)('a' + (i % 23));
+    size_t const bcs = ZSTD_compress(blk_frame, sizeof blk_frame, blk_src, sizeof blk_src, 3);
+    CHECK(!ZSTD_isError(bcs), "self-contained frame: %s", ZSTD_getErrorName(bcs));
+    ZSTD_getFrameHeader(&fh, blk_frame, bcs);
+    unsigned const hb = blk_frame[fh.headerSize] | (blk_frame[fh.headerSize + 1] << 8)
+                       | (blk_frame[fh.headerSize + 2] << 16);
+    CHECK(((hb >> 1) & 3) == 2 && (hb & 1) == 1, "self-contained frame is one block");
+    unsigned char const *const body = blk_frame + fh.headerSize + 3;
+    size_t const body_len = hb >> 3;
+
+    ZSTD_DCtx *e = ZSTD_createDCtx();
+    CHECK(ZSTD_decompressBegin(e) == 0, "error-cell decompressBegin");
+    CHECK(ZSTD_getErrorCode(ZSTD_decompressBlock(e, out, 4, body, body_len))
+              == ZSTD_error_dstSize_tooSmall,
+          "short target");
+    CHECK(ZSTD_decompressBegin(e) == 0, "error-cell decompressBegin");
+    CHECK(ZSTD_getErrorCode(ZSTD_decompressBlock(e, NULL, 0, body, body_len))
+              == ZSTD_error_dstSize_tooSmall,
+          "null target");
+    CHECK(ZSTD_decompressBegin(e) == 0, "error-cell decompressBegin");
+    CHECK(ZSTD_getErrorCode(ZSTD_decompressBlock(e, out, sizeof out, body, 0))
+              == ZSTD_error_corruption_detected,
+          "empty body");
+    CHECK(ZSTD_getErrorCode(ZSTD_decompressBlock(e, out, sizeof out, body, BLOCK_MAX + 1))
+              == ZSTD_error_srcSize_wrong,
+          "oversized body");
+    {
+        /* The entry reads any body as compressed data; a one-byte body has
+         * no complete literals section. */
+        static const unsigned char tiny[1] = {0};
+        CHECK(ZSTD_getErrorCode(ZSTD_decompressBlock(e, out, sizeof out, tiny, 1))
+                  == ZSTD_error_corruption_detected,
+              "one-byte body");
+    }
+    ZSTD_freeDCtx(e);
+    ZSTD_freeDCtx(cold);
+    ZSTD_freeDCtx(d);
+}
+
 /* Streaming compression with hostile buffer sizes; returns the frame. */
 static unsigned char *stream_frame(const unsigned char *src, size_t n, int level,
                                    size_t in_step, size_t out_step, size_t *out_len) {
@@ -8498,6 +8593,7 @@ int main(int argc, char **argv) {
     test_one_shot();
     test_errors();
     test_contexts();
+    test_block_family();
     test_streaming();
     test_streaming_checksum();
     test_reset_compress2();

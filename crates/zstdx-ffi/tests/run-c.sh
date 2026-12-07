@@ -30,6 +30,15 @@ exported=$(nm -D "$lib" | grep -c " T ZSTD_")
 echo "libzstd.so exports $exported ZSTD_* symbols"
 
 cc_common=(-O1 -Wall -Wextra -DZSTD_STATIC_LINKING_ONLY -I "$reflib/lib")
+# The block-level family's contract, pinned against the reference only: the
+# layer ships the decode side, and the refusals (compressBlock, the sequence
+# collector) have no second build to diff against. See
+# docs/src/dev/ffi.md's Block-level I/O section.
+echo "== block-family probe (reference contract) =="
+gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/block-probe.c" -o "$work/block-probe" \
+    "$reflib/lib/libzstd.a" -lpthread -lm
+"$work/block-probe"
+
 gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/harness.c" -o "$work/self" \
     -L "$root/target/release" -l:libzstd.so
 gcc "${cc_common[@]}" "$root/crates/zstdx-ffi/tests/harness.c" -o "$work/ref" \

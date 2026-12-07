@@ -1294,6 +1294,81 @@ pub unsafe extern "C" fn ZSTD_resetDStream(zds: *mut ZSTD_DStream) -> usize {
     HEADER_PREFIX
 }
 
+/// `ZSTD_decompressBegin`: the bare session reset of `ZSTD_resetDStream`
+/// (the loaded dictionary survives) plus a fresh raw block stream. Always 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_decompressBegin(dctx: *mut ZSTD_DCtx) -> usize {
+    if dctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    unsafe { dctx_mut(dctx) }.decompress_begin();
+    0
+}
+
+/// `ZSTD_decompressBlock`: decode one compressed block body into `dst`.
+/// The context must be begun by `ZSTD_decompressBegin`; libzstd initializes
+/// its entropy tables and repcodes only there, so an unbegun context answers
+/// `stage_wrong` here where the reference reads uninitialized state. A body
+/// past `ZSTD_BLOCKSIZE_MAX` is `srcSize_wrong`, as in the reference.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_decompressBlock(
+    dctx: *mut ZSTD_DCtx,
+    dst: *mut c_void,
+    dst_capacity: usize,
+    src: *const c_void,
+    src_size: usize,
+) -> usize {
+    // SAFETY: the caller-validated (src, src_size) read pair, per as_slice's
+    // contract.
+    let Ok(src) = (unsafe { as_slice(src, src_size) }) else {
+        return ret(ErrorCode::SrcBufferWrong);
+    };
+    // Null dst reads as zero capacity, so real output answers dstSize_tooSmall.
+    // SAFETY: the caller-validated (dst, dst_capacity) write pair, per
+    // as_mut_slice's contract.
+    let dst = unsafe { as_mut_slice(dst, dst_capacity) };
+    if dctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    if src_size > dctx::BLOCKSIZE_MAX {
+        return ret(ErrorCode::SrcSizeWrong);
+    }
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    match unsafe { dctx_mut(dctx) }.decompress_block(dst, src) {
+        Ok(written) => written,
+        Err(e) => ret(e),
+    }
+}
+
+/// `ZSTD_insertBlock`: declare an uncompressed block the caller wrote into
+/// the stream's history. The same begin requirement as the block decode
+/// applies; the reference records caller pointers that a following
+/// `ZSTD_decompressBlock` reads, this layer copies the bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_insertBlock(
+    dctx: *mut ZSTD_DCtx,
+    block_start: *const c_void,
+    block_size: usize,
+) -> usize {
+    // SAFETY: the caller-validated (block_start, block_size) read pair, per
+    // as_slice's contract.
+    let Ok(block) = (unsafe { as_slice(block_start, block_size) }) else {
+        return ret(ErrorCode::SrcBufferWrong);
+    };
+    if dctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    match unsafe { dctx_mut(dctx) }.insert_block(block) {
+        Ok(recorded) => recorded,
+        Err(e) => ret(e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ZSTD_decompressStream(
     zds: *mut ZSTD_DStream,

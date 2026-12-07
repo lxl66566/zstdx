@@ -26,8 +26,11 @@ use crate::{
     error::{self, DecodeSite, ErrorCode},
 };
 
+/// `ZSTD_BLOCKSIZE_MAX`: the raw block API's body cap (one block of
+/// output).
+pub const BLOCKSIZE_MAX: usize = 128 * 1024;
 /// `ZSTD_DStreamOutSize`: one block of output.
-pub const DSTREAM_OUT_SIZE: usize = 128 * 1024;
+pub const DSTREAM_OUT_SIZE: usize = BLOCKSIZE_MAX;
 /// `ZSTD_DStreamInSize`: one block plus its header.
 pub const DSTREAM_IN_SIZE: usize = DSTREAM_OUT_SIZE + 3;
 
@@ -907,6 +910,11 @@ pub struct DCtx {
     /// consults its dictionary reference per frame).
     dict_generation: u32,
     stream: Option<DStream>,
+    /// Live raw block-stream state: created by `ZSTD_decompressBegin`, kept
+    /// across `ZSTD_decompressBlock` / `ZSTD_insertBlock` calls and separate
+    /// from the frame path's decoder (the reference stores its post-frame
+    /// repcodes and history in this state; this layer does not).
+    block: Option<zstdx::decoding::BlockDecoder>,
     /// Sticky first error (libzstd calls a failed stream undefined; this
     /// layer replays the code until a reset).
     sticky: Option<ErrorCode>,
@@ -923,6 +931,7 @@ impl DCtx {
             dict_use_once: false,
             dict_generation: 0,
             stream: None,
+            block: None,
             sticky: None,
             no_forward: 0,
         }
@@ -1110,6 +1119,32 @@ impl DCtx {
     /// reference survives, unlike ZSTD_initDStream).
     pub fn init_stream_keep_dict(&mut self) {
         self.reset_session();
+    }
+
+    /// `ZSTD_decompressBegin`: the same bare session reset as
+    /// `ZSTD_resetDStream` (the loaded dictionary survives) plus a block
+    /// stream in its initial state. Returns success unconditionally.
+    pub fn decompress_begin(&mut self) {
+        self.init_stream_keep_dict();
+        self.block = Some(zstdx::decoding::BlockDecoder::new());
+    }
+
+    /// `ZSTD_decompressBlock` on the live block stream. The caller must have
+    /// begun the context (`ZSTD_decompressBegin`); libzstd leaves an unbegun
+    /// context's tables uninitialized, this layer answers `stage_wrong`.
+    pub fn decompress_block(&mut self, target: &mut [u8], body: &[u8]) -> Result<usize, ErrorCode> {
+        let block = self.block.as_mut().ok_or(ErrorCode::StageWrong)?;
+        block
+            .decompress_block(target, body)
+            .map_err(|e| error::block(&e))
+    }
+
+    /// `ZSTD_insertBlock`: declare an uncompressed block of the stream's
+    /// history. Returns the recorded size; an unbegun context answers
+    /// `stage_wrong` where the reference's history pointers are unset.
+    pub fn insert_block(&mut self, block: &[u8]) -> Result<usize, ErrorCode> {
+        let state = self.block.as_mut().ok_or(ErrorCode::StageWrong)?;
+        Ok(state.insert_block(block))
     }
 
     /// `ZSTD_decompressStream` core; the return is the libzstd hint

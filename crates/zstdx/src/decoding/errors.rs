@@ -135,6 +135,10 @@ pub enum DecompressBlockError {
          KiB))"
     )]
     BlockOutputTooLarge { max: usize },
+    /// A stored block body above `ZSTD_BLOCKSIZE_MAX` (libzstd's block-mode
+    /// header-stage `cBlockSize > blockSizeMax` check).
+    #[error("compressed block body of {size} bytes exceeds the per-block maximum of {max}")]
+    BlockBodyTooLarge { size: usize, max: usize },
 }
 
 #[derive(Debug, thiserror::Error)]

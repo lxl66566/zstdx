@@ -234,6 +234,25 @@ pub fn frame(error: &zstdx::decoding::errors::FrameDecoderError, site: DecodeSit
     }
 }
 
+/// Map a raw block stream's error: the caller declared the body's length,
+/// so any in-body failure is malformed data; only the block maximum and the
+/// caller's target size have their own codes (libzstd's block path reports
+/// `srcSize_wrong` for an oversized body and `dstSize_tooSmall` for a short
+/// target).
+#[must_use]
+pub fn block(error: &zstdx::decoding::errors::FrameDecoderError) -> ErrorCode {
+    use zstdx::decoding::errors::{
+        DecodeBlockContentError, DecompressBlockError, FrameDecoderError as Fde,
+    };
+    match error {
+        Fde::TargetTooSmall => ErrorCode::DstSizeTooSmall,
+        Fde::FailedToReadBlockBody(DecodeBlockContentError::DecompressBlockError(
+            DecompressBlockError::BlockBodyTooLarge { .. },
+        )) => ErrorCode::SrcSizeWrong,
+        _ => ErrorCode::CorruptionDetected,
+    }
+}
+
 /// Map a high-level zstdx encode error to the libzstd code.
 #[must_use]
 pub fn encode(error: &zstdx::Error) -> ErrorCode {
