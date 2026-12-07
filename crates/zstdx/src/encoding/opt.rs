@@ -748,6 +748,30 @@ impl OptState {
     }
 }
 
+/// One-word prime of both compare forms: the recorded real-corpus compare
+/// profile is a mean of 8 bytes from a mean 3.7-verified prefix, so most
+/// compares resolve inside their first word and skip the run's two-phase
+/// entry and the asm loop's indirect entry stub. Returns the first mismatching
+/// position, or `None` when the word matches.
+/// The caller keeps `start + 8 <= room`, which bounds both reads at the block
+/// end, and `cand <= idx`, which bounds the candidate side.
+#[inline(always)]
+fn mismatch_in_word(win: &[u8], idx: usize, cand: usize, start: usize) -> Option<usize> {
+    // SAFETY: the caller's bound covers both reads; unaligned because
+    // byte-granular.
+    unsafe {
+        let base = win.as_ptr();
+        let a = base.add(idx + start).cast::<u64>().read_unaligned();
+        let b = base.add(cand + start).cast::<u64>().read_unaligned();
+        let diff = a ^ b;
+        if diff != 0 {
+            Some(start + first_diff_byte(diff))
+        } else {
+            None
+        }
+    }
+}
+
 /// Common-prefix length of `win[idx..]` and `win[cand..]` given `start`
 /// pre-verified bytes, bounded by window index `limit`. Returns the full
 /// length from offset zero, so callers take the result as-is (libzstd's
@@ -755,6 +779,13 @@ impl OptState {
 pub(crate) fn count_from(win: &[u8], idx: usize, cand: usize, start: usize, limit: usize) -> usize {
     debug_assert!(cand <= idx && idx <= limit);
     let room = limit - idx;
+    let mut start = start;
+    if start + 8 <= room {
+        if let Some(mismatch) = mismatch_in_word(win, idx, cand, start) {
+            return mismatch;
+        }
+        start += 8;
+    }
     let (mut len, diff) = count_run(win, idx, cand, start, room);
     if diff != 0 {
         // The mismatching pair already advanced `len` by 8.
@@ -783,6 +814,13 @@ pub(crate) fn count_from_long(
 ) -> usize {
     debug_assert!(cand <= idx && idx <= limit);
     let room = limit - idx;
+    let mut start = start;
+    if start + 8 <= room {
+        if let Some(mismatch) = mismatch_in_word(win, idx, cand, start) {
+            return mismatch;
+        }
+        start += 8;
+    }
     // Two phases so the kernel switch costs nothing per compared byte:
     // phase one is the same u64 run, just capped at the 64 B switch
     // point; only a compare still running there pays the (cold,
@@ -2883,6 +2921,39 @@ mod tests {
                 count_run_portable(&win, idx, cand, start, cap),
                 "count_run({idx}, {cand}, {start}, {cap})"
             );
+        }
+    }
+
+    /// The one-word prime must not move a compare's result: both forms agree
+    /// with their own unprimed reference ([`count_from_scalar`]) for a
+    /// mismatch planted at every offset, at starts on and off the word grid,
+    /// and for a run that drains the whole room.
+    #[cfg(all(feature = "std", target_arch = "x86_64"))]
+    #[test]
+    fn count_from_prime_matches_the_scalar_reference() {
+        let idx = 64;
+        let cand = 21;
+        for room in [8usize, 9, 16, 23, 64, 100] {
+            let limit = idx + room;
+            for start in [0usize, 1, 3, 7, 8, 13] {
+                if start + 8 > room {
+                    continue;
+                }
+                for plant in 0..room {
+                    let mut win: Vec<u8> = (0..192).map(|i| (i * 37 % 251) as u8).collect();
+                    win[idx + plant] ^= 0x10;
+                    assert_eq!(
+                        count_from(&win, idx, cand, start, limit),
+                        count_from_scalar(&win, idx, cand, start, limit),
+                        "count_from(start {start}, room {room}, plant {plant})"
+                    );
+                    assert_eq!(
+                        count_from_long(&win, idx, cand, start, limit),
+                        count_from_scalar(&win, idx, cand, start, limit),
+                        "count_from_long(start {start}, room {room}, plant {plant})"
+                    );
+                }
+            }
         }
     }
 }

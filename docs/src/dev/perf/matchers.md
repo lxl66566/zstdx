@@ -535,6 +535,60 @@ Gates were the four dump ladders byte-identical against the base (bulk st and mt
 
 As first landed that reach was narrower than this wording: the arm's window-floor guard over-floored the sweep at `(win_base + block_end) - max_window`, a window-base coordinate mixed into an absolute one, and the seed-rewound cursor every bulk ultra job presents at its first block fails it past the frame's first window — dll100's jobs 8-12 ran those crossings back on the scalar compare, silently, the bytes being identical either way. The R1 follow-up floored the guard at the sweep's own target (`block_start - max_window`, the first search position, held with equality by every seed-rewound cursor), a one-directional relaxation whose instrumented A/B counted exactly six new arm sites on dll100 — the five first blocks above and the stream path's job-one crossing on its stock 8 MiB domain, an LDM-unarmed shape — against an otherwise identical fire set. The dll100 and dll32 opt and ultra emitframes stayed byte-equal at w4 and w8 on both paths, and the locked interleaved A/B, four rounds a side, read the buyer cell dll100 ultra bulk-mt8 at 29-31 MiB/s on the base build against 30-33 with the fix, the stream-mt8 cells flat (the stream arm set moves only at that one job-one crossing), dll32 flat at both levels, and the corpus opt and ultra single-threaded cells, which never arm, flat or faster.
 
+### The compare run's word prime
+
+The R131 lane B decomposition of the real-corpus tree rows put the compare primitive's fixed cost above the descent's own code. Whole-program callgrind on 8 MiB slices of `bench/corpus/textreal.raw` and `jsonreal.raw` at level 13, plus counter builds on the same pass against libzstd 1.6.0's `ZSTD_DUBT_findBestMatch` pair, read the two trees' event counts at parity and their instructions at x1.65:
+
+<!-- prettier-ignore -->
+| event (8 MiB textreal, l13) | zstdx | libzstd | |
+|---|---|---|---|
+| positions filled | 5,801,989 | 5,699,643 | +1.8% |
+| `find_best` calls | 2,582,627 | 2,687,820 | -3.9% |
+| descent steps | 13,263,448 | 12,690,558 | +4.5% |
+| batch-sort steps | 21,793,342 | 19,945,702 | +9.2% |
+| compares | 35,102,578 | 32,689,936 | +7.4% |
+| compared bytes | 280,592,859 | 260,069,604 | +7.9% |
+| mean compare | 8.00 B from a 3.66 B prefix | 7.96 B from 3.54 B | |
+| whole-encode Ir | 4,431,369,973 | 2,683,455,273 | +65% |
+
+The split by region then named one site. The compare bodies carried 1.084G Ir, 24.5% of the encode, against libzstd's `ZSTD_count` body at 0.393G and 14.7%: 31 instructions per compare against 11, because the mean compare resolves inside a single word while `count_from`/`count_from_long` paid the two-phase entry arithmetic, `count_run`'s `cap < 8` gate and the asm stub's indirect entry to reach it. The finder body itself read at or under libzstd's per-step cost (its batch sort 0.36G against C's 0.79G), the fill and emit sat at C's, and cache behaviour was neutral: cache-misses 184.6M against 134.8M and dTLB 43.8M against 30.5M at 32 MiB, but IPC 0.78 against 0.69 and the 32 MiB cycle ratio 1.46 tracking the instruction ratio 1.44. So the residue is instruction volume inside a latency-tolerant loop, not a miss or scheduling term, and no event-volume lever exists: the trees walk the same events.
+
+The landed form is `mismatch_in_word`, one word prime at the top of both `count_from` and `count_from_long` under the caller's own `start + 8 <= room` bound. A mismatch resolves there at about 11 Ir and the equal case advances `start` by a word, so the run never re-reads it. This is not the R87 `count_first_word` peel, which sat above a loop that re-read the same word and inverted json.best by +6.21% for exactly that reason; that form's reopening condition stays unspent. Whole-encode Ir fell 4.431G to 3.826G on the 8 MiB textreal slice (-13.7%) and 1.489G to 1.407G on jsonreal (-5.5%), the compare body 1.084G to 0.399G, which is 11.4 instructions per compare, libzstd parity. Perf stat over the full 32 MiB textreal cell read instructions 19.64G to 16.34G (-16.8%) at cycles 25.18G to 23.93G (-5.0%) with miss counts unchanged, one cycle per 2.6 removed instructions: the removed entry instructions were issuing under the walk's loads, which is the conversion rate any further cut in this loop inherits.
+
+The locked position-balanced A/B, six rounds a side, three-iteration solo passes, medians: textreal.best 4580.9 to 4405.6 ms (-3.83%), jsonreal.best 895.1 to 848.8 (-5.17%), with the controls flat, textreal.balanced 583.3 to 582.8 (-0.1%), jsonreal.balanced 177.1 to 174.3 (-1.6%), textreal.opt 5047 to 5042 (-0.1%) and jsonreal.opt 1978 to 1972 (-0.3%), and the per-round ranges disjoint on both landed cells. The matrix cells move jsonreal.best x1.215 to 1.173 and textreal.best x2.078 to 2.023 over four rounds a side at a 250 ms budget. Output is byte-identical by construction and measured: `dump --all-levels` over 42 frames and `dump --stream --all-levels` over 168, `diff -r` empty, and `count_from_prime_matches_the_scalar_reference` pins both forms against `count_from_scalar` for a mismatch planted at every offset at starts on and off the word grid. Suites green at 596 debug, 591 release, 596 paranoid and 324 no-default-features. The remaining per-step codegen is tracked as todograph item `tree-row-descent-codegen`.
+
+### The real-corpus tree rows' per-step decomposition
+
+R131 lane F re-derived the residue the compare prime left, with both trees instrumented at the same sites. Both sides counted the same events in a throwaway counter build (relaxed atomics per event, printed after one pass) and both were attributed by whole-program callgrind (`--dump-instr=yes`, one `prof enc 13 1` pass per binary) on 8 MiB slices of `bench/corpus/textreal.raw` and `jsonreal.raw` at level 13; the libzstd side is 1.6.0 built from the `zstd-sys` 2.2.0 sources at `-O2 -g` behind a five-line `ZSTD_compressCCtx` harness, so both runs are one fresh-context one-shot encode of the same bytes.
+
+<!-- prettier-ignore -->
+| event, 8 MiB l13 | textreal zstdx | textreal libzstd | jsonreal zstdx | jsonreal libzstd |
+|---|---:|---:|---:|---:|
+| descent-loop checks | 15,823,697 | 14,814,445 | 3,444,700 | 3,597,462 |
+| `find_best` calls | 2,585,804 | 2,687,879 | 787,249 | 952,668 |
+| batch-sort calls (unsorted nodes) | 6,660,419 | 6,530,209 | 2,165,712 | 2,265,042 |
+| sort-descent steps | 25,556,446 | 19.95M | 7,104,202 | n/a |
+| compares | 35,102,578 | 32,689,442 | 8,576,719 | 8,411,727 |
+| compares reaching 64 B | 60,053 (0.17%) | 45,702 (0.14%) | 639,166 (7.45%) | 548,235 (6.52%) |
+| compares reaching 128 B | 20,506 | 17,716 | 374,957 | 340,487 |
+
+The loop checks are executions of the loop condition, so one per step plus the terminating check; subtracting the `find_best` calls, one per descent, gives the 13.24M textreal and 2.66M jsonreal descent steps behind the recorded +4.5% and +9.2%. The libzstd sort-descent is the lane B table's 1.6.0 row, the one class the new counters did not stamp.
+
+<!-- prettier-ignore -->
+| 8 MiB, l13 | textreal zstdx | textreal libzstd | jsonreal zstdx | jsonreal libzstd |
+|---|---:|---:|---:|---:|
+| whole encode Ir | 3,793,655,719 | 2,908,786,402 (+30.4%) | 1,392,207,483 | 1,492,611,452 (-6.7%) |
+| tree finder (`find_best` plus count) | 3,196,854,470 | 2,395,622,455 (+33.4%) | 1,004,530,704 | 1,177,198,720 (-14.7%) |
+| driver plus fill | 479,655,847 | 309,760,635 (+54.8%) | 220,502,714 | 233,325,891 (-5.5%) |
+| entropy emit (`encode_sequences`) | 67,167,433 | 77,954,428 | 18,074,191 | n/a |
+| output bytes | 2,540,822 | 2,558,802 | 844,214 | 882,647 |
+
+Two facts reframe the open item. First, the real-corpus instruction residue is textreal-only: jsonreal encodes 6.7% fewer instructions than libzstd while emitting 4.4% fewer bytes, so jsonreal.best's x1.30 wall gap is not per-step codegen at all (its finder is 14.7% cheaper than C's), where textreal.best's x2.02 is a real +30.4%. Second, per step the textreal finder is 1.13x and the split inside it lands against the descent bodies: at 45.46M steps against 38.61M, the per-step cost is 70.4 against 62.1 Ir, but the compare is *below* C's at 11.4 against 16.0 Ir per compare, so the excess is the step bodies' non-count volume at 61.6 against 48.6 Ir per step, and inside that the source-attributed lines read 22.5 Ir for a descent step, 14.8 for a sort-descent step and 13.3 for an unsorted-walk step against C's 54.9, 35.5 and 12.1 on the same lines (the `core` inline rows carry a part of both sides' arith, so the line split is indicative and the symbol totals above are the measured ones).
+
+The line split then names the class: across the textreal finder, the Rust-level auxiliary rows read `core::cmp` 188.6M, `ptr::mut_ptr` 178.4M, `ptr::mod` 84.3M, `const_ptr` 51.4M, `iter::range` 47.8M, `option` 19.4M and `hash` 10.8M against C's `mem.h` 79.3M and `bits.h` 55.6M, because C carries one `U32 matchIndex` and addresses `base + matchIndex` while the port carries a packed low-32 slot and rebuilds the absolute position plus the window index on every step. That is the falsified index-domain class, not a new lever; the recorded reopenings (`per-event descent restructurings`, `fused descent asm kernel`, `branch versus select`, `K-way interleaving`, `profile-guided layout`) each died of the same register re-roll or of the walk's miss stream.
+
+The driver's 0.23G is not redundant re-derivation either, and the in-file lines price what it is: `lit_scale`'s four clamped literal lookups 52.4M (1.4% of the encode, the literal-aware lazy margins that are a ratio feature), the `pays_for_offset_lit` store gate 22.0M, the driver's own rep probe 20.2M, the packed-sequence push 14.9M, the ordering and clamp compares 13.1M, the `LazyStep`/`RepProbes`/`LongCompare` dispatch under 2M, and its own loop line 10.9M. Against C's `ZSTD_compressBlock_btlazy2` at 147.0M plus `ZSTD_updateDUBT` at 162.8M, the port's 479.7M driver-plus-fill is +54.8% spread across those items rather than any single term, and the fill half is cheaper than C's.
+
 ### R32 phase-proof count loop
 
 The 2026-10-25 pass found dll100.best single-thread at minus 10 percent, bulk 31 to 28 MiB/s and stream 32 to 28, at byte-identical output and a flat MT ceiling. A bisect against the v0.2.1 release pinned the first bad commit to the nbSeq emit fix `93c84b22`, and perf stat read the disturbed build at plus 12.9 percent cycles with identical instruction, branch and miss counts, IPC 2.16 to 1.91. The disassembly showed the two builds' `find_best` byte-identical apart from a uniform 0x20 shift: the emit fix grew `FrameCompressor::compress` by 44 bytes and shrank `encode_staged_block` by 18, and the net 0x20 after alignment moved every dubt instantiation, rolling the inlined count loop's 16-byte-aligned head from phase 16 to phase 48 modulo 64 so that the 24-to-27-byte loop straddled a 64-byte I-cache and uop-cache line. This is the same mechanism as the dfast extend chase recorded in the [workflow pitfalls](../pitfalls/workflow/measurement.md), arrived at through an unrelated function's code growth rather than a wrapper.
