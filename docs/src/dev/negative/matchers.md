@@ -205,6 +205,28 @@ Third, the measurement the port was to win does not exist on the synthetic cells
 
 Falsified at the price stage, before any source change; there is no before/after pair to report. The census is the round's record: per-position and per-encode Ir, event rates and the class split for the four cells are on the [perf page](../perf/matchers.md#level-1-real-shape-scan-census). Reopening needs counter evidence, from a captured-block replay or an instrumented build, that a byte-identical body shape removes at least 64 percent of the per-position spine-plus-core Ir without re-rolling the register allocation, i.e. a form whose measured ceiling is not the 5 to 6 percent of the scan that the R93-K kernel saturated at; a size trade is not admissible, since the density is the tier's whole lead.
 
+### Second-thread index build at batch granularity
+
+The R131 structural lane: the head-table fill runs inline in the search loop, so a producer thread could fill the next block's index while the parse thread searches the current one, publishing per block and leaving no per-probe check in the hot loop. The fill that could move is the plain point insert at the positions the scan probes, the only table write that depends on nothing but the input bytes and the position order. Both halves price against the lever before any source change.
+
+Perf attribution (bulk single-thread `prof enc` on the 32 MiB shapes, `perf record -F 20000 -e cycles:u --call-graph fp` over a `--profile bench` build with 20 iterations per cell, `perf report --sort symbol`; shares of the encode's cycles, the inlined children split out):
+
+| Cell | encode, `matrix enc-st` | search | point store | covered fill |
+|---|---:|---:|---:|---:|
+| jsonreal.fastest | 859 MiB/s, x1.314 | 60.2 (scan) | 7.1 (`insert_at`) | 14.0 (`insert_covered_fast`) |
+| textreal.fastest | 247 MiB/s, x1.841 | 70.1 | 3.8 | 11.3 |
+| jsonreal.balanced | 201 MiB/s, x1.090 | 45.3 (`row_search`) | 8.8 (`row_insert`) | inside `row_insert` |
+| textreal.balanced | 57 MiB/s, x1.303 | 56.2 | 5.2 | inside `row_insert` |
+| dll100.balanced | 151 MiB/s, x0.972 | 44.7 | 6.6 | inside `row_insert` |
+
+The batch-able slice is the point insert alone, and the census's store volumes split it from the covered fill. Jsonreal runs 2.91M scan stores against 5.29M covered ones (5.87 per sequence over 901,183 sequences), 35 percent of the store volume and about 2.5 percent of the encode's cycles; textreal runs 10.4M against 12.7M, 45 percent and about 1.7. The balanced rows read the point insert directly, 0.42, 0.38 and 1.28 percent, because `row_insert_fill` is the same operation called from the fill loop. Both fast-row figures are upper bounds, since the store's hash can qualify for reuse from the probe's.
+
+The recorded sweep already prices removing the batch-able fill: its one-insert-per-pair point reads +1.1 to +1.5 percent bytes at flat-to-negative wall on every real cell ([Level-1 real-text geometry sweep](#level-1-real-text-geometry-sweep)), so half of the 1.7 to 2.5 percent ceiling sits inside the wall's re-roll band. The fill total of 11 to 14 percent at level 1 and 5 to 9 at level 9 is dominated by the covered fill, which indexes the match interiors the search selects and cannot be produced ahead of the parse at all.
+
+The order gate blocks an out-of-order writer even at zero volume. Insertion order is retention order in both families: the fast and dfast tables store blind newest-wins (`insert_at`'s single `TableHandle::put`), and the row form's cycling head carries the slot index so that "insertion order is position order, which is the retention a fixed-capacity row needs" (`row_insert` in `parse_row.rs`). A producer writing block k+1's point entries while the parse of block k still emits covered entries inverts the winner in every slot the two writes share, and they share heavily: 2^15 slots at level 1 and 16-slot rows at level 9, with 5.3 to 12.7M covered stores per encode against 2.9 to 10.4M plain ones, over a window that spans 6 blocks at level 1 and 32 at level 9. Disjoint per-block table regions are not the way out, because a batch-local table drops every cross-block candidate the density verdicts price.
+
+Falsified at the price stage; no source changed and no A/B ran. Reopening needs a row whose parse-independent fill exceeds about 10 percent of the encode's cycles (0.4 to 2.5 measured here) together with a table whose slot does not retain by insertion order, since a shared table's bytes cannot survive a writer running ahead of the parse.
+
 ## Fast-tier hash and table geometry
 
 ### hash4 revivals

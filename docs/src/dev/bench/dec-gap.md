@@ -241,3 +241,57 @@ The X2 fill's class-pair hoist (R131, 2026-11-29) closed the reopening condition
 The round's X1 half hoisted the span-width dispatch out of the per-symbol iteration the same way. `fill_decode_tables` wrote each placed symbol's rank span through `[MaybeUninit<u16>]::fill`, so every symbol paid the slice fill's setup, two bounds checks against the spare capacity and, on a wide rank, two-byte stores; the width now dispatches once per rank through a raw cursor, the reference's `HUF_readDTableX1_wksp` `switch (length)`: one 16-bit store at width one, one 32-bit store at width two, 64-bit chunks at width four and eight and sixteen-entry chunks above. The X1 fill reads 6,589 to 4,852 Ir per build on jsonreal.zst1 bulk against libzstd's 4,160, 1.59x to 1.17x, and the profile 746.95M to 746.68M Ir over the same two decodes, exactly the fill's own share. Priced per component on that build: the counting-sort placement pass holds at 2,530 Ir (12 Ir per placed symbol over the 211 symbols the shape places) and the once-per-call code at 198, so the rank stores fall from 18.3 to 10.1 Ir per placed symbol. The placement pass is what stays, now 52 percent of the fill, and its reopening condition is an unchecked cursor behind the format's 11-bit weight cap and the 256-symbol bucket, [negative](../negative/decoding.md). Byte-identical behind `rank_grouped_fill_matches_scatter`, which now carries a mixed-span set (weights 7/6/5/4/3/1/1/1 tile 2^7 slots as spans 64/32/16/8/4 plus three single-slot ranks) so every store shape of the dispatch runs. The gungraun decode cells read text l3 -0.027 and text l9 -0.038 percent, the only two 1 MiB cells that build an X1 table, with every other zx cell and every reference cell bit-flat, and the locked position-balanced `dec-st` A/B (four interleaved invocations, 500 ms per side) reads jsonreal.zst1 bulk +0.89 and stream -0.68, zst3 +1.01/-1.38, zst9 0.00/-1.31 percent, every textreal control inside +/-0.3 percent.
 
 What stays is per-slot Rust body volume on the two fills and the spread, and the per-entry remainder of each is fenced: the single-pass fused sequence build (R107, it gives the code fold back to the pass that walks the position sequence), the entry narrowing, the X1 BMI2 loop, the batched sequence decode and the four-symbol Huffman tier all stay falsified, [negative](../negative/decoding.md). The reopening condition is a form that removes per-slot indexing volume without reopening them, which for the spread means a symbol-staging field narrower than the packed slot, and for the X2 fill a class-pair loop that hoists the span-length dispatch out of the per-symbol iteration.
+
+## The description-ahead decomposition
+
+The R130 diets left the per-block entropy rebuild chains as the jsonreal band's one named component, +4.1M cycles and +14.1M instructions, and the row that followed (todo 54) assumed the residue was latency, since the instruction cuts converted on the bulk cell and not on the streaming ones. The R131 probe attributes the chains cycle by cycle before any prefetch form was built, and the split inverts that assumption.
+
+The method is the R127 driver's shape without the reference side: `perf record -e cycles:u` samples on the same solo decode the callgrind run profiles, so the cycle share and the instruction share of each rebuild site come off one code path and one build. The bulk side is `zstdx-bench files <frame>` (the reused-decoder `FrameDecoder::decode_all` loop the matrix bulk cells time) and the streaming side is `zstdx-bench prof dec <frame> 150` (64 KiB pulls), the two shares normalized on the decode symbols alone (`zstdx::decoding`, `huff0`, `fse`, `xxh64`) so the harness's allocation, page-fault and comparison samples drop out; the streaming runs carry an exact decode count (151 per process, the calibration decode included), which is what makes the per-build cycle figure below absolute.
+
+Per-cell, with the chain taken as the three fills, the two description readers, the weights-FSE decode and the packed-table machinery:
+
+<!-- prettier-ignore -->
+| cell | path | chain cycles (% of decode) | chain Ir (% of decode) | cycles/Ir | executor (% of decode) |
+|---|---|---|---|---:|---:|
+| jsonreal.zst1 | bulk | 12.60 | 13.23 | 0.95 | 73.6 |
+| jsonreal.zst1 | stream | 13.71 | 12.59 | 1.09 | 71.0 |
+| jsonreal.zst3 | bulk | 13.27 | 12.45 | 1.07 | 72.3 |
+| jsonreal.zst3 | stream | 13.07 | 11.65 | 1.12 | 71.5 |
+| jsonreal.zst9 | bulk | 14.02 | 12.01 | 1.17 | 69.4 |
+| jsonreal.zst9 | stream | 11.49 | 11.27 | 1.02 | 71.5 |
+| textreal.zst1 | bulk | 8.56 | 6.92 | 1.24 | 82.0 |
+| textreal.zst1 | stream | 7.76 | 6.50 | 1.19 | 83.4 |
+| textreal.zst3 | bulk | 6.73 | 4.98 | 1.35 | 84.8 |
+| textreal.zst3 | stream | 6.77 | 4.60 | 1.47 | 85.4 |
+
+The chains are volume-proportional, not latency-bound. Their cycle share tracks their instruction share within 5 percent on jsonreal.zst1 bulk (0.95) and their largest deviation anywhere is 1.47x on textreal.zst3 stream, where the whole chain is 6.8 percent of the frame; a latency-bound pass would show its cycles far above its instruction share, as the copy-bound text cells do. The per-site split says the same thing on both shapes, cycles against instructions as shares of the decode:
+
+<!-- prettier-ignore -->
+| site | jsonreal.zst1 bulk | jsonreal.zst1 stream | textreal.zst1 bulk |
+|---|---|---|---|
+| sequence FSE build | 6.13 / 6.56 | 6.87 / 6.24 | 4.21 / 3.32 |
+| FSE description parse | 2.16 / 1.35 | 1.52 / 1.29 | 0.98 / 0.62 |
+| X2 Huffman fill | 1.80 / 2.56 | 2.43 / 2.41 | 1.74 / 1.66 |
+| weights-FSE decode | 1.01 / 1.50 | 1.50 / 1.44 | 0.85 / 0.75 |
+| X1 Huffman fill | 1.05 / 0.87 | 0.92 / 0.83 | 0.52 / 0.43 |
+| weights-FSE build | 0.28 / 0.29 | 0.37 / 0.28 | 0.26 / 0.14 |
+| X1 rank fill (lazy) | 0.17 / 0.10 | 0.10 / 0.11 | 0 |
+
+The cache side closes the question. Under `perf record -e L1-dcache-load-misses` the chains carry 5.54 percent of the decode-only samples on jsonreal.zst1 bulk where they carry 12.60 percent of its cycles, 5.41 against 13.71 on the stream cell, and 3.53 against 8.56 and 3.75 against 7.76 on textreal.zst1, so their miss density is 0.39 to 0.48 of the frame's and the miss-heavy regions are elsewhere: the executor holds 69.1 percent of those samples on the bulk cell and the streaming drain copy 56.3 on the stream cell. The chains are ALU and dependency bound inside bodies of a few hundred bytes, which is the same per-slot Rust volume the diet rounds are already pricing, not an address-latency residue a prefetch can hide.
+
+The absolute scale on jsonreal.zst1 stream: 60.6M cycles and 196.6M instructions per decode at IPC 3.24, with the chain's 8.31M cycles spread over about 2,270 rebuild sites, 3.7K cycles per site.
+
+## The description-ahead prototype
+
+Jsonreal's block descriptions are self-delimiting and every jsonreal block re-describes all three sequence tables and its Huffman tree, so a pass can locate and build block i+1's tables off the input slice without executing anything, and the block bodies then decode through the prefetched tables instead of rebuilding inline. That is a route libzstd never walks, because its decode is one serial build-then-execute chain per block. The form was built for the one-shot flat slice path (`decode_frame_flat`, which the bulk matrix cells and `decode_all` use): `decompress_block_flat_slice` consumes a `PrefetchedBlock` slot ringed in the decoder scratch, the block-body parse skips the descriptions it was handed and reads their recorded lengths instead, and the frame loop prefetches block i+1 at the end of block i. Blocks whose sequence streams are Predefined, RLE or Repeat, whose literals section is Raw, RLE or Treeless, or whose tables would have to inherit the running chain's state keep the inline rebuild, which owns the error positions; every jsonreal.zst1/zst3/zst9 block takes the prefetched path and the output stays byte-identical (`files` checks every corpus frame against its raw counterpart).
+
+It is a loss on every real cell. The locked position-balanced A/B, four alternating rounds per side at a 300 ms per-cell budget on the bulk cell, medians in MiB/s:
+
+<!-- prettier-ignore -->
+| cell | base | prefetch | delta |
+|---|---:|---:|---:|
+| jsonreal.zst3 | 3091 | 3014.5 | -2.5% |
+| json.zst3 | 2071 | 2017 | -2.6% |
+| textreal.zst3 | 1646.5 | 1618 | -1.7% |
+
+The single-thread hoist cannot pay because it creates no overlap: the tables are built earlier in program order, but the block body's execute loop is hundreds of thousands of instructions, far past any reorder window, so the same serial work moves and the pass adds the duplicate section-header parse on top. The prefetch is therefore a falsification with its numbers, and the form that could overlap is a producer off the executing thread, priced by the cycle shares above at 12.6 to 14.0 percent of a jsonreal decode and fenced by the per-block table handoff: the consumer reads its block's whole packed slot set (10 KB of sequence slots plus the Huffman table) out of the producer's core, the ownership-transfer class R130's in-dst zone entry measured. The record is in [negative decoding](../negative/decoding.md).
