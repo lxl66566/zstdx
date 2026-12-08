@@ -4732,3 +4732,344 @@ fn introspection_family() {
         zstd::ZSTD_freeCDict(cd_empty);
     }
 }
+
+/// `ZSTD_compress_advanced`: the deprecated struct-driven one-shot. The
+/// reference applies the cParams literally, so this layer takes exactly the
+/// row the context's level yields for the source and dictionary size and
+/// refuses anything else with `parameter_unsupported` (silently ignoring a
+/// knob would emit a frame the caller did not ask for). Out-of-bounds knobs
+/// stay the reference's `parameter_outOfBound`. Pinned byte-identical to the
+/// level's `compress_usingDict` frame; the C harness runs the same relation on
+/// the reference build.
+#[test]
+fn compress_advanced_row_gate() {
+    let buf: Vec<u8> = (0..(1u32 << 16))
+        .map(|i| b'a' + (i % 23) as u8 + (i % 11 < 7) as u8 * 5)
+        .collect();
+    let dict: Vec<u8> = (0..8192u32).map(|i| b'a' + (i % 23) as u8).collect();
+    let cctx = zstd::ZSTD_createCCtx();
+    let base_cctx = zstd::ZSTD_createCCtx();
+    let mut cmp = vec![0u8; 1 << 20];
+    let mut plain = vec![0u8; 1 << 20];
+
+    for &level in &[3, 9] {
+        for &with_dict in &[false, true] {
+            let (dict_ptr, dict_len) = if with_dict {
+                (dict.as_ptr().cast(), dict.len())
+            } else {
+                (core::ptr::null(), 0)
+            };
+            let params = zstd::ZSTD_getParams(level, buf.len() as u64, dict_len);
+            assert_eq!(level as usize, unsafe {
+                zstd::ZSTD_CCtx_setParameter(cctx, 100, level)
+            });
+            let advanced = unsafe {
+                zstd::ZSTD_compress_advanced(
+                    cctx,
+                    cmp.as_mut_ptr().cast(),
+                    cmp.len(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    dict_ptr,
+                    dict_len,
+                    params,
+                )
+            };
+            assert!(!is_error(advanced), "{}", error_name(advanced));
+            let base = unsafe {
+                zstd::ZSTD_compress_usingDict(
+                    base_cctx,
+                    plain.as_mut_ptr().cast(),
+                    plain.len(),
+                    buf.as_ptr().cast(),
+                    buf.len(),
+                    dict_ptr,
+                    dict_len,
+                    level,
+                )
+            };
+            assert_eq!(advanced, base, "level {level} dict {with_dict}");
+            assert_eq!(&cmp[..advanced], &plain[..base]);
+        }
+    }
+
+    // One knob off the row: refused rather than silently ignored.
+    let mut params = zstd::ZSTD_getParams(3, buf.len() as u64, 0);
+    params.cParams.chainLog += 1;
+    let r = unsafe {
+        zstd::ZSTD_compress_advanced(
+            cctx,
+            cmp.as_mut_ptr().cast(),
+            cmp.len(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            core::ptr::null(),
+            0,
+            params,
+        )
+    };
+    assert_eq!(error_code(r), zstd::ErrorCode::ParameterUnsupported as u32);
+
+    // An out-of-bounds knob is the reference's checkCParams answer.
+    let mut params = zstd::ZSTD_getParams(3, buf.len() as u64, 0);
+    params.cParams.minMatch = 1;
+    let r = unsafe {
+        zstd::ZSTD_compress_advanced(
+            cctx,
+            cmp.as_mut_ptr().cast(),
+            cmp.len(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            core::ptr::null(),
+            0,
+            params,
+        )
+    };
+    assert_eq!(error_code(r), zstd::ErrorCode::ParameterOutOfBound as u32);
+
+    // An empty source has no expressible row: ZSTD_getParams reads a 0 size
+    // as unknown, while the engine applies the empty-source row.
+    let params = zstd::ZSTD_getParams(3, 0, 0);
+    let r = unsafe {
+        zstd::ZSTD_compress_advanced(
+            cctx,
+            cmp.as_mut_ptr().cast(),
+            cmp.len(),
+            buf.as_ptr().cast(),
+            0,
+            core::ptr::null(),
+            0,
+            params,
+        )
+    };
+    assert_eq!(error_code(r), zstd::ErrorCode::ParameterUnsupported as u32);
+
+    unsafe {
+        zstd::ZSTD_freeCCtx(cctx);
+        zstd::ZSTD_freeCCtx(base_cctx);
+    };
+}
+
+/// `ZSTD_compress_usingCDict_advanced`: the handle's params with the frame
+/// flags taken from `fParams` instead of libzstd's hardcoded
+/// `{contentSize=1, checksum=0, noDictID=0}`. The canonical flag set is
+/// byte-identical to `ZSTD_compress_usingCDict`; the other cells pin the
+/// header consequences (content size unknown, the four-byte checksum trailer,
+/// the suppressed dictID) and the NULL-handle answer.
+#[test]
+fn compress_using_cdict_advanced_frame_parameters() {
+    let dict = raw_dict();
+    let buf: Vec<u8> = (0..(1u32 << 16))
+        .map(|i| b'a' + (i % 23) as u8 + (i % 11 < 7) as u8 * 5)
+        .collect();
+    let cdict = unsafe { zstd::ZSTD_createCDict(dict.as_ptr().cast(), dict.len(), 19) };
+    let ddict = unsafe { zstd::ZSTD_createDDict(dict.as_ptr().cast(), dict.len()) };
+    let cctx = zstd::ZSTD_createCCtx();
+    let dctx = zstd::ZSTD_createDCtx();
+    let mut frame = vec![0u8; 1 << 20];
+    let mut plain = vec![0u8; 1 << 20];
+    let mut out = vec![0u8; buf.len()];
+
+    let fparams = |content: c_int, checksum: c_int, no_dict_id: c_int| zstd::ZSTD_frameParameters {
+        contentSizeFlag: content,
+        checksumFlag: checksum,
+        noDictIDFlag: no_dict_id,
+    };
+    let advanced = |f: zstd::ZSTD_frameParameters, dst: &mut [u8]| unsafe {
+        zstd::ZSTD_compress_usingCDict_advanced(
+            cctx,
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            cdict,
+            f,
+        )
+    };
+
+    let canonical = advanced(fparams(1, 0, 0), &mut frame);
+    let base = unsafe {
+        zstd::ZSTD_compress_usingCDict(
+            cctx,
+            plain.as_mut_ptr().cast(),
+            plain.len(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            cdict,
+        )
+    };
+    assert_eq!(canonical, base, "{}", error_name(canonical));
+    assert_eq!(&frame[..canonical], &plain[..base]);
+
+    // Content size off: the header declares it unknown, the frame differs and
+    // still decodes.
+    let hidden = advanced(fparams(0, 0, 0), &mut frame);
+    assert!(!is_error(hidden), "{}", error_name(hidden));
+    assert_ne!(hidden, canonical);
+    assert_eq!(
+        unsafe { zstd::ZSTD_getFrameContentSize(frame.as_ptr().cast(), hidden) },
+        zstd::CONTENTSIZE_UNKNOWN
+    );
+    let d = unsafe {
+        zstd::ZSTD_decompress_usingDDict(
+            dctx,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            frame.as_ptr().cast(),
+            hidden,
+            ddict,
+        )
+    };
+    assert_eq!(d, buf.len(), "{}", error_name(d));
+    assert_eq!(&out[..], &buf[..]);
+
+    // Checksum on: a four-byte trailer and the header flag.
+    let checked = advanced(fparams(1, 1, 0), &mut frame);
+    assert!(!is_error(checked), "{}", error_name(checked));
+    assert_eq!(checked, canonical + 4);
+    let mut zfh = dirty_frame_header();
+    assert_eq!(0, unsafe {
+        zstd::ZSTD_getFrameHeader(&raw mut zfh, frame.as_ptr().cast(), checked)
+    });
+    assert_eq!(zfh.checksum_flag, 1);
+    let d = unsafe {
+        zstd::ZSTD_decompress_usingDDict(
+            dctx,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            frame.as_ptr().cast(),
+            checked,
+            ddict,
+        )
+    };
+    assert_eq!(d, buf.len(), "{}", error_name(d));
+
+    // The dictID flag needs a formatted dictionary: the trained one is
+    // optional in the tree.
+    if let Some(formatted) = formatted_dict()
+        && formatted.len() >= 8
+    {
+        let id =
+            unsafe { zstd::ZSTD_getDictID_fromDict(formatted.as_ptr().cast(), formatted.len()) };
+        if id != 0 {
+            let cd =
+                unsafe { zstd::ZSTD_createCDict(formatted.as_ptr().cast(), formatted.len(), 5) };
+            let payload = &formatted[..formatted.len() / 2];
+            let stamped = |no_dict_id: c_int, dst: &mut [u8]| unsafe {
+                zstd::ZSTD_compress_usingCDict_advanced(
+                    cctx,
+                    dst.as_mut_ptr().cast(),
+                    dst.len(),
+                    payload.as_ptr().cast(),
+                    payload.len(),
+                    cd,
+                    fparams(1, 0, no_dict_id),
+                )
+            };
+            let with_id = stamped(0, &mut frame);
+            assert!(!is_error(with_id), "{}", error_name(with_id));
+            assert_eq!(
+                unsafe { zstd::ZSTD_getDictID_fromFrame(frame.as_ptr().cast(), with_id) },
+                id
+            );
+            let bare = stamped(1, &mut frame);
+            assert!(!is_error(bare), "{}", error_name(bare));
+            assert_eq!(
+                unsafe { zstd::ZSTD_getDictID_fromFrame(frame.as_ptr().cast(), bare) },
+                0
+            );
+            assert!(bare < with_id);
+            unsafe { zstd::ZSTD_freeCDict(cd) };
+        }
+    }
+
+    // A NULL handle is the reference's dictionary_wrong, checked before the
+    // frame is built.
+    let nul = unsafe {
+        zstd::ZSTD_compress_usingCDict_advanced(
+            cctx,
+            frame.as_mut_ptr().cast(),
+            frame.len(),
+            buf.as_ptr().cast(),
+            buf.len(),
+            core::ptr::null(),
+            fparams(1, 0, 0),
+        )
+    };
+    assert_eq!(error_code(nul), zstd::ErrorCode::DictionaryWrong as u32);
+
+    unsafe {
+        zstd::ZSTD_freeCCtx(cctx);
+        zstd::ZSTD_freeDCtx(dctx);
+        zstd::ZSTD_freeCDict(cdict);
+        zstd::ZSTD_freeDDict(ddict);
+    }
+}
+
+/// `ZSTD_DCtx_setFormat`: the zstd1 format is the decoder's only mode and
+/// already the default, so the set is a no-op; a value outside the
+/// reference's `ZSTD_d_format` bounds answers `parameter_outOfBound`, the
+/// magicless format has no engine mode here and answers
+/// `parameter_unsupported` (recorded deviation: the reference stores it and
+/// fails at decode time), and the mid-frame `stage_wrong` gate comes from the
+/// `ZSTD_DCtx_setParameter` path the reference routes through.
+#[test]
+fn dctx_set_format_zstd1_only() {
+    let dctx = zstd::ZSTD_createDCtx();
+    let cctx = zstd::ZSTD_createCCtx();
+    assert_eq!(0, unsafe { zstd::ZSTD_DCtx_setFormat(dctx, 0) });
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_DCtx_setFormat(dctx, 1) }),
+        zstd::ErrorCode::ParameterUnsupported as u32
+    );
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_DCtx_setFormat(dctx, 7) }),
+        zstd::ErrorCode::ParameterOutOfBound as u32
+    );
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_DCtx_setFormat(dctx, -1) }),
+        zstd::ErrorCode::ParameterOutOfBound as u32
+    );
+
+    // The zstd1 set is a no-op: a normal frame decodes afterwards.
+    let buf: Vec<u8> = (0..(1u32 << 16))
+        .map(|i| b'a' + (i % 23) as u8 + (i % 11 < 7) as u8 * 5)
+        .collect();
+    let mut frame = vec![0u8; compress_bound(buf.len())];
+    let n = compress(&mut frame, &buf, 3);
+    assert!(!is_error(n), "{}", error_name(n));
+    let mut out = vec![0u8; buf.len()];
+    let d = unsafe {
+        zstd::ZSTD_decompressDCtx(
+            dctx,
+            out.as_mut_ptr().cast(),
+            out.len(),
+            frame.as_ptr().cast(),
+            n,
+        )
+    };
+    assert_eq!(d, buf.len(), "{}", error_name(d));
+    assert_eq!(&out[..], &buf[..]);
+
+    // Mid-frame the reference's setParameter gate answers stage_wrong.
+    let mut ib = zstd::ZSTD_inBuffer {
+        src: frame.as_ptr().cast(),
+        size: n,
+        pos: 0,
+    };
+    let mut ob = zstd::ZSTD_outBuffer {
+        dst: out.as_mut_ptr().cast(),
+        size: 1,
+        pos: 0,
+    };
+    unsafe { zstd::ZSTD_decompressStream(dctx, &raw mut ob, &raw mut ib) };
+    assert_eq!(
+        error_code(unsafe { zstd::ZSTD_DCtx_setFormat(dctx, 0) }),
+        zstd::ErrorCode::StageWrong as u32
+    );
+
+    unsafe {
+        zstd::ZSTD_freeCCtx(cctx);
+        zstd::ZSTD_freeDCtx(dctx);
+    }
+}

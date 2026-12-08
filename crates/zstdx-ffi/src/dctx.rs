@@ -1057,6 +1057,28 @@ impl DCtx {
         self.settings.set_parameter(param, value)
     }
 
+    /// `ZSTD_DCtx_setFormat`: the reference routes it to
+    /// `ZSTD_DCtx_setParameter(ZSTD_d_format)`, whose gate order this keeps
+    /// (the mid-frame `stage_wrong` check, then the `ZSTD_d_format` bounds).
+    /// The context decodes the zstd1 format only and carries no format
+    /// state, so `ZSTD_f_zstd1` is the default and the set is a no-op;
+    /// `ZSTD_f_zstd1_magicless` has no engine mode (`getFrameHeader_advanced`
+    /// refuses it the same way) and is refused with
+    /// `parameter_unsupported`, where the reference stores it and fails
+    /// later.
+    pub fn set_format(&mut self, format: i32) -> Result<(), ErrorCode> {
+        if self.stream.as_ref().is_some_and(|s| !s.at_boundary()) {
+            return Err(ErrorCode::StageWrong);
+        }
+        match format {
+            // ZSTD_f_zstd1
+            0 => Ok(()),
+            // ZSTD_f_zstd1_magicless
+            1 => Err(ErrorCode::ParameterUnsupported),
+            _ => Err(ErrorCode::ParameterOutOfBound),
+        }
+    }
+
     /// `ZSTD_DCtx_reset`: session resets never fail; parameter resets fail
     /// unless the stream sits on a frame boundary. Unknown directive values
     /// are no-ops returning success, as libzstd's fall-through.

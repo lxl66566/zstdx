@@ -374,6 +374,22 @@ pub unsafe extern "C" fn ZSTD_DCtx_setParameter(
     }
 }
 
+/// `ZSTD_DCtx_setFormat`: the zstd1 format is the context default, so the set
+/// is a no-op; the magicless format has no engine mode and is refused. See
+/// [`dctx::DCtx::set_format`] for the gate order and the deviation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_DCtx_setFormat(dctx: *mut ZSTD_DCtx, format: c_int) -> usize {
+    if dctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    match unsafe { dctx_mut(dctx) }.set_format(format) {
+        Ok(()) => 0,
+        Err(e) => ret(e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ZSTD_CCtx_setPledgedSrcSize(
     cctx: *mut ZSTD_CCtx,
@@ -450,6 +466,50 @@ pub unsafe extern "C" fn ZSTD_compress2(
     // SAFETY: the handle came from handle_pair's box round-trip and is still
     // live.
     match unsafe { cctx_mut(cctx) }.compress2(src, dst) {
+        Ok(written) => written,
+        Err(e) => ret(e),
+    }
+}
+
+/// `ZSTD_compress_advanced`: the deprecated struct-driven one-shot, landed as
+/// the setter chain the header names as its replacement —
+/// `ZSTD_CCtx_setFParams`, `ZSTD_CCtx_loadDictionary` and
+/// `ZSTD_compress2`. The cParams are bounds-checked first (the reference's
+/// `ZSTD_checkCParams`, `parameter_outOfBound`), then accepted only as the row
+/// the context's level yields for this source and dictionary size: the engine
+/// derives the match-finder knobs from the level, so any other struct answers
+/// `parameter_unsupported` instead of being silently ignored (see
+/// [`cctx::CCtx::compress_advanced`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_compress_advanced(
+    cctx: *mut ZSTD_CCtx,
+    dst: *mut c_void,
+    dst_capacity: usize,
+    src: *const c_void,
+    src_size: usize,
+    dict: *const c_void,
+    dict_size: usize,
+    params: ZSTD_parameters,
+) -> usize {
+    // SAFETY: the caller-validated (src, src_size) read pair, per as_slice's
+    // contract.
+    let Ok(src) = (unsafe { as_slice(src, src_size) }) else {
+        return ret(ErrorCode::SrcBufferWrong);
+    };
+    // SAFETY: the caller-validated (dst, dst_capacity) write pair, per
+    // as_dst's contract.
+    let Some(dst) = (unsafe { as_dst(dst, dst_capacity) }) else {
+        return ret(ErrorCode::DstBufferNull);
+    };
+    if cctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    // SAFETY: the caller-validated dictionary read pair, per dict_bytes's
+    // contract.
+    let bytes = unsafe { dict_bytes(dict, dict_size) };
+    // SAFETY: the handle came from handle_pair's box round-trip and is still
+    // live.
+    match unsafe { cctx_mut(cctx) }.compress_advanced(params, bytes, src, dst) {
         Ok(written) => written,
         Err(e) => ret(e),
     }

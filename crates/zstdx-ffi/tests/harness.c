@@ -8529,6 +8529,143 @@ static void test_introspection(void) {
     ZSTD_freeDCtx(dctx);
 }
 
+/* The deprecated entries the layer shims over shipped setters: the advanced
+ * one-shots and ZSTD_DCtx_setFormat. Run on both libraries, so every cell is a
+ * relation this layer and the reference share. */
+static void test_deprecated_shims(void) {
+    static unsigned char dict[8192];
+    for (size_t i = 0; i < sizeof dict; i++) dict[i] = (unsigned char)('a' + (i % 23));
+    static unsigned char src[200000];
+    for (size_t i = 0; i < sizeof src; i++)
+        src[i] = (unsigned char)(i % 7 < 5 ? 'a' + (i % 23) : (i * 2654435761u >> 13) & 0xff);
+    static unsigned char frame[1 << 20], plain[1 << 20];
+
+    /* ZSTD_compress_advanced: the level-derived struct is the call's shape, and
+     * its frame is the level's frame over the same dictionary. */
+    const size_t sizes[] = {4096, sizeof src};
+    const int levels[] = {3, 9};
+    for (size_t si = 0; si < sizeof sizes / sizeof sizes[0]; si++) {
+        size_t n = sizes[si];
+        for (size_t li = 0; li < sizeof levels / sizeof levels[0]; li++) {
+            int level = levels[li];
+            for (int di = 0; di < 2; di++) {
+                const void *d = di ? dict : NULL;
+                size_t dsz = di ? sizeof dict : 0;
+                ZSTD_parameters p = ZSTD_getParams(level, n, dsz);
+                ZSTD_CCtx *cctx = ZSTD_createCCtx();
+                ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
+                size_t a = ZSTD_compress_advanced(cctx, frame, sizeof frame, src, n, d, dsz, p);
+                ZSTD_CCtx *fresh = ZSTD_createCCtx();
+                size_t b = ZSTD_compress_usingDict(fresh, plain, sizeof plain, src, n, d, dsz,
+                                                   level);
+                CHECK(!ZSTD_isError(a), "compress_advanced n=%zu level=%d dict=%d: %s", n, level,
+                      di, ZSTD_getErrorName(a));
+                CHECK(a == b && memcmp(frame, plain, a) == 0,
+                      "compress_advanced frame n=%zu level=%d dict=%d (%zu vs %zu)", n, level,
+                      di, a, b);
+                ZSTD_freeCCtx(cctx);
+                ZSTD_freeCCtx(fresh);
+            }
+        }
+    }
+    /* An out-of-bounds cParams knob is the reference's checkCParams answer. */
+    {
+        ZSTD_CCtx *cctx = ZSTD_createCCtx();
+        ZSTD_parameters p = ZSTD_getParams(3, 4096, 0);
+        p.cParams.minMatch = 1;
+        size_t r = ZSTD_compress_advanced(cctx, frame, sizeof frame, src, 4096, NULL, 0, p);
+        CHECK(ZSTD_getErrorCode(r) == ZSTD_error_parameter_outOfBound,
+              "compress_advanced invalid cParams: %s", ZSTD_getErrorName(r));
+        ZSTD_freeCCtx(cctx);
+    }
+
+    /* ZSTD_compress_usingCDict_advanced: the handle's params with the frame
+     * flags taken from fParams. */
+    {
+        ZSTD_CDict *cdict = ZSTD_createCDict(dict, sizeof dict, 19);
+        ZSTD_DDict *ddict = ZSTD_createDDict(dict, sizeof dict);
+        ZSTD_CCtx *cctx = ZSTD_createCCtx();
+        ZSTD_frameParameters on = {1, 0, 0};
+        size_t a = ZSTD_compress_usingCDict_advanced(cctx, frame, sizeof frame, src, 1 << 16, cdict,
+                                                    on);
+        size_t b = ZSTD_compress_usingCDict(cctx, plain, sizeof plain, src, 1 << 16, cdict);
+        CHECK(!ZSTD_isError(a), "usingCDict_advanced: %s", ZSTD_getErrorName(a));
+        CHECK(a == b && memcmp(frame, plain, a) == 0,
+              "usingCDict_advanced frame == usingCDict (%zu vs %zu)", a, b);
+        /* the hardcoded set is fParams {1,0,0}: content size present, no
+         * checksum, dictID stamped */
+        CHECK(ZSTD_getFrameContentSize(frame, a) == (1 << 16), "usingCDict_advanced content size");
+        ZSTD_FrameHeader zfh;
+        size_t hs = ZSTD_getFrameHeader(&zfh, frame, a);
+        CHECK(hs == 0 && zfh.checksumFlag == 0, "usingCDict_advanced header set");
+
+        /* no content size: the header declares it unknown and the frame still
+         * decodes */
+        ZSTD_frameParameters hidden = {0, 0, 0};
+        size_t c = ZSTD_compress_usingCDict_advanced(cctx, frame, sizeof frame, src, 1 << 16, cdict,
+                                                    hidden);
+        CHECK(!ZSTD_isError(c), "usingCDict_advanced no content size: %s",
+              ZSTD_getErrorName(c));
+        CHECK(ZSTD_getFrameContentSize(frame, c) == ZSTD_CONTENTSIZE_UNKNOWN,
+              "usingCDict_advanced content size off (%llu)",
+              (unsigned long long)ZSTD_getFrameContentSize(frame, c));
+        CHECK(c != a, "content size flag moves the frame (%zu vs %zu)", c, a);
+        ZSTD_DCtx *dctx = ZSTD_createDCtx();
+        size_t d = ZSTD_decompress_usingDDict(dctx, plain, sizeof plain, frame, c, ddict);
+        CHECK(d == (1 << 16) && memcmp(plain, src, 1 << 16) == 0,
+              "usingCDict_advanced no-content-size frame decodes (%s)", ZSTD_getErrorName(d));
+
+        /* checksum on: the trailer adds four bytes and the header carries the
+         * flag */
+        ZSTD_frameParameters ck = {1, 1, 0};
+        size_t e = ZSTD_compress_usingCDict_advanced(cctx, frame, sizeof frame, src, 1 << 16, cdict,
+                                                    ck);
+        CHECK(!ZSTD_isError(e), "usingCDict_advanced checksum: %s", ZSTD_getErrorName(e));
+        hs = ZSTD_getFrameHeader(&zfh, frame, e);
+        CHECK(hs == 0 && zfh.checksumFlag == 1, "usingCDict_advanced checksum flag");
+        CHECK(e == a + 4, "checksum trailer is four bytes (%zu vs %zu)", e, a);
+        d = ZSTD_decompress_usingDDict(dctx, plain, sizeof plain, frame, e, ddict);
+        CHECK(d == (1 << 16) && memcmp(plain, src, 1 << 16) == 0,
+              "usingCDict_advanced checksummed frame decodes (%s)", ZSTD_getErrorName(d));
+
+        /* a null handle is the reference's dictionary_wrong */
+        size_t nul = ZSTD_compress_usingCDict_advanced(cctx, frame, sizeof frame, src, 1 << 16,
+                                                      NULL, on);
+        CHECK(ZSTD_getErrorCode(nul) == ZSTD_error_dictionary_wrong,
+              "usingCDict_advanced NULL cdict: %s", ZSTD_getErrorName(nul));
+
+        ZSTD_freeCCtx(cctx);
+        ZSTD_freeDCtx(dctx);
+        ZSTD_freeCDict(cdict);
+        ZSTD_freeDDict(ddict);
+    }
+
+    /* ZSTD_DCtx_setFormat: the zstd1 format is the default, so the set is a
+     * no-op and the context still decodes; a value outside ZSTD_f_zstd1..=
+     * ZSTD_f_zstd1_magicless is the reference's bounds answer. */
+    {
+        ZSTD_DCtx *dctx = ZSTD_createDCtx();
+        CHECK(ZSTD_DCtx_setFormat(dctx, ZSTD_f_zstd1) == 0, "setFormat zstd1");
+        size_t oob = ZSTD_DCtx_setFormat(dctx, (ZSTD_format_e)7);
+        CHECK(ZSTD_getErrorCode(oob) == ZSTD_error_parameter_outOfBound,
+              "setFormat out of bounds: %s", ZSTD_getErrorName(oob));
+        ZSTD_CCtx *cctx = ZSTD_createCCtx();
+        size_t n = ZSTD_compressCCtx(cctx, frame, sizeof frame, src, 1 << 16, 3);
+        CHECK(!ZSTD_isError(n), "setFormat baseline frame");
+        size_t d = ZSTD_decompressDCtx(dctx, plain, sizeof plain, frame, n);
+        CHECK(d == (1 << 16) && memcmp(plain, src, 1 << 16) == 0,
+              "setFormat zstd1 decodes (%s)", ZSTD_getErrorName(d));
+        /* mid-frame the reference's setParameter gate answers stage_wrong */
+        ZSTD_outBuffer ob = {frame, sizeof frame, 0};
+        ZSTD_inBuffer ib = {src, 1 << 16, 0};
+        ZSTD_decompressStream(dctx, &ob, &ib);
+        CHECK(ZSTD_getErrorCode(ZSTD_DCtx_setFormat(dctx, ZSTD_f_zstd1)) == ZSTD_error_stage_wrong,
+              "setFormat mid-frame");
+        ZSTD_freeCCtx(cctx);
+        ZSTD_freeDCtx(dctx);
+    }
+}
+
 static void test_stream_transcripts(void) {
     static TCall got[T_MAX_CALLS];
     for (size_t ci = 0; ci < sizeof tcells / sizeof tcells[0]; ci++) {
@@ -8637,6 +8774,7 @@ int main(int argc, char **argv) {
     test_ref_thread_pool();
     test_cctx_params_and_cdict_advanced();
     test_introspection();
+    test_deprecated_shims();
     test_stream_transcripts();
     printf(failures ? "SELF-TESTS FAILED (%d)\n" : "self-tests OK (%d failures)\n", failures);
     return failures ? 1 : 0;

@@ -10,7 +10,7 @@ The streaming decode family is pinned by a transcript grid: embedded reference-b
 
 ## Symbol coverage
 
-The layer exports 139 symbols covering 136 of the 175 functions the reference header declares under `ZSTDLIB_API` and `ZSTDLIB_STATIC_API` (the three extras are the version helpers the header declares as static inline). Coverage is probed with `nm` on both builds and diffed against the declarations in `zstd.h`. The earlier ledger of 152 counted only the same-line prototypes and its 46-symbol remainder was the subtraction 152-106 rather than a diff; the full declared set puts the then-uncovered count at 50, of which 32 have since landed.
+The layer exports 142 symbols covering 139 of the 175 functions the reference header declares under `ZSTDLIB_API` and `ZSTDLIB_STATIC_API` (the three extras are the version helpers the header declares as static inline). Coverage is probed with `nm` on both builds and diffed against the declarations in `zstd.h`. The earlier ledger of 152 counted only the same-line prototypes and its 46-symbol remainder was the subtraction 152-106 rather than a diff; the full declared set puts the then-uncovered count at 50, of which 35 have since landed.
 
 - Version and metadata: complete for what consumers call, with `versionNumber/String/Major/Minor/Release`, `maxCLevel/minCLevel/defaultCLevel`, `compressBound`, `getFrameContentSize`, `getDecompressedSize`, `findDecompressedSize`, `findFrameCompressedSize`, `frameHeaderSize`, `getFrameHeader` and `isFrame`.
 - One-shot: `compress`, `decompress`, and the context and dictionary variants `compressCCtx`, `decompressDCtx`, `compress_usingDict/decompress_usingDict`, `compress_usingCDict/decompress_usingDDict` and `compress2`.
@@ -28,17 +28,59 @@ The layer exports 139 symbols covering 136 of the 175 functions the reference he
 - The `ZSTD_CCtx_params` bag: `createCCtxParams`/`freeCCtxParams`, `init`/`init_advanced`/`reset`, `setParameter`/`getParameter`, the context adopters `CCtx_setParametersUsingCCtxParams`/`setCParams`/`setFParams`/`setParams`, and the bag estimate users `estimateCCtxSize_usingCCtxParams`/`estimateCStreamSize_usingCCtxParams`.
 - Introspection: `getFrameProgression`, `toFlushNow` and the six `sizeof_*` entries.
 - Sequence utilities: the `ZSTD_Sequence` struct and `mergeBlockDelimiters`.
+- Deprecated shims: `compress_advanced`, `compress_usingCDict_advanced` and `DCtx_setFormat`, landed over the shipped setter and one-shot entries. `compress_advanced` takes only the cParams row the context's level yields for the source and dictionary size (the canonical `ZSTD_getParams(level, srcSize, dictSize)` call) and refuses any other struct with `parameter_unsupported`; `compress_usingCDict_advanced` is byte-identical to `compress_usingCDict` under libzstd's hardcoded flags; `DCtx_setFormat`'s zstd1 arm is the default-format no-op and the magicless arm is refused.
 
-The remainder, 39 declared functions, stays uncovered with recorded verdicts:
+The remainder, 36 declared functions, stays uncovered with recorded verdicts:
 
 - Static workspace (6: the `initStatic*` family): the reference contract is an in-place arena, not an in-place struct. `ZSTD_initStaticCCtx` wants a buffer strictly larger than the 5280-byte struct (25520 bytes minimum on this host), reports the buffer as the context's size, leaves the requested-params bag zeroed (content size off by default), refuses a dictionary copy with `memory_allocation` and `nbWorkers` with `parameter_unsupported`, errors `memory_allocation` instead of resizing when a frame outgrows the buffer, and answers `memory_allocation` to `free`. The static dictionaries digest into the buffer and have no free entry at all (the reference's free would run its allocator hook over caller memory). This layer's state is heap-owned at frame time, so only an injected-arena engine seam could honor the contract. Blocked on an engine change, pinned by `tests/static-pool-probe.c`.
 - The legacy push API (12: `compressBegin` with its four forms, `compressContinue`, `compressEnd`, `decompressBegin`'s two dictionary forms, `decompressContinue`, `nextInputType`, `nextSrcSizeToDecompress`): implementable through this crate alone now that the stage engines exist, as a shim port, but it is a full second streaming-engine parity round and stays out.
 - Thread pool (2: `createThreadPool`, `freeThreadPool`): the single-thread reference archive does not build either symbol, so there is no reference behavior to match and no pool value a caller could obtain. A caller-owned pool would have to own and cap the encoder's leases, where this layer leases workers from a process-global parked-thread pool; that is a new seam in the worker machinery, not a boundary-layer decision. `CCtx_refThreadPool` shipped as the stage-gated NULL re-attach, with a non-NULL pool refused loudly (see the recorded deviation).
 - Block-level encode (1: `compressBlock`): it needs a `ZSTD_compressBegin*` priming this layer does not ship plus a bare block-body emitter with libzstd's minimum-gain gate and a frame-free history window; this engine reaches a primed encoder only inside the frame emitters. The decode side landed instead (`decompressBegin`, `decompressBlock`, `insertBlock`).
 - Deprecated upstream (8: the `initCStream_srcSize`/`_usingDict`/`_usingCDict`/`_usingCDict_advanced`/`_advanced` family, `resetCStream`, `copyCCtx`, `copyDCtx`): every one has a documented equivalent through the reset, parameter and ref entries. Out on policy.
-- The sequence-producer and experimental I/O family (10: `registerSequenceProducer`, `CCtxParams_registerSequenceProducer`, `generateSequences`, `compressSequences`, `compressSequencesAndLiterals`, `compress_advanced`, `compress_usingCDict_advanced`, `DCtx_setFormat`, the two `*_simpleArgs` aliases): the engine exposes no external sequence producer and no per-block I/O, so the family is blocked; the simpleArgs aliases are mechanical and ride whenever the entries they alias land.
+- The sequence-producer and experimental I/O family (7: `registerSequenceProducer`, `CCtxParams_registerSequenceProducer`, `generateSequences`, `compressSequences`, `compressSequencesAndLiterals`, the two `*_simpleArgs` aliases): the engine exposes no external sequence producer and no per-block I/O, so these stay blocked, and the simpleArgs aliases are mechanical and ride whenever the entries they alias land. The family's other three entries landed as shims (see the Deprecated shims row).
 
 The bag's own answers are reference-exact: storage, bounds and readback were probed against the pinned reference build and are byte-identical, including the worker knobs refusing every non-default value the way the non-multithread build does, and the bag estimates reproduce the reference cwksp sizing to the byte (the pinned numbers live in the harness). The deviations sit at adoption: a context applying a bag, or an explicit-cParams CDict constructor, refuses with `parameter_unsupported` when any knob the engine cannot honor sits at a non-default value - loudly, never silently - where the reference would have accepted it. The `sizeof_*` entries report this implementation's own object footprint (the state struct plus the loaded dictionary's bytes on the compression side), deliberately not the reference's numbers; only the structural contract (null answers 0, the stream handles alias their contexts) is pinned. `toFlushNow` answers the non-multithread build's constant 0. `refCDict` Arc-clones the handle's dictionary, so the attachment cannot dangle where the reference keeps a caller-owned pointer. `mergeBlockDelimiters` adds a null-array guard the reference does not carry (it derefs).
+
+### Symbol inventory (R134 audit)
+
+A source-only diff of every declaration in the reference header (`ZSTDLIB_API`, `ZSTDLIB_STATIC_API`, `ZSTD_DEPRECATED`) against the `extern "C"` entry points in `crates/zstdx-ffi/src/*.rs`, macro-generated pairs included, put 139 exported symbols against 175 declared at audit time: 136 declared covered, three extra exports (`ZSTD_versionMajor`, `ZSTD_versionMinor`, `ZSTD_versionRelease`) and 39 missing. The three entries the audit proved expressible have since landed as shims, so the counts now read 142 exported, 139 declared covered and 36 missing.
+
+| Family | Exported | Missing |
+| --- | --- | --- |
+| simple | 2 | 0 |
+| context | 10 | 0 |
+| streaming | 18 | 0 |
+| reset | 2 | 0 |
+| pledged | 1 | 0 |
+| dict | 19 | 0 |
+| metadata | 28 | 0 |
+| bounds | 2 | 0 |
+| parameter-readback | 2 | 0 |
+| estimate | 18 | 0 |
+| frame-walk | 3 | 0 |
+| skippable | 3 | 0 |
+| prefix-ref | 4 | 0 |
+| advanced | 9 | 0 |
+| CCtx_params | 11 | 0 |
+| refCDict | 1 | 0 |
+| block-level | 4 | 1 |
+| thread-pool | 1 | 2 |
+| deprecated | 0 | 8 |
+| sequence-producer | 4 | 7 |
+| static-workspace | 0 | 6 |
+| push-API | 0 | 12 |
+| total | 142 | 36 |
+
+Metadata's exported count includes the three version helpers the header declares as static inline, so its declared coverage is 25 of 25. `ZSTD_getSequences` is not declared by 1.6.0's header and is outside the ledger.
+
+Verdicts on today's tree, family by family for the missing rows:
+
+- Static workspace (0/6): holds. No injected-arena constructor exists; `handle_pair!` boxes `cctx::CCtx`/`dctx::DCtx` and `dict.rs` boxes `CDict`/`DDict`, so `ZSTD_initStatic*` still cannot honor the in-place contract. Pinned by `tests/static-pool-probe.c`.
+- Push API (0/12): holds. The stage engines behind `ZSTD_compressStream2` and `ZSTD_decompressStream` exist, but `ZSTD_compressBegin*` needs the bare-block emitter that `ZSTD_compressBlock` needs, so it is still a full second streaming parity round. `ZSTD_decompressBegin`, the family's shared entry, ships under block-level.
+- Thread pool (1/2): holds. `ZSTD_CCtx_refThreadPool` ships the NULL re-attach alone; `mt_pool.rs` leases workers from the process-global parked pool and has no caller-cap seam for `ZSTD_createThreadPool`/`ZSTD_freeThreadPool`, and the pinned single-thread reference archive builds neither.
+- Block-level (4/1): holds. `compress_block` in `encoding/block_enc/compressed.rs` is `pub(crate)` and reachable only inside the frame emitters, so no shipped init entry primes a bare-block export.
+- Deprecated (0/8): holds. Out on policy; every entry has a shipped reset, parameter or reference equivalent.
+- Sequence producer and experimental I/O (4/7): shim landed for the three entries the audit proved expressible, and holds for the producer and per-block entries. `Matcher::start_matching` still emits wire offset codes (`Sequence::Triple.offset` of 1..=3 repeats an offset) with no rep index, and no external-producer seam exists, so `ZSTD_registerSequenceProducer`, `ZSTD_CCtxParams_registerSequenceProducer`, `ZSTD_generateSequences`, `ZSTD_compressSequences`, `ZSTD_compressSequencesAndLiterals` and the two `simpleArgs` aliases stay blocked. `ZSTD_compress_advanced` and `ZSTD_compress_usingCDict_advanced` now ship as the replacements `zstd.h` names, over `ZSTD_CCtx_setFParams`/`ZSTD_CCtx_loadDictionary` and `ZSTD_compress2`, and `ZSTD_DCtx_setFormat`'s zstd1 arm is a default-format no-op; only magicless input has no engine mode (`ZSTD_getFrameHeader_advanced` already refuses it). The three shims' own deviations are recorded under Recorded deviations.
 
 ## Divergences fixed
 
@@ -66,6 +108,9 @@ The earlier commits fixed several contracts. Commit 4fdc4872 fixed `getFrameHead
 - The wild-cursor clamp is fixed. `compressStream2` and `decompressStream` now answer `dstSize_tooSmall` and `srcSize_wrong` for `pos > size` in the reference's check order. The earlier behavior was a silent clamp, and the fix is in 136a2758.
 - `initDStream_usingDDict` has a strengthened lifetime. The handle's dictionary is Arc-cloned into the context, where the reference keeps a caller-owned pointer that dangles if freed early. This layer cannot dangle.
 - `refCDict` has the same strengthened lifetime, for the same reason: the attachment owns an Arc clone of the handle's parsed dictionary. The matched-`customMem` advanced constructors are refused with NULL where the reference honors the allocator pair, the refusal `createDDict_advanced` already records.
+- `ZSTD_compress_advanced` accepts only the cParams row its context's level yields for the source and dictionary size, which is `ZSTD_getParams(level, srcSize, dictSize).cParams`, the canonical deprecated call; any other struct answers `parameter_unsupported`, where the reference applies it literally. The engine derives hashLog through strategy from the level, so the alternatives were a silent frame the caller did not ask for or a symbol that only ever errors. Out-of-bounds knobs keep the reference's `parameter_outOfBound`, and an empty source is refused because `ZSTD_getParams` reads a 0 size as unknown while the frame runs the empty-source row. The context's sticky level is the row selector (a fresh context carries the default 3), where the reference ignores the context and uses the struct alone. Pinned on the reference build for the level-derived call, byte-identical to the level's `compress_usingDict` frame at two sources and two levels with and without a dictionary; the refusals are pinned by `compress_advanced_row_gate`.
+- `ZSTD_compress_usingCDict_advanced` has no such gap: the cParams are the handle's creation level, which is the row the engine applies, so only the frame flags differ from `compress_usingCDict` and the canonical set is byte-identical to it.
+- `ZSTD_DCtx_setFormat` accepts only `ZSTD_f_zstd1`, a no-op because that format is the context default. `ZSTD_f_zstd1_magicless` answers `parameter_unsupported` where the reference stores it and fails at decode time, because this codec has no magicless mode; the same refusal `ZSTD_getFrameHeader_advanced` gives the format. Values outside `0..=1` keep the reference's `parameter_outOfBound`, and the mid-frame `stage_wrong` gate is the reference's `ZSTD_DCtx_setParameter` order.
 - Pre-existing behavior, documented in `ffi.md`: negative levels clamp to 1, windowLog above 27 is engine-capped, nbWorkers semantics apply, and one-shot variants use fresh settings.
 - Also pre-existing and documented in `ffi.md`: a failed stream replays its error where the reference has UB, `setParameter` level mid-frame applies to the next frame where the reference retunes the running one, and sub-8-byte dictionaries mean no dictionary on both sides.
 - `CCtx_refThreadPool` accepts only NULL; a non-NULL pool answers `parameter_unsupported` (40). The pinned reference build stores any pointer without ever reading it, but it also refuses `nbWorkers` and does not build `ZSTD_createThreadPool`, so that store is unreachable in effect. This layer runs `nbWorkers` and would silently drop a caller's cap, so the unrepresentable value is refused instead. Pinned on the Rust side; the NULL and mid-frame cells are parity cells in `harness.c`.
@@ -74,11 +119,11 @@ The earlier commits fixed several contracts. Commit 4fdc4872 fixed `getFrameHead
 
 ## Unprobed remainder
 
-- The uncovered families above - static-workspace, push-API (beyond `decompressBegin`), thread-pool constructors, block-level encode, the deprecated entries and the sequence-producer family - have no behavior probes of their own. Their coverage is a named gap, not a verified one; the block-level encode refusals and the decode contract are pinned by `tests/block-probe.c`, the static-workspace and thread-pool contracts by `tests/static-pool-probe.c`, and the shipped entries (the block decode stream, `CCtx_refThreadPool`'s NULL re-attach) run in `harness.c` on both libraries.
+- The uncovered families above - static-workspace, push-API (beyond `decompressBegin`), thread-pool constructors, block-level encode, the deprecated entries and the sequence-producer and per-block entries - have no behavior probes of their own. Their coverage is a named gap, not a verified one; the block-level encode refusals and the decode contract are pinned by `tests/block-probe.c`, the static-workspace and thread-pool contracts by `tests/static-pool-probe.c`, and the shipped entries (the block decode stream, `CCtx_refThreadPool`'s NULL re-attach, and the three deprecated shims with their harness cells) run in `harness.c` on both libraries.
 - `ZSTD_decompressContinue`'s own no-forward-progress counter, `dctx->noForwardProgress`, is moot while the push API is unimplemented.
 - Legacy-format frames on the `ZSTD_isLegacy` paths are unsupported by this codec, and no probe exercised legacy magic on the decode entries.
 
-- The estimate family, the cParams helpers, the bounds matrices, the readback entries, the frame-walk entries, the skippable payload I/O and the prefix family landed reference-exact, pinned by the golden grid and the extended harness. The decode-side dictionary re-arm at frame boundaries (a prefix, a load or a `refDDict` between frames now applies to the next frame of a live stream) came out of that round; the earlier behavior ignored dictionary changes on a live stream.
+- The estimate family, the cParams helpers, the bounds matrices, the readback entries, the frame-walk entries, the skippable payload I/O and the prefix family landed reference-exact, pinned by the golden grid and the extended harness. The three deprecated shims landed the same round: their harness cells run on the reference build first, and the deviations they carry are the row gate on `compress_advanced` and the magicless refusal on `setFormat`. The decode-side dictionary re-arm at frame boundaries (a prefix, a load or a `refDDict` between frames now applies to the next frame of a live stream) came out of that round; the earlier behavior ignored dictionary changes on a live stream.
 
 ## Commits
 
@@ -96,6 +141,7 @@ The earlier commits fixed several contracts. Commit 4fdc4872 fixed `getFrameHead
 - (this commit) fixes the staged machine's checksummed-frame rejection (todo 40) and adds the checksum-flag streaming self-test to the harness
 - (this commit) adds the block-level decode family (`decompressBegin`, `decompressBlock`, `insertBlock`) with its own stream state, the frame-block walk and error cells in the harness, and `tests/block-probe.c` for the encode refusals
 - (this commit) adds `ZSTD_CCtx_refThreadPool`'s NULL re-attach with its parity cells, and pins the static-workspace constructors and thread-pool constructors as refusals with `tests/static-pool-probe.c`
+- (this commit) lands the three deprecated shims the R134 audit proved expressible (`compress_advanced`, `compress_usingCDict_advanced`, `DCtx_setFormat`) with their harness cells, the row gate and the recorded deviations
 
 ## Verification
 

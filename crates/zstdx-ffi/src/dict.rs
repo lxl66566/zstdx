@@ -264,6 +264,51 @@ pub unsafe extern "C" fn ZSTD_compress_usingCDict(
     }
 }
 
+/// `ZSTD_compress_usingCDict_advanced`: the deprecated handle entry, the same
+/// call as [`ZSTD_compress_usingCDict`] with the frame flags taken from
+/// `f_params` instead of libzstd's hardcoded set. The cParams ride the
+/// handle's creation level, which is the row the engine applies, so the
+/// `ZSTD_compress_advanced` struct gate does not apply here. A NULL handle is
+/// the reference's `dictionary_wrong`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ZSTD_compress_usingCDict_advanced(
+    cctx: *mut crate::ZSTD_CCtx,
+    dst: *mut core::ffi::c_void,
+    dst_capacity: usize,
+    src: *const core::ffi::c_void,
+    src_size: usize,
+    cdict: *const ZSTD_CDict,
+    f_params: crate::params::ZSTD_frameParameters,
+) -> usize {
+    // SAFETY: the caller-validated (src, src_size) read pair, per as_slice's
+    // contract.
+    let Ok(src) = (unsafe { crate::as_slice(src, src_size) }) else {
+        return ret(ErrorCode::SrcBufferWrong);
+    };
+    // SAFETY: the caller-validated (dst, dst_capacity) write pair, per
+    // as_dst's contract.
+    let Some(dst) = (unsafe { crate::as_dst(dst, dst_capacity) }) else {
+        return ret(ErrorCode::DstBufferNull);
+    };
+    // SAFETY: the caller-provided handle, live per the create's box
+    // round-trip.
+    let Some(cdict) = (unsafe { cdict_ref(cdict) }) else {
+        return ret(ErrorCode::DictionaryWrong);
+    };
+    if cctx.is_null() {
+        return ret(ErrorCode::Generic);
+    }
+    let mut settings = cctx::Settings::one_shot(cdict.level);
+    settings.ldm = cdict.ldm;
+    settings.content_size = f_params.contentSizeFlag != 0;
+    settings.checksum = f_params.checksumFlag != 0;
+    settings.dict_id_flag = f_params.noDictIDFlag == 0;
+    match cctx::compress_oneshot(&settings, cdict.dict.as_ref(), src, dst) {
+        Ok(written) => written,
+        Err(e) => ret(e),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ZSTD_createDDict(
     dict_buffer: *const core::ffi::c_void,

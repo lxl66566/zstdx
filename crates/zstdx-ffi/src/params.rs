@@ -1177,6 +1177,20 @@ pub extern "C" fn ZSTD_adjustCParams(
     )
 }
 
+/// The cParams row the encoder applies to a `level` frame over a
+/// `src_size`-byte source with a `dict_size`-byte dictionary, computed as
+/// `ZSTD_getCParams(level, src_size, dict_size)` computes it. The advanced
+/// entries honor exactly this row: the engine derives hashLog through
+/// strategy from the level, so any other struct could only be silently
+/// ignored.
+pub(crate) fn applied_cparams(
+    level: i32,
+    src_size: usize,
+    dict_size: usize,
+) -> ZSTD_compressionParameters {
+    get_cparams_internal(level, src_size as u64, dict_size, CParamMode::Unknown)
+}
+
 /// `ZSTD_checkCParams` core: every knob inside its cParam bounds.
 pub(crate) fn check_c_params(c_params: ZSTD_compressionParameters) -> Result<(), ErrorCode> {
     use CParamId as id;

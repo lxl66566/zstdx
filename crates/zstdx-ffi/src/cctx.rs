@@ -700,6 +700,41 @@ impl CCtx {
         compress_oneshot(&settings, dict.as_ref(), src, dst)
     }
 
+    /// `ZSTD_compress_advanced` core: the deprecated struct-driven one-shot.
+    /// The reference applies `params.cParams` literally, so the call is
+    /// honored only when the struct is the row the context's level yields for
+    /// this source and dictionary size ([`crate::params::applied_cparams`]),
+    /// which is the row the frame then runs on; any other struct answers
+    /// `parameter_unsupported` rather than being silently ignored. The level
+    /// is the context's sticky one, where a fresh context carries the default
+    /// 3; an empty source has no expressible row (`ZSTD_getParams` reads a 0
+    /// size as unknown) and is refused as well. The frame flags and the
+    /// dictionary load ride the shipped setters, and [`Self::compress2`] then
+    /// emits the frame.
+    pub fn compress_advanced(
+        &mut self,
+        params: crate::params::ZSTD_parameters,
+        dict: Option<&[u8]>,
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<usize, ErrorCode> {
+        crate::params::check_c_params(params.cParams)?;
+        let row = crate::params::applied_cparams(
+            self.settings.level,
+            src.len(),
+            dict.map_or(0, |bytes| bytes.len()),
+        );
+        if params.cParams != row {
+            return Err(ErrorCode::ParameterUnsupported);
+        }
+        // Validate before mutating: only a call that reaches here applies its
+        // settings, like the setter chain it stands for.
+        self.reset_session();
+        self.set_f_params(params.fParams)?;
+        self.load_dictionary(dict)?;
+        self.compress2(src, dst)
+    }
+
     /// `ZSTD_compressStream2` core; the return is the bytes-left-to-flush
     /// hint (0 when the requested mode completed).
     pub fn compress_stream2(
