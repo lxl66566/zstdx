@@ -4596,9 +4596,9 @@ fn advise_hugepages(buf: &Vec<u8>) {
     let Some((lo, hi)) = hugepage_advice_span(base, buf.capacity(), page_size()) else {
         return;
     };
+    let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
     // SAFETY: lo..hi spans the pages backing the buffer's capacity, and
     // madvise is advisory — a failing call leaves the mapping untouched.
-    let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
     unsafe { libc::madvise(addr, hi - lo, libc::MADV_HUGEPAGE) };
 }
 
@@ -4664,10 +4664,10 @@ fn release_uncovered(buf: &[u8], head: usize, tail: usize) {
         rounded_span(end - tail, end, page),
     ];
     for (lo, hi) in spans.into_iter().flatten() {
+        let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
         // SAFETY: [lo, hi) lies inside the allocation (the caller clamps both
         // spans into it) and outside every frozen view, and the advice only
         // zeroes those pages.
-        let addr = core::ptr::without_provenance_mut::<libc::c_void>(lo);
         let rc = unsafe { libc::madvise(addr, hi - lo, libc::MADV_DONTNEED) };
         // A page-aligned span inside the mapping is accepted; a rejection
         // means the alignment differs from `page_size` and the release is a

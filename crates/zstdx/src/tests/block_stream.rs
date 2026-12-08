@@ -56,7 +56,7 @@ fn block_stream_matches_the_frame_decoder() {
                 }
                 assert_eq!(stream.insert_block(&out[before..]), out.len() - before);
             },
-            other => panic!("fixture carries a {other} block"),
+            other @ BlockType::Reserved => panic!("fixture carries a {other} block"),
         }
         blocks += 1;
         if block_header.last_block {

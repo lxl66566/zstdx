@@ -1721,21 +1721,21 @@ const fn prove_ladder_geometry() -> usize {
             BtDomain::Dense,
         ),
     ];
+    // Source-length axis: `params_for_row` reads the length only through
+    // the small-src threshold, the level-4 class threshold and the source
+    // log clamp, so one representative per class covers every cell the
+    // runtime can reach — the unknown length, each class's largest power of
+    // two, and the format's widest length.
+    const SOURCE_CELLS: [Option<u64>; 4] = [
+        None,
+        Some(1 << SMALL_SRC_CLASS_L4_MAX.trailing_zeros()),
+        Some(1 << SMALL_SRC_MAX.trailing_zeros()),
+        Some(1 << 27),
+    ];
     let mut collisions = 0usize;
     let mut variant = 0usize;
     while variant < VARIANTS.len() {
         let (row, attempts, store, bt_domain) = VARIANTS[variant];
-        // Source-length axis: `params_for_row` reads the length only through
-        // the small-src threshold, the level-4 class threshold and the source
-        // log clamp, so one representative per class covers every cell the
-        // runtime can reach — the unknown length, each class's largest power of
-        // two, and the format's widest length.
-        const SOURCE_CELLS: [Option<u64>; 4] = [
-            None,
-            Some(1 << SMALL_SRC_CLASS_L4_MAX.trailing_zeros()),
-            Some(1 << SMALL_SRC_MAX.trailing_zeros()),
-            Some(1 << 27),
-        ];
         let mut src_axis = 0usize;
         while src_axis < SOURCE_CELLS.len() {
             let len = SOURCE_CELLS[src_axis];

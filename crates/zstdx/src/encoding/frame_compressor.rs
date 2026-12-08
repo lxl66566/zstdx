@@ -1,8 +1,6 @@
 //! Utilities and interfaces for encoding an entire frame. Allows reusing resources
 
-use alloc::vec::Vec;
-#[cfg(feature = "std")]
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::convert::TryInto;
 #[cfg(feature = "std")]
 use std::sync::Mutex;

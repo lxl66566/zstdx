@@ -722,7 +722,7 @@ impl CCtx {
         let row = crate::params::applied_cparams(
             self.settings.level,
             src.len(),
-            dict.map_or(0, |bytes| bytes.len()),
+            dict.map_or(0, <[u8]>::len),
         );
         if params.cParams != row {
             return Err(ErrorCode::ParameterUnsupported);
