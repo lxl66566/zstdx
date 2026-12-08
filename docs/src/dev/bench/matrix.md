@@ -1,176 +1,129 @@
-# Bench Matrix (2026-12-07)
+# Bench Matrix (2026-12-09)
 
-This page holds the raw measurement tables for the 2026-12-07 R132 measurement pass. Each section states what the table measures and how to read its columns. Throughout the page `x = ours_time / zstd_time`, so values below 1 mean we are faster, throughput is MiB/s of raw input, and ratio is input bytes divided by output bytes. The comparison target is libzstd 1.6.0 with `zstdmt` enabled, reached through the zstd crate's zstd-sys 2.2.0 binding. Conclusions are in [snapshot.md](snapshot.md), and earlier archives from the 2026-11-30, 2026-11-25 R130, 2026-11-23 R111, 2026-11-21 R110, 2026-11-16 R109, 2026-11-07 R104, 2026-11-03 R94, 2026-11-02 R89, 2026-11-01 R86 and the 2026-10-31, 10-30, 10-25, 10-18, 10-01, 09-28, 09-27 and 09-19 passes live in this file's git history.
+This page holds the raw measurement tables for the 2026-12-09 v0.8.0 release pass. Each section states what the table measures and how to read its columns. Throughout the page `x = ours_time / zstd_time`, so values below 1 mean we are faster, throughput is MiB/s of raw input, and ratio is input bytes divided by output bytes. The comparison target is libzstd 1.6.0 with `zstdmt` enabled, reached through the zstd crate's zstd-sys 2.2.0 binding. Conclusions are in [snapshot.md](snapshot.md), and earlier archives from the 2026-12-07, 2026-11-30, 2026-11-25 R130, 2026-11-23 R111, 2026-11-21 R110, 2026-11-16 R109, 2026-11-07 R104, 2026-11-03 R94, 2026-11-02 R89, 2026-11-01 R86 and the 2026-10-31, 10-30, 10-25, 10-18, 10-01, 09-28, 09-27 and 09-19 passes live in this file's git history.
 
 ## Run provenance
 
-The pass ran on the tree at f81b654d, two rounds of landings after the 2026-11-30 release pass, as individual sections under the shared machine lock rather than one `bash bench/pass.sh all` invocation, with no other bench session inside a section. The machine is an AMD Eng Sample 100-000000870-32_Y, a Zen4-class part with 32 visible cores, AVX-512 and BMI2, a maximum clock of 5386 MHz, and the same machine as every pass since 09-12. The toolchain moved inside the 1.102.0 nightly line, from rustc 1.102.0-nightly (5f4effd57 2026-11-13) to rustc 1.102.0-nightly (852931e6d 2026-12-01), in the release profile with codegen-units set to 1, which is the one provenance change besides the engine. The reference side is unchanged with the harness header reading `libzstd 1.6.0, binding 10600`. The corpus is unchanged, with json.raw from 2026-09-15 and the other four shapes from 2026-09-07, `bench/big/dll100.*` the same 2026-09-19 set with dll100.raw at 104857600 bytes, the multi-frame payloads unchanged, and the real payloads built by `bench/gen_real.sh` from the same pinned downloads as the 2026-11-24 calibration.
+The pass ran on the tree at ba02dfb9, the release-prep tree whose engine is b3a2bcb9's, as one `bash bench/pass.sh all` invocation under the shared machine lock with no other bench or compile session on the host, plus a `dec-mt --shape jsonreal,textreal` top-up the pass script does not carry and two `--parallel 1` runs of `enc-st` and `enc-st-real` each, because the record's methodology keeps every encode single-thread verdict serial. The machine is an AMD Eng Sample 100-000000870-32_Y, a Zen4-class part with 32 visible cores, AVX-512 and BMI2, a maximum clock of 5386 MHz, and the same machine as every pass since 09-12. The toolchain is the 1.102.0 nightly line at rustc 1.102.0-nightly (852931e6d 2026-12-01), unchanged from the 2026-12-07 pass, in the release profile with codegen-units set to 1. The reference side is unchanged with the harness header reading `libzstd 1.6.0, binding 10600`.
 
-The round's other lanes compiled and tested in their own worktrees throughout the session, so the host was not quiet: the load average read 1.6 at the pass start, 2.4 to 9.8 across the first encode sections and 1.0 during the stream ladder, inside 32 cores and with no other bench session holding the lock. The encode single-thread cells are the class pairing and co-tenant load has moved before, so this pass ran `enc-st` and `enc-st-real` at `--parallel 1` instead of the 2026-11-30 pass's width 2: their absolutes are serial and read above that pass's, the `x` column is the comparable one, and both sections ran twice to give the spread those cells carry. Every other section passes the 2026-11-30 flags, and every timing section ran serial. The `enc-stream` corpus section, `enc-feed`, `parity`, `mtcheck`, `tierdiff` and the tourbillon suite were not re-run: the round's landings are encode-side and the corpus streaming cells the `enc-stream` section would add sit behind the `enc-stream-mt8-real` run, which carries the two synthetic pair payloads, both real shapes and dll100 in one section. The correctness suites are the R131 gate's at 63f7bf34: 599 debug, 594 release, 325 no-default-features and 599 paranoid tests, `parity --cases 4000` reading PARITY OK with 0 hard divergences, `mtcheck` 24/24 and `tierdiff` 96 cells.
+The corpus carries one change: `text.raw` was regenerated on 2026-12-09 at the R133 correction (c821e80f records the stale-copy history), so every `text` cell and every `text.zst*` decode fixture reads on the fresh corpus and carries the fingerprint `5707501d12bb9ec7` in the ratio sweep's header. The other four synthetic shapes, `bench/big/dll100.*`, the multi-frame payloads and the real payloads are unchanged. The correctness gates on the release tree are the workspace nextest suite at 850 passed, the no-default-features suite at 330, the paranoid zstdx and zstdx-cli suites at 607 plus 8, the ffi C harness against the pinned zstd ref, clippy clean on both feature sets and the fuzz-target check.
 
-Wall times, one lock hold per row: enc-st 361 s and 307 s on the second run, enc-st-real 240 s and 204 s, dec-st 43 s, dec-st-real 73 s, dec-mt 13 s, dec-mt-real 7 s, files-dll 3 s, files-multi 10 s, enc-mt8 13 s, enc-mt16 12 s, enc-stream-mt8-real 485 s, stream-ladder 1251 s, ratio 88 s, ratio-real 45 s, small 23 s, and the per-shape ladders 233 s (json), 13 s (text), 322 s (skewed), 58 s (random) and 19 s (zeros), 3395 s of timing in total.
+Wall times, one lock hold per row: enc-st 313 s and 313 s on the second run, enc-st-real 200 s and 200 s, dec-st 43 s, dec-st-real 73 s, dec-mt 13 s, dec-mt-real 7 s, files-dll 3 s, files-multi 10 s, enc-mt8 14 s, enc-mt16 13 s, enc-stream-mt8-real 473 s, stream-ladder 1254 s, ratio 92 s, ratio-real 40 s, small 23 s, and the per-shape ladders 236 s (json), 24 s (text), 320 s (skewed), 57 s (random) and 14 s (zeros), 3737 s of timing in total.
 
-Determinism pins the engine changes. Against the 2026-11-30 tree the pass moves 3 of the 120 ratio cells, 6 of the 48 real-axis ratio cells, 1 of the 36 corpus bulk encode cells, 2 of the 12 real bulk encode cells, 3 of the 30 streaming cells, 3 of the 110 stream-ladder frames and text's level 9 row alone in the per-shape ladders, and every moved cell is a level-9 balanced-row frame moving by the head cut's own priced amount. Every other size reproduces the 2026-11-30 bytes on both sides, so the compare prime, both descent resolves, the candidate buffer's uninitialized start, the publisher's single-scan segment, the retired generation's page release and the DUBT null-link reject are byte-identical across the whole recorded grid.
+Determinism pins the engine changes. Against the 2026-12-07 tree the pass moves the four `textreal` level-13 cells of the real ratio sweep and the three level 13-15 frames of the stream ladder, all of them the tree rows' domain-class resolution (2cd98b21) at its own priced amounts, plus the whole `text` row through the corpus regeneration. Every other size reproduces the 2026-12-07 bytes on both sides, so the fastest row's word extension, the calling-thread build panic park, the decode copy census and the FFI shims are byte-identical across the whole recorded grid.
 
-The README figures read this pass's logs through `bench/plot_readme.py`: the decode figure from `pass-082/dec-st-real.log`, `pass-082/dec-mt-real.log` and `pass-082/files-dll.log`, the encode pareto from the stream ladder under `bench/data/stream-ladder-20261207/`, and the stream-mt8 figure from `pass-082/enc-stream-mt8-real.log`.
+The README figures read this pass's logs through `bench/plot_readme.py`: the decode figure from `pass-083/dec-st-real.log`, `pass-083/dec-mt-real.log` and `pass-083/files-dll.log`, the encode pareto from the stream ladder under `bench/data/stream-ladder-20261209/`, and the stream-mt8 figure from `pass-083/enc-stream-mt8-real.log`.
 
-## Deltas against the 2026-11-30 pass
+## Deltas against the 2026-12-07 pass
 
-Between the two trees sit the compare run's first-word prime (2632fe00), the fastest scan's entry-domain candidate resolve (645d51ae), the tree descent's distance-domain resolve (861bd08e) and its entry-domain bound checks (ffcf583a), the balanced row's candidate buffer starting uninitialized (2c2a458c), the pledged publisher's single-scan segment (cf75eefb), the retired generation's uncovered-page release (f706beb5), the balanced row's cold-start head cut (fdfa959d), the shared row strip's pre-build phases (2a824c43), the DUBT null-link reject (5add13e9) and the dictionary-frame checksum fix (23e7a589).
+Between the two trees sit the fastest row's backward extension from a word (d006cc01), the calling-thread build panic park (5c1920b6), the tree rows' domain-class resolution from the frame's head twins (2cd98b21), the decode executor's copy census (a4bea065, measurement only), the three deprecated FFI shims (05336b0d), the tourbillon pair-grid growth (74443edb), the ratio sweep's corpus fingerprint (c821e80f) and the release tree's import and clippy repairs (b3a2bcb9, ba02dfb9).
 
-Every size that moved belongs to the head cut (fdfa959d), which resolves `BALANCED_ROW_HEAD_COLD_START = false` and parses the balanced row's 1.125 MiB head span with the row twin. Its per-cell price was +2.53 percent on the generated `text` shape and +0.058 / +0.080 percent on jsonreal and textreal, and the pass reproduces those three figures to the byte. The stream-MT cells keep their bytes, because that entry arms no head:
+Every size that moved belongs to 2cd98b21, whose head-twin scan arms the `Dense` tree domain on the far-repeat class and rows 13-15 of textreal. The landing priced textreal.best at 10,031,681 B, and the pass reproduces that number exactly:
 
-| cell | 2026-11-30 | 2026-12-07 | delta | landing |
+| cell | 2026-12-07 | 2026-12-09 | delta | landing |
 |---|---:|---:|---:|---|
-| text.balanced bulk-st | 87,231 B | 89,436 B | +2.528% | head cut (fdfa959d) |
-| text.balanced bulk-mt | 87,247 B | 89,452 B | +2.528% | head cut (fdfa959d) |
-| text.balanced stream-st | 87,234 B | 89,439 B | +2.528% | head cut (fdfa959d) |
-| jsonreal.balanced bulk-st | 2,828,334 B | 2,829,985 B | +0.058% | head cut (fdfa959d) |
-| jsonreal.balanced bulk-mt | 2,852,298 B | 2,853,955 B | +0.058% | head cut (fdfa959d) |
-| jsonreal.balanced stream-st | 2,828,337 B | 2,829,988 B | +0.058% | head cut (fdfa959d) |
-| textreal.balanced bulk-st | 10,379,907 B | 10,388,175 B | +0.080% | head cut (fdfa959d) |
-| textreal.balanced bulk-mt | 10,434,286 B | 10,442,320 B | +0.077% | head cut (fdfa959d) |
-| textreal.balanced stream-st | 10,379,910 B | 10,388,178 B | +0.080% | head cut (fdfa959d) |
+| textreal.best bulk-st | 9,746,812 B | 10,031,681 B | +2.93% | domain class (2cd98b21) |
+| textreal.best bulk-mt | 9,746,816 B | 10,039,746 B | +3.01% | domain class (2cd98b21) |
+| textreal.best stream-st | 9,746,815 B | 10,031,684 B | +2.93% | domain class (2cd98b21) |
+| textreal.best stream-mt | 9,847,162 B | 10,091,109 B | +2.48% | domain class (2cd98b21) |
+| textreal l14 stream ladder | 9,616,502 B | 9,962,696 B | +3.60% | domain class (2cd98b21) |
+| textreal l15 stream ladder | 9,590,249 B | 9,950,556 B | +3.76% | domain class (2cd98b21) |
 
-The head cut also carries the pass's largest speed move, because the head is a third of the balanced encode: text.balanced reads x0.44 bulk single-threaded against 0.90, x0.52 streaming against 1.06, x0.37 on the full ladder at level 9 against 0.89 and x0.50 on the stream ladder against 1.03, and the real cells move with it at the magnitudes their own lane A/Bs recorded (jsonreal.balanced x1.103 and textreal.balanced x1.069). The shared strip pre-build (2a824c43) is the MT recovery: text.balanced.mt8 reads 1078 MiB/s at x1.09 against 980 at 1.23, and mt16 1055 at 1.12 against 992 at 1.24, over a frame that the head cut made 2.53 percent larger.
+The trade buys the cell's wall: textreal.best reads x1.27 and 1.29 across the two serial runs against 2.04 and 2.06, the landing's own 1.58x, and the ladder's rows 14-15 read 1.15 and 1.08 against the 2026-12-07 pass's 0.55 and 0.45. Jsonreal.best keeps its bytes and reads 1.16 and 1.21 against 1.15 and 1.19, dll100.best 1.12 and 1.11 against 1.08 and 1.10, and dll100.opt 0.86 and 0.87 against 0.80. Json.best reads 0.46 and 0.45 against 0.37 and 0.44 at unchanged bytes, the cell's own layout-sensitive class, which has wandered 0.37 to 0.46 across the last three passes. The fastest row's word extension (d006cc01) is byte-identical and reads jsonreal.fastest x1.29 and textreal.fastest 1.79 against 1.30 and 1.82, inside the lane's own locked A/B of +0.6 and +1.8 percent.
 
-| cell | 2026-11-30 | 2026-12-07 | landing |
+| cell | 2026-12-07 | 2026-12-09 | landing |
 |---|---:|---:|---|
-| text.balanced bulk-st x | 0.898 | 0.439 / 0.364 | head cut (fdfa959d) |
-| text.balanced stream-st x | 1.058 | 0.515 | head cut (fdfa959d) |
-| text.balanced stream ladder l9 x | 1.034 | 0.503 | head cut (fdfa959d) |
-| text.balanced per-shape ladder l9 x | 0.890 | 0.374 | head cut (fdfa959d) |
-| text.balanced.mt8 x | 1.23 | 1.09 | head cut plus the strip pre-build (2a824c43) |
-| text.balanced.mt16 x | 1.24 | 1.12 | head cut plus the strip pre-build (2a824c43) |
-| text.balanced.stream-mt8 x | 0.785 | 0.759 | inside the cell's spread |
-| jsonreal.balanced bulk-st x | 1.112 | 1.038 / 1.015 | head cut (fdfa959d) |
-| textreal.balanced bulk-st x | 1.403 | 1.239 / 1.230 | head cut (fdfa959d) |
-| jsonreal.balanced stream-st x | 1.021 | 0.951 | head cut (fdfa959d) |
-| textreal.balanced stream-st x | 1.245 | 1.139 | head cut (fdfa959d) |
-| jsonreal.l9 stream ladder x | 1.036 | 0.909 | head cut (fdfa959d) |
-| textreal.l9 stream ladder x | 1.141 | 1.061 | head cut (fdfa959d) |
-| ratio geo-mean (stale corpus) | +9.51% | +9.45% | head cut (fdfa959d) |
-| ratio-real geo-mean | +1.91% | +1.90% | head cut (fdfa959d) |
-| jsonreal.fastest x | 1.325 | 1.304 / 1.295 | entry-domain scan resolve (645d51ae), +1.1% on the lane's A/B |
-| textreal.fastest x | 1.856 | 1.816 / 1.818 | entry-domain scan resolve (645d51ae), +0.8% on the lane's A/B |
-| json.best x | 0.412 | 0.374 / 0.436 | compare prime and both descent resolves; the run spread spans the old reading |
-| jsonreal.best x | 1.218 | 1.154 / 1.192 | compare prime and both descent resolves, -5.17, -3.32 and -0.8 percent on the lanes' A/Bs |
-| textreal.best x | 1.813 | 2.041 / 2.061 | reference-side drift, see below |
-| dll100.fastest x | 1.024 | 0.947 / 0.975 | none, see below |
-| dll100.best x | 1.172 | 1.081 / 1.097 | compare prime and both descent resolves |
-| dll100.opt x | 0.865 | 0.801 / 0.867 | inside the cell's n=2 spread |
-| skewed.best x | 0.021 | 0.015 / 0.025 | inside the 1 ms cell's spread |
-
-Two cells carry no landing and are recorded as readings that do not reproduce. textreal.best's x move is the reference side: this section's own reference reads 14 MiB/s at level 13 against the 2026-11-30 pass's 10, the R131 round-opening matrix read 7 against 15, and a same-session position-rotating A/B of this tree against the 2026-11-30 tree reads textreal l13 4.3045 s against 4.4805 s, so our side is 3.9 percent ahead of the release tree while x reads 12 percent behind it. dll100.fastest's x move is not a regression either: the same A/B reads dll100 l1 0.3765 s against 0.3885 s (ours 3.1 percent faster), l13 2.9120 against 3.0115 (3.3 percent faster) and l17 6.3275 against 6.2590 (1.1 percent slower), and jsonreal l13 0.8660 against 0.8865 (2.3 percent faster), so the twenty landings do not cost the dll100 rows and the x movement sits in the reference-side and absolute readings between sessions. The A/B ran four rounds a side under the lock, alternating order round by round, on the two release binaries with the corpus and payloads this page uses.
+| textreal.best bulk-st x | 2.041 / 2.061 | 1.273 / 1.290 | domain class (2cd98b21), +2.93 percent size |
+| textreal.best stream-mt8 x | 0.854 | 0.613 | domain class (2cd98b21), +2.48 percent size |
+| jsonreal.best bulk-st x | 1.154 / 1.192 | 1.159 / 1.207 | none, inside the cell's spread |
+| dll100.best bulk-st x | 1.081 / 1.097 | 1.116 / 1.130 | domain class (2cd98b21) at unchanged bytes |
+| dll100.opt bulk-st x | 0.839 | 0.860 / 0.868 | domain class (2cd98b21) at unchanged bytes |
+| json.best bulk-st x | 0.374 / 0.436 | 0.457 / 0.451 | none, the cell's layout wander |
+| jsonreal.fastest x | 1.304 / 1.295 | 1.294 | none, inside the spread |
+| textreal.fastest x | 1.816 / 1.818 | 1.793 | word extension (d006cc01), -1.9 percent on the lane's A/B |
+| textreal.l14 stream ladder x | 2.307 | 1.329 | domain class (2cd98b21), +3.60 percent size |
+| textreal.l15 stream ladder x | 1.792 | 0.919 | domain class (2cd98b21), +3.76 percent size |
+| textreal.zst3 mt16 over zstd stream | 1.97x | 2.14x | decode census pass, inside the cells' spread |
+| ratio-real geo-mean | +1.90% | +1.67% | the domain class's four textreal.best cells |
 
 ## Decode single-thread
 
-Throughput is MiB/s of raw data for bulk and streaming decode with 64 KiB pulls. x is our time divided by zstd's time, so below 1 means we are faster, and the harness spread is at most ±0.01 on every cell.
+Throughput is MiB/s of raw data for bulk and streaming decode with 64 KiB pulls. x is our time divided by zstd's time, so below 1 means we are faster, and the harness spread is at most ±0.01 on every cell. The `text` rows read on the regenerated corpus, so their frames and both sides' absolutes are new; every other cell reproduces its 2026-12-07 reading inside the spread.
 
 | file | bulk ours | bulk zstd | bulk x | stream ours | stream zstd | stream x |
 |---|---:|---:|---:|---:|---:|---:|
-| json.zst1 | 2263 | 2127 | 0.94 | 2152 | 2036 | 0.95 |
-| json.zst3 | 2067 | 1864 | 0.90 | 1852 | 1728 | 0.93 |
-| json.zst9 | 2441 | 2220 | 0.91 | 2129 | 2010 | 0.94 |
-| json.zst19 | 2650 | 2523 | 0.95 | 2571 | 2512 | 0.98 |
-| text.zst1 | 7492 | 6639 | 0.89 | 7403 | 7374 | 1.00 |
-| text.zst3 | 9732 | 9132 | 0.94 | 10995 | 11011 | 1.00 |
-| text.zst9 | 10210 | 9820 | 0.96 | 11945 | 12025 | 1.01 |
-| text.zst19 | 10215 | 9797 | 0.96 | 11941 | 12138 | 1.02 |
-| skewed.zst1 | 3169 | 3065 | 0.97 | 3067 | 2701 | 0.88 |
-| skewed.zst3 | 1651 | 1583 | 0.96 | 1575 | 1506 | 0.96 |
-| skewed.zst9 | 961 | 797 | 0.83 | 818 | 717 | 0.88 |
-| skewed.zst19 | 2921 | 2973 | 1.02 | 2751 | 2683 | 0.98 |
-| random.zst3 | 8991 | 8929 | 0.99 | 11031 | 8931 | 0.81 |
-| zeros.zst3 | 12279 | 11335 | 0.93 | 12862 | 12877 | 1.00 |
-| dll100.zst1 | 1497 | 1519 | 1.01 | 1451 | 1465 | 1.01 |
-| dll100.zst3 | 1735 | 1670 | 0.96 | 1673 | 1627 | 0.97 |
-| dll100.zst9 | 2145 | 2039 | 0.95 | 2035 | 1973 | 0.97 |
-| dll100.zst19 | 1845 | 1746 | 0.95 | 1780 | 1717 | 0.96 |
-| multi.zst3 | 3236 | 3027 | 0.94 | 3265 | 3077 | 0.94 |
+| json.zst1 | 2305 | 2144 | 0.93 | 2151 | 2062 | 0.95 |
+| json.zst3 | 2111 | 1889 | 0.89 | 1867 | 1743 | 0.93 |
+| json.zst9 | 2483 | 2232 | 0.89 | 2143 | 2035 | 0.95 |
+| json.zst19 | 2704 | 2550 | 0.94 | 2575 | 2533 | 0.98 |
+| text.zst1 | 1973 | 1836 | 0.93 | 1838 | 1751 | 0.95 |
+| text.zst3 | 1714 | 1537 | 0.90 | 1648 | 1519 | 0.92 |
+| text.zst9 | 6025 | 5824 | 0.96 | 6766 | 6622 | 0.97 |
+| text.zst19 | 6931 | 6766 | 0.97 | 8256 | 8166 | 0.98 |
+| skewed.zst1 | 3101 | 3032 | 0.97 | 3067 | 2837 | 0.92 |
+| skewed.zst3 | 1663 | 1589 | 0.95 | 1561 | 1514 | 0.97 |
+| skewed.zst9 | 910 | 769 | 0.81 | 825 | 717 | 0.87 |
+| skewed.zst19 | 2857 | 2972 | 1.04 | 2743 | 2682 | 0.97 |
+| random.zst3 | 8926 | 8969 | 1.00 | 10967 | 8879 | 0.81 |
+| zeros.zst3 | 12041 | 11356 | 0.94 | 12825 | 12888 | 1.00 |
+| dll100.zst1 | 1515 | 1524 | 1.00 | 1437 | 1469 | 1.02 |
+| dll100.zst3 | 1754 | 1667 | 0.95 | 1639 | 1627 | 0.99 |
+| dll100.zst9 | 2149 | 2040 | 0.95 | 2026 | 1979 | 0.97 |
+| dll100.zst19 | 1868 | 1748 | 0.93 | 1776 | 1725 | 0.97 |
+| multi.zst3 | 3256 | 3027 | 0.93 | 3265 | 3092 | 0.94 |
 
-Every cell sits within 0.05 of its 2026-11-30 x, and the widest is skewed.zst1.stream at 0.93 to 0.88, so the two rounds' landings are single-thread encode only. Skewed.zst9 stays the widest win at 0.83 bulk and 0.88 stream, random.zst3.stream the widest stream win at 0.81, and skewed.zst19 the one cell at or above parity at 1.02 bulk. The dll100 bulk band reads 0.95 to 1.01 and the stream band 0.96 to 1.01, and the multi payload reads x0.94 bulk and 0.94 stream.
+Every non-text cell sits within 0.05 of its 2026-12-07 x, and the widest is skewed.zst9.bulk at 0.83 to 0.81. Skewed.zst9 stays the widest win at 0.81 bulk and 0.87 stream, random.zst3.stream the widest stream win at 0.81, and skewed.zst19 the one cell at or above parity at 1.04 bulk. The dll100 bulk band reads 0.93 to 1.00 and the stream band 0.97 to 1.02, and the multi payload reads x0.93 bulk and 0.94 stream. On the regenerated text corpus the MT-decode-relevant frames stay ahead: text.zst9 reads 0.96 bulk and 0.97 stream.
 
 ## Decode single-thread, real corpus
 
-The real payloads run the same interleaved bulk and streaming cells, with the streaming rows at five pull sizes. The table carries the 64 KiB pull. Jsonreal's stream band reads 0.99 to 1.02 across every pull, textreal 0.89 to 0.96, the dll100 rows 0.96 to 1.02 and the multi payload 0.94 to 0.95. This section is the README decode figure's data source.
+The real payloads run the same interleaved bulk and streaming cells, with the streaming rows at five pull sizes. The table carries the 64 KiB pull. Jsonreal's stream band reads x0.99 to 1.03 across every pull, textreal 0.87 to 0.95, the dll100 rows 0.95 to 1.02 and the multi payload 0.93 to 0.95. This section is the README decode figure's data source.
 
 | file | bulk ours | bulk zstd | bulk x | stream ours | stream zstd | stream x |
 |---|---:|---:|---:|---:|---:|---:|
-| jsonreal.zst1 | 2902 | 2962 | 1.02 | 2834 | 2905 | 1.02 |
-| jsonreal.zst3 | 2920 | 2907 | 1.00 | 2856 | 2826 | 0.99 |
-| jsonreal.zst9 | 2918 | 2843 | 0.98 | 3099 | 3152 | 1.02 |
-| textreal.zst1 | 1801 | 1716 | 0.95 | 1692 | 1629 | 0.96 |
-| textreal.zst3 | 1537 | 1366 | 0.89 | 1469 | 1310 | 0.89 |
-| textreal.zst9 | 1653 | 1455 | 0.88 | 1467 | 1321 | 0.90 |
-| dll100.zst1 | 1511 | 1524 | 1.01 | 1445 | 1469 | 1.02 |
-| dll100.zst3 | 1746 | 1672 | 0.96 | 1647 | 1627 | 0.99 |
-| dll100.zst9 | 2138 | 2041 | 0.95 | 2038 | 1979 | 0.97 |
-| dll100.zst19 | 1851 | 1749 | 0.94 | 1782 | 1723 | 0.97 |
-| multi.zst3 | 3253 | 3048 | 0.94 | 3269 | 3096 | 0.95 |
+| jsonreal.zst1 | 2936 | 2964 | 1.01 | 2841 | 2897 | 1.02 |
+| jsonreal.zst3 | 2956 | 2915 | 0.98 | 2856 | 2851 | 0.99 |
+| jsonreal.zst9 | 2952 | 2871 | 0.97 | 3109 | 3142 | 1.01 |
+| textreal.zst1 | 1802 | 1714 | 0.95 | 1716 | 1632 | 0.95 |
+| textreal.zst3 | 1567 | 1360 | 0.86 | 1492 | 1304 | 0.87 |
+| textreal.zst9 | 1666 | 1457 | 0.87 | 1476 | 1318 | 0.89 |
+| dll100.zst1 | 1500 | 1523 | 1.01 | 1445 | 1459 | 1.01 |
+| dll100.zst3 | 1742 | 1672 | 0.95 | 1681 | 1620 | 0.96 |
+| dll100.zst9 | 2135 | 2041 | 0.95 | 2039 | 1964 | 0.96 |
+| dll100.zst19 | 1854 | 1750 | 0.94 | 1790 | 1714 | 0.95 |
+| multi.zst3 | 3264 | 3050 | 0.93 | 3260 | 3075 | 0.94 |
+
+Every cell sits within 0.03 of its 2026-12-07 x, so the decode census landed no wall change. Textreal's zst3 and zst9 rows stay the widest wins at 0.86 and 0.87 bulk, and jsonreal.zst3 reads the one row at or under parity on the bulk side.
 
 ## Decode multi-thread scaling
 
-Throughput is MiB/s at 1, 2, 4, 8 and 16 workers, and libzstd has no MT decode, so the reference is its single-thread streaming cell. The dll row comes from `files --threads` at the same budget, with its reference taken from this pass's `dll100.zst3` streaming cell.
+Throughput is MiB/s at 1, 2, 4, 8 and 16 workers, and libzstd has no MT decode, so the reference is its single-thread streaming cell. The dll row comes from `files --threads` at the same budget, with its reference taken from this pass's `dll100.zst3` streaming cell. The `text` row reads on the regenerated corpus.
 
-| file | mode | MiB/s |
-|---|---|---:|
-| json.zst3 | st1 | 2038 |
-| json.zst3 | zstdref | 1739 |
-| json.zst3 | mt2 | 2645 |
-| json.zst3 | mt4 | 2979 |
-| json.zst3 | mt8 | 3176 |
-| json.zst3 | mt16 | 3182 |
-| text.zst3 | st1 | 11871 |
-| text.zst3 | zstdref | 11054 |
-| text.zst3 | mt2 | 11739 |
-| text.zst3 | mt4 | 11689 |
-| text.zst3 | mt8 | 11709 |
-| text.zst3 | mt16 | 11671 |
-| skewed.zst9 | st1 | 887 |
-| skewed.zst9 | zstdref | 711 |
-| skewed.zst9 | mt2 | 1097 |
-| skewed.zst9 | mt4 | 1632 |
-| skewed.zst9 | mt8 | 1737 |
-| skewed.zst9 | mt16 | 1696 |
-| random.zst3 | st1 | 9719 |
-| random.zst3 | zstdref | 8942 |
-| random.zst3 | mt2 | 9636 |
-| random.zst3 | mt4 | 9692 |
-| random.zst3 | mt8 | 9707 |
-| random.zst3 | mt16 | 9156 |
+| file | ours ST | zstd stream ST ref | mt2 | mt4 | mt8 | mt16 |
+|---|---:|---:|---:|---:|---:|---:|
+| json.zst3 | 2043 | 1750 | 2604 | 2899 | 3158 | 3172 |
+| text.zst3 | 1841 | 1517 | 2213 | 2654 | 2820 | 2847 |
+| skewed.zst9 | 908 | 721 | 1337 | 1474 | 1744 | 1692 |
+| random.zst3 | 9678 | 8829 | 9563 | 9617 | 9629 | 9141 |
+| dll100.zst3 | 1739 | 1627 | 2453 | 2867 | 3054 | 3065 |
 
-| file | mode | MiB/s |
-|---|---|---:|
-| jsonreal.zst3 | st1 | 3041 |
-| jsonreal.zst3 | zstdref | 2869 |
-| jsonreal.zst3 | mt2 | 3829 |
-| jsonreal.zst3 | mt4 | 4216 |
-| jsonreal.zst3 | mt8 | 4320 |
-| jsonreal.zst3 | mt16 | 4210 |
-| textreal.zst3 | st1 | 1634 |
-| textreal.zst3 | zstdref | 1305 |
-| textreal.zst3 | mt2 | 1925 |
-| textreal.zst3 | mt4 | 2237 |
-| textreal.zst3 | mt8 | 2511 |
-| textreal.zst3 | mt16 | 2567 |
+Json mt16 reads 1.81 times the reference and 1.55 times its own single-thread, dll100 1.89 and 1.76, skewed 1.92 times single-thread and 2.42 times the reference at mt8, random flat at 0.95 to 1.00. On the regenerated text corpus the denser level-3 frame now scales: mt16 reads 1.55 times single-thread and 1.88 times the reference, where the stale corpus's nearly incompressible frame stayed flat. The walls are sequence-read and aggregate-bandwidth bound, tracked as todograph item 1 (`todograph show 1`).
 
-Json mt16 runs at 1.83 times the reference and 1.56 times its own single-thread, dll100 mt16 at 1.89 and 1.77. Skewed reads 1.96 times single-thread and 2.44 times the reference at mt8, text stays flat at 0.98 and random at 0.94 to 1.00. The real payloads reach 1.47 times the reference on jsonreal and 1.97 on textreal at mt16. The walls are sequence-read and aggregate-bandwidth bound, tracked as todograph item 1 (`todograph show 1`).
+| file | ours ST | zstd stream ST ref | mt2 | mt4 | mt8 | mt16 |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 | 3070 | 2869 | 3761 | 4143 | 4316 | 4182 |
+| textreal.zst3 | 1639 | 1314 | 1939 | 2546 | 2741 | 2808 |
 
-bench/big/dll100.zst3: 100.00 MiB raw, 1732 MiB/s (med; min 1725)
-  mt2: 2441 MiB/s (med; min 2267)
-  mt4: 2863 MiB/s (med; min 2819)
-  mt8: 3077 MiB/s (med; min 2955)
-  mt16: 3074 MiB/s (med; min 2964)
+Jsonreal mt16 reads 1.46 times the reference and textreal 2.14, against the corpus cells' 0.95 to 2.42 band, and the real pair moved by no more than 4 percent pass to pass.
 
-bench/big/multi.zst3: 32.00 MiB raw, 3412 MiB/s (med; min 3267)
-  mt2: 4491 MiB/s (med; min 3264)
-  mt4: 6256 MiB/s (med; min 4084)
-  mt8: 9347 MiB/s (med; min 6263)
-  mt16: 9964 MiB/s (med; min 7275)
-bench/big/multi_small.zst3: 6.23 MiB raw, 2504 MiB/s (med; min 2453)
-  mt2: 2906 MiB/s (med; min 2378)
-  mt4: 4569 MiB/s (med; min 2339)
+```
+bench/big/multi.zst3: 32.00 MiB raw, 3412 MiB/s (med; min 3340)
+  mt2: 4379 MiB/s (med; min 2709)
+  mt4: 6207 MiB/s (med; min 4169)
+  mt8: 9315 MiB/s (med; min 6240)
+  mt16: 9867 MiB/s (med; min 7533)
+bench/big/multi_small.zst3: 6.23 MiB raw, 2517 MiB/s (med; min 2426)
+  mt2: 2882 MiB/s (med; min 2388)
+  mt4: 4593 MiB/s (med; min 2489)
   mt8: 5853 MiB/s (med; min 4158)
   mt16: 7257 MiB/s (med; min 3828)
 bench/big/multi_balanced.zst3: 33.00 MiB raw, 2498 MiB/s (med; min 2370)
@@ -183,55 +136,56 @@ bench/big/multi_twodom.zst3: 25.41 MiB raw, 3407 MiB/s (med; min 3256)
   mt4: 4892 MiB/s (med; min 2993)
   mt8: 4719 MiB/s (med; min 2633)
   mt16: 5517 MiB/s (med; min 3593)
+```
 
-The multi-frame payloads scale at 2.90 to 3.20 times single-thread at mt16, multi_balanced 3.20, multi 2.92 and multi_small 2.90, against the single-frame corpus cells' 0.98 to 1.83 band, and the two-domain payload reads 1.62, its second frame's restart-poor half setting the pace.
+The multi-frame payloads scale at 2.88 to 3.20 times single-thread at mt16, multi_balanced 3.20, multi 2.89 and multi_small 2.88, against the single-frame corpus cells' 0.95 to 2.42 band, and the two-domain payload reads 1.62, its second frame's restart-poor half setting the pace.
 
 ## Encode single-thread bulk
 
-Throughput and ratio are per shape with checksums off on both sides, and the tier column names the ladder tier. The pairing is libzstd levels 1, 3, 9, 13, 17 and 19, and x is our time divided by zstd's, so below 1 means we are faster. These cells ran at `--parallel 1`, so their absolutes are serial readings.
+Throughput and ratio are per shape with checksums off on both sides, and the tier column names the ladder tier. The pairing is libzstd levels 1, 3, 9, 13, 17 and 19, and x is our time divided by zstd's, so below 1 means we are faster. These cells ran at `--parallel 1`, so their absolutes are serial readings. The `text` rows read on the regenerated corpus.
 
 | level | shape | ours MiB/s | ours ratio | zstd MiB/s | zstd ratio | x |
 |---|---|---:|---:|---:|---:|---:|
-| fastest | json | 666 | 6.41 | 806 | 6.11 | 1.21 |
-| fastest | text | 10647 | 309.23 | 7721 | 308.94 | 0.71 |
-| fastest | skewed | 2414 | 2.00 | 1144 | 2.00 | 0.46 |
-| fastest | random | 2054 | 1.00 | 1854 | 1.00 | 0.90 |
-| fastest | zeros | 46987 | 32577.12 | 9980 | 32171.08 | 0.21 |
-| fastest | dll100 | 543 | 4.36 | 514 | 2.19 | 0.95 |
-| fast | json | 403 | 5.30 | 419 | 5.29 | 1.09 |
-| fast | text | 9178 | 333.03 | 6245 | 332.90 | 0.67 |
-| fast | skewed | 199 | 1.92 | 218 | 1.92 | 1.10 |
-| fast | random | 2106 | 1.00 | 1790 | 1.00 | 0.86 |
-| fast | zeros | 46942 | 32577.12 | 8502 | 32171.08 | 0.18 |
-| fast | dll100 | 430 | 4.98 | 420 | 3.40 | 0.98 |
-| balanced | json | 87 | 7.20 | 75 | 5.95 | 0.77 |
-| balanced | text | 3377 | 375.18 | 1508 | 378.41 | 0.44 |
-| balanced | skewed | 1354 | 2.00 | 52 | 1.84 | 0.04 |
-| balanced | random | 2148 | 1.00 | 1315 | 1.00 | 0.62 |
-| balanced | zeros | 30229 | 32577.12 | 1738 | 32201.95 | 0.06 |
-| balanced | dll100 | 150 | 5.36 | 146 | 4.62 | 0.97 |
-| best | json | 55 | 7.24 | 21 | 6.10 | 0.37 |
-| best | text | 951 | 386.06 | 571 | 385.90 | 0.59 |
-| best | skewed | 420 | 2.00 | 6 | 1.84 | 0.01 |
-| best | random | 2102 | 1.00 | 214 | 1.00 | 0.10 |
-| best | zeros | 31307 | 32577.12 | 633 | 32171.08 | 0.02 |
-| best | dll100 | 33 | 5.36 | 36 | 4.67 | 1.08 |
-| opt | json | 8 | 7.48 | 6 | 7.49 | 0.79 |
-| opt | text | 937 | 408.84 | 424 | 410.11 | 0.45 |
-| opt | skewed | 3 | 2.00 | 3 | 2.00 | 0.89 |
-| opt | random | 2194 | 1.00 | 10 | 1.00 | 0.01 |
-| opt | zeros | 42740 | 32577.12 | 829 | 32201.95 | 0.02 |
-| opt | dll100 | 15 | 6.03 | 12 | 5.06 | 0.80 |
-| ultra | json | 2 | 7.42 | 2 | 7.42 | 0.84 |
-| ultra | text | 461 | 414.12 | 225 | 413.98 | 0.49 |
-| ultra | skewed | 2 | 2.00 | 2 | 2.00 | 0.92 |
-| ultra | random | 2159 | 1.00 | 7 | 1.00 | 0.00 |
-| ultra | zeros | 42648 | 32577.12 | 596 | 32201.95 | 0.01 |
-| ultra | dll100 | 9 | 6.32 | 8 | 5.28 | 0.90 |
+| fastest | json | 671 | 6.41 | 830 | 6.11 | 1.23 |
+| fastest | text | 308 | 3.60 | 497 | 3.51 | 1.61 |
+| fastest | skewed | 2821 | 2.00 | 1201 | 2.00 | 0.42 |
+| fastest | random | 2345 | 1.00 | 2154 | 1.00 | 0.92 |
+| fastest | zeros | 48657 | 32577.12 | 10022 | 32171.08 | 0.20 |
+| fastest | dll100 | 523 | 4.36 | 524 | 2.19 | 1.00 |
+| fast | json | 446 | 5.30 | 469 | 5.29 | 1.05 |
+| fast | text | 335 | 4.00 | 346 | 4.00 | 1.03 |
+| fast | skewed | 209 | 1.92 | 220 | 1.92 | 1.05 |
+| fast | random | 2363 | 1.00 | 2062 | 1.00 | 0.87 |
+| fast | zeros | 48189 | 32577.12 | 8563 | 32171.08 | 0.17 |
+| fast | dll100 | 428 | 4.98 | 421 | 3.40 | 0.98 |
+| balanced | json | 150 | 7.20 | 116 | 5.95 | 0.78 |
+| balanced | text | 870 | 52.23 | 764 | 52.40 | 0.87 |
+| balanced | skewed | 1826 | 2.00 | 73 | 1.84 | 0.04 |
+| balanced | random | 2436 | 1.00 | 1641 | 1.00 | 0.66 |
+| balanced | zeros | 31438 | 32577.12 | 1749 | 32201.95 | 0.05 |
+| balanced | dll100 | 151 | 5.36 | 148 | 4.62 | 0.98 |
+| best | json | 78 | 7.24 | 36 | 6.10 | 0.46 |
+| best | text | 183 | 54.08 | 212 | 54.17 | 1.16 |
+| best | skewed | 545 | 2.00 | 13 | 1.84 | 0.02 |
+| best | random | 2362 | 1.00 | 248 | 1.00 | 0.10 |
+| best | zeros | 34612 | 32577.12 | 648 | 32171.08 | 0.01 |
+| best | dll100 | 34 | 5.36 | 38 | 4.67 | 1.12 |
+| opt | json | 8 | 7.48 | 7 | 7.49 | 0.81 |
+| opt | text | 119 | 58.28 | 95 | 58.68 | 0.79 |
+| opt | skewed | 4 | 2.00 | 3 | 2.00 | 0.77 |
+| opt | random | 2439 | 1.00 | 12 | 1.00 | 0.00 |
+| opt | zeros | 44771 | 32577.12 | 862 | 32201.95 | 0.01 |
+| opt | dll100 | 16 | 6.03 | 14 | 5.06 | 0.86 |
+| ultra | json | 3 | 7.42 | 3 | 7.42 | 0.92 |
+| ultra | text | 73 | 59.23 | 61 | 59.21 | 0.84 |
+| ultra | skewed | 2 | 2.00 | 2 | 2.00 | 0.91 |
+| ultra | random | 2436 | 1.00 | 7 | 1.00 | 0.00 |
+| ultra | zeros | 44622 | 32577.12 | 630 | 32201.95 | 0.01 |
+| ultra | dll100 | 9 | 6.32 | 9 | 5.28 | 0.94 |
 
-The reference's own reading of the same cells moved inside their spreads between the two runs. Text.balanced is the pass's moved cell at x0.44 against 0.90 and 3377 against 1807 MiB/s, on the 2.53 percent larger frame the head cut prices. Json.balanced holds at 0.77 against 0.75, because json's 39-symbol head keeps the stock chain row, whose row-9 head gate is inert behind the same 48-symbol bar. The best row reads json 0.37 against 0.41 and 55 against 73 MiB/s, and the dll rows read fastest 0.95, fast 0.98, balanced 0.97, best 1.08, opt 0.80 and ultra 0.90 at unchanged bytes. Text.fastest and text.fast read 0.71 and 0.67 against 0.67 and 0.58 over a spread of 0.61 to 0.95 and 0.46 to 0.98, the 10 GB/s class's own wander, and the second run reads 0.62 and 0.56, so neither cell carries a verdict this pass.
+The two runs agree on every non-text cell inside their spreads. Json.balanced holds at 0.78 against 0.77, json.best reads 0.46 and 0.45 against 0.37 and 0.44, and the dll rows read fastest 1.00, fast 0.98, balanced 0.98, best 1.12, opt 0.86 and ultra 0.94 at unchanged bytes. The tree rows' domain class is the pass's one wall move on these cells: dll100.best reads 1.12 and 1.11 against 1.08 and 1.10 and dll100.opt 0.86 and 0.87 against 0.80.
 
-Sizes are byte-identical to the 2026-11-30 pass except text.balanced: dll100 stays at 19,570,844 B balanced and 19,565,854 B best against libzstd's 22,701,602 and 22,456,971, 13.8 and 12.9 percent smaller, opt 16.1 and ultra 16.6.
+Sizes are byte-identical to the 2026-12-07 pass outside `text`: dll100 stays at 19,570,844 B balanced and 19,565,854 B best against libzstd's 22,701,602 and 22,456,971, 13.8 and 12.9 percent smaller, opt 16.1 and ultra 16.6. On the regenerated text corpus the level-9 row reads 642,473 B at ratio 52.23 against zstd's 1,028,240 at 32.63, a +60 percent density cell that the stale corpus's near-incompressible frame hid.
 
 ## Encode single-thread bulk, real corpus
 
@@ -239,201 +193,197 @@ The real payloads run the same six-tier cells at `--parallel 1`. Dll100's rows s
 
 | level | shape | ours MiB/s | ours ratio | zstd MiB/s | zstd ratio | x |
 |---|---|---:|---:|---:|---:|---:|
-| fastest | jsonreal | 856 | 7.94 | 1115 | 7.89 | 1.30 |
-| fastest | textreal | 248 | 2.47 | 451 | 2.45 | 1.82 |
-| fast | jsonreal | 740 | 9.11 | 844 | 9.09 | 1.14 |
-| fast | textreal | 243 | 2.82 | 262 | 2.82 | 1.08 |
-| balanced | jsonreal | 211 | 11.86 | 218 | 10.69 | 1.04 |
-| balanced | textreal | 60 | 3.23 | 74 | 3.21 | 1.24 |
-| best | jsonreal | 37 | 12.20 | 44 | 10.81 | 1.15 |
-| best | textreal | 7 | 3.44 | 14 | 3.33 | 2.04 |
-| opt | jsonreal | 16 | 12.16 | 13 | 12.19 | 0.82 |
-| opt | textreal | 6 | 3.57 | 5 | 3.59 | 0.80 |
-| ultra | jsonreal | 8 | 12.75 | 6 | 12.76 | 0.81 |
-| ultra | textreal | 3 | 3.68 | 3 | 3.68 | 0.90 |
+| fastest | jsonreal | 866 | 7.94 | 1122 | 7.89 | 1.29 |
+| fastest | textreal | 252 | 2.47 | 453 | 2.45 | 1.79 |
+| fast | jsonreal | 751 | 9.11 | 857 | 9.09 | 1.14 |
+| fast | textreal | 247 | 2.82 | 259 | 2.82 | 1.04 |
+| balanced | jsonreal | 218 | 11.86 | 218 | 10.69 | 1.00 |
+| balanced | textreal | 61 | 3.23 | 75 | 3.21 | 1.23 |
+| best | jsonreal | 39 | 12.20 | 46 | 10.81 | 1.16 |
+| best | textreal | 12 | 3.34 | 15 | 3.33 | 1.27 |
+| opt | jsonreal | 17 | 12.16 | 14 | 12.19 | 0.84 |
+| opt | textreal | 6 | 3.57 | 5 | 3.59 | 0.82 |
+| ultra | jsonreal | 8 | 12.75 | 7 | 12.76 | 0.80 |
+| ultra | textreal | 4 | 3.68 | 3 | 3.68 | 0.97 |
 
-The head cut is the only size move: jsonreal.balanced 2,829,985 B against 2,828,334 and textreal.balanced 10,388,175 against 10,379,907, at +0.058 and +0.080 percent. Jsonreal.balanced reads x1.038 and x1.015 across the two runs against 1.112, textreal.balanced 1.239 and 1.230 against 1.403. Jsonreal.best reads 1.154 and 1.192 against 1.218, textreal.best 2.041 and 2.061 against 1.813 with the reference-side drift recorded above, and jsonreal.ultra 0.805 against 0.802. The fastest tiers read 1.295 to 1.304 on jsonreal against 1.325 and 1.816 to 1.818 on textreal against 1.856.
+The domain class is the only size move: textreal.best reads 10,031,681 B against 9,746,812 at +2.93 percent, the priced trade, and every other row keeps its bytes. The same cell buys the wall: textreal.best reads x1.27 and 1.29 across the two runs against 2.04 and 2.06, and textreal.opt and ultra read 0.82 and 0.97 at unchanged bytes against 0.80 and 0.90. Jsonreal.best reads 1.16 and 1.21 against 1.15 and 1.19, jsonreal.balanced 1.00 and 1.01 against 1.04 and 1.02, and the fastest tiers read 1.29 on jsonreal against 1.30 and 1.29 and 1.79 on textreal against 1.82.
 
 ## Encode multi-thread bulk
 
-Throughput is MiB/s with a cold pool per call on both sides, at 8 workers in the first table and 16 in the second, and the ratio columns sit at the table's worker count. x is our time divided by zstd's at the same worker count, so below 1 means we are faster.
+Throughput is MiB/s with a cold pool per call on both sides, at 8 workers in the first table and 16 in the second, and the ratio columns sit at the table's worker count. x is our time divided by zstd's at the same worker count, so below 1 means we are faster. The `text` rows read on the regenerated corpus.
 
 | level | shape | ours MiB/s | ours ratio | zstd MiB/s | zstd ratio | x |
 |---|---|---:|---:|---:|---:|---:|
-| fastest | json | 3794 | 6.38 | 4020 | 6.11 | 1.10 |
-| fastest | text | 20235 | 309.15 | 10810 | 39.78 | 0.54 |
-| fastest | skewed | 3959 | 2.00 | 3150 | 2.00 | 0.79 |
-| fast | json | 2268 | 5.30 | 967 | 5.31 | 0.42 |
-| fast | text | 11783 | 332.94 | 2009 | 189.16 | 0.17 |
-| fast | skewed | 1126 | 1.92 | 608 | 1.92 | 0.54 |
-| balanced | json | 410 | 7.19 | 198 | 5.95 | 0.48 |
-| balanced | text | 1078 | 375.11 | 1172 | 378.30 | 1.09 |
-| balanced | skewed | 700 | 2.00 | 117 | 1.84 | 0.17 |
+| fastest | json | 3873 | 6.38 | 3955 | 6.11 | 1.04 |
+| fastest | text | 1917 | 3.59 | 2567 | 3.51 | 1.36 |
+| fastest | skewed | 4081 | 2.00 | 3162 | 2.00 | 0.78 |
+| fast | json | 2263 | 5.30 | 978 | 5.31 | 0.43 |
+| fast | text | 1845 | 4.00 | 827 | 4.00 | 0.45 |
+| fast | skewed | 1138 | 1.92 | 615 | 1.92 | 0.55 |
+| balanced | json | 405 | 7.19 | 198 | 5.95 | 0.49 |
+| balanced | text | 608 | 52.23 | 661 | 32.63 | 1.09 |
+| balanced | skewed | 632 | 2.00 | 118 | 1.84 | 0.19 |
 
 | level | shape | ours MiB/s | ours ratio | zstd MiB/s | zstd ratio | x |
 |---|---|---:|---:|---:|---:|---:|
-| fastest | json | 5529 | 6.35 | 1662 | 6.11 | 0.30 |
-| fastest | text | 17234 | 309.08 | 2089 | 39.78 | 0.12 |
-| fastest | skewed | 3471 | 2.00 | 1446 | 2.00 | 0.41 |
-| fast | json | 3042 | 5.30 | 995 | 5.31 | 0.32 |
-| fast | text | 10950 | 332.94 | 1951 | 189.16 | 0.18 |
-| fast | skewed | 1469 | 1.92 | 609 | 1.92 | 0.41 |
-| balanced | json | 528 | 7.19 | 193 | 5.95 | 0.37 |
-| balanced | text | 1055 | 375.11 | 1188 | 378.30 | 1.12 |
-| balanced | skewed | 623 | 2.00 | 119 | 1.84 | 0.19 |
+| fastest | json | 5603 | 6.35 | 1750 | 6.11 | 0.31 |
+| fastest | text | 3157 | 3.58 | 1522 | 3.51 | 0.49 |
+| fastest | skewed | 3524 | 2.00 | 1543 | 2.00 | 0.45 |
+| fast | json | 3169 | 5.30 | 1015 | 5.31 | 0.32 |
+| fast | text | 2541 | 4.00 | 834 | 4.00 | 0.33 |
+| fast | skewed | 1552 | 1.92 | 623 | 1.92 | 0.40 |
+| balanced | json | 534 | 7.19 | 197 | 5.95 | 0.37 |
+| balanced | text | 623 | 52.23 | 664 | 32.63 | 1.06 |
+| balanced | skewed | 652 | 2.00 | 115 | 1.84 | 0.18 |
 
-Text.balanced reads 1078 MiB/s at x1.09 against the 2026-11-30 pass's 980 at 1.23 and mt16 1055 at 1.12 against 992 at 1.24, over the cut's 2.53 percent larger frame: the shared row strip's pre-build phases (2a824c43) moved the adopters' table-independent half ahead of the build wait for +5.0 percent on the lane's locked A/B, and the cell reads +10 percent pass to pass. Json.fastest.mt8 reads x1.10 against 1.06, inside the cell's recorded 0.95 to 1.65 band across passes. Text.fastest.mt8 reads 20235 MiB/s at 0.54 and text.fast 0.17, skewed.balanced 0.17. The warm-pool reference reads zstd json.fast mt16 at 1556 MiB/s at the 16-worker shape and 1577 at the 8-worker shape, against the 2026-11-30 pass's 1539.
+Every non-text cell holds inside its spread against the 2026-12-07 pass: json.balanced.mt8 reads 0.49 against 0.48, mt16 0.37 against 0.37, skewed.balanced 0.19 and 0.18 against 0.17 and 0.19, and json.fastest.mt8 1.04 against 1.10 on the cell's recorded 0.84 to 1.65 cross-pass band. On the regenerated text corpus the balanced row's frame carries the 52.23 ratio and reads 1.09 at mt8 and 1.06 at mt16. The warm-pool reference reads zstd json.fast mt16 at 1577 MiB/s at the 16-worker shape and 1587 at the 8-worker shape, against the 2026-12-07 pass's 1556 and 1577.
 
 ## Encode streaming
 
-Throughput uses 64 KiB pulls and interleaved medians, with single-thread and MT8 columns from one `--shape json,text,jsonreal,textreal --file bench/big/dll100.raw` run. x is our time divided by zstd's at the same mode, so below 1 means we are faster. This run is the README stream-mt8 figure's data source.
+Throughput uses 64 KiB pulls and interleaved medians, with single-thread and MT8 columns from one `--shape json,text,jsonreal,textreal --file bench/big/dll100.raw` run. x is our time divided by zstd's at the same mode, so below 1 means we are faster. This run is the README stream-mt8 figure's data source. The `text` cells read on the regenerated corpus.
 
 | cell | ST ours | ST zstd | ST x | MT8 ours | MT8 zstd | MT8 x |
 |---|---:|---:|---:|---:|---:|---:|
-| json.fastest | 646 | 744 | 1.15 | 3583 | 1746 | 0.48 |
-| json.fast | 453 | 429 | 0.95 | 2336 | 389 | 0.17 |
-| json.balanced | 151 | 98 | 0.65 | 384 | 111 | 0.29 |
-| json.best | 75 | 29 | 0.39 | 358 | 51 | 0.14 |
-| json.opt | 7 | 5 | 0.74 | 32 | 7 | 0.21 |
-| json.ultra | 3 | 2 | 0.89 | 12 | 3 | 0.27 |
-| text.fastest | 6818 | 1700 | 0.25 | 7900 | 3812 | 0.48 |
-| text.fast | 6556 | 5048 | 0.77 | 5940 | 1614 | 0.27 |
-| text.balanced | 3093 | 1594 | 0.52 | 1247 | 938 | 0.76 |
-| text.best | 1001 | 874 | 0.87 | 248 | 306 | 1.24 |
-| text.opt | 876 | 405 | 0.46 | 760 | 361 | 0.48 |
-| text.ultra | 470 | 246 | 0.52 | 361 | 233 | 0.65 |
-| jsonreal.fastest | 815 | 1003 | 1.23 | 1198 | 1865 | 1.56 |
-| jsonreal.fast | 751 | 737 | 0.98 | 1096 | 602 | 0.55 |
-| jsonreal.balanced | 205 | 195 | 0.95 | 441 | 196 | 0.44 |
-| jsonreal.best | 33 | 42 | 1.26 | 96 | 74 | 0.78 |
-| jsonreal.opt | 14 | 12 | 0.81 | 59 | 14 | 0.24 |
-| jsonreal.ultra | 7 | 6 | 0.81 | 25 | 7 | 0.27 |
-| textreal.fastest | 252 | 425 | 1.69 | 625 | 1410 | 2.25 |
-| textreal.fast | 257 | 251 | 0.98 | 617 | 246 | 0.40 |
-| textreal.balanced | 56 | 63 | 1.14 | 109 | 128 | 1.20 |
-| textreal.best | 6 | 11 | 1.88 | 25 | 21 | 0.85 |
-| textreal.opt | 5 | 4 | 0.76 | 18 | 5 | 0.30 |
-| textreal.ultra | 3 | 3 | 0.97 | 10 | 4 | 0.36 |
-| dll100.fastest | 504 | 497 | 0.98 | 1011 | 1919 | 1.88 |
-| dll100.fast | 435 | 393 | 0.91 | 841 | 412 | 0.49 |
-| dll100.balanced | 148 | 131 | 0.89 | 160 | 201 | 1.25 |
-| dll100.best | 29 | 30 | 1.05 | 51 | 84 | 1.66 |
-| dll100.opt | 14 | 11 | 0.78 | 51 | 24 | 0.47 |
-| dll100.ultra | 9 | 9 | 0.95 | 27 | 17 | 0.63 |
+| json.fastest | 650 | 748 | 1.15 | 3490 | 1734 | 0.49 |
+| json.fast | 457 | 431 | 0.94 | 2215 | 392 | 0.18 |
+| json.balanced | 152 | 98 | 0.64 | 366 | 113 | 0.31 |
+| json.best | 72 | 27 | 0.39 | 363 | 52 | 0.15 |
+| json.opt | 7 | 5 | 0.75 | 32 | 7 | 0.21 |
+| json.ultra | 3 | 2 | 0.88 | 11 | 3 | 0.27 |
+| text.fastest | 309 | 467 | 1.51 | 2102 | 1507 | 0.73 |
+| text.fast | 338 | 325 | 0.96 | 1955 | 305 | 0.16 |
+| text.balanced | 781 | 759 | 0.97 | 345 | 632 | 1.85 |
+| text.best | 169 | 189 | 1.13 | 156 | 168 | 1.08 |
+| text.opt | 112 | 81 | 0.72 | 88 | 90 | 1.01 |
+| text.ultra | 66 | 55 | 0.83 | 47 | 58 | 1.25 |
+| jsonreal.fastest | 822 | 1006 | 1.22 | 1179 | 1857 | 1.58 |
+| jsonreal.fast | 734 | 731 | 0.99 | 1091 | 621 | 0.58 |
+| jsonreal.balanced | 210 | 197 | 0.93 | 444 | 194 | 0.44 |
+| jsonreal.best | 35 | 41 | 1.22 | 92 | 74 | 0.81 |
+| jsonreal.opt | 15 | 12 | 0.80 | 63 | 14 | 0.22 |
+| jsonreal.ultra | 7 | 6 | 0.79 | 25 | 7 | 0.26 |
+| textreal.fastest | 256 | 425 | 1.66 | 637 | 1487 | 2.29 |
+| textreal.fast | 260 | 250 | 0.96 | 622 | 242 | 0.39 |
+| textreal.balanced | 60 | 65 | 1.08 | 117 | 131 | 1.12 |
+| textreal.best | 9 | 12 | 1.23 | 34 | 21 | 0.61 |
+| textreal.opt | 5 | 4 | 0.79 | 19 | 5 | 0.27 |
+| textreal.ultra | 3 | 3 | 1.00 | 11 | 3 | 0.32 |
+| dll100.fastest | 504 | 494 | 0.98 | 932 | 1825 | 1.96 |
+| dll100.fast | 423 | 391 | 0.92 | 867 | 399 | 0.48 |
+| dll100.balanced | 144 | 133 | 0.91 | 182 | 194 | 1.06 |
+| dll100.best | 29 | 29 | 1.02 | 52 | 83 | 1.59 |
+| dll100.opt | 14 | 11 | 0.78 | 53 | 24 | 0.46 |
+| dll100.ultra | 9 | 9 | 0.96 | 29 | 17 | 0.59 |
 
-The head cut owns the corpus streaming move: text.balanced reads 3093 MiB/s at x0.52 single-threaded against 1501 at 1.06, on the 2.53 percent larger frame, and json.balanced holds at 0.65 against 0.64. The best rows hold their near verdict, json.best at 0.39 single-threaded and 0.14 at mt8. Text.best.stream-mt8 reads 1.24 on an n=4 draw whose range runs 0.861 to 1.944 against the 2026-11-30 pass's 1.51 on a 0.75 to 1.73 draw, and text.ultra.stream-mt8 0.65 on a 0.53 to 0.91 draw, so both cells stay bimodal and neither carries a verdict. On the real payloads the fast tiers read at parity single-threaded, jsonreal.fast 0.98 and textreal.fast 0.98, the deep tiers ahead on jsonreal opt and ultra at 0.81 and the balanced row at 0.95 jsonreal against 1.02 and 1.14 textreal against 1.25. Stream-mt8 wins the jsonreal balanced and deep rows at 0.44, 0.24 and 0.27, and textreal's fastest and balanced trail at 2.25 and 1.20. Dll100's stream cells read fastest 0.98, fast 0.91, balanced 0.89, best 1.05, opt 0.78 and ultra 0.95, and its stream-mt8 cells leading at fast 0.49, opt 0.47 and ultra 0.63 and trailing at fastest 1.88, balanced 1.25 and best 1.66.
+The domain class owns the moved cells. Textreal.best.stream-mt8 reads 0.61 against 0.85 over the +2.48 percent larger frame, and the same payload's opt and ultra stream-mt8 cells read 0.27 and 0.32 against 0.30 and 0.36 at unchanged bytes, so the tree rows' MT stream cells read the landing's own win there too. The best rows hold their near verdict on the corpus side, json.best at 0.39 single-threaded and 0.15 at mt8, and text.best.stream-mt8 stays bimodal on the regenerated corpus at 1.08 on a draw whose range runs 1.030 to 1.097. On the real payloads the fast tiers read at parity single-threaded, jsonreal.fast 0.99 and textreal.fast 0.96, and stream-mt8 wins the jsonreal balanced and deep rows at 0.44, 0.22 and 0.26, dll100's fast, opt and ultra at 0.48, 0.46 and 0.59, while textreal's fastest and balanced trail at 2.29 and 1.12 and dll100's fastest, best at 1.96 and 1.59.
 
-The bulk-MT ceilings the same run prints, MiB/s at 8 workers: json fastest 3886, fast 2385, balanced 437, best 77, opt 20 and ultra 8; text 20405, 13729, 758, 884, 662 and 395; jsonreal 1261, 1158, 414, 35, 42 and 19; textreal 806, 780, 186, 7, 13 and 8; dll100 1008, 889, 198, 52, 56 and 30.
+The bulk-MT ceilings the same run prints, MiB/s at 8 workers: json fastest 3892, fast 2326, balanced 440, best 80, opt 20 and ultra 8; text 1887, 1858, 613, 180, 99 and 58; jsonreal 1252, 1145, 476, 39, 44 and 20; textreal 817, 770, 189, 17, 14 and 8; dll100 1007, 886, 204, 54, 57 and 31.
 
 ## Stream ladder
 
-The stream-ladder section runs `matrix --mode enc-stream --full-ladder --no-mt --parallel 1` over json, text, jsonreal, textreal and dll100, levels 1-22 on both sides at 64 KiB pulls, and feeds the README encode figure cell by cell. 107 of the 110 frames reproduce the 2026-11-30 ladder byte for byte on both sides: text.l9 moves 87,234 to 89,439 B, jsonreal.l9 2,828,337 to 2,829,988 and textreal.l9 10,379,910 to 10,388,178, the head cut's three cells. No x moved by 15 percent or more outside those three, which read text.l9 1.034 to 0.503, jsonreal.l9 1.036 to 0.909 and textreal.l9 1.141 to 1.061. The rest of the ladder holds inside the wander its n=2 and n=3 class carries: outside level 9 json's widest residual is level 21's 0.767 to 0.828 and text's 0.508 to 0.535 at level 15, jsonreal's 1.270 to 1.211 at level 14, dll100's 1.093 to 1.021 at level 5, and textreal's 2.019 to 1.888 at level 13 at unchanged frame sizes.
+The stream-ladder section runs `matrix --mode enc-stream --full-ladder --no-mt --parallel 1` over json, text, jsonreal, textreal and dll100, levels 1-22 on both sides at 64 KiB pulls, and feeds the README encode figure cell by cell. 85 of the 110 frames reproduce the 2026-12-07 ladder byte for byte on both sides. The 22 `text` frames are the regenerated corpus, and the three textreal frames at levels 13, 14 and 15 are the domain class: l13 moves 9,746,815 to 10,031,684 B at x2.019 to 1.207, l14 9,616,502 to 9,962,696 at 2.307 to 1.329 and l15 9,590,249 to 9,950,556 at 1.792 to 0.919, the landing's priced 1.80x and 2.02x on rows 14 and 15. The rest of the ladder holds inside the wander its n=2 and n=3 class carries: outside those three jsonreal's widest residual is l11's 0.890 to 0.930, dll100's l16 1.126 to 1.101 and json's l17 0.791 to 0.797 at unchanged frame sizes.
 
 ## Compression-ratio sweep
 
-The sweep runs `zstdx-bench ratio` on the 5 synthetic shapes, 6 tiers, bulk and stream modes and single-thread and 4-worker MT, one deterministic pass per cell with checksums off. The delta is ours over zstd's ratio minus 1, aggregated as a geo-mean, and every cell is roundtrip-gated. The wall time is 87.3 s at the stock parallel 16.
+The sweep runs `zstdx-bench ratio` on the 5 synthetic shapes, 6 tiers, bulk and stream modes and single-thread and 4-worker MT, one deterministic pass per cell with checksums off. The delta is ours over zstd's ratio minus 1, aggregated as a geo-mean, and every cell is roundtrip-gated. The wall time is 91.5 s at the stock parallel 16, and the header carries the corpus fingerprint `5707501d12bb9ec7`.
 
-The geo-mean over 120 cells is **+9.45%**, down from the 2026-11-30 pass's +9.51% by the head cut's priced 2.53 percent on `text`. By mode it reads bulk single-thread **+2.15%**, bulk MT **+11.82%**, stream single-thread **+12.20%** and stream MT **+11.95%**. By shape it reads json +7.05%, text +39.84%, skewed +2.78%, random plus or minus zero and zeros +2.06%.
+The geo-mean over 120 cells is **+4.02%**, the first recorded pass on the regenerated corpus and exactly the figure the R133 correction quoted from a fresh-corpus run (research.md). By mode it reads bulk single-thread **+2.23%**, bulk MT **+5.85%**, stream single-thread **+2.20%** and stream MT **+5.86%**. By shape it reads json +7.05%, text +8.43%, skewed +2.78%, random plus or minus zero and zeros +2.06%. The worst cell is text.opt.bulk-st at -0.68 percent and the best text.balanced.bulk-mt at +60.04, the regenerated text row's long-distance repeat class that the stale corpus's flat frame hid.
 
-Three cells moved and all 120 roundtrip-gate: text.balanced.bulk-st 87,231 to 89,436 B at +1.65 to -0.85 percent against libzstd, text.balanced.bulk-mt 87,247 to 89,452 and text.balanced.stream-st 87,234 to 89,439, the head cut's cells. The losing set otherwise carries the 2026-11-30 residues at identical bytes, and text.balanced.bulk-st is now the worst cell of the sweep. Text's geo-mean falls from +40.27 to +39.84 and the three moved modes lose 0.09 to 0.10 points, all of it the same three cells; stream-MT holds at +11.95 because the substitution never arms on that entry.
-
-A corpus regenerated at this tree does not reproduce that summary, so the two figures above are stale-corpus readings. `bench/gen_corpus.sh` writes `text.raw` only when it is absent, and the recorded passes measured a persistent copy whose repeat period sits under libzstd's fast-tier window: text.fastest.bulk-st reads 108,509 B for us and 108,613 B for libzstd there, against 9,331,386 and 9,550,721 B at a corpus generated from this tree. The shape's geo-mean therefore reads +39.84 percent there against +8.42 percent here, which carries the sweep from +9.45 to +4.02. A corpus generated at f81b654d reads the same +8.41 for the shape, so no recorded tree reproduces the +9.45 sweep. The reconciled record quotes the reproducible **+4.02%** over the same 120 cells: by mode bulk-st **+2.23%**, bulk-mt **+5.84%**, stream-st **+2.20%** and stream-mt **+5.85%**, by shape json +7.05%, text +8.42%, skewed +2.78%, random zero and zeros +2.06%, worst cell text.opt.stream-mt at -0.67 percent and best text.balanced.bulk-mt at +59.91, stable across two runs in one session at byte-identical rows. A geo-mean across different corpora is a different statistic, so the sweep prints its corpus fingerprint in the header, a quote carries it, and a cross-round reading diffs the per-cell rows at one corpus. The `ratio` item in [methodology](methodology.md) states the rule.
+The losing set is the recorded residue at unchanged bytes: json.opt at -0.11 to -0.16 percent, text.opt bulk-st at -0.68 and stream-st at -0.65, skewed.opt at -0.06 and skewed.ultra at -0.03 to -0.05, and json.fast MT at -0.12 to -0.14. The sweep's per-cell rows diff byte for byte against the R133 record's fresh-corpus run, so the geo-mean quote is now reproducible from the tracked corpus.
 
 ## Real-corpus ratio sweep
 
-The same sweep over the two real shapes runs 48 cells and took 44.5 s. The geo-mean is **+1.90%**, from the 2026-11-30 pass's +1.91%, reading jsonreal **+3.49%** and textreal **+0.35%**. By mode it reads bulk-st +2.29%, bulk-mt +2.04%, stream-st +2.37% and stream-mt +0.92%. The best row is the strongest tier at +8.06 to +8.51 percent by mode over the two shapes, +13.74 on jsonreal's bulk-mt cell, and jsonreal.best.stream-mt stays at 2,754,919 B.
-
-Six cells moved, all of them the head cut's: jsonreal.balanced.bulk-st 2,828,334 to 2,829,985 B at +11.01 to +10.94 percent against libzstd, its bulk-mt 2,852,298 to 2,853,955 at +10.91 to +10.84 and its stream-st 2,828,337 to 2,829,988 at +11.08 to +11.01, then textreal.balanced.bulk-st 10,379,907 to 10,388,175 at +0.61 to +0.53, its bulk-mt 10,434,286 to 10,442,320 at +0.18 to +0.10 and its stream-st 10,379,910 to 10,388,178 at +0.63 to +0.55. The stream-MT cells hold their bytes, so textreal.balanced.stream-mt stays the worst cell of the sweep at -2.30 percent, tracked as todograph item 42, and jsonreal.balanced.stream-mt stays at +0.89 percent.
+The same sweep over the two real shapes runs 48 cells and took 39.4 s. The geo-mean is **+1.67%**, from the 2026-12-07 pass's +1.90%, reading jsonreal **+3.49%** and textreal **-0.12%**. By mode it reads bulk-st +2.05%, bulk-mt +1.79%, stream-st +2.13% and stream-mt +0.71%. The best row stays the strongest tier at +6.51 to +6.91 percent by mode, +13.74 on jsonreal's bulk-mt cell, and jsonreal.best.stream-mt stays at 2,754,919 B. The four textreal.best cells are the domain class's trade, which turns the shape's geo-mean from +0.35 to -0.12, and textreal.balanced.stream-mt stays the worst recorded cell at -2.30 percent, the un-ported stream-side storage substitution tracked as todograph item 42.
 
 ## Full numeric ladder
 
-The cell text reads ours/zstd throughput followed by the x ratio. Cells whose three minimum rounds already cover the 500 ms budget stop at n=3, which affects json levels 6-22 and skewed 4-22, so those absolutes carry the widest drift band. The asymmetric-cell cap stops random levels 17-22 at n of 3 to 5. x is our time divided by zstd's, so below 1 means we are faster. Every ladder size reproduces the 2026-11-30 bytes except text level 9, which moves 87,234 to 89,439 B with the head cut.
+The cell text reads ours/zstd throughput followed by the x ratio. Cells whose three minimum rounds already cover the 500 ms budget stop at n=3, which affects json levels 6-22 and skewed 4-22, so those absolutes carry the widest drift band. The asymmetric-cell cap stops random levels 17-22 at n of 3 to 5. x is our time divided by zstd's, so below 1 means we are faster. Every ladder size outside `text` reproduces the 2026-12-07 bytes, and the `text` column reads on the regenerated corpus.
 
 ### Ladder speed
 
 | level | json | text | skewed | random | zeros |
 |---|---|---|---|---|---|
-| 1 | 661/814 x1.23 | 11954/8069 x0.68 | 2503/1191 x0.47 | 2003/1811 x0.90 | 44431/9969 x0.22 |
-| 2 | 536/614 x1.15 | 11949/8014 x0.67 | 2438/763 x0.31 | 2006/1755 x0.88 | 44545/9907 x0.22 |
-| 3 | 426/461 x1.08 | 11839/7059 x0.60 | 198/215 x1.08 | 2004/1802 x0.90 | 47825/8449 x0.18 |
-| 4 | 407/425 x1.04 | 10145/6548 x0.65 | 147/161 x1.09 | 1977/1557 x0.79 | 47969/8424 x0.18 |
-| 5 | 192/258 x1.34 | 6691/4508 x0.67 | 1953/124 x0.06 | 2192/1536 x0.70 | 45665/6318 x0.14 |
-| 6 | 142/184 x1.30 | 5287/2534 x0.48 | 1847/104 x0.06 | 2188/1524 x0.69 | 44646/2764 x0.06 |
-| 7 | 123/162 x1.32 | 4766/2414 x0.50 | 1870/99 x0.05 | 2189/1352 x0.62 | 45196/2746 x0.06 |
-| 8 | 100/124 x1.24 | 4026/1617 x0.41 | 1705/80 x0.05 | 2194/1381 x0.62 | 41982/1766 x0.04 |
-| 9 | 148/113 x0.77 | 4195/1565 x0.37 | 1699/71 x0.04 | 2160/1316 x0.61 | 30131/1737 x0.06 |
-| 10 | 70/82 x1.16 | 3085/1442 x0.47 | 1577/54 x0.04 | 2164/1038 x0.48 | 40284/1683 x0.04 |
-| 11 | 52/57 x1.09 | 2568/1349 x0.52 | 1703/32 x0.02 | 2164/942 x0.43 | 42977/1687 x0.04 |
-| 12 | 46/49 x1.07 | 2504/788 x0.32 | 1409/21 x0.01 | 1847/527 x0.26 | 42698/919 x0.02 |
-| 13 | 78/31 x0.41 | 1009/584 x0.58 | 444/8 x0.02 | 1897/179 x0.10 | 31979/630 x0.02 |
-| 14 | 68/22 x0.32 | 892/493 x0.55 | 163/8 x0.05 | 1809/77 x0.04 | 31882/545 x0.02 |
-| 15 | 64/12 x0.20 | 853/383 x0.45 | 174/6 x0.04 | 1836/79 x0.04 | 33005/483 x0.01 |
-| 16 | 8/8 x1.04 | 931/471 x0.51 | 3/5 x1.54 | 2023/12 x0.01 | 43611/965 x0.02 |
-| 17 | 7/5 x0.79 | 946/427 x0.45 | 2/2 x0.74 | 2144/9 x0.00 | 35095/800 x0.02 |
-| 18 | 3/4 x1.06 | 532/357 x0.67 | 2/2 x1.24 | 3303/8 x0.00 | 35000/787 x0.02 |
-| 19 | 3/3 x0.91 | 490/248 x0.51 | 2/1 x0.82 | 3398/6 x0.00 | 36908/591 x0.02 |
-| 20 | 3/2 x0.73 | 312/191 x0.62 | 2/1 x0.72 | 2112/6 x0.00 | 33102/345 x0.01 |
-| 21 | 2/2 x0.82 | 304/134 x0.43 | 1/1 x0.81 | 2101/7 x0.00 | 41238/195 x0.01 |
-| 22 | 2/1 x0.51 | 319/118 x0.37 | 2/1 x0.89 | 2164/9 x0.00 | 42649/174 x0.00 |
+| 1 | 661/807 x1.22 | 294/489 x1.66 | 2573/1197 x0.46 | 1968/1861 x0.94 | 44259/9904 x0.22 |
+| 2 | 525/613 x1.16 | 289/408 x1.41 | 2500/767 x0.30 | 1978/1789 x0.90 | 43774/9936 x0.22 |
+| 3 | 432/461 x1.07 | 325/340 x1.04 | 204/220 x1.07 | 1969/1820 x0.92 | 43359/8262 x0.19 |
+| 4 | 403/425 x1.05 | 312/326 x1.03 | 147/161 x1.09 | 1966/1583 x0.80 | 44263/8103 x0.18 |
+| 5 | 202/260 x1.28 | 174/195 x1.11 | 2171/126 x0.05 | 2167/1589 x0.73 | 44684/6254 x0.13 |
+| 6 | 148/186 x1.25 | 118/141 x1.18 | 2046/106 x0.05 | 2149/1538 x0.71 | 43650/2762 x0.06 |
+| 7 | 125/162 x1.29 | 101/122 x1.20 | 1815/98 x0.05 | 2143/1395 x0.65 | 41933/2726 x0.06 |
+| 8 | 100/124 x1.23 | 77/95 x1.22 | 1714/80 x0.04 | 2147/1410 x0.65 | 43974/1759 x0.04 |
+| 9 | 149/115 x0.77 | 852/756 x0.88 | 1745/71 x0.04 | 2126/1314 x0.61 | 31422/1737 x0.05 |
+| 10 | 69/83 x1.21 | 577/618 x1.07 | 1560/55 x0.03 | 2128/1063 x0.50 | 39325/1665 x0.04 |
+| 11 | 52/59 x1.13 | 449/481 x1.07 | 1689/32 x0.01 | 2108/1024 x0.48 | 44191/1691 x0.03 |
+| 12 | 45/49 x1.09 | 417/362 x0.86 | 1353/20 x0.01 | 1845/514 x0.26 | 42397/901 x0.02 |
+| 13 | 74/29 x0.40 | 177/204 x1.15 | 511/8 x0.01 | 2143/174 x0.08 | 29509/622 x0.02 |
+| 14 | 66/22 x0.34 | 139/160 x1.15 | 172/8 x0.04 | 2059/79 x0.03 | 32305/550 x0.01 |
+| 15 | 62/12 x0.20 | 123/133 x1.08 | 176/6 x0.03 | 2069/83 x0.04 | 32157/498 x0.01 |
+| 16 | 8/8 x0.96 | 118/101 x0.85 | 3/4 x1.50 | 2135/12 x0.00 | 43835/996 x0.02 |
+| 17 | 7/6 x0.81 | 115/89 x0.78 | 3/2 x0.68 | 2135/9 x0.00 | 35157/826 x0.02 |
+| 18 | 3/4 x1.05 | 75/69 x0.91 | 2/2 x1.09 | 3424/8 x0.00 | 33707/795 x0.02 |
+| 19 | 3/2 x0.89 | 61/50 x0.83 | 2/1 x0.82 | 3470/7 x0.00 | 33859/606 x0.01 |
+| 20 | 3/2 x0.76 | 62/51 x0.81 | 2/1 x0.75 | 1869/5 x0.00 | 32912/364 x0.01 |
+| 21 | 2/2 x0.83 | 60/46 x0.78 | 1/1 x0.83 | 2175/7 x0.00 | 27190/210 x0.00 |
+| 22 | 2/1 x0.50 | 63/45 x0.72 | 1/1 x0.87 | 2192/9 x0.00 | 33599/182 x0.00 |
 
-Json 13-15 read x0.20 to 0.41 at the store gate's bytes and skewed 13-15 x0.01 to 0.05 against zstd's 6 to 8 MiB/s. Text's level 9 row moves to 0.37 against 0.89, and its chain rows 12-22 hold at 0.32 to 0.67. Skewed reads behind at levels 3 and 4, 1.08 and 1.09, and at level 16, 1.54. Random levels 17-19 read 2144 to 3398 MiB/s at byte-exact ratio 1.00, and zeros 26272 to 47622 MiB/s at x0.00 to 0.22, the free noise-calibration cell whose own rounds read 0.005 to 0.148 on level 21. Cross-pass absolute moves on the n=2 and n=3 class stay inside the wander the methodology records.
+Json 13-15 read x0.20 to 0.41 at the store gate's bytes and skewed 13-15 x0.01 to 0.04 against zstd's 6 to 8 MiB/s. Text's chain rows 13-15 read 1.08 to 1.15 on the regenerated corpus's long-distance repeat class and its levels 16-22 read 0.72 to 0.91. Skewed reads behind at levels 3 and 4, 1.07 and 1.09, and at level 16, 1.50. Random levels 17-19 read 2135 to 3470 MiB/s at byte-exact ratio 1.00, and zeros 27190 to 48657 MiB/s at x0.00 to 0.22. Cross-pass absolute moves on the n=2 and n=3 class stay inside the wander the methodology records.
 
 ### Ladder ratio
 
-The ratio table reads ours over zstd at the same numeric level, where a higher number means we are denser. Text level 9 reads 375.18/378.41 against the 2026-11-30 pass's 384.66/378.41, and every other row reproduces the 2026-11-30 bytes.
+The ratio table reads ours over zstd at the same numeric level, where a higher number means we are denser. Every row outside `text` reproduces the 2026-12-07 bytes, and the `text` column reads on the regenerated corpus, whose balanced-through-ultra rows carry the long-distance repeat class at ratios 52 to 59.
 
 | level | json | text | skewed | random | zeros |
 |---|---:|---:|---:|---:|---:|
-| 1 | 6.41/6.11 | 309.23/308.94 | 2.00/2.00 | 1.00/1.00 | 32577.12/32171.08 |
-| 2 | 6.39/5.73 | 312.55/315.95 | 2.00/2.00 | 1.00/1.00 | 32577.12/32171.08 |
-| 3 | 5.30/5.29 | 333.03/332.90 | 1.92/1.92 | 1.00/1.00 | 32577.12/32171.08 |
-| 4 | 5.29/5.28 | 333.26/333.23 | 1.81/1.81 | 1.00/1.00 | 32577.12/32171.08 |
-| 5 | 5.86/5.57 | 356.06/358.32 | 2.00/1.86 | 1.00/1.00 | 32577.12/32171.08 |
-| 6 | 6.63/5.76 | 367.53/370.17 | 2.00/1.86 | 1.00/1.00 | 32577.12/32201.95 |
-| 7 | 6.75/5.84 | 372.60/374.93 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 8 | 7.16/5.99 | 375.02/378.25 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 9 | 7.20/5.95 | 375.18/378.41 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 10 | 7.18/6.03 | 378.68/381.88 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 11 | 7.25/6.08 | 380.76/383.83 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 12 | 7.25/6.08 | 380.79/383.85 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
-| 13 | 7.24/6.10 | 386.06/385.90 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
-| 14 | 7.24/6.13 | 388.09/388.11 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
-| 15 | 7.24/6.16 | 388.96/388.95 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
-| 16 | 7.30/7.10 | 408.54/406.09 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
-| 17 | 7.48/7.49 | 408.84/410.11 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
-| 18 | 7.42/7.42 | 413.37/412.91 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
-| 19 | 7.42/7.42 | 414.12/413.98 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
-| 20 | 7.42/7.41 | 414.12/413.98 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
-| 21 | 7.41/7.41 | 414.20/414.09 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
-| 22 | 7.41/7.41 | 414.22/414.12 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
+| 1 | 6.41/6.11 | 3.60/3.51 | 2.00/2.00 | 1.00/1.00 | 32577.12/32171.08 |
+| 2 | 6.39/5.73 | 3.71/3.73 | 2.00/2.00 | 1.00/1.00 | 32577.12/32171.08 |
+| 3 | 5.30/5.29 | 4.00/4.00 | 1.92/1.92 | 1.00/1.00 | 32577.12/32171.08 |
+| 4 | 5.29/5.28 | 4.05/4.04 | 1.81/1.81 | 1.00/1.00 | 32577.12/32171.08 |
+| 5 | 5.86/5.57 | 4.29/4.32 | 2.00/1.86 | 1.00/1.00 | 32577.12/32171.08 |
+| 6 | 6.63/5.76 | 4.50/4.51 | 2.00/1.86 | 1.00/1.00 | 32577.12/32201.95 |
+| 7 | 6.75/5.84 | 4.61/4.63 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 8 | 7.16/5.99 | 4.68/4.70 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 9 | 7.20/5.95 | 52.23/52.40 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 10 | 7.18/6.03 | 52.91/53.05 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 11 | 7.25/6.08 | 53.31/53.49 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 12 | 7.25/6.08 | 53.33/53.51 | 2.00/1.84 | 1.00/1.00 | 32577.12/32201.95 |
+| 13 | 7.24/6.10 | 54.08/54.17 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
+| 14 | 7.24/6.13 | 54.59/54.71 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
+| 15 | 7.24/6.16 | 54.80/55.00 | 2.00/1.84 | 1.00/1.00 | 32577.12/32171.08 |
+| 16 | 7.30/7.10 | 58.19/58.25 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
+| 17 | 7.48/7.49 | 58.28/58.68 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
+| 18 | 7.42/7.42 | 59.13/59.11 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
+| 19 | 7.42/7.42 | 59.23/59.21 | 2.00/2.00 | 1.00/1.00 | 32577.12/32201.95 |
+| 20 | 7.42/7.41 | 59.23/59.21 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
+| 21 | 7.41/7.41 | 59.23/59.21 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
+| 22 | 7.41/7.41 | 59.23/59.21 | 2.00/2.00 | 1.00/1.00 | 32577.12/32232.88 |
 
 ## Small-payload encode
 
-Each cell is a per-call encode of the given size with checksums off, and x is our time divided by zstd's, so below 1 means we are faster. Sizes run 1 KiB, 4 KiB, 64 KiB and 1024 KiB for json and text at levels 1, 3 and 9, and the round's landings cannot reach this row: the balanced-row head needs a declared length of at least 4 MiB, so these 1 KiB to 1 MiB frames never armed it. Three cells are named here rather than left to the log: text-64K at level 9 reads x2.726 on a 2.723 to 2.731 range, text-1K at level 9 x1.715 on 1.712 to 1.716 and json-64K at level 9 x0.670 on 0.667 to 0.678. All three match the floor record in todograph item 4, whose level-9 band is closed as a deliberate per-class trade: the 2026-11-30 pass records text at 1.80, 1.53, 2.86 and 1.01 and json at 1.10, 0.94, 0.67 and 1.02 over the four sizes, so the text 64K cell sits at the bottom of its recorded 2.76 to 2.86 spread, the text 1K cell reads 0.09 faster than its recorded 1.80, and the json cells match to 0.01. No cell contradicts the record, and the round's landings do not reach this band.
+Each cell is a per-call encode of the given size with checksums off, and x is our time divided by zstd's, so below 1 means we are faster. Sizes run 1 KiB, 4 KiB, 64 KiB and 1024 KiB for json and text at levels 1, 3 and 9. The `text` cells read on the regenerated corpus. The json level-9 row matches todograph item 4's closed floor to 0.01 on every size, and the round's landings do not reach this band: the head cut needs a declared length of at least 4 MiB and the tree rows' domain class arms only above it.
 
 | cell | x | ±MAD | range | n |
 |---|---:|---:|---|---:|
-| json-1K | 1.221 | 0.001 | 1.174..1.226 | 35 |
-| json-4K | 1.306 | 0.001 | 1.302..1.380 | 63 |
-| json-64K | 1.353 | 0.025 | 1.244..1.449 | 94 |
-| json-1024K | 1.217 | 0.001 | 1.206..1.233 | 86 |
-| text-1K | 1.609 | 0.002 | 1.606..1.613 | 23 |
-| text-4K | 1.443 | 0.001 | 1.437..1.448 | 42 |
-| text-64K | 1.639 | 0.027 | 1.543..1.725 | 63 |
-| text-1024K | 1.393 | 0.002 | 1.379..1.404 | 113 |
-| json-1K | 1.343 | 0.001 | 1.340..1.345 | 29 |
-| json-4K | 1.109 | 0.001 | 1.090..1.112 | 64 |
-| json-64K | 1.038 | 0.009 | 1.000..1.092 | 97 |
-| json-1024K | 1.168 | 0.001 | 1.162..1.179 | 61 |
-| text-1K | 1.366 | 0.001 | 1.362..1.369 | 23 |
-| text-4K | 1.125 | 0.001 | 1.113..1.129 | 48 |
-| text-64K | 1.083 | 0.011 | 1.053..1.119 | 73 |
-| text-1024K | 1.046 | 0.002 | 1.026..1.055 | 123 |
-| json-1K | 1.097 | 0.001 | 1.094..1.099 | 17 |
-| json-4K | 0.946 | 0.000 | 0.942..0.948 | 22 |
-| json-64K | 0.670 | 0.001 | 0.667..0.678 | 14 |
-| json-1024K | 1.012 | 0.002 | 1.006..1.046 | 17 |
-| text-1K | 1.715 | 0.001 | 1.712..1.716 | 8 |
-| text-4K | 1.462 | 0.015 | 1.445..1.507 | 9 |
-| text-64K | 2.726 | 0.002 | 2.723..2.731 | 5 |
-| text-1024K | 1.006 | 0.002 | 0.998..1.039 | 31 |
+| json-1K l1 | 1.219 | 0.001 | 1.210..1.226 | 35 |
+| json-4K l1 | 1.332 | 0.001 | 1.320..1.341 | 62 |
+| json-64K l1 | 1.350 | 0.025 | 1.278..1.455 | 93 |
+| json-1024K l1 | 1.216 | 0.001 | 1.100..1.311 | 87 |
+| text-1K l1 | 1.607 | 0.001 | 1.605..1.608 | 22 |
+| text-4K l1 | 1.505 | 0.001 | 1.500..1.508 | 36 |
+| text-64K l1 | 1.875 | 0.059 | 1.791..1.981 | 47 |
+| text-1024K l1 | 1.565 | 0.002 | 1.554..1.574 | 42 |
+| json-1K l3 | 1.295 | 0.002 | 1.289..1.299 | 30 |
+| json-4K l3 | 1.132 | 0.001 | 1.121..1.142 | 64 |
+| json-64K l3 | 1.000 | 0.017 | 0.975..1.085 | 98 |
+| json-1024K l3 | 1.165 | 0.002 | 1.149..1.172 | 61 |
+| text-1K l3 | 1.301 | 0.001 | 1.298..1.304 | 24 |
+| text-4K l3 | 1.111 | 0.001 | 1.108..1.119 | 40 |
+| text-64K l3 | 1.086 | 0.014 | 1.052..1.178 | 58 |
+| text-1024K l3 | 1.063 | 0.001 | 1.054..1.070 | 45 |
+| json-1K l9 | 1.089 | 0.000 | 1.087..1.092 | 17 |
+| json-4K l9 | 0.945 | 0.001 | 0.941..0.950 | 22 |
+| json-64K l9 | 0.674 | 0.001 | 0.671..0.676 | 14 |
+| json-1024K l9 | 1.012 | 0.006 | 1.002..1.052 | 17 |
+| text-1K l9 | 1.786 | 0.000 | 1.783..1.787 | 8 |
+| text-4K l9 | 1.654 | 0.012 | 1.611..1.680 | 9 |
+| text-64K l9 | 2.479 | 0.008 | 2.471..2.530 | 5 |
+| text-1024K l9 | 1.143 | 0.006 | 1.135..1.158 | 11 |

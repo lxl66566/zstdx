@@ -1,0 +1,28 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T4 encode MT bulk, checksums off (interleaved A/B at equal worker counts) ==
+sizes json.fast-mt   ruz   6336103 (r    5.30)   zstd(st)   6339220 (r    5.29)
+sizes json.fast-mt8  ruz   6331119 (r    5.30)   zstd-mt   6324938 (r    5.31)
+json.fast.mt8                2361       990  x 0.420 ±0.020  [0.383..0.548]  n=16
+sizes text.fast-mt   ruz   8379687 (r    4.00)   zstd(st)   8389670 (r    4.00)
+sizes text.fast-mt8  ruz   8387042 (r    4.00)   zstd-mt   8398972 (r    4.00)
+text.fast.mt8                1824       832  x 0.446 ±0.010  [0.426..0.488]  n=13
+sizes json.fastest.mt8 ruz   5256354 (r    6.38)   zstd-mt   5488123 (r    6.11)
+json.fastest.mt8             3873      3955  x 1.040 ±0.055  [0.843..1.368]  n=59
+sizes json.fast.mt8 ruz   6331119 (r    5.30)   zstd-mt   6324938 (r    5.31)
+json.fast.mt8                2263       978  x 0.428 ±0.026  [0.388..0.497]  n=16
+sizes json.balanced.mt8 ruz   4664200 (r    7.19)   zstd-mt   5636753 (r    5.95)
+json.balanced.mt8             405       198  x 0.489 ±0.011  [0.451..0.504]  n=4
+sizes text.fastest.mt8 ruz   9350877 (r    3.59)   zstd-mt   9559632 (r    3.51)
+text.fastest.mt8             1917      2567  x 1.359 ±0.097  [1.170..1.653]  n=30
+sizes text.fast.mt8 ruz   8387042 (r    4.00)   zstd-mt   8398972 (r    4.00)
+text.fast.mt8                1845       827  x 0.449 ±0.014  [0.427..0.528]  n=13
+sizes text.balanced.mt8 ruz    642473 (r   52.23)   zstd-mt   1028240 (r   32.63)
+text.balanced.mt8             608       661  x 1.090 ±0.014  [1.060..1.172]  n=10
+sizes skewed.fastest.mt8 ruz  16783041 (r    2.00)   zstd-mt  16782365 (r    2.00)
+skewed.fastest.mt8           4081      3162  x 0.777 ±0.012  [0.736..0.827]  n=50
+sizes skewed.fast.mt8 ruz  17479079 (r    1.92)   zstd-mt  17470648 (r    1.92)
+skewed.fast.mt8              1138       615  x 0.545 ±0.015  [0.519..0.570]  n=10
+sizes skewed.balanced.mt8 ruz  16785658 (r    2.00)   zstd-mt  18258359 (r    1.84)
+skewed.balanced.mt8           632       118  x 0.187 ±0.002  [0.183..0.189]  n=3
+-- zstd warm-pool reference (context reused across rounds; zstdx has no such API) --
+ref                         1587  (zstd json.fast mt16 warm)

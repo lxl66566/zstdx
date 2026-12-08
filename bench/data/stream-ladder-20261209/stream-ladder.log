@@ -1,0 +1,222 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 1
+== T5 encode streaming ST, checksums off (interleaved A/B; 64 KiB pulls) ==
+sizes json.l1.stream  ruz 5232182   zstd 5495184
+json.l1.stream                656       753  x 1.147 ±0.003  [1.141..1.153]  n=11
+sizes json.l2.stream  ruz 5254157   zstd 5860803
+json.l2.stream                573       589  x 1.029 ±0.002  [1.027..1.032]  n=9
+sizes json.l3.stream  ruz 6336103   zstd 6389264
+json.l3.stream                465       442  x 0.948 ±0.003  [0.940..0.950]  n=7
+sizes json.l4.stream  ruz 6344069   zstd 6404319
+json.l4.stream                448       419  x 0.936 ±0.002  [0.934..0.946]  n=7
+sizes json.l5.stream  ruz 5730400   zstd 6022347
+json.l5.stream                207       237  x 1.149 ±0.000  [1.148..1.151]  n=4
+sizes json.l6.stream  ruz 5063880   zstd 5829477
+json.l6.stream                149       165  x 1.109 ±0.002  [1.097..1.112]  n=3
+sizes json.l7.stream  ruz 4974468   zstd 5749212
+json.l7.stream                129       142  x 1.107 ±0.000  [1.073..1.107]  n=3
+sizes json.l8.stream  ruz 4684828   zstd 5599431
+json.l8.stream                103       108  x 1.047 ±0.003  [1.040..1.051]  n=3
+sizes json.l9.stream  ruz 4661008   zstd 5639351
+json.l9.stream                157       102  x 0.655 ±0.003  [0.650..0.658]  n=3
+sizes json.l10.stream  ruz 4674100   zstd 5566728
+json.l10.stream                76        74  x 0.866 ±0.004  [0.863..1.073]  n=3
+sizes json.l11.stream  ruz 4629213   zstd 5519281
+json.l11.stream                55        54  x 0.972 ±0.037  [0.904..1.010]  n=3
+sizes json.l12.stream  ruz 4629698   zstd 5517459
+json.l12.stream                47        48  x 1.018 ±0.038  [0.895..1.056]  n=3
+sizes json.l13.stream  ruz 4635395   zstd 5500578
+json.l13.stream                79        35  x 0.439 ±0.001  [0.438..0.446]  n=3
+sizes json.l14.stream  ruz 4635541   zstd 5474377
+json.l14.stream                74        25  x 0.332 ±0.004  [0.328..0.349]  n=3
+sizes json.l15.stream  ruz 4635258   zstd 5444704
+json.l15.stream                75        17  x 0.222 ±0.001  [0.218..0.223]  n=3
+sizes json.l16.stream  ruz 4594108   zstd 4660887
+json.l16.stream                10         9  x 0.968 ±0.024  [0.945..0.992]  n=2
+sizes json.l17.stream  ruz 4487001   zstd 4482274
+json.l17.stream                 8         7  x 0.797 ±0.002  [0.795..0.800]  n=2
+sizes json.l18.stream  ruz 4519168   zstd 4522277
+json.l18.stream                 4         4  x 1.070 ±0.002  [1.069..1.072]  n=2
+sizes json.l19.stream  ruz 4519442   zstd 4524530
+json.l19.stream                 3         3  x 0.909 ±0.003  [0.905..0.912]  n=2
+sizes json.l20.stream  ruz 4522372   zstd 4530086
+json.l20.stream                 3         2  x 0.748 ±0.014  [0.734..0.763]  n=2
+sizes json.l21.stream  ruz 4526339   zstd 4530609
+json.l21.stream                 3         2  x 0.805 ±0.016  [0.789..0.821]  n=2
+sizes json.l22.stream  ruz 4527481   zstd 4530471
+json.l22.stream                 2         1  x 0.468 ±0.001  [0.467..0.470]  n=2
+sizes text.l1.stream  ruz 9338731   zstd 9549492
+text.l1.stream                310       471  x 1.520 ±0.000  [1.519..1.523]  n=5
+sizes text.l2.stream  ruz 9052014   zstd 9005081
+text.l2.stream                305       403  x 1.320 ±0.000  [1.320..1.322]  n=5
+sizes text.l3.stream  ruz 8379690   zstd 8457129
+text.l3.stream                344       328  x 0.953 ±0.003  [0.948..0.957]  n=6
+sizes text.l4.stream  ruz 8291276   zstd 8373888
+text.l4.stream                330       311  x 0.942 ±0.002  [0.941..0.945]  n=5
+sizes text.l5.stream  ruz 7815263   zstd 7772686
+text.l5.stream                176       183  x 1.040 ±0.003  [1.036..1.043]  n=3
+sizes text.l6.stream  ruz 7458977   zstd 7434937
+text.l6.stream                119       130  x 1.097 ±0.000  [1.097..1.103]  n=3
+sizes text.l7.stream  ruz 7271455   zstd 7251755
+text.l7.stream                102       110  x 1.072 ±0.002  [1.063..1.074]  n=3
+sizes text.l8.stream  ruz 7168533   zstd 7148404
+text.l8.stream                 78        84  x 1.073 ±0.004  [1.067..1.076]  n=3
+sizes text.l9.stream  ruz 642451   zstd 640352
+text.l9.stream                800       771  x 0.963 ±0.002  [0.955..1.002]  n=13
+sizes text.l10.stream  ruz 634185   zstd 632463
+text.l10.stream               544       630  x 1.155 ±0.005  [1.116..1.171]  n=9
+sizes text.l11.stream  ruz 629462   zstd 627246
+text.l11.stream               439       503  x 1.148 ±0.010  [1.083..1.161]  n=7
+sizes text.l12.stream  ruz 629152   zstd 627082
+text.l12.stream               407       369  x 0.909 ±0.007  [0.867..0.920]  n=6
+sizes text.l13.stream  ruz 620504   zstd 619322
+text.l13.stream               179       210  x 1.177 ±0.005  [1.133..1.182]  n=3
+sizes text.l14.stream  ruz 614662   zstd 613206
+text.l14.stream               146       167  x 1.130 ±0.001  [1.129..1.157]  n=3
+sizes text.l15.stream  ruz 612350   zstd 610035
+text.l15.stream               133       145  x 1.084 ±0.020  [1.064..1.115]  n=3
+sizes text.l16.stream  ruz 576620   zstd 576050
+text.l16.stream               122       106  x 0.869 ±0.003  [0.865..0.876]  n=3
+sizes text.l17.stream  ruz 575768   zstd 571868
+text.l17.stream               119        94  x 0.790 ±0.002  [0.788..0.811]  n=3
+sizes text.l18.stream  ruz 567432   zstd 567693
+text.l18.stream                78        72  x 0.928 ±0.010  [0.915..0.938]  n=3
+sizes text.l19.stream  ruz 566480   zstd 566693
+text.l19.stream                74        60  x 0.818 ±0.007  [0.798..0.825]  n=3
+sizes text.l20.stream  ruz 566480   zstd 566690
+text.l20.stream                66        56  x 0.845 ±0.005  [0.832..0.850]  n=3
+sizes text.l21.stream  ruz 566504   zstd 566680
+text.l21.stream                63        49  x 0.771 ±0.007  [0.764..0.778]  n=3
+sizes text.l22.stream  ruz 566480   zstd 566525
+text.l22.stream                63        35  x 0.555 ±0.002  [0.553..0.560]  n=3
+sizes jsonreal.l1.stream  ruz 4224165   zstd 4254361
+jsonreal.l1.stream            810      1012  x 1.252 ±0.003  [1.239..1.259]  n=13
+sizes jsonreal.l2.stream  ruz 4161367   zstd 4016039
+jsonreal.l2.stream            805       885  x 1.100 ±0.006  [1.080..1.110]  n=13
+sizes jsonreal.l3.stream  ruz 3684507   zstd 3698550
+jsonreal.l3.stream            760       740  x 0.973 ±0.003  [0.966..1.012]  n=12
+sizes jsonreal.l4.stream  ruz 3667974   zstd 3681317
+jsonreal.l4.stream            671       661  x 0.985 ±0.005  [0.978..0.996]  n=11
+sizes jsonreal.l5.stream  ruz 3483671   zstd 3512267
+jsonreal.l5.stream            357       353  x 0.986 ±0.001  [0.985..0.989]  n=6
+sizes jsonreal.l6.stream  ruz 3348279   zstd 3396405
+jsonreal.l6.stream            274       275  x 1.005 ±0.001  [1.003..1.011]  n=5
+sizes jsonreal.l7.stream  ruz 3300005   zstd 3350408
+jsonreal.l7.stream            241       246  x 1.019 ±0.002  [1.016..1.023]  n=4
+sizes jsonreal.l8.stream  ruz 3265816   zstd 3297330
+jsonreal.l8.stream            198       198  x 1.002 ±0.003  [0.998..1.007]  n=4
+sizes jsonreal.l9.stream  ruz 2829988   zstd 3141701
+jsonreal.l9.stream            220       200  x 0.905 ±0.018  [0.886..0.934]  n=4
+sizes jsonreal.l10.stream  ruz 3057389   zstd 3120184
+jsonreal.l10.stream           156       153  x 0.976 ±0.005  [0.898..0.981]  n=3
+sizes jsonreal.l11.stream  ruz 3051543   zstd 3110796
+jsonreal.l11.stream           126       118  x 0.930 ±0.008  [0.884..0.937]  n=3
+sizes jsonreal.l12.stream  ruz 3050092   zstd 3110392
+jsonreal.l12.stream           104        95  x 0.912 ±0.008  [0.853..0.920]  n=3
+sizes jsonreal.l13.stream  ruz 2749268   zstd 3106348
+jsonreal.l13.stream            39        47  x 1.212 ±0.018  [1.194..1.236]  n=3
+sizes jsonreal.l14.stream  ruz 2738242   zstd 3086570
+jsonreal.l14.stream            28        33  x 1.203 ±0.002  [1.197..1.205]  n=3
+sizes jsonreal.l15.stream  ruz 2738094   zstd 3060689
+jsonreal.l15.stream            21        22  x 1.075 ±0.002  [1.073..1.102]  n=3
+sizes jsonreal.l16.stream  ruz 2966559   zstd 2993002
+jsonreal.l16.stream            18        18  x 1.022 ±0.001  [1.017..1.023]  n=3
+sizes jsonreal.l17.stream  ruz 2758686   zstd 2753306
+jsonreal.l17.stream            17        14  x 0.828 ±0.002  [0.826..0.831]  n=2
+sizes jsonreal.l18.stream  ruz 2722468   zstd 2736949
+jsonreal.l18.stream            10        11  x 1.051 ±0.015  [1.036..1.066]  n=2
+sizes jsonreal.l19.stream  ruz 2631256   zstd 2632504
+jsonreal.l19.stream             9         7  x 0.783 ±0.009  [0.774..0.791]  n=2
+sizes jsonreal.l20.stream  ruz 2531666   zstd 2474956
+jsonreal.l20.stream             8         6  x 0.719 ±0.001  [0.718..0.720]  n=2
+sizes jsonreal.l21.stream  ruz 2475900   zstd 2468334
+jsonreal.l21.stream             7         5  x 0.650 ±0.003  [0.647..0.653]  n=2
+sizes jsonreal.l22.stream  ruz 2474488   zstd 2466582
+jsonreal.l22.stream             7         3  x 0.479 ±0.001  [0.478..0.479]  n=2
+sizes textreal.l1.stream  ruz 13561075   zstd 13688287
+textreal.l1.stream            257       424  x 1.652 ±0.001  [1.651..1.666]  n=5
+sizes textreal.l2.stream  ruz 13005258   zstd 12545899
+textreal.l2.stream            240       328  x 1.366 ±0.002  [1.362..1.373]  n=4
+sizes textreal.l3.stream  ruz 11896932   zstd 11945274
+textreal.l3.stream            260       252  x 0.970 ±0.001  [0.969..0.971]  n=4
+sizes textreal.l4.stream  ruz 11647663   zstd 11710290
+textreal.l4.stream            229       220  x 0.960 ±0.002  [0.956..0.963]  n=4
+sizes textreal.l5.stream  ruz 11384882   zstd 11317150
+textreal.l5.stream            139       148  x 1.063 ±0.001  [1.059..1.064]  n=3
+sizes textreal.l6.stream  ruz 11001817   zstd 10955548
+textreal.l6.stream             94       104  x 1.109 ±0.001  [1.102..1.110]  n=3
+sizes textreal.l7.stream  ruz 10775334   zstd 10743332
+textreal.l7.stream             82        88  x 1.071 ±0.001  [1.065..1.072]  n=3
+sizes textreal.l8.stream  ruz 10647382   zstd 10609788
+textreal.l8.stream             63        67  x 1.068 ±0.000  [1.059..1.068]  n=3
+sizes textreal.l9.stream  ruz 10388178   zstd 10445453
+textreal.l9.stream             62        65  x 1.045 ±0.004  [1.041..1.055]  n=3
+sizes textreal.l10.stream  ruz 10332562   zstd 10297505
+textreal.l10.stream            46        46  x 1.000 ±0.005  [0.975..1.005]  n=3
+sizes textreal.l11.stream  ruz 10265057   zstd 10227704
+textreal.l11.stream            36        34  x 0.947 ±0.002  [0.914..0.949]  n=3
+sizes textreal.l12.stream  ruz 10238311   zstd 10203000
+textreal.l12.stream            30        28  x 0.938 ±0.001  [0.913..0.939]  n=3
+sizes textreal.l13.stream  ruz 10031684   zstd 10078955
+textreal.l13.stream            12        14  x 1.207 ±0.000  [1.207..1.207]  n=2
+sizes textreal.l14.stream  ruz 9962696   zstd 10020642
+textreal.l14.stream             9        12  x 1.257 ±0.004  [1.253..1.262]  n=2
+sizes textreal.l15.stream  ruz 9950556   zstd 9908938
+textreal.l15.stream             9         8  x 0.919 ±0.013  [0.906..0.932]  n=2
+sizes textreal.l16.stream  ruz 9491267   zstd 9569383
+textreal.l16.stream             7         8  x 1.162 ±0.011  [1.151..1.173]  n=2
+sizes textreal.l17.stream  ruz 9410392   zstd 9342835
+textreal.l17.stream             6         5  x 0.799 ±0.005  [0.794..0.804]  n=2
+sizes textreal.l18.stream  ruz 9117519   zstd 9219042
+textreal.l18.stream             4         4  x 1.192 ±0.013  [1.179..1.205]  n=2
+sizes textreal.l19.stream  ruz 9111224   zstd 9112317
+textreal.l19.stream             4         3  x 0.966 ±0.008  [0.958..0.974]  n=2
+sizes textreal.l20.stream  ruz 9022926   zstd 8904624
+textreal.l20.stream             3         3  x 0.821 ±0.006  [0.815..0.827]  n=2
+sizes textreal.l21.stream  ruz 8905281   zstd 8882629
+textreal.l21.stream             3         3  x 0.907 ±0.005  [0.902..0.911]  n=2
+sizes textreal.l22.stream  ruz 8904906   zstd 8882245
+textreal.l22.stream             3         2  x 0.813 ±0.002  [0.811..0.816]  n=2
+sizes dll100.l1.stream  ruz 24066447   zstd 47915177
+dll100.l1.stream              524       495  x 0.940 ±0.006  [0.877..0.946]  n=3
+sizes dll100.l2.stream  ruz 23614974   zstd 43761158
+dll100.l2.stream              507       420  x 0.830 ±0.001  [0.829..0.847]  n=3
+sizes dll100.l3.stream  ruz 21047605   zstd 30594727
+dll100.l3.stream              442       377  x 0.842 ±0.009  [0.833..0.858]  n=3
+sizes dll100.l4.stream  ruz 20821114   zstd 30020095
+dll100.l4.stream              380       334  x 0.877 ±0.001  [0.809..0.878]  n=3
+sizes dll100.l5.stream  ruz 29120172   zstd 30131104
+dll100.l5.stream              209       221  x 1.060 ±0.002  [1.058..1.079]  n=3
+sizes dll100.l6.stream  ruz 28324150   zstd 27958417
+dll100.l6.stream              157       168  x 1.075 ±0.003  [1.069..1.078]  n=3
+sizes dll100.l7.stream  ruz 27978959   zstd 27644751
+dll100.l7.stream              138       149  x 1.074 ±0.001  [1.073..1.075]  n=3
+sizes dll100.l8.stream  ruz 27844729   zstd 27455505
+dll100.l8.stream              111       114  x 1.031 ±0.005  [1.026..1.075]  n=3
+sizes dll100.l9.stream  ruz 19570847   zstd 22832690
+dll100.l9.stream              151       135  x 0.895 ±0.004  [0.891..0.905]  n=3
+sizes dll100.l10.stream  ruz 23029085   zstd 22702877
+dll100.l10.stream             100        99  x 0.987 ±0.007  [0.971..0.994]  n=3
+sizes dll100.l11.stream  ruz 22966534   zstd 22640831
+dll100.l11.stream              78        77  x 0.984 ±0.001  [0.983..0.987]  n=3
+sizes dll100.l12.stream  ruz 22951380   zstd 22627244
+dll100.l12.stream              60        62  x 1.027 ±0.003  [1.025..1.036]  n=3
+sizes dll100.l13.stream  ruz 19565857   zstd 22575243
+dll100.l13.stream              34        37  x 1.067 ±0.002  [1.065..1.068]  n=2
+sizes dll100.l14.stream  ruz 19509294   zstd 22523107
+dll100.l14.stream              28        29  x 1.044 ±0.005  [1.038..1.049]  n=2
+sizes dll100.l15.stream  ruz 19490774   zstd 22454123
+dll100.l15.stream              25        22  x 0.858 ±0.007  [0.851..0.865]  n=2
+sizes dll100.l16.stream  ruz 17411925   zstd 21660921
+dll100.l16.stream              16        18  x 1.101 ±0.002  [1.100..1.103]  n=2
+sizes dll100.l17.stream  ruz 17398453   zstd 20746472
+dll100.l17.stream              16        13  x 0.839 ±0.011  [0.828..0.850]  n=2
+sizes dll100.l18.stream  ruz 16611512   zstd 19943777
+dll100.l18.stream              10        11  x 1.044 ±0.002  [1.043..1.046]  n=2
+sizes dll100.l19.stream  ruz 16584148   zstd 19889926
+dll100.l19.stream              10         9  x 0.926 ±0.008  [0.918..0.934]  n=2
+sizes dll100.l20.stream  ruz 19144805   zstd 18820357
+dll100.l20.stream              10         8  x 0.820 ±0.002  [0.819..0.822]  n=2
+sizes dll100.l21.stream  ruz 18825123   zstd 16526761
+dll100.l21.stream               9         7  x 0.839 ±0.000  [0.838..0.839]  n=2
+sizes dll100.l22.stream  ruz 16585229   zstd 16458181
+dll100.l22.stream               9         5  x 0.630 ±0.000  [0.630..0.631]  n=2

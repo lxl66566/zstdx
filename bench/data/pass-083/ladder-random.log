@@ -1,0 +1,47 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes random.l1  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l1                    1968      1861  x 0.947 ±0.013  [0.784..1.187]  n=29
+sizes random.l2  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l2                    1978      1789  x 0.907 ±0.011  [0.750..0.939]  n=28
+sizes random.l3  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l3                    1969      1820  x 0.921 ±0.014  [0.642..1.153]  n=28
+sizes random.l4  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l4                    1966      1583  x 0.806 ±0.010  [0.763..0.965]  n=25
+sizes random.l5  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l5                    2167      1589  x 0.736 ±0.005  [0.722..0.792]  n=25
+sizes random.l6  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l6                    2149      1538  x 0.717 ±0.007  [0.686..0.778]  n=25
+sizes random.l7  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l7                    2143      1395  x 0.651 ±0.016  [0.602..0.729]  n=22
+sizes random.l8  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l8                    2147      1410  x 0.656 ±0.009  [0.630..0.776]  n=23
+sizes random.l9  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l9                    2126      1314  x 0.618 ±0.015  [0.542..0.637]  n=21
+sizes random.l10  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l10                   2128      1063  x 0.501 ±0.006  [0.423..0.519]  n=17
+sizes random.l11  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l11                   2108      1024  x 0.486 ±0.004  [0.478..0.514]  n=17
+sizes random.l12  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l12                   1845       514  x 0.261 ±0.009  [0.250..0.289]  n=8
+sizes random.l13  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l13                   2143       174  x 0.080 ±0.014  [0.065..0.100]  n=3
+sizes random.l14  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l14                   2059        79  x 0.038 ±0.003  [0.035..0.043]  n=3
+sizes random.l15  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l15                   2069        83  x 0.040 ±0.007  [0.029..0.047]  n=3
+sizes random.l16  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l16                   2135        12  x 0.006 ±0.000  [0.005..0.006]  n=3
+sizes random.l17  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l17                   2135         9  x 0.004 ±0.001  [0.003..0.005]  n=3
+sizes random.l18  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l18                   3424         8  x 0.002 ±0.001  [0.001..0.003]  n=4
+sizes random.l19  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.l19                   3470         7  x 0.002 ±0.001  [0.001..0.003]  n=4
+sizes random.l20  ruz  33555206 (r    1.00)   zstd  33555209 (r    1.00)
+random.l20                   1869         5  x 0.003 ±0.001  [0.002..0.004]  n=2
+sizes random.l21  ruz  33555206 (r    1.00)   zstd  33555209 (r    1.00)
+random.l21                   2175         7  x 0.003 ±0.000  [0.003..0.003]  n=3
+sizes random.l22  ruz  33555206 (r    1.00)   zstd  33555209 (r    1.00)
+random.l22                   2192         9  x 0.004 ±0.000  [0.003..0.004]  n=3
+-- checksum overhead (ours; A/B = off/on time ratio) --

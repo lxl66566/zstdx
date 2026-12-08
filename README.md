@@ -59,15 +59,15 @@ Benchmarks compare against the `zstd` crate (libzstd 1.6.0) on real-world payloa
 
 Each marker is one compression level from 1 to 22. The line under a side is the throughput of its fastest level at that density, the shading is colored by the side that leads there, and a band label gives the throughput gap at equal density.
 
-On the real payloads zstdx emits the smaller frame at the majority of matched levels: 17 of 22 on jsonreal, 13 of 22 on the dll mix and 10 of 22 on Wikipedia XML. The deep tiers lead in density on jsonreal (level 9 runs 11% denser at the same speed, level 13 13% denser) and on the dll payload (levels 16 to 19 run 19% to 24% denser at up to 1.2x the speed), while the dll payload's fast levels emit 44% to 99% more compression than libzstd's at 1.0x to 1.2x the speed. Where a matched level is slower, it still emits the smaller frame or stays within 2% of the libzstd size, except level 2 on jsonreal and Wikipedia XML, which comes out about 4% larger. Across the synthetic regression sweep of 5 shapes, 6 levels, both APIs and both threading modes, the geometric mean ratio stays 9.5% denser than libzstd at matched levels.
+On the real payloads zstdx emits the smaller frame at the majority of matched levels: 17 of 22 on jsonreal, 13 of 22 on the dll mix and 9 of 22 on Wikipedia XML. The deep tiers lead in density on jsonreal (level 9 runs 11% denser at the same speed, level 13 13% denser) and on the dll payload (levels 16 to 19 run 19% to 24% denser at up to 1.2x the speed), while the dll payload's fast levels emit 44% to 99% more compression than libzstd's at 1.0x to 1.2x the speed. Where a matched level is slower, it still emits the smaller frame or stays within 2% of the libzstd size, except level 2 on jsonreal and Wikipedia XML, which comes out about 4% larger. Across the synthetic regression sweep of 5 shapes, 6 levels, both APIs and both threading modes, the geometric mean ratio stays 4.0% denser than libzstd at matched levels.
 
 ![Streaming encode, 8 workers vs libzstd at 8 workers](https://raw.githubusercontent.com/lxl66566/zstdx/main/assets/encode-stream-mt.svg)
 
-With 8 workers on real payloads, streaming encode is 1.2x to 4.2x faster at the fast through ultra tiers on jsonreal, and 2.6x to 3.3x faster at fast, opt and ultra on Wikipedia XML. On the dll mix it is 2.1x faster at fast and 1.6x to 2.2x at opt and ultra, while the fastest tier trails libzstd's low-contention headline on every payload.
+With 8 workers on real payloads, streaming encode is 1.2x to 4.5x faster at the fast through ultra tiers on jsonreal, and 1.6x to 3.7x faster at fast, best, opt and ultra on Wikipedia XML. On the dll mix it is 2.1x faster at fast and 1.7x to 2.2x at opt and ultra, while the fastest tier trails libzstd's low-contention headline on every payload.
 
 ![Streaming decode speedup over libzstd](https://raw.githubusercontent.com/lxl66566/zstdx/main/assets/decode-speedup.svg)
 
-Streaming decode runs at 0.96x to 1.14x libzstd's speed on the real payloads, with Wikipedia XML ahead at every level and pull size and GitHub Archive JSON within 4 percent of libzstd. The 16-worker decoder is 1.4x to 2.0x faster than libzstd's single-threaded decoder, and multi-frame inputs scale to up to 3.2x the single-threaded decoder.
+Streaming decode runs at 0.97x to 1.15x libzstd's speed on the real payloads, with Wikipedia XML ahead at every level and pull size and GitHub Archive JSON within 4 percent of libzstd. The 16-worker decoder is 1.5x to 2.1x faster than libzstd's single-threaded decoder, and multi-frame inputs scale to up to 3.2x the single-threaded decoder.
 
 ## CLI
 
