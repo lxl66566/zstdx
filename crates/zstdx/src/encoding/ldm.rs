@@ -1048,14 +1048,14 @@ impl LdmState {
                 &mut hash,
                 &mut splits,
             );
-            // Re-arm the batch wall past the staged count, as the inserted
-            // fill does (see `gear_feed`): the array is reused per batch.
+            pos += n as u64;
+            // Re-arm the batch pattern past the staged count (see
+            // `gear_feed`): the array is reused per batch, so a count that
+            // outruns the scan's writes lands the pattern in `staged`
+            // instead of a stale split, loud at the insert run.
             #[cfg(debug_assertions)]
             batch_poison::fill(&mut splits, count);
-            pos += n as u64;
             staged.extend_from_slice(&splits[..count]);
-            #[cfg(debug_assertions)]
-            batch_poison::assert(&splits, count, "ldm seek_freeze batch");
             if count == BATCH_SIZE && pos >= soft {
                 self.rolling = hash;
                 self.fed = pos;

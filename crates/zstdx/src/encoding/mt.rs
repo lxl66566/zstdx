@@ -1699,8 +1699,7 @@ pub(crate) fn build_panic_armed(src: &[u8]) -> bool {
 /// of parking again. The caller-build panic test reads the count, so the pin
 /// does not depend on wall time for the wakeup itself.
 #[cfg(test)]
-pub(crate) static POISON_WAKE_COUNT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+pub(crate) static POISON_WAKE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 pub(crate) fn note_poison_wake() {

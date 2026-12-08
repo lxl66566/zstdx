@@ -64,7 +64,7 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     /// Parsed dictionary (see [`Self::set_parsed_dictionary`]): shared
     /// across frames, so multi-frame reuse skips the per-frame parse of
     /// the raw form above.
-    parsed_dictionary: Option<alloc::sync::Arc<super::dictionary::EncDictionary>>,
+    parsed_dictionary: Option<Arc<super::dictionary::EncDictionary>>,
     state: CompressState<M>,
     hasher: FrameHasher,
 }
@@ -110,7 +110,7 @@ pub(crate) struct CompressState<M: Matcher> {
     /// locking is involved on the thread-local pools. Single-threaded
     /// dictionary paths only; the mt jobs never populate it.
     #[cfg(feature = "std")]
-    pub(crate) seed_cache: Option<alloc::boxed::Box<super::dictionary::SeedCache>>,
+    pub(crate) seed_cache: Option<Box<super::dictionary::SeedCache>>,
 }
 
 // Per-thread pool for the slice entry point: the hash table, the three
@@ -141,21 +141,21 @@ std::thread_local! {
 /// the image cache (a miss seeds fully and captures).
 #[cfg(feature = "std")]
 fn take_dict_state(
-    dict: &alloc::sync::Arc<super::dictionary::EncDictionary>,
+    dict: &Arc<super::dictionary::EncDictionary>,
     level: Level,
     shape: crate::InputShape,
     ldm: crate::LdmMode,
-) -> alloc::boxed::Box<CompressState<MatchGeneratorDriver>> {
+) -> Box<CompressState<MatchGeneratorDriver>> {
     let mut state = DICT_STATE
         .with(|p| p.borrow_mut().take())
-        .unwrap_or_else(|| alloc::boxed::Box::new(new_owned_state()));
+        .unwrap_or_else(|| Box::new(new_owned_state()));
     super::dictionary::seed_with_cache(&mut state, dict, level, shape, ldm);
     state
 }
 
 /// Return a state taken by [`take_dict_state`].
 #[cfg(feature = "std")]
-fn return_dict_state(state: alloc::boxed::Box<CompressState<MatchGeneratorDriver>>) {
+fn return_dict_state(state: Box<CompressState<MatchGeneratorDriver>>) {
     DICT_STATE.with(|p| *p.borrow_mut() = Some(state));
 }
 
@@ -275,18 +275,17 @@ pub(crate) fn reset_entropy_state<M: Matcher>(state: &mut CompressState<M>) {
 /// provenance cannot reach the bytes. Depth-capped so one-off worker
 /// counts do not pin memory forever.
 #[cfg(feature = "std")]
-static STATE_POOL: std::sync::OnceLock<
-    std::sync::Mutex<Vec<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>>>,
-> = std::sync::OnceLock::new();
+static STATE_POOL: std::sync::OnceLock<Mutex<Vec<Box<CompressState<MatchGeneratorDriver>>>>> =
+    std::sync::OnceLock::new();
 #[cfg(feature = "std")]
 const STATE_POOL_DEPTH: usize = 32;
 
 /// Pop a state from the global pool, if one is parked there. Raw pair
 /// half: no reset, callers configure the state themselves.
 #[cfg(feature = "std")]
-pub(crate) fn pop_state_pool() -> Option<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>> {
+pub(crate) fn pop_state_pool() -> Option<Box<CompressState<MatchGeneratorDriver>>> {
     STATE_POOL
-        .get_or_init(|| std::sync::Mutex::new(Vec::new()))
+        .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .pop()
@@ -295,8 +294,8 @@ pub(crate) fn pop_state_pool() -> Option<alloc::boxed::Box<CompressState<MatchGe
 /// Return a state to the global pool (see [`STATE_POOL`]); at depth the
 /// state drops instead. Raw pair half of [`pop_state_pool`].
 #[cfg(feature = "std")]
-pub(crate) fn push_state_pool(state: alloc::boxed::Box<CompressState<MatchGeneratorDriver>>) {
-    let pool = STATE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+pub(crate) fn push_state_pool(state: Box<CompressState<MatchGeneratorDriver>>) {
+    let pool = STATE_POOL.get_or_init(|| Mutex::new(Vec::new()));
     let mut pool = pool
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -328,21 +327,19 @@ pub(crate) fn take_pooled_slice_state(
     shape: crate::InputShape,
     choice: reach_probe::ReachChoice,
     ldm: LdmArming,
-) -> alloc::boxed::Box<CompressState<MatchGeneratorDriver>> {
+) -> Box<CompressState<MatchGeneratorDriver>> {
     if let Some(mut s) = pop_state_pool() {
         reset_slice_state(&mut s, level, shape, choice, ldm);
         return s;
     }
-    let mut fresh = alloc::boxed::Box::new(new_slice_state());
+    let mut fresh = Box::new(new_slice_state());
     reset_slice_state(&mut fresh, level, shape, choice, ldm);
     fresh
 }
 
 /// Return a state taken by [`take_pooled_slice_state`].
 #[cfg(feature = "std")]
-pub(crate) fn return_pooled_slice_state(
-    state: alloc::boxed::Box<CompressState<MatchGeneratorDriver>>,
-) {
+pub(crate) fn return_pooled_slice_state(state: Box<CompressState<MatchGeneratorDriver>>) {
     push_state_pool(state);
 }
 
@@ -354,7 +351,7 @@ pub(crate) fn take_slice_state(
     shape: crate::InputShape,
     choice: reach_probe::ReachChoice,
     ldm: LdmArming,
-) -> alloc::boxed::Box<CompressState<MatchGeneratorDriver>> {
+) -> Box<CompressState<MatchGeneratorDriver>> {
     take_slice_state_ldm(level, shape, choice, ldm, crate::LdmMode::Auto)
 }
 
@@ -366,19 +363,19 @@ pub(crate) fn take_slice_state_ldm(
     choice: reach_probe::ReachChoice,
     ldm: LdmArming,
     mode: crate::LdmMode,
-) -> alloc::boxed::Box<CompressState<MatchGeneratorDriver>> {
+) -> Box<CompressState<MatchGeneratorDriver>> {
     #[cfg(feature = "std")]
     if let Some(mut s) = SLICE_STATE.with(|p| p.borrow_mut().take()) {
         reset_slice_state_mode(&mut s, level, shape, choice, ldm, mode);
         return s;
     }
-    let mut fresh = alloc::boxed::Box::new(new_slice_state());
+    let mut fresh = Box::new(new_slice_state());
     reset_slice_state_mode(&mut fresh, level, shape, choice, ldm, mode);
     fresh
 }
 
 /// Return a state taken by [`take_slice_state`] to the pool.
-pub(crate) fn return_slice_state(state: alloc::boxed::Box<CompressState<MatchGeneratorDriver>>) {
+pub(crate) fn return_slice_state(state: Box<CompressState<MatchGeneratorDriver>>) {
     #[cfg(feature = "std")]
     SLICE_STATE.with(|p| *p.borrow_mut() = Some(state));
     #[cfg(not(feature = "std"))]
@@ -903,7 +900,7 @@ pub(crate) fn compress_slice_with_dictionary_id(
     level: Level,
     checksum: bool,
     shape: crate::InputShape,
-    dict: &alloc::sync::Arc<super::dictionary::EncDictionary>,
+    dict: &Arc<super::dictionary::EncDictionary>,
     declared: Option<u64>,
     dict_id: Option<u32>,
     ldm_mode: crate::LdmMode,
@@ -1301,15 +1298,15 @@ impl<R: Read, W: Write, M: Matcher> FrameCompressor<R, W, M> {
         // (validated here — see `set_dictionary`'s panic contract) rides
         // along as match history and seeded entropy state. The parsed form
         // shares one parse across frames; the raw form parses per frame.
-        let dict: Option<alloc::sync::Arc<super::dictionary::EncDictionary>> =
-            match self.parsed_dictionary.clone() {
-                Some(parsed) => Some(parsed),
-                None => self.dictionary.as_deref().map(|raw| {
-                    alloc::sync::Arc::new(
-                        super::dictionary::EncDictionary::parse(raw).expect("valid dictionary"),
-                    )
-                }),
-            };
+        let dict: Option<Arc<super::dictionary::EncDictionary>> = match self
+            .parsed_dictionary
+            .clone()
+        {
+            Some(parsed) => Some(parsed),
+            None => self.dictionary.as_deref().map(|raw| {
+                Arc::new(super::dictionary::EncDictionary::parse(raw).expect("valid dictionary"))
+            }),
+        };
         let dict_id = dict
             .as_deref()
             .and_then(super::dictionary::EncDictionary::header_id);

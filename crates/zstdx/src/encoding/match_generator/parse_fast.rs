@@ -550,9 +550,10 @@ impl MatchGeneratorDriver {
                             // Extend backwards into the pending literals;
                             // the offset (idx0 - cand) stays constant.
                             // The pending-literal bound (`start - anchor_idx`)
-                            // cannot wrap (anchor sits at or before the probe);
-                            // a candidate below the ramp floor folds huge and
-                            // the min picks the literal bound.
+                            // cannot wrap (anchor sits at or before the
+                            // probe), and the ramp floor sits at or below
+                            // the candidate, so the min is a plain
+                            // two-bound pick.
                             let back = back_extend_len(
                                 win,
                                 start,
