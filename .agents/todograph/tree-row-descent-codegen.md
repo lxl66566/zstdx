@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [encode, matchers, tree-rows]
 created_at: 2026-12-07T04:36:51.621951553Z
-updated_at: 2026-12-08T05:38:33.951770172Z
+updated_at: 2026-12-08T11:21:30.496561446Z
 ---
 The R131 lane B decomposition on 8 MiB `bench/corpus/textreal.raw` and `jsonreal.raw` slices at ladder level 13 puts the best tier's event counts at parity with libzstd 1.6.0 (+1.8% fills, +4.5% descent steps, +9.2% batch-sort steps, +7.4% compares, mean compare 8.0 B from a 3.7 B prefix against 7.96 B from 3.54 B), so the whole-encode instruction ratio 1.72x is per-step codegen. The compare primitive's fixed cost was the largest single term and landed 2026-12-07 with the compare run's word prime (1.08G to 0.40G Ir at 8 MiB textreal, -13.7% whole-encode Ir, -3.8% and -5.2% wall on textreal.best and jsonreal.best), which leaves the descent and sort step bodies: dubt.rs plus its inlined core arithmetic reads about 2.18G against libzstd's 1.92G on the same pass, and the driver's lazy ladder 0.23G against 0.03G.
 
@@ -25,3 +25,6 @@ R132 lane F landed the tree node entry's admission domain on 2026-12-07, after l
 R133 lane B re-derived this item at the cell's own scale (32 MiB `bench/corpus/{textreal,jsonreal}.raw`, level 13) and the item's premise had been read one scale too low. The cell is not instruction-bound: whole-encode instructions run 1.43x libzstd's on textreal but **0.83x** on jsonreal, while cycles run 2.03x and 1.19x, i.e. the reference spends 1.42 and 1.43 times our cycles per instruction on the two shapes. The cost is spread over the same three regions in both finders (compare loops 36.4 against 31.9 percent of finder cycles, batch sort 21.9 on both, descent body 28.6 against 24.2), and at matched geometry our cycles per instruction sits at libzstd's (0.98 against 0.97), so what this item carries is pure volume and it now accounts for 30 percent of textreal.best's gap rather than all of it. The other 70 percent is the row's 128 MiB tree ring, split out into item `best-row-tree-domain-footprint`.
 
 The reopening condition narrows accordingly: a step body that drops instructions without a register re-roll is still the item's lever, but it can move at most about a third of the cell's gap, and on jsonreal the same body already runs 3 percent ahead of libzstd at matched geometry, so a candidate that cuts Ir here must show the cell's wall at the cell's scale and cannot claim the Best tier's gap as its ceiling.
+
+
+R134 lane 1 landed the per-frame tree-domain rule (`best-row-tree-domain-footprint`), so this item's cell moved under it: textreal.best runs 4.32 to 2.80 s (1.54x on an eight-round interleaved A/B), rows 14-15 1.80x and 2.02x, text.best 1.18x, jsonreal.best flat. The domain term R133 priced at 70 percent of that cell's gap is now halved, so what remains of the gap is the descent body this item carries, still at pinned events and with the same reopening condition (a step body that drops instructions without a register re-roll).

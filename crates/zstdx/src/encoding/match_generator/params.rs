@@ -688,13 +688,12 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
     // ([`OptKnobs::pays_gate`]) — the port's longest-match acceptance
     // emitted five-byte matches megabytes back whose offset add bits cost
     // more than the literals they displaced — and the tree domain is a
-    // per-frame class (see [`BtDomain`]): the stock W22 domain trails the
-    // balanced row's wide-class twin reach (16 MiB) on jsonreal/textreal
-    // far classes and over-searches the json class's near-local repeats,
-    // so the stock row carries the Far geometry (a 16 MiB ring, one step
-    // under the opt rows' cap and the footprint rows 20-22 already hold)
-    // and near-local heads resolve it down to SHRINK_REACH. The frame
-    // window still rides LDM's W26 far reach.
+    // per-frame class (see [`BtDomain`]): the stock row carries the Far
+    // geometry (a 16 MiB ring, one step under the opt rows' cap and the
+    // footprint rows 20-22 already hold) for the far repeat class, the
+    // wide classes whose repeats the 4 MiB domain serves resolve down to
+    // that domain, and near-local heads resolve down to SHRINK_REACH. The
+    // frame window still rides LDM's W26 far reach.
     with_ldm(with_chain_reach(
         btlazy(22, 1 << 26, bt_row_knobs(4, 24)),
         1 << 24,
@@ -861,43 +860,42 @@ const fn row_light_search_depth(level: i32) -> Option<u32> {
 }
 
 /// The btlazy2 ladder rows' (13-15) tree search domain class, decided by
-/// the frame head's sampled alphabet (see [`bt_domain_near`]) and twin
-/// density (see [`bt_domain_dense`]) — the same separating evidence the
-/// balanced row's storage twin and the row band's attempts diet key on,
-/// resolving the same split: a narrow head's repeats are near-local (json
-/// logs, tiled structured data), where a wide tree domain only feeds the
-/// selection far candidates whose offsets cost more than the literals
-/// they displace (json at a 4 KiB domain measures 3 percent smaller than at
-/// 4 MiB), while a wide head's duplicated mass lives in the
-/// multi-megabyte distance classes a narrow tree can never reach
-/// (jsonreal's 4-16 MiB class covers 8 percent of its matched bytes at the
-/// balanced row's twin, textreal improves 3 percent from 4 to 16 MiB, and
-/// text's tile period pins the floor: its repeats sit at 839 KiB, so a
-/// narrow-class text frame would lose its whole match mass). The
-/// [`BtDomain::Dense`] class caps the wide head whose long-prefix twins
-/// make the 16 MiB ring's compare volume the parse's own wall (the
-/// concatenated-binary class): the ring's density gain is hundredths of a
-/// percent there while its compare volume collapses the tier. Every frame
-/// and every MT job starts at [`BtDomain::Far`]; the verdict is per-frame
-/// state resolved once from the frame head (the single-threaded entries
-/// at their first matching entry, the job paths from the caller's resolved
-/// class — see [`MatchGeneratorDriver::set_bt_domain`]), and pure
-/// `(level, shape)` queries never resolve one, so headers and strip
-/// geometry keep the Far row.
+/// the frame head's sampled alphabet (see [`bt_domain_near`]) and its
+/// sampled twin reading (see [`head_twins`]).
+///
+/// The classes are measured on the real cells at 32 MiB level 13, with the
+/// domain forced under one binary (six position-rotating rounds each side,
+/// sizes against zstd-13): a 4 MiB domain runs 1.55x textreal's and 1.33x
+/// jsonreal's stock wall and produces 2.9 percent denser textreal against
+/// 9.5 percent sparser jsonreal; an 8 MiB domain sits at 1.17x on both and
+/// 1.3 points denser textreal against 3.1 sparser jsonreal. Rows 14-15 read
+/// wider margins of the same sign (4 MiB runs 1.80x and 2.02x textreal's
+/// wall at 3.5 and 3.9 percent denser), and every other measured wide class
+/// (text, json, skewed, random) is equal or denser at 4 MiB. Only the far
+/// repeat class pays for the wide ring; a narrow head's repeats are
+/// near-local, where a wide domain only feeds the selection far candidates
+/// whose offsets cost more than the literals they displace. Every frame and
+/// every MT job starts at [`BtDomain::Far`]; the verdict is per-frame state
+/// resolved once from the frame head (the single-threaded entries at their
+/// first matching entry, the job paths from the caller's resolved class —
+/// see [`MatchGeneratorDriver::set_bt_domain`]), and pure `(level, shape)`
+/// queries never resolve one, so headers and strip geometry keep the Far
+/// row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum BtDomain {
-    /// The row's full domain: a 16 MiB tree ring, matching the balanced
-    /// row's wide-class twin reach (the jsonreal/textreal far classes).
+    /// The row's full domain: a 16 MiB tree ring, for the far repeat class
+    /// ([`BT_DOMAIN_FAR_MIN`]) whose multi-megabyte match mass the 4 MiB
+    /// domain cannot serve.
     #[default]
     Far,
     /// Near-local heads: the domain shrinks to the chain row's probe
     /// shrink reach ([`SHRINK_REACH`], measured optimal for the json
     /// class), with the tree ring sized to it.
     Near,
-    /// Twin-dense wide heads (see [`bt_domain_dense`]): the stock ladder
-    /// domain — a 4 MiB ring and reach, the pre-domain-verdict geometry,
-    /// where the wide ring's compare volume bought only hundredths of a
-    /// percent of density on the binary class.
+    /// The stock ladder domain — a 4 MiB ring and reach: every wide head
+    /// the far repeat class does not claim, including the compare-volume
+    /// class ([`BT_DENSE_COMMON`]) whose twins make the 16 MiB ring's
+    /// compare volume the parse's own wall.
     Dense,
 }
 
@@ -929,38 +927,75 @@ pub(crate) const BT_DOMAIN_DENSE_SPAN: usize = 128 * 1024;
 const BT_DENSE_STRIDE: usize = 64;
 const BT_DENSE_KEY: usize = 8;
 
-/// The dense-class bar on a sampled twin's forward common length: the
-/// compare-volume class the wide ring multiplies. Structured-text repeats
-/// (jsonreal's key names, text's tiles) run under it; the binary class's
-/// multi-hundred-byte twins (dll100's ELF mix: 39 of 2047 samples at 512
-/// bytes or more) run over it.
+/// The compare-volume class's bar on a sampled twin's forward common
+/// length: the class whose wide ring multiplies the compare volume.
+/// Structured-text repeats (jsonreal's key names, text's tiles) run under
+/// it; the binary class's multi-hundred-byte twins (dll100's ELF mix: 39 of
+/// 2047 samples at 512 bytes or more) run over it.
 const BT_DENSE_COMMON: usize = 512;
 
-/// The dense-class verdict bar: the sample fraction whose 8-byte key hits
-/// an earlier sample with at least [`BT_DENSE_COMMON`] common bytes.
-/// dll100 and dll32 read 1.9 percent, jsonreal 0.24, textreal/text and
-/// every narrow head 0, so the bar sits mid-gap on both margins.
+/// The compare-volume class's verdict bar: the sample fraction whose 8-byte
+/// key hits an earlier sample with at least [`BT_DENSE_COMMON`] common
+/// bytes. dll100 and dll32 read 1.9 percent, jsonreal 0.24, textreal/text
+/// and every narrow head 0, so the bar sits mid-gap on both margins.
 const BT_DENSE_MIN: usize = 128;
+
+/// The far class's bar on a sampled twin's forward common length: a repeat
+/// this long pays the offset a 4-16 MiB candidate costs, so the share of
+/// sampled positions carrying one is the head's reading on the repeat class
+/// the 4 MiB domain cannot serve. dll100 orders the two bars (32.5 percent
+/// at 8 bytes, 3.2 at 32, 1.9 at 512), so the far bar sits below the
+/// compare-volume bar and the class resolution tests it second.
+const BT_DOMAIN_FAR_COMMON: usize = 32;
+
+/// The far class's verdict bar (see [`head_twins`]): the sample fraction
+/// whose 8-byte key hits an earlier sample with at least
+/// [`BT_DOMAIN_FAR_COMMON`] common bytes. Measured over 128 KiB heads: the
+/// jsonreal class reads 5.6 to 18.5 percent (three regions of the payload),
+/// textreal 0.34 to 0.54, text 0.83 to 0.88, json 1.2 and the binary class
+/// 3.2, so the bar sits an order of magnitude clear of the widest measured
+/// margin on both sides.
+const BT_DOMAIN_FAR_MIN: usize = 50;
 
 /// The dense-class scan's slot count (latest-wins, one slot per key hash).
 const BT_DENSE_SLOTS: usize = 4096;
 const BT_DENSE_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Whether a frame head takes [`BtDomain::Dense`] (see [`BtDomain`]): the
-/// sampled head holds long-prefix twins at a density that makes the wide
-/// ring's compare volume the parse's own cost. A pure function of the
-/// head bytes — an 8-byte-key latest-wins scan at [`BT_DENSE_STRIDE`],
-/// counting hits whose forward common length reaches
-/// [`BT_DENSE_COMMON`].
-pub(crate) fn bt_domain_dense(head: &[u8]) -> bool {
-    let span = head.len().min(BT_DOMAIN_DENSE_SPAN);
-    if span < BT_DENSE_KEY {
-        return false;
+/// A head's sampled twin reading (see [`head_twins`]).
+pub(super) struct HeadTwins {
+    /// Hits whose forward common length reaches [`BT_DENSE_COMMON`].
+    pub(super) long: usize,
+    /// Hits whose forward common length reaches [`BT_DOMAIN_FAR_COMMON`].
+    pub(super) mid: usize,
+    pub(super) samples: usize,
+}
+
+impl HeadTwins {
+    /// Whether the compare-volume bar clears (see [`BT_DENSE_MIN`]).
+    fn dense(&self) -> bool {
+        self.samples > 0 && self.long * BT_DENSE_MIN >= self.samples
     }
+
+    /// Whether the far-repeat bar clears (see [`BT_DOMAIN_FAR_MIN`]).
+    fn far(&self) -> bool {
+        self.samples > 0 && self.mid * BT_DOMAIN_FAR_MIN >= self.samples
+    }
+}
+
+/// Sample the head's repeat structure: an 8-byte-key latest-wins scan at
+/// [`BT_DENSE_STRIDE`] over the head's first [`BT_DOMAIN_DENSE_SPAN`] bytes,
+/// counting sampled positions whose key hits an earlier sample and whose
+/// forward common length clears each class's bar. A pure function of the
+/// head bytes.
+pub(super) fn head_twins(head: &[u8]) -> HeadTwins {
+    let span = head.len().min(BT_DOMAIN_DENSE_SPAN);
+    let mut twins = HeadTwins {
+        long: 0,
+        mid: 0,
+        samples: 0,
+    };
     let mut hashes = [0u32; BT_DENSE_SLOTS];
     let mut poss = [u32::MAX; BT_DENSE_SLOTS];
-    let mut samples = 0usize;
-    let mut hits = 0usize;
     let mut p = 0usize;
     while p + BT_DENSE_KEY <= span {
         let key = u64::from_le_bytes(head[p..p + BT_DENSE_KEY].try_into().unwrap());
@@ -974,29 +1009,41 @@ pub(crate) fn bt_domain_dense(head: &[u8]) -> bool {
             while n < BT_DENSE_COMMON && p + n < span && head[prev + n] == head[p + n] {
                 n += 1;
             }
+            if n >= BT_DOMAIN_FAR_COMMON {
+                twins.mid += 1;
+            }
             if n >= BT_DENSE_COMMON {
-                hits += 1;
+                twins.long += 1;
             }
         }
         hashes[slot] = hash;
         poss[slot] = p as u32;
-        samples += 1;
+        twins.samples += 1;
         p += BT_DENSE_STRIDE;
     }
-    samples > 0 && hits * BT_DENSE_MIN >= samples
+    twins
 }
 
 /// The frame head's domain class (see [`BtDomain`]): the narrow-alphabet
-/// bar first, then the dense-twin scan on the wide remainder. A pure
-/// function of the head bytes; every resolution path feeds it the same
-/// head span (see [`BT_DOMAIN_DENSE_SPAN`]).
+/// bar first, then the head's sampled twin reading on the wide remainder.
+/// The two wide classes split on repeat length: a head whose twins reach
+/// [`BT_DENSE_COMMON`] pays the wide ring's compare volume in full, one
+/// whose twins reach only [`BT_DOMAIN_FAR_COMMON`] in enough places needs
+/// the 4 MiB domain's reach, and a head without that repeat mass keeps the
+/// 4 MiB domain (see the frontier on [`BtDomain::Dense`]). A pure function
+/// of the head bytes; every resolution path feeds it the same head span
+/// (see [`BT_DOMAIN_DENSE_SPAN`]).
 pub(crate) fn bt_domain_class(head: &[u8]) -> BtDomain {
     if bt_domain_near(head) {
-        BtDomain::Near
-    } else if bt_domain_dense(head) {
+        return BtDomain::Near;
+    }
+    let twins = head_twins(head);
+    if twins.dense() {
         BtDomain::Dense
-    } else {
+    } else if twins.far() || twins.samples == 0 {
         BtDomain::Far
+    } else {
+        BtDomain::Dense
     }
 }
 
@@ -1250,11 +1297,11 @@ pub(super) const fn params_for_row(
     }
     // The btlazy rows' domain class (see [`BtDomain`]): a near-local head
     // shrinks the tree ring and search domain to the chain row's probe
-    // shrink reach; a twin-dense wide head keeps the stock ladder domain
-    // (the wide ring's compare volume outweighs its density there). Only
-    // the ladder rows 13-15 reach here as btlazy2 — the small-src swap
-    // rows returned above, and the level guard keeps a future btlazy row
-    // out of the substitution until its class is measured.
+    // shrink reach, and both wide classes that do not need the far reach
+    // keep the stock ladder domain. Only the ladder rows 13-15 reach here
+    // as btlazy2 — the small-src swap rows returned above, and the level
+    // guard keeps a future btlazy row out of the substitution until its
+    // class is measured.
     if matches!(level.as_i32(), 13..=15)
         && let Strategy::BtLazy(knobs) = p.strategy
     {

@@ -344,9 +344,10 @@ pub struct MatchGeneratorDriver {
     /// The btlazy2 ladder rows' domain verdict (rows 13-15, see
     /// [`BtDomain`]): every frame starts at [`BtDomain::Far`], and the
     /// first matching entry's head sample may flip it to
-    /// [`BtDomain::Near`] (see [`Self::resolve_bt_domain`]). MT jobs and
-    /// dictionary frames never resolve one, so they keep the default
-    /// class and cannot inherit another frame's parse.
+    /// [`BtDomain::Near`] or [`BtDomain::Dense`] (see
+    /// [`Self::resolve_bt_domain`]). MT jobs and dictionary frames never
+    /// resolve one, so they keep the default class and cannot inherit
+    /// another frame's parse.
     bt_domain: BtDomain,
     /// The pending domain verdict, armed by [`Self::apply_level`] on a
     /// btlazy2 ladder row; taken by the frame's first matching entry.
@@ -1985,8 +1986,9 @@ impl MatchGeneratorDriver {
 
     /// Resolve the pending btlazy2 domain verdict from the frame's head
     /// (see [`BtDomain`]): a narrow sampled alphabet shrinks the tree ring
-    /// and search domain for the frame, a twin-dense wide head keeps the
-    /// stock ladder domain, and a sparse wide head keeps the Far geometry.
+    /// and search domain to the probe's shrink reach, a wide head whose
+    /// sampled twins sit in the far repeat class keeps the Far geometry,
+    /// and every other wide head keeps the stock ladder domain.
     /// The resolve runs at the frame's first matching entry, where the
     /// window holds the frame's first block — the same head span the job
     /// paths resolve from the caller's sample (the btlazy rows run no

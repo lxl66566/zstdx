@@ -1375,3 +1375,89 @@ Every fill writes three entries per position (the bucket's newest head, slot 0's
 Only 24 of each slot's 32 bits are live. The stored form is the absolute position's low 32 bits (`PackedPos`), but the ring slot is `pos & bt_mask` with `bt_mask = 2^24 - 1`, and the candidate distance `(pos_low - v) mod 2^24` equals the true distance because the entry domain is 2^24 positions, so the top 8 bits serve no read the ring makes. The domain is 2^24 because the ring must cover the search domain (the R12 cover invariant) and its slot mapping is `pos & bt_mask`: two positions 2^24 apart collide in one slot, and the class's candidates reach `span_d - 1 = 2^24 - 1` back (`Admit`).
 
 The two slots then need 49 bits, not 48: a slot names one of 2^24 ring positions or no link, and a no-link can be encoded as the owning position's own ring index (never a legal child, which is strictly older inside the period), which spends exactly the 2^24 codes on slot 0; slot 1 additionally carries the unsorted mark, one state over. The registered 6 B link pair is therefore one bit short per position; the exact forms are 6 B of links plus a 2^24-bit unsorted plane (98 MiB), a 49-bit packed form (98 MiB), or a 7 B pair (112 MiB). Priced on the R133 frontier above (32, 64 and 128 MiB of ring bytes at 0.641, 0.867 and 1.000 of the stock wall; the labels are domain positions at 8 B each), 98 MiB interpolates to 0.949, at most 5.1 percent of textreal.best, before the residue decode's per-step mask and subtract and the fill's plane store. It also does not reach the item's L3 bar: a 32 MiB L3 minus the 16 MiB heads leaves 8 bits per position, 4 bits per slot, against 2^24 states. Measured on this branch: the cells reproduce at x1.155 on jsonreal.best and x2.102 on textreal.best (enc-st, 600 ms per side), one `perf stat` pass per cell reads 24.76G cycles and 15.62G instructions with 231.3M demand fills and 4.52M dTLB load misses on textreal against 4.70G and 5.24G with 105.5M and 0.77M on jsonreal, and `memat` at level 13 w1 reads 177.3 and 177.1 MiB of encoder resident against the 144 MiB tree, 72 percent of the footprint. No code landed; the falsification and the three alternative prices are in the [matcher negative results](../negative/matchers.md).
+
+### The Best tier's tree domain as a per-frame decision (R134)
+
+The R133 record left the Best cells' tree-domain class as a ratio trade no lane could take: the wide ring is a ratio *buy* on both real cells, so moving it is the operator's decision. This lane built the rule that takes it per frame instead of by a static head probe, and the row's class is now resolved from the frame head's own sampled repeat structure. Method: one bit-identical release binary whose `bt_domain_class` reads a throwaway `ZSTDX_PROBE_DOMAIN` latch (the probe source is reverted; every wall below is a position-rotating interleaved A/B of the same binary under that latch, and every size is deterministic). Wall rounds are medians over six rounds a side at level 13 and four at rows 14-15; sizes are one pass per cell, level rows 13/14/15, against libzstd 1.6.0 at the paired level 13 (`zstd::bulk::compress` behind the bench harness's reference path, textreal 10,076,215 B, jsonreal 3,105,113 B).
+
+The frontier, reproduced and extended. R133's table mis-signs its textreal 4 MiB row: 10,031,681 B is 0.44 percent *denser* than zstd-13, not sparser, and the same sign error sits in the R133 round map. With the correct signs the frontier reads as a ratio buy on both real cells, never a free win:
+
+<!-- prettier-ignore -->
+| tree domain, 32 MiB level 13 | textreal wall | textreal B | Δ vs zstd-13 | jsonreal wall | jsonreal B | Δ vs zstd-13 |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB (Dense, ring log 22) | 0.645 | 10,031,681 | +0.44% | 0.752 | 3,011,620 | +3.01% |
+| 8 MiB (ring log 23, throwaway) | 0.857 | 9,869,358 | +2.05% | 0.860 | 2,865,174 | +8.39% |
+| 16 MiB (stock, Far, ring log 24) | 1.000 | 9,746,812 | +3.38% | 1.000 | 2,749,265 | +12.94% |
+
+Per-round wall ratios against the stock binary: textreal 4/16 0.658 0.642 0.640 0.642 0.645 0.664, 8/16 0.871 0.862 0.839 0.860 0.857 0.848; jsonreal 4/16 0.754 0.768 0.734 0.761 0.751 0.734, 8/16 0.854 0.856 0.850 0.888 0.860 0.868. The 16 MiB ring buys 2.94 textreal points and 9.93 jsonreal points; the 4 MiB ring runs 1.55x and 1.33x the cell. Rows 14-15 read wider margins of the same sign (`prof enc 14/15 1`, four rounds): textreal 4 MiB 0.556 (1.80x) and 0.495 (2.02x), jsonreal 0.741 (1.35x) and 0.697 (1.43x), so the spend scales with the row's search depth rather than sitting on one row.
+
+The same flip across every wide class the ladder's tree rows can resolve (`emitframe --level 13/14/15 --workers 1`, bulk, bytes with the frame checksum; positive = the 4 MiB domain is sparser):
+
+<!-- prettier-ignore -->
+| shape, 4 MiB minus 16 MiB | row 13 | row 14 | row 15 |
+|---|---:|---:|---:|
+| textreal | +284,869 | +346,194 | +360,307 |
+| jsonreal | +262,355 | +265,939 | +267,735 |
+| dll100 | +244,225 | +255,503 | +261,972 |
+| dll32 | +79,240 | +80,455 | +81,727 |
+| json | −47,397 | −18,859 | −15,620 |
+| skewed | −12,440 | −12,765 | −12,765 |
+| text, random, zeros | 0 | 0 | 0 |
+
+Only textreal and jsonreal carry real multi-megabyte repeat mass; `json` and `skewed` are denser at 4 MiB, `text`, `random` and `zeros` are byte-identical, and the binary class is 1.26 to 1.91 points sparser but already resolves `Dense` by its own compare-volume verdict. So the far ring is a buy on exactly the two real cells, and no measured frame is a free wall win except `text` and `random`, whose ratio does not move at all.
+
+The predictor, priced four ways. The decision must run before the frame's first block and must stay a sliver of the cell, so only statistics of the frame's bytes qualify:
+
+1. A two-pass probe over a bounded head span at two domain sizes (the read-side `reach_probe` shape) is null by construction: the candidate set a span shorter than the smaller domain can see is identical under every class, so both passes emit the same parse. Measured on the same binary under the latch: a 1 MiB textreal frame and even a 4 MiB textreal frame are byte-identical under `Dense`, `Mid` and `Far` (the frame's own size equals the boundary). The domain only changes a parse past 4 MiB of history, i.e. on frames larger than the domain, so no bounded-head re-parse can price it.
+2. The far band's 8-byte-key population, walked at stride 3 over the whole frame (R132's measured statistic): 0.0 percent of positions carry a previous copy in (4, 16] MiB on text, 2.4 on jsonreal and 9.2 on textreal. That ordering is *inverted* against the ratio effect — textreal's far twins are short and its far candidates are the junk the store gate rejects — so the statistic cannot key the verdict. Cost on record: 2.85 ms per 28 MiB, read half alone.
+3. The same band weighted by twin length (64-byte-window fingerprints, a whole-frame content-aligned scan, the `twinspect` form), as a share of sampled mass at (4, 16] MiB: textreal 0.312 percent, jsonreal 4.11, text 0.0, json 0.0, skewed/random/zeros 0.0, dll32 8.32. This is the correct sign on all nine measured shapes with a 13x margin, and it is the quantity the wide ring exists for. It is also the one candidate the cells cannot afford: the scan is a per-byte gear hash over the frame's first 16 MiB (the band's upper edge), which is milliseconds — 3 ms on a 2.8 s cell would be fine, but `text.best` is 31 ms and every cheap cell would pay percent-level wall for a decision that moves nothing there.
+4. The landed form, a bounded head statistic: an 8-byte-key newest-wins scan at a 64-byte stride over the head's first 128 KiB (2048 samples, one 4096-slot table), counting sampled positions whose key hits an earlier sample and whose forward common length clears one of two bars — 32 bytes for the far repeat class, 512 bytes for the compare-volume class. It reads the head's own repeat structure in microseconds and it is the only candidate whose cost fits the cheap cells.
+
+The landed rule and its margins. `bt_domain_class` resolves `Near` on the 8 KiB alphabet sample first, then takes one scan and splits the wide remainder: over the compare-volume bar (512 common bytes, 1/128 of the samples) takes `Dense` — the concatenated-binary class, unchanged from R133 — over the far-repeat bar (32 common bytes, 1/50 of the samples) keeps `Far`, and everything else takes `Dense`. The 32-byte bar is the calibrated boundary, and its margins are an order of magnitude on both sides:
+
+<!-- prettier-ignore -->
+| 128 KiB head, 2048 samples | twin share at 32 common bytes | at 512 | class |
+|---|---:|---:|---|
+| jsonreal, head / +8 MiB / +16 MiB | 10.65% / 18.46% / 5.62% | 0.195% | Far |
+| dll100, dll32 | 3.22% | 1.90% | Dense (compare-volume bar first) |
+| textreal, head / +8 MiB / +16 MiB | 0.34% / 0.54% / 0.34% | 0% | Dense (armed) |
+| text, head / +8 MiB | 0.88% / 0.83% | 0% | Dense (armed) |
+| json | 1.17% | 0% | Near (alphabet bar first) |
+| random | 0% | 0% | Dense (armed) |
+| zeros | 99.95% | 99.6% | Near (alphabet bar first) |
+
+The statistic cannot separate `text` from `textreal` — 0.88 against 0.34 percent, the wrong order for a monotone bar — so the rule's two variants were always "arm both or arm neither", and the operator took the arm-both side: the round keeps every real cell denser than libzstd (textreal.best +3.38 to +0.44 percent is still a lead) and sells 2.94 points of that lead for 1.54x, 1.80x and 2.02x on the library's worst single-thread cell at rows 13, 14 and 15. The bar is the policy knob; the code carries both margins.
+
+Cost of the landed scan: 128 KiB of head bytes read through 2048 samples. Measured in-process over the real heads: 2.61 µs on textreal (0.00009 percent of the 2.80 s cell), 16.56 µs on jsonreal (0.002 percent of 0.83 s), 4.20 µs on text (0.014 percent of its 31 ms cell), 13.26 µs on dll100, 11.84 on json, 2.01 on random. The pathological head (every sample a 512-byte twin) costs 310 µs, and its class takes the alphabet bar before the scan runs.
+
+Armed cells, per row, against zstd-13 (bulk, `ratio --mode bulk-st` at row 13 and `emitframe` at rows 14-15, so the absolute row-13 numbers carry no checksum):
+
+<!-- prettier-ignore -->
+| armed cell | base (stock, 16 MiB) | landed (4 MiB) | Δ vs zstd-13, base → landed |
+|---|---|---|---|
+| textreal.best, row 13 | 9,746,812 B | 10,031,681 B | +3.38% → +0.44% |
+| textreal, row 14 | 9,616,503 B | 9,962,697 B | +4.78% → +1.14% |
+| textreal, row 15 | 9,590,250 B | 9,950,557 B | +5.06% → +1.26% |
+| text.best, row 13 | 86,916 B | 86,916 B | +0.04% → +0.04% |
+| text, rows 14-15 | 86,465 / 86,271 B | 86,465 / 86,271 B | unchanged |
+| random, rows 13-15 | 33,555,206 B | 33,555,206 B | +0.00% → +0.00% |
+| jsonreal, rows 13-15 | unchanged | unchanged | far-repeat bar keeps `Far` |
+
+The 120-cell `ratio` sweep moves two cells and no geo-mean worth the name: text.best.bulk-mt 86,920 to 86,924 B and text.best.stream-mt 86,911 to 86,946 B, every other cell byte-identical, the sweep's geo-mean Δ over the five corpus shapes reading +9.4451 to +9.4436 percent.
+
+The MT job grid follows the class, which is the one divergence the landing carries: the btlazy rows' multi-threaded job size is `btlazy_job_size(strip)` with the strip the frame's own reach (`MatchGeneratorDriver::strip_for_choice`), so a 4 MiB tree cannot borrow a 16 MiB job strip. At level 13 that moves text's job size 67,108,864 to 16,777,216 B, i.e. its 32 MiB frame runs as one job instead of two, and that re-grid alone is the +4 B (`bulk-mt`) and +35 B (`stream-mt`) above; the single-threaded cells and every other shape are untouched. The mechanism is the strip contract rather than a leak in the verdict: the strip is the history a job may reference and the class's reach is what it can read.
+
+Walls of the landing, position-rotating interleaved A/B of the two built binaries, eight rounds a side (`prof enc <level> 1 <payload>`):
+
+<!-- prettier-ignore -->
+| cell | base | landed | base/landed | per-round ratios |
+|---|---:|---:|---:|---|
+| textreal.best (13) | 4.318 s | 2.734 s | 1.579 | 1.625 1.568 1.579 1.624 1.556 1.592 1.565 1.559 |
+| jsonreal.best (13) | 0.825 s | 0.833 s | 0.990 | 0.981 0.980 0.957 1.023 0.992 1.022 0.998 0.996 |
+| text.best (13) | 0.035 s | 0.030 s | 1.167 | 1.133 1.133 1.167 0.897 1.167 1.207 0.854 0.897 |
+| json.best (13) | 0.400 s | 0.399 s | 1.003 | 1.000 0.995 0.969 0.959 1.000 1.005 1.005 1.023 |
+| dll100.best (13), four rounds | 2.882 s | 2.869 s | 1.005 | 0.975 1.007 1.005 0.997 |
+
+jsonreal.best and dll100.best are the landing's controls and both are byte-identical (`diff -r` of the all-levels dumps), so their readings are binary-pair layout noise rather than a mechanism: jsonreal's 0.990 median with a 0.957 to 1.023 per-round spread sits inside the recorded A/A width, and its class is `Far` in both builds. text's 1.167 is a 30 ms cell and its per-round spread (0.854 to 1.207) is the timer's own resolution. The balanced and opt controls sit outside the rule's rows (level 9 is the chain row, level 17 resolves `Opt`), so their frames are byte-identical by construction and their walls were not re-run.
+
+Gates: bulk `dump --all-levels` over the seven corpus shapes changes exactly one cell, textreal.raw.l13.zst, and every other frame is byte-identical; the streaming dumps at w4 and w8 change only the level-13 frames of the armed shapes (textreal's four stream cells, text's two `stream-mt` cells, random's `stream-mt8` cell). `cargo test -p zstdx` reads 607 passed in debug and 602 in release, `mtcheck bench/corpus` is green, and the 120-cell sweep is the size gate above. The sweep runs against this worktree's checked-out corpus (`bench/corpus`, the 2026-11-24 real-axis generation); the geo-mean is only comparable between two builds over the same corpus, and both sides above read the same one.

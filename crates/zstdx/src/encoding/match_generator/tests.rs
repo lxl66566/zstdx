@@ -558,13 +558,12 @@ fn ldm_dll_roundtrip() {
     }
 }
 
-/// The btlazy domain verdict's class scan separates the head classes:
-/// a narrow sampled alphabet takes Near (the alphabet bar first, so a
-/// twin-dense narrow head never reaches the dense scan), a wide head
-/// with long-prefix twins at the dense bar takes Dense, and a wide
-/// sparse head keeps Far — including one whose repeats stay under the
-/// dense scan's common-length bar (the jsonreal class: short key-name
-/// repeats must not read dense).
+/// The btlazy domain verdict's class scan separates the head classes: a
+/// narrow sampled alphabet takes Near (the alphabet bar first, so a
+/// twin-dense narrow head never reaches the twin scan), a wide head over the
+/// compare-volume bar takes Dense, a wide head whose mid-length twins clear
+/// the far-repeat bar keeps Far (the jsonreal class), and a wide head with no
+/// repeat mass keeps the 4 MiB domain.
 #[test]
 fn bt_domain_class_separates_head_classes() {
     use super::bt_domain_class;
@@ -574,7 +573,8 @@ fn bt_domain_class_separates_head_classes() {
         .collect::<Vec<_>>();
     assert_eq!(bt_domain_class(&narrow), BtDomain::Near);
 
-    // Wide and sparse: xorshift bytes carry no long twins.
+    // Wide and sparse: xorshift bytes carry no twins at any bar, so no
+    // repeat mass needs the far reach.
     let mut state = 0x0123_4567_89ab_cdefu64;
     let wide_sparse = (0..128 * 1024)
         .map(|_| {
@@ -584,10 +584,10 @@ fn bt_domain_class_separates_head_classes() {
             (state >> 32) as u8
         })
         .collect::<Vec<_>>();
-    assert_eq!(bt_domain_class(&wide_sparse), BtDomain::Far);
+    assert_eq!(bt_domain_class(&wide_sparse), BtDomain::Dense);
 
-    // The same wide base with planted 1 KiB twins on the sample grid:
-    // the concatenated-binary head class, dense by construction.
+    // The same wide base with planted 1 KiB twins on the sample grid: the
+    // concatenated-binary head class, over the compare-volume bar.
     let mut dense = wide_sparse.clone();
     for k in 0..6u64 {
         let at = (16 * 1024 + k * 8 * 1024) as usize;
@@ -597,16 +597,28 @@ fn bt_domain_class_separates_head_classes() {
     }
     assert_eq!(bt_domain_class(&dense), BtDomain::Dense);
 
-    // Short repeats only (32-byte twins at the same density): the
-    // structured-text class keeps Far.
-    let mut short = wide_sparse.clone();
-    for k in 0..6u64 {
-        let at = (16 * 1024 + k * 8 * 1024) as usize;
-        let twin = wide_sparse[at..at + 32].to_vec();
-        let to = at + 4 * 1024 + (k as usize) * 8 * 1024;
-        short[to..to + 32].copy_from_slice(&twin);
+    // Mid-length twins over the far-repeat bar (the jsonreal class): 64
+    // twins of 96 bytes stay under the compare-volume bar and clear the
+    // far bar with margin.
+    let mut far = wide_sparse.clone();
+    for k in 0..64u64 {
+        let at = (4 * 1024 + k * 256) as usize;
+        let twin = wide_sparse[at..at + 96].to_vec();
+        let to = at + 64 * 1024;
+        far[to..to + 96].copy_from_slice(&twin);
     }
-    assert_eq!(bt_domain_class(&short), BtDomain::Far);
+    assert_eq!(bt_domain_class(&far), BtDomain::Far);
+
+    // Twins under the far-repeat bar only (short key repeats): the 4 MiB
+    // domain serves the frame.
+    let mut short = wide_sparse.clone();
+    for k in 0..64u64 {
+        let at = (4 * 1024 + k * 256) as usize;
+        let twin = wide_sparse[at..at + 16].to_vec();
+        let to = at + 64 * 1024;
+        short[to..to + 16].copy_from_slice(&twin);
+    }
+    assert_eq!(bt_domain_class(&short), BtDomain::Dense);
 }
 
 /// The domain class's geometry substitution, pinned at the ladder row:
@@ -2691,5 +2703,57 @@ fn small_src_swap_honors_a_forced_window() {
             BtDomain::Far,
         );
         assert_eq!(stock.window, 1 << 17, "l{level}: stock swap window");
+    }
+}
+
+/// The domain verdict's margins on the real-axis heads the class frontier
+/// was measured on, when those corpora are present (gitignored; built by
+/// `bench/gen_real.sh` and `bench/gen_big.sh`). The 32-byte-bar share the
+/// verdict reads is 0.34 percent on textreal, 0.83 on text, 10.6 on
+/// jsonreal and 3.2 on dll100 (whose compare-volume bar claims it first),
+/// against the 2 percent far bar, so every margin asserted below is at
+/// least 2x.
+#[test]
+#[cfg(feature = "std")]
+fn bt_domain_class_reads_the_real_heads() {
+    use super::params::{BT_DOMAIN_DENSE_SPAN, bt_domain_class, head_twins};
+
+    for (name, want) in [
+        ("bench/corpus/textreal.raw", BtDomain::Dense),
+        ("bench/corpus/text.raw", BtDomain::Dense),
+        ("bench/corpus/jsonreal.raw", BtDomain::Far),
+        ("bench/big/dll100.raw", BtDomain::Dense),
+        ("bench/big/dll32.raw", BtDomain::Dense),
+        // The record shape's alphabet takes the shrunk reach first, so the
+        // twin scan never decides it.
+        ("bench/corpus/json.raw", BtDomain::Near),
+        ("bench/corpus/random.raw", BtDomain::Dense),
+    ] {
+        let Ok(raw) = std::fs::read(alloc::format!("../../{name}")) else {
+            continue;
+        };
+        let head = &raw[..raw.len().min(BT_DOMAIN_DENSE_SPAN)];
+        let twins = head_twins(head);
+        match name {
+            // The armed side: the far-repeat bar is cleared with 2x margin.
+            "bench/corpus/textreal.raw" | "bench/corpus/text.raw" => assert!(
+                twins.mid * 100 < twins.samples,
+                "{name}: armed head inside half the far bar"
+            ),
+            // The far side: over the bar and its margin.
+            "bench/corpus/jsonreal.raw" => assert!(
+                twins.mid * 20 > twins.samples,
+                "{name}: far head under the bar's 2.5x margin"
+            ),
+            // The compare-volume heads clear their own bar first.
+            "bench/big/dll100.raw" | "bench/big/dll32.raw" => assert!(
+                twins.long * 64 > twins.samples,
+                "{name}: compare-volume head"
+            ),
+            // No repeat mass at any bar.
+            "bench/corpus/random.raw" => assert!(twins.mid == 0 && twins.long == 0, "{name}"),
+            _ => {},
+        }
+        assert_eq!(bt_domain_class(head), want, "{name}");
     }
 }
