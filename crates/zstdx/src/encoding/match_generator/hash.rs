@@ -6,7 +6,7 @@
 //! only after: a cast first truncates the product on 32-bit targets and
 //! the `64 - log` shift then crosses the type width.
 
-use crate::encoding::util::first_diff_byte;
+use crate::encoding::util::{equal_tail_bytes, first_diff_byte};
 
 /// Marker for the const-generic dfast logs meaning "read the runtime
 /// value" (real logs are never zero); only clamped-window shapes
@@ -185,6 +185,46 @@ fn extend_match_lim(win: &[u8], i: usize, j: usize, limit: usize) -> usize {
     {
         extend_match_portable(win, i, j, limit)
     }
+}
+
+/// Length of the equal byte run immediately behind `start` and `cand`, capped
+/// at `limit`. The backward twin of [`extend_match`]; callers guarantee that
+/// `cand <= start` and `limit <= cand`, so one compare covers the
+/// window-floor corner.
+///
+/// The emit sites need this run at every emission, and the byte loop pays a
+/// loop-exit and a byte compare per step while a run on prose averages well
+/// under one byte and a run on tiled text reaches hundreds. The 8-byte words
+/// ending at both positions answer both regimes: the equal bytes are the
+/// xor's high-end zero bytes, so a short run resolves branch-free and a
+/// longer one continues word-at-a-time instead of byte-at-a-time.
+#[inline(always)]
+pub(super) fn back_extend_len(win: &[u8], start: usize, cand: usize, limit: usize) -> usize {
+    if cand < 8 {
+        let mut k = 0;
+        while k < limit && win[start - k - 1] == win[cand - k - 1] {
+            k += 1;
+        }
+        return k;
+    }
+    let run = equal_tail_bytes(read8(win, start - 8) ^ read8(win, cand - 8));
+    let k = run.min(limit);
+    if k < 8 {
+        return k;
+    }
+    // The word matched whole and the bound exceeds it: keep going by words.
+    let mut k = 8;
+    while k + 8 <= limit {
+        let x = read8(win, start - k - 8) ^ read8(win, cand - k - 8);
+        if x != 0 {
+            return k + equal_tail_bytes(x);
+        }
+        k += 8;
+    }
+    while k < limit && win[start - k - 1] == win[cand - k - 1] {
+        k += 1;
+    }
+    k
 }
 
 #[inline(always)]

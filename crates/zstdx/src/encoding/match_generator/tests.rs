@@ -1837,6 +1837,53 @@ fn extend_match_asm_matches_portable() {
     }
 }
 
+/// `back_extend_len` resolves a short run from one word and continues
+/// word-at-a-time past it; the byte loop is the semantic reference. The
+/// cases cover a planted mismatch at every offset of the first eight u64
+/// pairs, every bound below and around the word, and the window-floor
+/// corner where no word reaches behind both positions.
+#[test]
+fn back_extend_len_matches_byte_loop() {
+    use super::hash::back_extend_len;
+    let mut s = 0x243f_6a88_85a3_08d3u64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut win: Vec<u8> = (0..8192).map(|_| (rand() & 0xff) as u8).collect();
+    // Plant an equal run behind a fixed pair so long runs exercise the
+    // word continuation, then mismatch every offset in turn.
+    let (cand, start) = (2048, 4096);
+    win.copy_within(cand..cand + 64, start);
+    let mut cases: Vec<(usize, usize, usize)> = Vec::new();
+    for k in 0..64 {
+        win[cand - 1 - k] ^= 0x40; // mismatch k bytes behind the pair
+        for limit in 0..24 {
+            cases.push((start, cand, limit));
+        }
+        win[cand - 1 - k] ^= 0x40;
+    }
+    for _ in 0..2000 {
+        let start = (rand() as usize) % (win.len() - 1) + 1;
+        let cand = (rand() as usize) % (start + 1);
+        let limit = (rand() as usize) % (cand + 1);
+        cases.push((start, cand, limit));
+    }
+    for &(start, cand, limit) in &cases {
+        let mut want = 0;
+        while want < limit && win[start - want - 1] == win[cand - want - 1] {
+            want += 1;
+        }
+        assert_eq!(
+            back_extend_len(&win, start, cand, limit),
+            want,
+            "back_extend_len({start}, {cand}, limit {limit})"
+        );
+    }
+}
+
 /// Local synthetic heads for the balanced storage verdict: a narrow
 /// structured alphabet (json-class), a wide-but-textual one and a full
 /// binary one, all over the verdict's 8 KiB sample span.

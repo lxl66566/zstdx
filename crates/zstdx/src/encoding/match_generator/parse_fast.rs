@@ -358,7 +358,7 @@ impl MatchGeneratorDriver {
                             if a == 0 {
                                 #[cfg(feature = "scan_census")]
                                 census::add(census::Ev::RepHit0, 1);
-                                let mut cand = pidx - r;
+                                let cand = pidx - r;
                                 // Gap bound (C's per-gap compressor call
                                 // counts to the gap end): no emission may
                                 // cover bytes past the split — the wholesale
@@ -386,16 +386,21 @@ impl MatchGeneratorDriver {
                                     let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
                                     // Extend backwards into the pending literals;
                                     // the offset (pidx - cand) stays constant.
-                                    while start > anchor_idx + 1
-                                        && cand > cfl
-                                        && win[cand - 1] == win[start - 1]
-                                    {
-                                        cand -= 1;
-                                        start -= 1;
-                                        ml += 1;
-                                        #[cfg(feature = "scan_census")]
-                                        census::add(census::Ev::BackBytes, 1);
-                                    }
+                                    // This site reserves one pending literal
+                                    // and can probe at the anchor itself, so
+                                    // both bounds saturate.
+                                    let back = back_extend_len(
+                                        win,
+                                        start,
+                                        cand,
+                                        start
+                                            .saturating_sub(anchor_idx + 1)
+                                            .min(cand.saturating_sub(cfl)),
+                                    );
+                                    start -= back;
+                                    ml += back;
+                                    #[cfg(feature = "scan_census")]
+                                    census::add(census::Ev::BackBytes, back as u64);
                                     anchor = emit.emit(win, anchor, start, ml, 1, &mut rep);
                                     pos = emit.rep1_chain::<RAMPED>(win, None, anchor, end, &mut rep, ramp);
                                     // The chain's matches advance the cursor too.
@@ -544,16 +549,21 @@ impl MatchGeneratorDriver {
                             let cfl = ramp_ext_floor::<RAMPED>(ramp, cand0, win_base);
                             // Extend backwards into the pending literals;
                             // the offset (idx0 - cand) stays constant.
-                            while start > anchor_idx
-                                && cand0 > cfl
-                                && win[cand0 - 1] == win[start - 1]
-                            {
-                                cand0 -= 1;
-                                start -= 1;
-                                ml += 1;
-                                #[cfg(feature = "scan_census")]
-                                census::add(census::Ev::BackBytes, 1);
-                            }
+                            // The pending-literal bound (`start - anchor_idx`)
+                            // cannot wrap (anchor sits at or before the probe);
+                            // a candidate below the ramp floor folds huge and
+                            // the min picks the literal bound.
+                            let back = back_extend_len(
+                                win,
+                                start,
+                                cand0,
+                                (start - anchor_idx).min(cand0.wrapping_sub(cfl)),
+                            );
+                            start -= back;
+                            cand0 -= back;
+                            ml += back;
+                            #[cfg(feature = "scan_census")]
+                            census::add(census::Ev::BackBytes, back as u64);
                             // Dense-mode acceptance bar: decline a far
                             // match whose displaced literals, priced at the
                             // fed-back code lengths, do not cover its offset
@@ -607,7 +617,7 @@ impl MatchGeneratorDriver {
                 if rep1_armed {
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::RepExt1, 1);
-                    let mut cand = idx1 - rep[0] as usize;
+                    let cand = idx1 - rep[0] as usize;
                     // Gap bound folded into the extend (the match starts
                     // at `pos1`), as above.
                     let mut ml = if $ldm {
@@ -627,16 +637,18 @@ impl MatchGeneratorDriver {
                         let anchor_idx = (anchor - win_base) as usize;
                         let mut start = idx1;
                         let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
-                        while start > anchor_idx + 1
-                            && cand > cfl
-                            && win[cand - 1] == win[start - 1]
-                        {
-                            cand -= 1;
-                            start -= 1;
-                            ml += 1;
-                            #[cfg(feature = "scan_census")]
-                            census::add(census::Ev::BackBytes, 1);
-                        }
+                        let back = back_extend_len(
+                            win,
+                            start,
+                            cand,
+                            start
+                                .saturating_sub(anchor_idx + 1)
+                                .min(cand.saturating_sub(cfl)),
+                        );
+                        start -= back;
+                        ml += back;
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::BackBytes, back as u64);
                         anchor = emit.emit(win, anchor, start, ml, 1, &mut rep);
                         pos = emit.rep1_chain::<RAMPED>(win, None, anchor, end, &mut rep, ramp);
                         anchor = pos;
@@ -669,16 +681,17 @@ impl MatchGeneratorDriver {
                         let anchor_idx = (anchor - win_base) as usize;
                         let mut start = idx1;
                         let cfl = ramp_ext_floor::<RAMPED>(ramp, cand1, win_base);
-                        while start > anchor_idx
-                            && cand1 > cfl
-                            && win[cand1 - 1] == win[start - 1]
-                        {
-                            cand1 -= 1;
-                            start -= 1;
-                            ml += 1;
-                            #[cfg(feature = "scan_census")]
-                            census::add(census::Ev::BackBytes, 1);
-                        }
+                        let back = back_extend_len(
+                            win,
+                            start,
+                            cand1,
+                            (start - anchor_idx).min(cand1.wrapping_sub(cfl)),
+                        );
+                        start -= back;
+                        cand1 -= back;
+                        ml += back;
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::BackBytes, back as u64);
                         // Dense-mode acceptance bar, second position;
                         // a decline falls to the miss ramp.
                         let bar_ok = !DENSE

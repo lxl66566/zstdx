@@ -50,6 +50,20 @@ pub(crate) fn first_diff_byte(xor: u64) -> usize {
     }
 }
 
+/// Number of equal bytes at the high-address end of two native word loads:
+/// the backward scan's run length, the mirror of [`first_diff_byte`].
+#[inline(always)]
+pub(crate) fn equal_tail_bytes(xor: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        (xor.leading_zeros() >> 3) as usize
+    }
+    #[cfg(target_endian = "big")]
+    {
+        (xor.trailing_zeros() >> 3) as usize
+    }
+}
+
 /// Returns the minimum number of bytes needed to represent this value, as
 /// either 1, 2, 4, or 8 bytes. A value of 0 will still return one byte.
 ///
