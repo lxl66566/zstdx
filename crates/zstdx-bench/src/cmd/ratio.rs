@@ -174,6 +174,19 @@ fn zstd_encode(raw: &[u8], z: i32, mode: RatioMode, mt: u32) -> Vec<u8> {
     }
 }
 
+/// FNV-1a over the loaded shapes' raw bytes. `text.raw` is rebuilt from the
+/// source tree, so a geo-mean is comparable only at equal fingerprints; the
+/// sweep prints this one in its header with the shape lengths.
+fn corpus_fingerprint(shapes: &[(Shape, Arc<Vec<u8>>)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for (_, raw) in shapes {
+        for &b in raw.iter() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 fn fmt_ratio(r: f64) -> String {
     if r < 10_000.0 {
         format!("{r:>9.3}")
@@ -360,6 +373,15 @@ pub fn run(args: &Args) {
             "zstd crate"
         },
     );
+    let lengths = shapes
+        .iter()
+        .map(|(shape, raw)| format!("{} {}", shape.raw_name(), raw.len()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "# corpus: {lengths}, fingerprint {:016x}",
+        corpus_fingerprint(&shapes)
+    );
 
     let total = cells.len();
     let done = AtomicUsize::new(0);
@@ -458,5 +480,25 @@ mod tests {
         let pair = [denser.delta().unwrap(), sparser.delta().unwrap()];
         assert!(geomean_pct(&pair).abs() < 1e-9);
         assert_eq!(geomean_pct(&[0.0, 0.0]), 0.0);
+    }
+
+    /// The summary's total line is the geo-mean of the per-mode lines when
+    /// every mode carries the same cell count, which ties the block's lines
+    /// together and lets the printed total be recomputed from the groups.
+    #[test]
+    fn total_geomean_is_the_geomean_of_the_mode_groups() {
+        let rows = [
+            row(1000, 90, Some(100)),
+            row(1000, 100, Some(100)),
+            row(1000, 100, Some(90)),
+            row(1000, 100, Some(125)),
+        ];
+        let all: Vec<f64> = rows.iter().filter_map(Row::delta).collect();
+        let groups: Vec<f64> = rows
+            .chunks(2)
+            .map(|g| geomean_pct(&g.iter().filter_map(Row::delta).collect::<Vec<_>>()))
+            .map(|pct| pct / 100.0)
+            .collect();
+        assert!((geomean_pct(&all) - geomean_pct(&groups)).abs() < 1e-12);
     }
 }

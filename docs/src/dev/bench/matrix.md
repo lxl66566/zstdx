@@ -49,7 +49,7 @@ The head cut also carries the pass's largest speed move, because the head is a t
 | textreal.balanced stream-st x | 1.245 | 1.139 | head cut (fdfa959d) |
 | jsonreal.l9 stream ladder x | 1.036 | 0.909 | head cut (fdfa959d) |
 | textreal.l9 stream ladder x | 1.141 | 1.061 | head cut (fdfa959d) |
-| ratio geo-mean | +9.51% | +9.45% | head cut (fdfa959d) |
+| ratio geo-mean (stale corpus) | +9.51% | +9.45% | head cut (fdfa959d) |
 | ratio-real geo-mean | +1.91% | +1.90% | head cut (fdfa959d) |
 | jsonreal.fastest x | 1.325 | 1.304 / 1.295 | entry-domain scan resolve (645d51ae), +1.1% on the lane's A/B |
 | textreal.fastest x | 1.856 | 1.816 / 1.818 | entry-domain scan resolve (645d51ae), +0.8% on the lane's A/B |
@@ -336,6 +336,8 @@ The sweep runs `zstdx-bench ratio` on the 5 synthetic shapes, 6 tiers, bulk and 
 The geo-mean over 120 cells is **+9.45%**, down from the 2026-11-30 pass's +9.51% by the head cut's priced 2.53 percent on `text`. By mode it reads bulk single-thread **+2.15%**, bulk MT **+11.82%**, stream single-thread **+12.20%** and stream MT **+11.95%**. By shape it reads json +7.05%, text +39.84%, skewed +2.78%, random plus or minus zero and zeros +2.06%.
 
 Three cells moved and all 120 roundtrip-gate: text.balanced.bulk-st 87,231 to 89,436 B at +1.65 to -0.85 percent against libzstd, text.balanced.bulk-mt 87,247 to 89,452 and text.balanced.stream-st 87,234 to 89,439, the head cut's cells. The losing set otherwise carries the 2026-11-30 residues at identical bytes, and text.balanced.bulk-st is now the worst cell of the sweep. Text's geo-mean falls from +40.27 to +39.84 and the three moved modes lose 0.09 to 0.10 points, all of it the same three cells; stream-MT holds at +11.95 because the substitution never arms on that entry.
+
+A corpus regenerated at this tree does not reproduce that summary, so the two figures above are stale-corpus readings. `bench/gen_corpus.sh` writes `text.raw` only when it is absent, and the recorded passes measured a persistent copy whose repeat period sits under libzstd's fast-tier window: text.fastest.bulk-st reads 108,509 B for us and 108,613 B for libzstd there, against 9,331,386 and 9,550,721 B at a corpus generated from this tree. The shape's geo-mean therefore reads +39.84 percent there against +8.42 percent here, which carries the sweep from +9.45 to +4.02. A corpus generated at f81b654d reads the same +8.41 for the shape, so no recorded tree reproduces the +9.45 sweep. The reconciled record quotes the reproducible **+4.02%** over the same 120 cells: by mode bulk-st **+2.23%**, bulk-mt **+5.84%**, stream-st **+2.20%** and stream-mt **+5.85%**, by shape json +7.05%, text +8.42%, skewed +2.78%, random zero and zeros +2.06%, worst cell text.opt.stream-mt at -0.67 percent and best text.balanced.bulk-mt at +59.91, stable across two runs in one session at byte-identical rows. A geo-mean across different corpora is a different statistic, so the sweep prints its corpus fingerprint in the header, a quote carries it, and a cross-round reading diffs the per-cell rows at one corpus. The `ratio` item in [methodology](methodology.md) states the rule.
 
 ## Real-corpus ratio sweep
 

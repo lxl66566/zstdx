@@ -21,7 +21,7 @@ Beside the `cargo run` subcommands, `cargo bench -p zstdx-bench --bench micro` r
 
 ### `ratio`: compression ratio sweep
 
-One deterministic pass per cell covers every level, both bulk and streaming, and both single-threaded and multi-threaded. The full corpus gives 120 cells, with both zstdx and libzstd measured per cell and no timing loops. Sizes are deterministic, so `diff` two runs or two builds to spot a regression. A geo-mean summary block is printed last, so `tail -n 40 <log>` shows the verdict. Every zstdx cell roundtrip-gates through both decoders before it is reported.
+One deterministic pass per cell covers every level, both bulk and streaming, and both single-threaded and multi-threaded. The full corpus gives 120 cells, with both zstdx and libzstd measured per cell and no timing loops. Sizes are deterministic, so `diff` two runs or two builds to spot a regression. A geo-mean summary block is printed last, so `tail -n 40 <log>` shows the verdict; the header's `# corpus:` line carries each shape's raw length and a fingerprint, and a geo-mean quote is only comparable at an equal fingerprint because `text.raw` is rebuilt from the source tree. Every zstdx cell roundtrip-gates through both decoders before it is reported.
 
 The reported percentage is `zstdx_ratio / zstd_ratio - 1`, so a positive value means zstdx is denser than libzstd.
 
