@@ -32,3 +32,8 @@ Arm predicate `shared_row_strip_arms` in `crates/zstdx/src/encoding/mt.rs`, wait
 ## Pass reading 2026-12-07
 
 The measurement pass reads text.balanced.mt8 at 1078 MiB/s, x1.09 against the 2026-11-30 pass's 980 at 1.23, and mt16 1055 at 1.12 against 992 at 1.24, over the head cut's 2.53 percent larger frame (89,452 B against 87,247). The cell is +10 percent pass to pass and stays 9 percent behind libzstd-mt8 at the 8-worker shape, so the residue listed above is what remains: the build's serialization, which no byte-identical adoption form removes.
+
+## Parallel build probe, 2026-12-07
+
+A lane-leased parallel build was probed and is not landed. The calling thread takes `try_lease_lanes()` before any job posts and `fill_row_strip_shared_build` spreads the fill over `shared_build_lanes()`; text.balanced.mt8 reads 30.7 to 20.3 ms and jsonreal.balanced 64.1 to 55.1 ms in the probe, with the single-threaded ladder and the bulk-mt4 grid byte-identical to the serial build. The w8 bulk dump then dies in `malloc(): invalid size (unsorted)`, which is the closure this item already carries: the union build's fill is not partitionable across workers because rows are shared across position chunks. Reopen needs a fill whose per-chunk row writes are disjoint, or a seed-then-merge form cheaper than the recorded 2^21-row merge. The probe is kept as `r132-stripbuild` commit `7b10fb26` and is not merged.
+
