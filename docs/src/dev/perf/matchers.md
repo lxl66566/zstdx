@@ -1244,3 +1244,89 @@ The cut was gated as a landing candidate even though it was refused: the bulk du
 The `const _` grid over `prove_ladder_geometry()` printed `long_running_const_eval` on every build of the crate, and an `#[allow]` on the const, the module or the crate root does not suppress it: the lint's span sits inside core's `uint_impl!` macro, so the attribute never applies. The warning was the grid's size, not a spurious report. It walked 30 verdict cells × 361 (len, window) pairs × 23 levels, and every cell a length clamps or a class fixes was walked once per duplicate copy.
 
 The walk now runs over distinct geometry only, 30 × 53 × 23 cells. A known length clamps a forced window to `min(window_log, src_log)` in `adjust_params`, so a window above the cell's own log reproduces the saturated cell and the window axis stops there; `params_for_row` reads the length only through the small-src threshold, the level-4 class threshold and that clamp, so the length axis walks one representative per class (the unknown length, the largest power of two at or below each threshold, and the format's widest length). Level 0 skips the adjustment but keeps window-independent relations and row geometry, so the window claim holds there too. The relations and the pair walk are unchanged, `LADDER_ROW_COLLISIONS` moves 12444 to 2520 (still exactly 3 × 840, the `BtDomain` count triple), and a clean build of the crate drops from 23 warnings to 22 with the const-eval warning gone. The bound is the reason for the shape of the walk: the lint trips between 131,100 and 151,620 walked cells on rustc 1.102.0-nightly (measured by widening the level axis), and this grid sits at 36,570. Warnings and the pin move with the ladder: a ladder edit that adds collisions still fails the build.
+
+### The Best tier's cell-scale gap: the tree domain, not the body (R133)
+
+The recorded reopen condition for the real-corpus Best cells asked for a step body that drops instructions without a register re-roll, on the reading that the residue is per-step descent codegen. This lane reproduced the cell at its own scale before touching a body, and the reading does not survive: at 32 MiB the cells are not instruction-bound. The reference is libzstd 1.6.0 from the `zstd-sys` 2.2.0 sources behind the bench harness's own reference path (`zstd::bulk::compress`, i.e. `ZSTD_compress2`), built by gcc 16.2.0 at `-O3 -g` through the `cc` crate; ours is rustc 1.102.0-nightly release with `codegen-units = 1`. Method: whole-program callgrind per side per shape on the full payloads (`--cache-sim=yes --branch-sim=yes --dump-instr=yes`), `perf stat` with the cycles/instructions/L1/DRAM-fill/dTLB/branch set, `perf record` plus `addr2line` for the per-line cycle attribution, `getrusage` and `smaps_rollup` for the footprint, and one throwaway build whose `bt_domain_class` reads `ZSTDX_PROBE_DOMAIN` so the btlazy rows' domain class flips under a bit-identical binary. The probe source is reverted; the numbers below are one quiet-host session.
+
+The cell reproduces the recorded pass on interleaved rounds (position-alternating, 4 to 6 rounds a side, `prof enc 13 1`): textreal.best 4.293 s against 2.090 s (x2.054) and jsonreal.best 0.817 against 0.708 (x1.154), matching the 2026-12-07 pass's x2.04 to 2.06 and x1.15.
+
+Whole-encode counters, one pass per side, one iteration each:
+
+<!-- prettier-ignore -->
+| counter, 32 MiB level 13 | textreal zstdx | textreal libzstd | jsonreal zstdx | jsonreal libzstd |
+|---|---:|---:|---:|---:|
+| cycles | 22,756,281,671 | 11,237,650,508 | 4,563,801,741 | 3,841,083,519 |
+| instructions | 15,599,994,478 | 10,935,818,525 | 5,214,047,324 | 6,273,478,825 |
+| instructions per cycle | 0.69 | 0.97 | 1.14 | 1.63 |
+
+Textreal's instruction ratio is 1.43 and its cycle ratio 2.03; jsonreal runs **0.83** times the reference's instructions and 1.19 times its cycles. So the cell's residue is not volume on either shape, and the reference spends 1.42 and 1.43 times our cycles per instruction on the two shapes: one mechanism, uniform.
+
+The phase split is the same on both sides, so no phase carries the gap (callgrind self Ir, one pass, with the `perf record` cycle shares in brackets):
+
+<!-- prettier-ignore -->
+| phase, 32 MiB level 13 | textreal zstdx | textreal libzstd | jsonreal zstdx | jsonreal libzstd |
+|---|---:|---:|---:|---:|
+| tree descent plus batch sort (`find_best_inner`, `insert_dubt1` / `ZSTD_DUBT_findBestMatch` inlined) | 9.436G (61.0%) [94.7% of cycles] | 9.661G (89.4%) [94.7%] | 2.315G (40.3%) | 5.724G (92.8%) |
+| compare primitives (`count_from*`, `mismatch_in_word`, the avx2 kernel; C's `ZSTD_count` is inlined into its finder row) | 3.794G (24.5%) | inlined above | 2.494G (43.4%) | inlined above |
+| lazy selection loop (`run_block_lazy` / `ZSTD_compressBlock_btlazy2`) | 1.821G (11.8%) [4.7%] | 0.593G (5.5%) [3.7%] | 0.804G (14.0%) | 0.194G (3.1%) |
+| entropy plus sequence emit | 0.311G (2.0%) | 0.345G (3.2%) | 0.092G (1.6%) | 0.103G (1.7%) |
+| whole encode | 15.479G | 10.802G | 5.752G | 6.194G |
+
+The two finders carry **94.7 percent of cycles on both sides**, so the gap is not a phase mismatch and not the entropy emit, which is cheaper on our side (0.311 against 0.345G on textreal). Callgrind's totals sit 0.5 to 1.2 percent below `perf`'s retired-instruction counts, the usual instrumentation difference.
+
+Inside the finder the cost is spread over the same three regions, which is why no site-specific diet can pay: the compare loops are 36.4 percent of our `find_best` cycles against 31.9 of C's, the batch sort (`insert_dubt1` against `ZSTD_insertDUBT1`) 21.9 percent on both, and the descent body 28.6 against 24.2. The two sides differ in *which* instruction the cycles land on: C's top two entries are the child-link loads (`MEM_readST` 24.1 percent of its finder, the dependent ring read), while ours is the compare loop's word test (`mismatch_in_word` 27.1 percent at unchanged loop counts), because on our side the expensive access is the window line the compare reads, not the ring line.
+
+The domain flip prices the mechanism, one bit-identical binary with `BtDomain` forced to its 4 MiB class (`BtDomain::Dense`: ring log 22, `chain_reach` 1 << 22) against the stock 16 MiB class (`BtDomain::Far`: ring log 24, `chain_reach` 1 << 24):
+
+<!-- prettier-ignore -->
+| metric, textreal level 13 | 16 MiB domain (stock) | 4 MiB domain | ratio |
+|---|---:|---:|---:|
+| cycles | 22,629,183,905 | 14,641,445,850 | 1.55 |
+| instructions | 15,594,808,776 | 14,917,666,022 | 1.05 |
+| L1d loads | 9,045,726,350 | 8,387,341,676 | 1.08 |
+| L1d load misses | 254,104,248 | 229,164,637 | 1.11 |
+| fill requests (`ls_dmnd_fills_from_sys.all`) | 231,319,072 | 208,988,347 | 1.11 |
+| DRAM fills (`dram_io_near`) | 38,300,552 | 13,993,450 | 2.74 |
+| dTLB load misses | 4,687,608 | 128,102 | 36.6 |
+| branch mispredicts | 158,698,365 | 146,763,707 | 1.08 |
+| wall, interleaved median | 4.252 s | 2.727 s | 1.56 |
+
+jsonreal reads the same shape at 1.33 cycles, 1.006 instructions, 2.27 DRAM fills and 9.8 dTLB misses, with 0.812 to 0.615 s in the interleaved A/B (1.32). So the tree domain costs **1.56 and 1.32 times the cell's wall for 5 and 1 percent more instructions**: the term is miss latency, not issue width, and it is the one axis this lane could not re-derive from an 8 MiB slice, where the ring is not yet cycled and the domain is not saturated.
+
+The footprint is the whole difference. On textreal our encode peaks at 194,880 KiB resident against the reference's 76,700 KiB, of which 147,456 KiB are anonymous huge pages (the `HugeBuf` tables) against the reference's 0; the level-13 row's working set is the 2^24-position ring at 8 B per position (128 MiB) plus the 2^22-bucket head table (16 MiB), against libzstd's 2^21-position `chainTable` (16 MiB) plus its 16 MiB heads, so our tree domain is 8x libzstd's at the paired level and its ring does not fit the 32 MiB per-CCD L3 the reference's does. Minor faults are lower on our side (11,006 against 19,003), so the difference is residency, not faulting.
+
+The armed LDM is inert on both real cells: dropping `with_ldm` from row 13 leaves the output byte-identical on both payloads and the wall unchanged (4.247 against 4.218 s on textreal, 0.840 against 0.817 on jsonreal), because both heads sample below `LDM_SYMS_MIN` and the quiet latch never revives. The far class the wide ring buys on these payloads is not gear-hash-detectable, which is why narrowing the tree cannot be paid for out of the LDM.
+
+The domain's ratio price is a convex frontier, measured with the same flip plus one throwaway build at ring log 23 (`1 << 23` reach), all against the same zstd 1.6.0 reference (`textreal` 10,076,215 B, `jsonreal` 3,105,113 B at level 13):
+
+<!-- prettier-ignore -->
+| tree domain, 32 MiB level 13 | textreal wall | textreal B | Δ vs zstd | jsonreal wall | jsonreal B | Δ vs zstd |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 MiB (Dense) | 0.641 | 10,031,681 | -0.44% | 0.756 | 3,011,620 | +3.01% |
+| 8 MiB (ring log 23) | 0.867 | 9,869,358 | +2.05% | 0.866 | 2,865,174 | +8.39% |
+| 16 MiB (stock, Far) | 1.000 | 9,746,812 | +3.38% | 1.000 | 2,749,265 | +12.94% |
+
+Wall columns are interleaved median ratios against the stock binary (six rounds a side); the ring-log-23 row is cross-build and its A/A control reads 1.0014 over rounds of 0.972 to 1.031, so the 13 percent stands. The frontier's knee sits at 8 MiB on textreal: the last doubling of the ring buys 1.33 points of density for 15 percent of wall, and the step below costs 2.49 points to save 33. Keeping the stock row is the ladder's denser-or-equal identity taken at that price, and moving it is a ratio trade the operator owns, not a lane's.
+
+The gap splits on the interleaved walls, which are the session-robust reading: textreal's 2.162 s gap is 1.525 s of domain (70.5 percent) and 0.637 s of body (29.5), the cycle counters agreeing at 63 to 70 percent across two sessions; jsonreal's domain term is 189 percent of its 0.104 s gap, because the body runs *ahead* there. At matched geometry the body term carries no stall excess of its own: its cycles per instruction sits at the reference's (0.98 against 0.97 on textreal, 0.67 against 0.61 on jsonreal where the extra volume is the rep-probe compares), so the body residue is pure volume in the R131 lane F class while the domain residue is the footprint, whose own signature is 1.55x cycles for 1.05x instructions inside one binary. Jsonreal's whole gap is the domain and then some: at 4 MiB the cell runs 0.615 s against libzstd's 0.708 (13 percent ahead) while producing a 3.01 percent denser frame.
+
+Verdicts on the round's three candidate families, each dismissed with the numbers above rather than by assertion: (a) a cache-oriented node layout for the descent is refused because the measured cost axis is the footprint, and every form in that family (children plus their count bytes in one line, a 16-ary or vEB node block) widens the per-position ring, which the R131 ring-fingerprint probe already read at +19.2 percent on the widened ring alone; the per-step line count is already one and the miss machinery is saturated at 0.046 misses per cycle, so no layout can buy the latency back. (b) per-block row mixing cannot be built this round: the ring's slot mapping is `pos & bt_mask` and the R12 invariant requires the ring to cover the search domain, so a mid-frame domain change re-maps the ring — a byte-moving re-derivation of the provenance contract, or a second ring that grows the footprint. (c) per-frame class dispatch is already the mechanism (`BtDomain`, resolved from the frame head at `BT_DOMAIN_DENSE_SPAN`), and the class this cell resolves is the ratio decision priced above, not a mis-resolved verdict: `bt_domain_dense` reads 0 twin hits over textreal's and jsonreal's 128 KiB heads against dll100's 1.9 percent, and the `Near` class is orders below the cell's density class. The reopen condition is a tree structure that serves the same 16 MiB candidate set from a footprint that stays in L3 — a 24-bit link pair would take the 8 B ring to 6 B per position and 128 to 96 MiB, a byte-moving re-encoding of the entry domain the R131 record already prices — or a per-block domain change whose ring mapping survives the change.
+
+### The Best tier's ring byte accounting and the 49-bit floor (R133)
+
+Row 13's `BtDomain::Far` geometry is `btlazy(22, 1 << 26, bt_row_knobs(4, 24))` under `chain_reach` `1 << 24` (see `LEVEL_PARAMS` and `params_for_row`), so the tree's search domain is 2^24 positions while the frame window is 2^26 for LDM's far reach. The DUBT ring is `2 << bt_log` u32 (`Strategy::BtLazy`'s resize in `match_generator/mod.rs`), two slots per ring position, and the tree's byte accounting is:
+
+<!-- prettier-ignore -->
+| array, level 13 `Far` | entries | width | bytes |
+|---|---:|---:|---:|
+| head table (`dubt_table`) | 2^22 | 4 B | 16 MiB |
+| ring slot 0 (`dubt_bt` even) | 2^24 | 4 B | 64 MiB |
+| ring slot 1 (`dubt_bt` odd) | 2^24 | 4 B | 64 MiB |
+| tree total | | | 144 MiB |
+
+Every fill writes three entries per position (the bucket's newest head, slot 0's chain link, slot 1's unsorted mark; `dubt::fill_range`); the chain walk reads slot 1's mark and slot 0's chain link per node and rewrites slot 1 with the backtrack link, the batch sort and the descent read both children per step and nullify both slots on exit, and every search reads one head entry plus one 8 B slot pair. The pair rides one line, so the descent's per-step line count stays one. The ring carries no epoch: a frame start clears the head table alone (`dubt_stale`), and ring entries are valid by the fill/descent provenance argument (`dubt.rs`'s module note), not by a tag. The `Dense` and `Near` classes re-run the same shapes at 2^22 and 2^12 positions.
+
+Only 24 of each slot's 32 bits are live. The stored form is the absolute position's low 32 bits (`PackedPos`), but the ring slot is `pos & bt_mask` with `bt_mask = 2^24 - 1`, and the candidate distance `(pos_low - v) mod 2^24` equals the true distance because the entry domain is 2^24 positions, so the top 8 bits serve no read the ring makes. The domain is 2^24 because the ring must cover the search domain (the R12 cover invariant) and its slot mapping is `pos & bt_mask`: two positions 2^24 apart collide in one slot, and the class's candidates reach `span_d - 1 = 2^24 - 1` back (`Admit`).
+
+The two slots then need 49 bits, not 48: a slot names one of 2^24 ring positions or no link, and a no-link can be encoded as the owning position's own ring index (never a legal child, which is strictly older inside the period), which spends exactly the 2^24 codes on slot 0; slot 1 additionally carries the unsorted mark, one state over. The registered 6 B link pair is therefore one bit short per position; the exact forms are 6 B of links plus a 2^24-bit unsorted plane (98 MiB), a 49-bit packed form (98 MiB), or a 7 B pair (112 MiB). Priced on the R133 frontier above (32, 64 and 128 MiB of ring bytes at 0.641, 0.867 and 1.000 of the stock wall; the labels are domain positions at 8 B each), 98 MiB interpolates to 0.949, at most 5.1 percent of textreal.best, before the residue decode's per-step mask and subtract and the fill's plane store. It also does not reach the item's L3 bar: a 32 MiB L3 minus the 16 MiB heads leaves 8 bits per position, 4 bits per slot, against 2^24 states. Measured on this branch: the cells reproduce at x1.155 on jsonreal.best and x2.102 on textreal.best (enc-st, 600 ms per side), one `perf stat` pass per cell reads 24.76G cycles and 15.62G instructions with 231.3M demand fills and 4.52M dTLB load misses on textreal against 4.70G and 5.24G with 105.5M and 0.77M on jsonreal, and `memat` at level 13 w1 reads 177.3 and 177.1 MiB of encoder resident against the 144 MiB tree, 72 percent of the footprint. No code landed; the falsification and the three alternative prices are in the [matcher negative results](../negative/matchers.md).
