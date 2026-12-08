@@ -327,7 +327,7 @@ impl<'a> ChainProbe<'a> {
 #[allow(clippy::too_many_arguments)]
 fn probe_reach(
     raw: &[u8],
-    exec: &[(u64, u32, u64)],
+    exec: &[zstdx::decoding::seq_dump::ExecMatch],
     job_size: u64,
     num_jobs: u64,
     overlap: u64,
@@ -349,8 +349,13 @@ fn probe_reach(
         }
         let mut probe = ChainProbe::new(raw, lo, hi);
         let mut covered = job_start;
-        while m < exec.len() && exec[m].0 < hi {
-            let (pos, ml, off) = exec[m];
+        while m < exec.len() && exec[m].pos < hi {
+            let zstdx::decoding::seq_dump::ExecMatch {
+                pos,
+                ml,
+                offset: off,
+                ..
+            } = exec[m];
             m += 1;
             if pos < job_start {
                 continue;
@@ -419,7 +424,12 @@ fn run_cell(raw: &[u8], level_num: i32, workers: u32, head_span: u64, depth: u32
     let mut t = [1u64, 4, 8];
     let mut seqs = Vec::with_capacity(wire.len());
     for (i, w) in wire.iter().enumerate() {
-        let (pos, ml, off_exec) = exec[i];
+        let zstdx::decoding::seq_dump::ExecMatch {
+            pos,
+            ml,
+            offset: off_exec,
+            ..
+        } = exec[i];
         assert_eq!(w.ml, ml, "wire/exec ml mismatch at sequence {i}");
         let off = resolve_wire(w.of, w.ll, &mut t);
         assert_eq!(off, off_exec, "wire/exec offset mismatch at sequence {i}");

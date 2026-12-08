@@ -91,7 +91,8 @@ fn run_dump(args: &Args) {
     // json's repetitive bytes let the error hide behind coincidental
     // byte-verifies for thousands of sequences).
     let mut resolved: Vec<Resolved> = Vec::with_capacity(exec.len());
-    for &(match_pos, ml, offset) in &exec {
+    for m in &exec {
+        let (match_pos, ml, offset) = (m.pos, m.ml, m.offset);
         assert!(offset > 0 && offset <= match_pos, "bad exec record");
         resolved.push(Resolved {
             match_pos,

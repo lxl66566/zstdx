@@ -1,3 +1,4 @@
+pub mod copydump;
 pub mod corrupt;
 pub mod dictmt;
 pub mod dump;

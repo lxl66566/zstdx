@@ -71,7 +71,8 @@ fn run_dump(args: &Args) {
     let mut matched = 0u64;
     let mut buckets = [0u64; 33];
     let mut per_offset: HashMap<u64, u64> = HashMap::new();
-    for &(pos, ml, off) in &exec {
+    for m in &exec {
+        let (pos, ml, off) = (m.pos, m.ml, m.offset);
         assert!(off > 0 && off <= pos, "bad exec record");
         let (pos, ml) = (pos as usize, ml as usize);
         let src = pos - off as usize;
@@ -120,7 +121,8 @@ fn run_dump(args: &Args) {
         let mut rej = 0u64;
         let mut rej_seq = 0u64;
         let mut regions: HashMap<u64, u64> = HashMap::new();
-        for &(pos, ml, off) in &exec {
+        for m in &exec {
+            let (pos, ml, off) = (m.pos, m.ml, m.offset);
             let k = pos / job;
             if k == 0 {
                 continue; // job zero never arms the ramp

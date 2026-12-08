@@ -469,9 +469,18 @@ fn execute_decoded_flat_inner<const NOWRAP: bool, const HEADROOM: bool>(
         lit = i_lit_end;
         #[cfg(feature = "seq_dump")]
         super::seq_dump::record_exec(
-            (o_lit_end - out_base as usize) as u64,
+            (virt_base + (o_lit_end - out_base as usize)) as u64,
             ml as u32,
             offset as u64,
+            if offset > o_lit_end.wrapping_sub(prefix_start) {
+                super::seq_dump::CopyForm::Wrapped
+            } else if offset >= 16 {
+                super::seq_dump::CopyForm::Chunk16
+            } else if offset >= 8 {
+                super::seq_dump::CopyForm::Chunk8
+            } else {
+                super::seq_dump::CopyForm::Overlap8
+            },
         );
         // One compare covers every in-generation source; the window check
         // and the wrapped-source copy only run behind it. The never-wrapped
@@ -619,9 +628,10 @@ fn exec_sequence_end<const NOWRAP: bool>(
     }
     #[cfg(feature = "seq_dump")]
     super::seq_dump::record_exec(
-        (o_lit_end - out_base as usize) as u64,
+        (folded_base.wrapping_add(view.prev_origin) + (o_lit_end - out_base as usize)) as u64,
         ml as u32,
         offset as u64,
+        super::seq_dump::CopyForm::Exact,
     );
     if !NOWRAP && offset > o_lit_end.wrapping_sub(prefix_start) {
         copy_wrapped_match(

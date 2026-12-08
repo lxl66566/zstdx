@@ -60,6 +60,10 @@ enum Command {
     /// Sequence statistics and entropy lower bound of our matcher on one
     /// corpus file.
     Seqstats(cmd::seqstats::Args),
+    /// Copy census of the flat executor on one frame (seq_dump decode
+    /// hook): match copies by length bucket and by copy kernel, the trips
+    /// and the literal and drain copies each pays.
+    Copydump(cmd::copydump::Args),
     /// Piece-pipeline critical-path analysis for parallel stage-B
     /// execution on one frame (seq_dump decode hook).
     Piecepipe(cmd::piecepipe::Args),
@@ -115,6 +119,7 @@ fn main() {
         Command::Corrupt(args) => cmd::corrupt::run(&args),
         Command::Mtcheck(args) => cmd::mtcheck::run(&args),
         Command::Seqstats(args) => cmd::seqstats::run(&args),
+        Command::Copydump(args) => cmd::copydump::run(&args),
         Command::Piecepipe(args) => cmd::piecepipe::run(&args),
         Command::Offhist(args) => cmd::offhist::run(&args),
         Command::Prefill(args) => cmd::prefill::run(&args),

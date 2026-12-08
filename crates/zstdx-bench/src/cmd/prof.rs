@@ -3,6 +3,8 @@
 //!
 //! Modes (the arguments after the mode mirror the old standalone tools):
 //! - `prof dec <file.zst> [iters=5]`: streaming decode with 64 KiB reads.
+//! - `prof dec-bulk <file.zst> [iters=5]`: the matrix bulk shape with a reused decoder and one
+//!   exact-size output buffer.
 //! - `prof enc <zstd-level> <iters> <file...>`: bulk encode; `RUZ_CKSUM` in the environment
 //!   switches to the checksummed bulk path.
 //! - `prof enc-stream <zstd-level> <iters> <file> [workers=1] [flags]`: streaming encode with 64
@@ -27,6 +29,8 @@ use zstdx::decoding::StreamingDecoder;
 pub enum ProfMode {
     /// Streaming decode of one file.
     Dec,
+    /// Bulk decode of one file into a reused buffer.
+    DecBulk,
     /// Bulk encode of one or more files.
     Enc,
     /// Streaming (write) encode of one file.
@@ -86,6 +90,33 @@ fn run_dec(rest: &[String]) {
         }
         assert_eq!(acc, raw_len as u64);
         std::hint::black_box(acc);
+    }
+    let dt = t0.elapsed().as_secs_f64();
+    println!(
+        "{path}: {iters} iters, {:.0} MiB/s",
+        iters as f64 * raw_len as f64 / dt / (1 << 20) as f64
+    );
+}
+
+/// The matrix bulk cell's shape: one reused decoder and one exact-size
+/// output buffer, no allocation inside the timed loop.
+fn run_dec_bulk(rest: &[String]) {
+    let path = arg(rest, 0, "file");
+    let iters: u64 = rest.get(1).map_or(5, |s| s.parse().unwrap());
+    let compressed = fs::read(path).unwrap();
+    // The raw counterpart gives the exact output length, so the timed loop
+    // carries no size-finding decode.
+    let raw_len = crate::corpus::raw_counterpart(std::path::Path::new(path))
+        .and_then(|raw| fs::metadata(raw).ok())
+        .map(|m| m.len() as usize)
+        .expect("bulk decode needs the raw counterpart for its output length");
+    let mut dec = zstdx::decoding::FrameDecoder::new();
+    let mut out = vec![0u8; raw_len];
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        let n = dec.decode_all(&compressed, &mut out).unwrap();
+        assert_eq!(n, raw_len);
+        std::hint::black_box(&out);
     }
     let dt = t0.elapsed().as_secs_f64();
     println!(
@@ -258,6 +289,7 @@ fn run_enc_stream_read(rest: &[String]) {
 pub fn run(args: &Args) {
     match args.mode {
         ProfMode::Dec => run_dec(&args.rest),
+        ProfMode::DecBulk => run_dec_bulk(&args.rest),
         ProfMode::Enc => run_enc(&args.rest),
         ProfMode::EncStream => run_enc_stream(&args.rest),
         ProfMode::EncStreamRead => run_enc_stream_read(&args.rest),

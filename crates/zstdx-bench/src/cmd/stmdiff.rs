@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use zstdx::Level;
 
 /// Executed sequence as the decoder logged it: absolute match position,
-/// match length, resolved offset.
+/// match length, resolved offset and the copy kernel that served it.
 #[cfg(feature = "seq_dump")]
-type Exec = (u64, u32, u64);
+type Exec = zstdx::decoding::seq_dump::ExecMatch;
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -200,7 +200,12 @@ fn decode_exec(frame: &[u8], raw: &[u8], label: &str) -> Vec<Exec> {
     // jobrestart probe's discipline).
     let mut t = [1u64, 4, 8];
     for (i, w) in wire.iter().enumerate() {
-        let (pos, ml, off_exec) = exec[i];
+        let zstdx::decoding::seq_dump::ExecMatch {
+            pos,
+            ml,
+            offset: off_exec,
+            ..
+        } = exec[i];
         assert_eq!(w.ml, ml, "{label}: wire/exec ml mismatch at sequence {i}");
         let off = resolve_wire(w.of, w.ll, &mut t);
         assert_eq!(
@@ -245,7 +250,7 @@ fn resolve_wire(wire_of: u32, ll: u32, t: &mut [u64; 3]) -> u64 {
 
 #[cfg(feature = "seq_dump")]
 fn sum_ml(exec: &[Exec]) -> u64 {
-    exec.iter().map(|e| u64::from(e.1)).sum()
+    exec.iter().map(|e| u64::from(e.ml)).sum()
 }
 
 /// The per-job and per-band aggregates of one cell.
@@ -303,9 +308,9 @@ fn analyze(
     // Common-start ml comparison: both logs are strictly position-ordered.
     let (mut st_idx, mut mt_idx) = (0usize, 0usize);
     while st_idx < st.len() && mt_idx < mt.len() {
-        match st[st_idx].0.cmp(&mt[mt_idx].0) {
+        match st[st_idx].pos.cmp(&mt[mt_idx].pos) {
             std::cmp::Ordering::Equal => {
-                let d = i64::from(st[st_idx].1) - i64::from(mt[mt_idx].1);
+                let d = i64::from(st[st_idx].ml) - i64::from(mt[mt_idx].ml);
                 match d.cmp(&0) {
                     std::cmp::Ordering::Equal => cell.ml_eq += 1,
                     std::cmp::Ordering::Greater => cell.ml_st_longer += 1,
@@ -320,7 +325,8 @@ fn analyze(
         }
     }
     // Deficit/gain attribution per sequence.
-    for &(pos, ml, off) in st {
+    for m in st {
+        let (pos, ml, off) = (m.pos, m.ml, m.offset);
         let job = (pos / job_size).min(n_jobs - 1);
         let job_start = job * job_size;
         let dom = domain_idx(pos - off, pos, job_start, strip, overlap, window);
@@ -329,7 +335,7 @@ fn analyze(
         if def > 0 {
             cell.def_bins[bin] += def;
             cell.def_domain[dom] += def;
-            if mt.binary_search_by(|probe| probe.0.cmp(&pos)).is_ok() {
+            if mt.binary_search_by(|probe| probe.pos.cmp(&pos)).is_ok() {
                 cell.def_matched_start += def;
             } else {
                 cell.def_missed_start += def;
@@ -337,7 +343,8 @@ fn analyze(
             *cell.def_exact.entry(off).or_default() += def;
         }
     }
-    for &(pos, ml, off) in mt {
+    for m in mt {
+        let (pos, ml, off) = (m.pos, m.ml, m.offset);
         let bin = off_bin(off.min((1 << OFF_BINS as u64) - 1));
         let gain = Cov::count_def(cov_mt, cov_st, pos, pos + ml as u64);
         if gain > 0 {
@@ -396,8 +403,8 @@ fn run_cell(
         print_cfg_st(level_num, &zstdx::encoding::cfg_dump::take(), frame.len());
         let exec = decode_exec(&frame, raw, "st");
         let mut cov = Cov::new(len);
-        for &(pos, ml, _) in &exec {
-            cov.set_span(pos, ml as u64);
+        for m in &exec {
+            cov.set_span(m.pos, m.ml as u64);
         }
         *st_cache = Some((level_num, exec, cov, frame.len()));
     }
@@ -414,8 +421,8 @@ fn run_cell(
 
     let mt_exec = decode_exec(&frame, raw, "mt");
     let mut cov_mt = Cov::new(len);
-    for &(pos, ml, _) in &mt_exec {
-        cov_mt.set_span(pos, ml as u64);
+    for m in &mt_exec {
+        cov_mt.set_span(m.pos, m.ml as u64);
     }
 
     let job_size = zstdx::encoding::mt_job_size_for(len, workers, level, shape, raw) as u64;
@@ -549,19 +556,19 @@ fn run_cell(
             let ke = ((k + 1) * job_size).min(len);
             let mut st_n = 0u64;
             let mut st_ml = 0u64;
-            while si < st_exec.len() && st_exec[si].0 < ke {
-                if st_exec[si].0 >= ks {
+            while si < st_exec.len() && st_exec[si].pos < ke {
+                if st_exec[si].pos >= ks {
                     st_n += 1;
-                    st_ml += st_exec[si].1 as u64;
+                    st_ml += st_exec[si].ml as u64;
                 }
                 si += 1;
             }
             let mut mt_n = 0u64;
             let mut mt_ml = 0u64;
-            while mi < mt_exec.len() && mt_exec[mi].0 < ke {
-                if mt_exec[mi].0 >= ks {
+            while mi < mt_exec.len() && mt_exec[mi].pos < ke {
+                if mt_exec[mi].pos >= ks {
                     mt_n += 1;
-                    mt_ml += mt_exec[mi].1 as u64;
+                    mt_ml += mt_exec[mi].ml as u64;
                 }
                 mi += 1;
             }

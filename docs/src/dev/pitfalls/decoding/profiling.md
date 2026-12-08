@@ -56,3 +56,9 @@ Streaming wraps after 2 MB and carries the full set of view values, about 12 sta
 
 
 After perf showed xxh64 absorb at 8.15%, investigation ruled it out, because the 8-lane version at about 20 GB/s is already faster than zstd's scalar 4-lane and is not the gap source. Compare against known limits before taking a hotspot as work to do.
+
+## Splitting inlined copy kernels, and the band an identical-code build measures
+
+Per-symbol `perf` shares fold every inlined helper into its caller, so a copy class inside the fused loop has no symbol of its own. Two rules made the R134 copy split usable. First, a measurement-only build with `#[inline(never)]` on exactly the helpers in question (`wildcopy_match`, `wildcopy16`) separates them, at the cost of a call boundary per match: read the totals back and state the inflation, because on jsonreal.zst1 it moved the decode by +10.2M instructions and 0.3M cycles and on textreal.zst3 by +7.6M and 4.9M. `perf annotate`'s per-instruction percentages are not a substitute; at 9K samples over a 1800-line disassembly they round to zero.
+
+Second, the same measurement run twice with *identical source* prices the build-to-build placement band. Building a variant whose bulk instantiation's source path is untouched through a const generic (`wildcopy_match::<HEADROOM>`) left its instruction count equal to base within 0.10 percent while its cycles read +0.38 to +2.77 percent on four cells, and a streaming-side change read +1.6 to +3.1 percent slower with the roll against it. Any candidate whose claim is below that band is unresolvable on wall clock whatever its A/B says, and a change that reads +2 percent on one shape and -2 on another is the roll, not the mechanism; the instruction count per instantiation is what separates the two.

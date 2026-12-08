@@ -373,3 +373,81 @@ Where the misses and the stalls land, per block, from the callgrind cache model 
 That fixes the dependency chain's length in misses per block, which is what the row asked for: parse to weights to Huffman to sequence tables to decode is 24.6 L1 load misses and 3.6 L3 misses per block in total, and no stage carries more than 1.2 L3 misses, because the whole descriptor set of one block is 100 to 200 bytes, two to three lines, and it arrives in the same block-body fetch the section parse reads. Priced at the box's ~300-cycle DRAM latency the chain's entire memory bill is under 1.1K cycles per block against 87.6K instructions at the chain's measured 0.95 to 1.07 cycles/Ir, about 29K cycles. The chain is 26x more issue-bound than latency-bound, and the remaining per-build excess is per-slot body volume: the sequence spread's two passes over 512 slots, the X2 fill's class-pair stores and the two description readers' per-code walks. That closes the row's latency assumption as falsified and leaves the chain where the diet rounds put it, an instruction-volume residue inside a frame that already reads below the reference's instruction count.
 
 The three candidate forms the row named are priced against those numbers on the [negative](../negative/decoding.md) page: a cross-block software-pipelined rebuild, a one-pass table representation, and a prefetch of the next block's description bytes. None clears its own arithmetic and none was built.
+
+## The copy census
+
+The executor owns 59.5 percent of the frame's L1-load-miss samples and 85.8 percent of its frontend-stall samples, and the copy loops are its largest single lump, 18.4 percent of the executor's samples on dll100 in the 16-byte match chunk loop. The 2026-12-08 R134 round censused that lump at cell scale before touching a kernel: jsonreal.zst1/zst3/zst9 and textreal.zst3, bulk and stream, every match the executor ran bucketed by match length and by its copy kernel, with the trips, the bytes and the literal and drain copies each class pays.
+
+The instrument is the `seq_dump` hook extended with the kernel class and the match's absolute output position (`ExecMatch`, `CopyForm`), read by `zstdx-bench copydump <frame>`. The kernel class is the executor's own source-to-destination distance decision: `chunk16` (in-generation source at distance >= 16, the 16-byte chunk loop), `chunk8` (distance 8..16, the 8-byte kernel after the offset is lifted), `overlap8` (distance < 8, the `dec32` overlap-adjustment copy and then the 8-byte kernel), `wrapped` (source in the wrapped-away previous generation, `copy_wrapped_match`) and `exact` (the out-of-line `exec_sequence_end`). Trips are the chunk iterations each kernel runs (`ceil(ml/16)` for the 16-byte kernels, `1 + ceil((ml-8)/8)` for the two sub-16 ones, `1 + ceil((ll-16)/16)` for a literal run's unconditional 16-byte head plus its continuation loop, one `memcpy` per pulled buffer for the stream drain). Literal runs come off consecutive match positions, so a run straddling a block boundary counts as one and the boundary moves at most one trip per block. The bulk shape is `prof dec-bulk` (a reused decoder and one exact-size buffer, no allocation inside the loop); the stream shape is the matrix cell's 64 KiB pulls.
+
+Per decode, 33.55 MB of output:
+
+<!-- prettier-ignore -->
+| frame | path | matches | match B | 16-byte trips | B/trip | chunk8 trips | overlap trips | wrapped trips | wrapped B | literal runs | literal B | literal trips | drain |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| jsonreal.zst1 | bulk | 856,107 | 30.54M | 2,285,135 | 13.3 | 5,582 | 1,518 | - | - | 856,107 | 3.02M | 949,580 | - |
+| jsonreal.zst1 | stream | 856,107 | 30.54M | 2,190,190 | 13.3 | 5,582 | 1,518 | 103,676 | 1.46M | 856,107 | 3.02M | 949,580 | 518 calls |
+| jsonreal.zst3 | bulk | 906,934 | 31.85M | 2,414,905 | 13.1 | 4,554 | 1,436 | - | - | 906,934 | 1.70M | 947,341 | - |
+| jsonreal.zst3 | stream | 906,934 | 31.85M | 2,250,216 | 13.1 | 4,554 | 1,436 | 175,152 | 2.27M | 906,934 | 1.70M | 947,341 | 514 calls |
+| jsonreal.zst9 | bulk | 786,001 | 32.34M | 2,401,249 | 13.4 | 2,466 | 1,496 | - | - | 786,001 | 1.22M | 800,877 | - |
+| jsonreal.zst9 | stream | 786,001 | 32.34M | 2,191,273 | 13.5 | 2,466 | 1,496 | 218,702 | 2.78M | 786,001 | 1.22M | 800,877 | 515 calls |
+| textreal.zst3 | bulk | 3,416,508 | 30.31M | 3,637,017 | 8.3 | 22,566 | 3,060 | - | - | 3,425,159 | 3.23M | 3,425,159 | - |
+| textreal.zst3 | stream | 3,416,508 | 30.31M | 3,467,850 | 8.3 | 22,566 | 3,060 | 169,640 | 1.42M | 3,425,159 | 3.23M | 3,425,159 | 512 calls |
+
+The class shares of match bytes and trips say where the mass is. The 16-byte chunk loop carries 99.4 percent of jsonreal's match bytes and 99.5 of textreal's; the sub-16 *distance* classes (`chunk8` plus `overlap8`) are 0.14 percent of jsonreal's match bytes and 0.49 of textreal's, i.e. the 8-byte overlap kernel is not where jsonreal's copy work sits, which is the R127 census re-read at cell scale. The wrapped class is the stream shapes' own addition: 4.8, 7.1, 8.6 and 4.7 percent of match bytes at jsonreal zst1/zst3/zst9 and textreal zst3, in 104K to 219K trips, and the drain copies the whole output once in 512 to 518 64 KiB `memcpy` calls.
+
+The match-length buckets, all classes together, per class in bytes and in trips:
+
+<!-- prettier-ignore -->
+| frame | path | 0-7 B | 0-7 trips | 8-15 B | 8-15 trips | 16-63 B | 16-63 trips | 64-255 B | 64-255 trips | 256+ B | 256+ trips |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | bulk | 1.88% | 83,664 | 11.01% | 321,379 | 45.12% | 1,066,728 | 14.83% | 307,919 | 27.15% | 521,276 |
+| jsonreal.zst3 | bulk | 3.03% | 170,611 | 9.91% | 302,197 | 40.90% | 1,009,346 | 15.61% | 337,068 | 30.55% | 612,136 |
+| jsonreal.zst9 | bulk | 3.31% | 189,369 | 6.31% | 190,453 | 37.75% | 935,551 | 17.61% | 385,860 | 35.02% | 712,704 |
+| textreal.zst3 | bulk | 28.14% | 1,523,990 | 54.22% | 1,701,057 | 15.48% | 394,306 | 1.85% | 37,954 | 0.30% | 5,809 |
+
+The sub-16 *length* class is 9.6 to 12.9 percent of jsonreal's match bytes but 15.7 to 19.4 percent of its match trips, and 82.4 percent of textreal.zst3's bytes and 88.1 of its trips, because every one of those matches pays one 16-byte store and the short buckets cannot amortize it.
+
+Where the class cycles go, from a measurement-only build with `#[inline(never)]` on `wildcopy_match` and `wildcopy16` and a `perf record -F 8000` on the same cells (shares of the whole decode's cycles; the call boundary moves the totals by 0.3 to 9.9M cycles and 1.5 to 4.1 percent of the instructions, so each share carries that much inflation and the executor residual is a lower bound):
+
+<!-- prettier-ignore -->
+| cell | path | decode cycles | match copies | wrapped | drain (`memmove`) | executor residual |
+|---|---|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | bulk | 69.3M | 23.9% | - | 0.2% | 37.5% |
+| jsonreal.zst1 | stream | 69.1M | 16.8% | 0.9% | 4.2% | 42.9% |
+| jsonreal.zst3 | bulk | 65.6M | 27.0% | - | 0.3% | 39.6% |
+| jsonreal.zst3 | stream | 68.5M | 19.2% | 1.5% | 5.0% | 43.6% |
+| jsonreal.zst9 | bulk | 61.3M | 27.7% | - | 0.4% | 37.7% |
+| jsonreal.zst9 | stream | 64.3M | 20.2% | 2.9% | 4.6% | 39.9% |
+| textreal.zst3 | bulk | 115.0M | 13.0% | - | 0.1% | 66.1% |
+| textreal.zst3 | stream | 132.3M | 7.8% | 2.5% | 3.0% | 68.4% |
+
+The three candidates the round priced are then decidable on the census. The length-specialized dispatch (a) removes no trip and no store: every match still pays one load and one store per chunk, and the only work left at the short end is the loop entry, so its ceiling is 1 to 3 instructions per sub-16 match. It was built and measured twice (see [negative](../negative/decoding.md)). The zero-copy stream hand-off (b) is fenced by the consumer contract, not by the ring: `StreamingDecoder` is `io::Read`, so the bytes must land in the caller's slice, and the same copy is contractual for the FFI's `ZSTD_decompressStream`. The wrapped class it would target is 0.9 to 2.9 percent of the stream decode's cycles and the drain's excess over the reference is 2.7M instructions, 1.2 percent of the cell; a slice hand-off would be additive API surface that no timed cell reads. The distance-specialized overlap adjustment (c) is bounded statically at 0.01 to 0.02 percent of a decode: the sub-16 distance classes are 687 to 792 sequences (10.4, 9.4 and 9.9 KB) and 1,436 to 1,518 trips on jsonreal and 2,596 sequences (17.6 KB) and 3,060 trips on textreal.
+
+The two bands then split on one class each. The copy *list* is wire-dictated: both decoders run the same frame, so both execute the same match triples, offsets and lengths, and the trips in the table above are the reference's trips too. A copy class can therefore only differ by its kernel, and the copy-kernel family is falsified as a family; the bulk band cannot sit on the copies at all, and it stays where R133 lane E put it, on the branch and frontend class at 0.96 to 0.97 of the reference's instructions. The stream band is the wrapped class plus the drain's instruction excess: 0.9, 1.5 and 2.9 percent of the cycle share at jsonreal zst1/zst3/zst9 against a stream-minus-bulk differential of 2.5, 2.4 and 4.1 ratio points in the round's own `dec-st` A/B, and 2.4 percent at textreal.zst3 against 1.8 points. The wrapped-generation copy is the two-generation streaming model's own cost, the reference's one-shot loop never pays it, and the census now prices it per level.
+
+### The length-specialized dispatch, priced twice
+
+The one candidate with a plausible mechanism is a match-copy kernel that skips the wide path for the short lengths: a match is at least 3 bytes and only one 16-byte chunk is needed up to 16 bytes, so the wide arm's `while d < end { copy16 }` pays a loop entry that a peeled first chunk would not. Two forms were built and both were measured on the locked position-balanced interleaved `dec-st` A/B, eight rounds per side at 500 ms per cell over jsonreal and textreal, plus an interleaved fixed-iteration `perf stat` A/B (ten decodes per cell) that cancels the harness's own overhead.
+
+The peeled arm copies the first chunk unconditionally and keeps the loop for the rest, the literal runs' own shape. It reads, as ours against base in MiB/s:
+
+<!-- prettier-ignore -->
+| cell | run 1 | run 2 |
+|---|---:|---:|
+| jsonreal.zst1 bulk | -0.41% | -0.60% |
+| jsonreal.zst1 stream | +1.85% | +2.10% |
+| jsonreal.zst3 bulk | -0.58% | -0.46% |
+| jsonreal.zst3 stream | +1.92% | +2.31% |
+| jsonreal.zst9 bulk | -1.06% | -1.26% |
+| jsonreal.zst9 stream | +1.65% | +1.88% |
+| textreal.zst1 bulk | -0.94% | -1.02% |
+| textreal.zst1 stream | +2.88% | +3.10% |
+| textreal.zst3 bulk | -2.78% | -2.30% |
+| textreal.zst3 stream | +3.29% | +3.71% |
+| textreal.zst9 bulk | -1.98% | -2.04% |
+| textreal.zst9 stream | +2.78% | +2.86% |
+
+The sign flips with the caller shape and reproduces across the two runs, so the split was re-read at instruction level: the peeled build pays *more* instructions on the bulk instantiations (+1.52 to +2.12 percent) and *fewer* on the streaming ones (-1.93 to -4.05), with the cycle deltas tracking them (+0.31 to +1.18 percent bulk, -2.00 to -3.90 stream). A copy-kernel change that adds instructions on one instantiation of the same function is a register-roll difference between the monomorphizations, not a cheaper kernel.
+
+The second form confines the peeled arm to the streaming instantiations through the existing `HEADROOM` const generic, which leaves the bulk instantiation's source path untouched. Its bulk instruction counts come back identical to base (0.03 to 0.10 percent) and its bulk cycles still read +0.38, +2.77, +2.57 and +1.36 percent, so that arm is a pure identical-code control: the build-to-build placement band on these cells is up to 2.8 percent of their cycles. Against it the streaming cells read +1.59 to +3.09 percent *slower* with +1.28 to +1.57 percent more instructions, i.e. the unconfined form's stream win was the joint roll and not the kernel. Both forms are recorded as falsified with their numbers in [negative](../negative/decoding.md); the reopen condition is a short-match form that removes instructions from the instantiation it targets, which this one does not.
