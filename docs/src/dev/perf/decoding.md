@@ -156,9 +156,30 @@ The lease mechanics: each call builds one `StageAJob` holding frozen input and p
 
 ## Miscellaneous
 
-Frames without a content checksum skip xxh64 init and update, gaining 2.7%, and the shared in-tree eight-chain implementation lives on the [encoding page](encoding.md). Verification can also be switched off per decoder with `DecoderOptions::verify_checksum(false)`, which skips the absorb and the trailer compare entirely (2026-11-21, R119): on skewed.zst19 the mt8 wall drops from 4.8 ms to 2.9 ms (6717 to 10882 MiB/s, medians of three alternating A/B runs) and mt16 lands at the same 2.9 ms, recovering the ~1.7 ms the absorb costs per 32 MiB as serial stage-B floor on restart-poor frames; the controls (json.zst3 and dll100.zst3 at mt8, verification on) stayed flat against main. Consecutive blocks in predefined mode do not rebuild FSE tables, which eliminates per-block allocation and gains 2.5%. The `StreamingDecoder::read` path decodes until the caller's buffer is full, which removed the one-block granularity and gained 2%.
+Frames without a content checksum skip the xxh64 init and the per-block update entirely, and the shared in-tree eight-chain implementation lives on the [encoding page](encoding.md). Verification can also be switched off per decoder with `DecoderOptions::verify_checksum(false)`, which skips the absorb and the trailer compare entirely (2026-11-21, R119): on skewed.zst19 the mt8 wall drops from 4.8 ms to 2.9 ms (6717 to 10882 MiB/s, medians of three alternating A/B runs) and mt16 lands at the same 2.9 ms, recovering the ~1.7 ms the absorb costs per 32 MiB as serial stage-B floor on restart-poor frames; the controls (json.zst3 and dll100.zst3 at mt8, verification on) stayed flat against main. Consecutive blocks in predefined mode do not rebuild FSE tables, which eliminates per-block allocation and gains 2.5%. The `StreamingDecoder::read` path decodes until the caller's buffer is full, which removed the one-block granularity and gained 2%.
 
 Fixed-width copies with allowed overshoot go through `copy_bytes_overshooting`, using u128 and usize whole-word loops that bypass memcpy's length dispatch. Overlapping copies that must be repeated use `repeat_in_chunks`, which performs log2 memcpys instead of `ml/offset`. Interleaved Huffman table access and output are unchecked, a change that measured about zero because branch prediction already absorbed the bounds check but was kept.
+
+## Frame checksum
+
+The decoder folds the frame's xxh64 into the decode itself, one `Xxh64::write` per block: `decode_frame_flat` (the one-shot slice entry behind `decode_all`), `decode_blocks_flat` (the streaming entry) and `decode_from_to` (the C-API entry) each absorb the output span of the block they just decoded the moment its body returns, and the MT stage-B executor absorbs each executed segment range through `StreamingChecksum::absorb_executed` in `decoding/frame_checksum.rs`. Dictionary frames decode through the ring, and `DecodeBuffer` hashes each slice it hands out, the same per-span placement one layer up. The trailer word is read and compared at the frame close on every path, and `verify_checksum(false)` skips the absorb and the compare.
+
+Every placement of the pass costs the same, because the kernel is arithmetic-bound rather than memory-bound (2026-12-08, R133 lane H). The wall share is one constant 1.6 ms per 32 MiB of output on every shape: eight position-balanced interleaved rounds of `files` at a 700 ms per-file budget, medians in MiB/s, checksummed against the same build's `--no-verify` arm:
+
+| cell | checksummed | `verify_checksum(false)` | gain |
+|---|---:|---:|---:|
+| jsonreal.zst1 | 2989 | 3508 | 17.4% |
+| jsonreal.zst3 | 3076 | 3630 | 18.0% |
+| json.zst1 | 2320 | 2630 | 13.3% |
+| json.zst3 | 2048 | 2281 | 11.3% |
+| text.zst1 | 8706 | 15385 | 76.7% |
+| text.zst3 | 11940 | 29749 | 149.2% |
+| dll100.zst1 | 1515 | 1637 | 8.1% |
+| dll100.zst3 | 1736 | 1898 | 9.3% |
+
+The share is the same absolute 1.6 ms on text.zst3, whose whole checksummed decode is 2.8 ms, and on jsonreal.zst3, whose is 10.9 ms: the pass scales with output bytes and nothing else. Callgrind's cache model on jsonreal.zst1 bulk attributes one `xxh64::Xxh64::absorb` call per block, 23.0M instructions per decode, 0.686 Ir/B, 521K D1 load misses per decode against the frame's 524K output lines, 99.3 percent of them, and 72 last-level misses per decode. Every absorb read misses L1 and hits L2 or the L3 window, and removing the miss costs nothing: a replay of the in-tree kernel over 32 MiB of output prices 1.600 ms as one whole-frame call, 1.605 as 118 KiB per-block calls, 1.606 at an unaligned block length, 1.620 over an L1-resident 16 KiB span and 1.583 over an L2-resident one (best of 20 runs each). The rate is the spec's arithmetic, two integer multiplies per 8-byte lane, 16 per 64-byte iteration at about 16 cycles of the box's multiply throughput; a probe copy of the loop with both lane multiplies dropped runs at 0.61 ms per 32 MiB. The reference pays the same kernel, 23.1M instructions against its 32.5M and 8.5M cycles against 8.7M, so the frame checksum is at parity and carries no part of the [decode gap](../bench/dec-gap.md).
+
+The two placements that could have chased L1 warmth are priced and closed: a per-run fold inside the executor's literal and match write sites costs 8.2 ms per 32 MiB at jsonreal's census of 856K sequences at 35.6 match and 3.5 literal bytes, 5.1 times the per-block pass, because each call carries about 20 cycles of framing against a 39-byte average span, and the whole-frame end-pass variant built on the tree reads 0.3 to 1.0 percent slower than the per-block one. The record and the reopening conditions are in [negative](../negative/decoding.md).
 
 ## Residual
 

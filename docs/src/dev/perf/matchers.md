@@ -247,6 +247,67 @@ The landed change is that resolve in the entry domain (`parse_fast.rs`, `resolve
 
 Locked position-balanced interleaved A/B, one core, eight rounds a side at a 250 ms cell budget, medians of `matrix --mode enc-st --parallel 1`: jsonreal.fastest 850.5 -> 860 MiB/s (+1.1 percent, per-round ranges 847-855 against 854-862) and textreal.fastest 246 -> 248 (+0.8, 245-247 against 247-250), with the fast cells flat (jsonreal.fast +0.6 inside overlapping ranges, textreal.fast -0.2), the balanced controls flat (jsonreal 197 -> 197.5, textreal 56 -> 56) and the libzstd column flat on every row (1103-1119 and 445-452).
 
+### Level-1 real-shape cell-scale attribution (R133)
+
+R130 priced the fastest row's real-cell gap on 8 MiB slices and per position; R131 lane J then moved the candidate resolve. This round re-derived the question on the whole 32 MiB payload with four instruments at once, because the row's cells straddle two regimes: on `textreal` the scan becomes increasingly overhead-bound close to libzstd while on the generated `text` shape it reaches 0.64x libzstd's instructions and 9 GiB/s. Method: whole-program `valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --dump-instr=yes`, one `prof enc 1 1` pass per binary on `bench/corpus/{textreal,jsonreal,json,text}.raw`; `perf stat` over `prof enc 1 5` on both sides (cycles, instructions, branch misses, L1 and dTLB load misses, frontend stalls; LLC and backend-stall counters are unavailable on this host); the `scan_census` counters at cell scale; and for the reference side libzstd 1.6.0 built from the `zstd-sys` 2.2.0 sources at `-O2 -g` behind a one-shot `ZSTD_compressCCtx` harness, with the fast row's events counted by a throwaway patch in `ZSTD_compressBlock_fast_noDict_generic` (iterations, emits, match bytes, rep emits). The census reproduces `seqstats` exactly, and the C counters reproduce the two `seqstats --ref-frame` sequence counts (1,996,913 and 852,537). The reference source at `/root/programs/fork/zstd` d9c0c7e2 reads the same extends and a 7 percent lighter body on both shapes (scan 627.09M textreal, 217.42M jsonreal against 674.95M and 233.94M here, extends 203.99M and 91.79M identical), so the `zstd-sys` copy's `compiler.h` patch only changes the body's inlining.
+
+Events per encode (32 MiB, level 1, bulk single-thread):
+
+| Cell | ours pairs | ours positions | ours seqs | mean ML | ours match bytes | C pairs | C positions | C seqs | C match bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal | 5,187,110 | 10,374,220 | 2,434,333 | 9.57 | 23.29M | 7,977,577 | 15,955,154 | 1,996,913 | 21.21M |
+| jsonreal | 1,453,779 | 2,907,302 | 901,183 | 34.25 | 30.87M | 2,205,645 | 4,411,290 | 852,537 | 30.56M |
+| json | 2,436,815 | 4,873,373 | 1,652,431 | 17.28 | 28.55M | 3,371,186 | 6,742,372 | 1,618,910 | 28.75M |
+| text | 43,312 | 86,489 | 28,376 | 621.65 | 17.63M | 54,082 | 108,164 | 25,970 | 33.49M |
+
+Instruction attribution per encode (M Ir), by callgrind self cost, ours `start_matching_fast` / `insert_covered_fast` against C's `ZSTD_compressBlock_fast` (body) and the inlined `ZSTD_count`/`ZSTD_storeSeq`/`MEM_read*` primitives (extends):
+
+| Cell | side | spine excl. extends | extends | covered fill | emit, pack and entropy | total |
+|---|---|---:|---:|---:|---:|---:|
+| textreal | ours | 841.97 | 148.50 | 175.32 | 417.78 | 1583.57 |
+| textreal | libzstd | 470.96 | 203.99 | 0 | 470.62 | 1145.57 |
+| jsonreal | ours | 243.44 | 61.08 | 61.99 | 154.29 | 520.79 |
+| jsonreal | libzstd | 142.15 | 91.79 | 0 | 188.61 | 422.55 |
+| json | ours | 462.63 | 77.59 | 156.12 | 255.49 | 951.82 |
+| json | libzstd | 231.40 | 134.91 | 0 | 305.13 | 671.45 |
+| text | ours | 7.45 | 16.67 | 2.38 | 14.24 | 40.73 |
+| text | libzstd | 3.86 | 35.18 | 0 | 24.47 | 63.52 |
+
+Per-unit prices, the same cells divided by their own events:
+
+| Unit | textreal ours | textreal libzstd | x | jsonreal ours | jsonreal libzstd | x |
+|---|---:|---:|---:|---:|---:|---:|
+| spine per probed position | 81.2 | 29.5 | 2.75 | 83.7 | 32.2 | 2.60 |
+| extends per probed position | 14.3 | 12.8 | 1.12 | 21.0 | 20.8 | 1.01 |
+| extends per match byte | 6.38 | 9.62 | 0.66 | 1.98 | 3.00 | 0.66 |
+| covered fill per emitted sequence | 72.0 | 0 | - | 68.8 | 0 | - |
+| emit, pack and entropy per emitted sequence | 171.6 | 235.7 | 0.73 | 171.2 | 221.2 | 0.77 |
+| tail (fill + emit) per emitted sequence | 243.6 | 235.7 | 1.03 | 240.0 | 221.2 | 1.08 |
+| whole encode per probed position | 152.6 | 71.8 | 2.13 | 179.1 | 95.8 | 1.87 |
+| whole encode per emitted sequence | 650.5 | 573.7 | 1.13 | 577.9 | 495.6 | 1.17 |
+
+The divergence is neither the search length nor the per-sequence machinery behind a different price: the spine pays 81.2 and 83.7 Ir per probed position on the two real shapes, 3 percent apart, and the emit tail 171.6 and 171.2 per emitted sequence, against libzstd's 29.5 and 32.2 and its 235.7 and 221.2. The only two unit prices that do separate the shapes favor textreal, and neither is a loss: its extends are shorter, 14.3 against 21.0 Ir per position and 6.38 against 1.98 per match byte at equal per-byte parity with libzstd, and its covered fill runs on a shorter span, 72.0 against 68.8 per sequence. The excess is therefore the event volume times those prices. Textreal carries 3.57 times jsonreal's probed positions and 2.40 times its covered inserts for the same 32 MiB, so the 438.0M Ir excess over libzstd (x1.382) decomposes as spine +371.0M, covered fill +175.3M, extends -55.5M and emit tail -52.8M, and jsonreal's 98.2M excess (x1.233) as +101.3M, +62.0M, -30.7M and -34.4M. Both cells' largest term is the spine at x2.60-2.75 excluding extends, which is the R130 census's shape-invariant verdict re-derived per position on the whole payload; what changes between the cells is only how many times that price is paid. The generated `text` cell inverts for the same reason: 86,489 probed positions against textreal's 10.4M, with extends at 69 percent of its scan (16.67M of 24.12M) and cheaper per byte than libzstd's.
+
+`perf stat`, per encode (five iterations, whole process, both sides the same harness shape):
+
+| Metric | textreal ours | textreal libzstd | jsonreal ours | jsonreal libzstd |
+|---|---:|---:|---:|---:|
+| wall, MiB/s | 248 | 473 | 858 | 1177 |
+| cycles | 695.2M | 381.6M | 218.4M | 161.7M |
+| instructions | 1611.9M | 1152.2M | 535.1M | 422.6M |
+| IPC | 2.32 | 3.02 | 2.45 | 2.61 |
+| branch misses | 10.51M | 3.98M | 2.88M | 1.95M |
+| branch misses per 1k instructions | 6.52 | 3.45 | 5.39 | 4.62 |
+| L1 load misses | 28.61M | 33.48M | 9.20M | 9.44M |
+| dTLB load misses | 19.3K | 19.3K | 20.4K | 16.0K |
+| frontend stall cycles | 110.1M | 38.6M | 39.9M | 23.0M |
+
+The wall ratio is the instruction ratio times a CPI ratio, and the CPI term is textreal's alone: 1.399 x 1.302 = 1.82 on textreal against 1.266 x 1.067 = 1.35 on jsonreal (the 1.91 and 1.37 wall readings carry the harness's own non-encode cycles), with the rest of each reading in the cache-miss and frontend-stall columns. The branch data is the whole of it: textreal pays 6.52 branch misses per 1k instructions against libzstd's 3.45, on 1.40 times its branch count, while jsonreal is at 1.17x. Callgrind's branch simulator splits the same total by region on textreal: 12.66M mispredicts at 8.1 percent of 155.4M branches for ours against 4.05M at 3.6 percent of 111.3M for libzstd, of which the scan spine owns 7.35M (58 percent), the covered fill 2.59M (20 percent), the extend path 1.55M and the head tables 0.70M; libzstd's own body owns 2.92M of its 4.05M. Sampled on the retired-misprediction counter (`perf record -e ex_ret_brn_misp`), the same binary puts 76.5 percent of the mispredicting samples in the spine and 13.5 percent in the covered fill. Per emitted sequence the spine therefore pays 3.02 mispredicts against libzstd's 1.46, and the fill another 1.06 that libzstd has no counterpart for.
+
+That is the row's remaining ledger: 438.0M instructions of which 371.0M is the spine's body and 175.3M the covered fill, partly financed by 108.3M of extends and emit tail we win, plus 6.5M extra mispredicts worth about 100 to 120M cycles, 14 to 17 percent of the cell's wall. The candidate prices and every recorded kill they restate are in the [matcher negative results](../negative/matchers.md#level-1-real-shape-candidates-at-cell-scale-r133).
+
+Reproduction. `cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints one census block per file; the attribution build is `CARGO_TARGET_DIR=/tmp/target-dbg RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench` under `valgrind --tool=callgrind`, and `callgrind_annotate --inclusive=no --threshold=100 --show=Ir,Bc,Bcm` gives the per-symbol rows. The C side is `gcc -O2 -g -fPIC` over `zstd/lib/{common,compress,decompress,dictBuilder}/*.c` plus `common/xxhash.c` with `-DXXH_NAMESPACE=ZSTD_` (the `zstd-sys` copy ships no Makefile), behind a `ZSTD_compressCCtx` one-shot with a fresh context per iteration; `perf stat -e cycles,instructions,branch-misses,L1-dcache-load-misses,dTLB-load-misses,stalled-cycles-frontend` over five iterations of the same binary pair gives the wall table.
+
 ## Fast
 
 ### Tier choice and skeleton

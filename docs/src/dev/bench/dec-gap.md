@@ -313,3 +313,63 @@ It is a loss on every real cell. The locked position-balanced A/B, four alternat
 | textreal.zst3 | 1646.5 | 1618 | -1.7% |
 
 The single-thread hoist cannot pay because it creates no overlap: the tables are built earlier in program order, but the block body's execute loop is hundreds of thousands of instructions, far past any reorder window, so the same serial work moves and the pass adds the duplicate section-header parse on top. The prefetch is therefore a falsification with its numbers, and the form that could overlap is a producer off the executing thread, priced by the cycle shares above at 12.6 to 14.0 percent of a jsonreal decode and fenced by the per-block table handoff: the consumer reads its block's whole packed slot set (10 KB of sequence slots plus the Huffman table) out of the producer's core, the ownership-transfer class R130's in-dst zone entry measured. The record is in [negative decoding](../negative/decoding.md).
+
+## The per-site rebuild attribution
+
+Todo 54 carried the chains' remaining cycle excess as latency and asked for a per-site miss and stall attribution before another instruction diet. The R131 probe had already read the chains as volume-proportional; the 2026-12-08 R133 probe re-measured the same question per site and per cache level on this host, so the row closes on a measurement rather than on an inference.
+
+The harness is one throwaway binary carrying both implementations, which removes the cross-process differential: our side decodes through `FrameDecoder::decode_all` and through `StreamingDecoder` with 64 KiB pulls, the reference through the zstd crate's `bulk::Decompressor::decompress_to_buffer` and `stream::read::Decoder`, the exact forms the matrix cells time, so the reference column here is the matrix's own libzstd 1.6.0 and not a second build. Every process knows the raw length from its caller and runs no calibration decode, so callgrind's per-function costs divide straight to per decode. Callgrind runs at one and three iterations with `--cache-sim=yes --branch-sim=yes` and the box's cache geometry (D1 32 KiB 8-way, LL 32 MiB 16-way = its L3), and every figure below is the per-function 3-minus-1 diff. `perf stat` runs in four-event groups so nothing is multiplexed, twenty iterations per cell. `perf record` samples at 8 kHz with `--inline` for the stall and miss shares, six iterations per cell.
+
+The frames are the same 33.55 MB of output at jsonreal.zst1/3/9 and textreal.zst3, over 284/271/379/262 entropy-coded blocks, so a block averages 118.1/123.8/88.5/128.1 KiB of output and 15.1/13.7/8.3/45.4 KiB of compressed input. Every figure labelled per block below is the per-decode figure divided by that count.
+
+Per decode, both sides and both shapes, from `perf stat`:
+
+| cell | side | cycles | Ir | IPC | branch misses | frontend stalls | L1 load misses | L2 misses | DRAM fills | dTLB misses |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 bulk | ours | 67.9M | 189.9M | 2.80 | 829K | 10084K | 2464K | 118K | 661K | 13K |
+| jsonreal.zst1 bulk | ref | 65.3M | 196.0M | 3.00 | 736K | 8840K | 2402K | 122K | 770K | 13K |
+| jsonreal.zst1 bulk | x | 1.04 | 0.97 | 0.93 | 1.13 | 1.14 | 1.03 | 0.97 | 0.86 | 1.00 |
+| jsonreal.zst3 bulk | ours | 66.3M | 185.9M | 2.80 | 781K | 9623K | 2734K | 201K | 961K | 13K |
+| jsonreal.zst3 bulk | ref | 65.8M | 193.9M | 2.95 | 717K | 8664K | 2675K | 216K | 1067K | 13K |
+| jsonreal.zst3 bulk | x | 1.01 | 0.96 | 0.95 | 1.09 | 1.11 | 1.02 | 0.93 | 0.90 | 1.01 |
+| jsonreal.zst9 bulk | ours | 61.8M | 166.4M | 2.69 | 679K | 9013K | 2742K | 316K | 961K | 13K |
+| jsonreal.zst9 bulk | ref | 61.5M | 173.4M | 2.82 | 596K | 7892K | 2675K | 337K | 1071K | 13K |
+| jsonreal.zst9 bulk | x | 1.01 | 0.96 | 0.95 | 1.14 | 1.14 | 1.03 | 0.94 | 0.90 | 1.00 |
+| textreal.zst3 bulk | ours | 116.4M | 494.1M | 4.24 | 530K | 8088K | 5018K | 327K | 3241K | 15K |
+| textreal.zst3 bulk | ref | 131.3M | 528.1M | 4.02 | 497K | 7869K | 5049K | 320K | 3289K | 15K |
+| textreal.zst3 bulk | x | 0.89 | 0.94 | 1.05 | 1.07 | 1.03 | 0.99 | 1.02 | 0.99 | 0.99 |
+| jsonreal.zst1 stream | ours | 64.9M | 199.3M | 3.07 | 811K | 8440K | 3474K | 99K | 1852K | 5K |
+| jsonreal.zst1 stream | ref | 63.1M | 195.9M | 3.11 | 721K | 7942K | 3425K | 102K | 1890K | 8K |
+| jsonreal.zst1 stream | x | 1.03 | 1.02 | 0.99 | 1.12 | 1.06 | 1.01 | 0.97 | 0.98 | 0.63 |
+| jsonreal.zst3 stream | ours | 64.6M | 198.2M | 3.07 | 817K | 8363K | 3768K | 221K | 2180K | 24K |
+| jsonreal.zst3 stream | ref | 64.8M | 194.6M | 3.00 | 767K | 8680K | 3700K | 248K | 2181K | 27K |
+| jsonreal.zst3 stream | x | 1.00 | 1.02 | 1.02 | 1.06 | 0.96 | 1.02 | 0.89 | 1.00 | 0.87 |
+| jsonreal.zst9 stream | ours | 60.8M | 178.5M | 2.93 | 732K | 8451K | 3802K | 344K | 2211K | 30K |
+| jsonreal.zst9 stream | ref | 59.6M | 174.7M | 2.93 | 668K | 8131K | 3667K | 346K | 2159K | 29K |
+| jsonreal.zst9 stream | x | 1.02 | 1.02 | 1.00 | 1.10 | 1.04 | 1.04 | 0.99 | 1.02 | 1.06 |
+| textreal.zst3 stream | ours | 121.8M | 533.9M | 4.38 | 650K | 7794K | 6375K | 390K | 4637K | 55K |
+| textreal.zst3 stream | ref | 136.3M | 532.3M | 3.90 | 700K | 9035K | 6428K | 494K | 4715K | 69K |
+| textreal.zst3 stream | x | 0.89 | 1.00 | 1.12 | 0.93 | 0.86 | 0.99 | 0.79 | 0.98 | 0.80 |
+
+The band reproduces on this driver: jsonreal reads x1.04/1.01/1.01 on the bulk cell's cycles and x1.03/1.00/1.02 on the stream cell's, with whole-frame Ir at 0.96 to 0.97 of the reference's in bulk and 1.02 in stream, so the bulk side's instruction premise inverts exactly as the R127 and R130 rounds recorded. The two counters that run above the reference on every jsonreal cell and both shapes are branch misses, 1.06 to 1.14, and frontend stalls, 1.03 to 1.14, which is where the bulk cell's whole cycle band lives. The memory side runs the other way: L1 load misses 0.99 to 1.04, L2 missing requests 0.89 to 1.02, DRAM fills 0.86 to 1.02 and dTLB misses at parity, so no memory-side residue exists at the whole-decode scale either. textreal.zst3 wins the band its own way, x0.89 on cycles with 0.94 to 1.00 of the reference's instructions.
+
+The per-site chain split, jsonreal.zst1 bulk, both sides, with the calls the wire format dictates. Our inlined bodies are the two sites callgrind folds into their caller, `read_weights` and `build_x2_table`, so their rows come from a measurement-only build with `#[inline(never)]` on exactly those two functions; every other row is the live build. The patch moves the two call boundaries and nothing else, and the chain's own total reads 24.9M Ir on it against 25.1M on the live build:
+
+| site | builds/block | our Ir/build | ref Ir/build | x | our Ir/block | L1 misses/block | L3 misses/block | store misses/block |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| literals header parse + dispatch (`prepare_section_table` self, `parse_sections_body`) | 1 | 5,094 | 119 | — | 5.1K | 3.1 | 1.1 | 3.0 |
+| weights description (`read_weights` vs `HUF_readStats_wksp`) | 1.00 | 12,953 | 8,212 | 1.58 | 12.9K | 3.2 | 1.2 | 25.0 |
+| X2 Huffman fill (`build_x2_table` vs `HUF_readDTableX2_wksp` net of its `readStats`) | 0.85 | 19,804 | 12,970 | 1.53 | 16.7K | 0.9 | 0 | 148 |
+| X1 Huffman fill (`fill_decode_tables`) | 0.15 | 4,531 | 4,176 | 1.09 | 0.7K | 0.3 | 0 | 7.7 |
+| sequence description parse (`read_probabilities` vs `FSE_readNCount`) | 3.00 | 3,013 | 1,313 | 2.29 | 9.0K | 2.3 | 1.2 | 13.8 |
+| sequence FSE build (`build_packed_table` vs `ZSTD_buildFSETable_body`) | 3.00 | 14,252 | 11,273 | 1.26 | 42.8K | 14.7 | 0.03 | 149 |
+| per-block reset (`SeqDecoder::new` + `FSEDecoder::init_state`) | 1 | 349 | 119 | 2.93 | 0.4K | 2.0 | 1.2 | 1.0 |
+| chain total | | | | 1.53 | 87.6K | 24.6 | 3.6 | 332 |
+
+Per decode that is 24.9M instructions of rebuild machinery, 25.1M including the sequence section's own glue, against the reference's 16.4M, x1.53, and per block 87.6K against 57.9K. The per-build ratios land where the round's diet left them: the sequence FSE build at 1.26x, the X1 fill at 1.09x, the weights description at 1.58x, the sequence description parse at 2.29x, the X2 fill at 1.53x on this build. The shapes agree: jsonreal.zst3 x1.51, jsonreal.zst9 x1.55 and textreal.zst3 x1.53 on the same chain total, so nothing here is a jsonreal-specific geometry.
+
+Where the misses and the stalls land, per block, from the callgrind cache model and the `perf` samples on the same decode. The chain is 12.6 percent of the decode's cycles and 13.2 percent of its instructions, but it takes 24.6 of the frame's 1789 L1 load misses, 3.6 of its 235 L3 misses and 332 of its 2369 store-allocate misses per block, so its miss density is 0.01 to 0.14 of the frame's and the misses sit in the two places the R131 probe named: the executor, 59.5 percent of the L1-load-miss samples, and the checksum's sequential reread of the output, 22.7 percent, with the X2 literal loop taking 4.8. The stall classes split the same way: the executor carries 85.8 percent of the frontend-stall samples, 68.9 percent of the no-retire-load class and 55.2 percent of the no-retire-other class, and the four rebuild symbols together carry 4.0 percent of the frontend-stall samples and 10.2 percent of the no-retire-other class against their 12.6 percent cycle share, both below it, with the inlined fills resolving to their caller in the unwind and so under-reading in these shares. One site runs above the chain's own figures: the sequence FSE build holds 9.5 percent of the no-retire-other class at a 4.5 percent cycle share, 2.1x, which is the spread's data-dependent position walk and is worth at most 0.4M cycles of the 3.85M that class reads per decode.
+
+That fixes the dependency chain's length in misses per block, which is what the row asked for: parse to weights to Huffman to sequence tables to decode is 24.6 L1 load misses and 3.6 L3 misses per block in total, and no stage carries more than 1.2 L3 misses, because the whole descriptor set of one block is 100 to 200 bytes, two to three lines, and it arrives in the same block-body fetch the section parse reads. Priced at the box's ~300-cycle DRAM latency the chain's entire memory bill is under 1.1K cycles per block against 87.6K instructions at the chain's measured 0.95 to 1.07 cycles/Ir, about 29K cycles. The chain is 26x more issue-bound than latency-bound, and the remaining per-build excess is per-slot body volume: the sequence spread's two passes over 512 slots, the X2 fill's class-pair stores and the two description readers' per-code walks. That closes the row's latency assumption as falsified and leaves the chain where the diet rounds put it, an instruction-volume residue inside a frame that already reads below the reference's instruction count.
+
+The three candidate forms the row named are priced against those numbers on the [negative](../negative/decoding.md) page: a cross-block software-pipelined rebuild, a one-pass table representation, and a prefetch of the next block's description bytes. None clears its own arithmetic and none was built.
