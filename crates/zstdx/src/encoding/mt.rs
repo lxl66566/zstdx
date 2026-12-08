@@ -785,72 +785,85 @@ pub fn compress_slice_mt(
             });
         }
 
-        // The reach-band shared row-strip build on the calling thread
-        // while the workers encode: one grid fill over the union of the
-        // substitution jobs' reach strips, published as a single final
-        // snapshot every later job adopts. Job zero never reads it. The
-        // build's span posts on its own caller-side counter for the same
-        // reason the shared prefix fill's does: posting-thread work the
-        // per-job spans cannot see.
-        if let Some(gate) = &shared_gate {
-            #[cfg(feature = "job_trace")]
-            let trace_row = std::time::Instant::now();
-            let union_end = (n_jobs - 1) * job_size;
-            let mut bstate = take_slice_state(level, shape, choice, LdmArming::Job);
-            prepare_job_state(
-                &mut bstate,
-                level,
-                shape,
-                choice,
-                LdmArming::Job,
-                0,
-                ldm_mode,
-                bal_head,
-                bt_domain,
-            );
-            bstate
-                .matcher
-                .fill_row_strip_shared_build(&src[..union_end], 0);
-            let shared = Arc::new(bstate.matcher.row_strip_snapshot());
-            return_slice_state(bstate);
-            #[cfg(feature = "job_trace")]
-            crate::encoding::job_trace::add_row_build(trace_row);
-            *gate.lock() = Some(shared);
-            gate.notify_all();
-        }
-
-        // Build the shared prefix fill on the calling thread while the
-        // workers encode: one sequential fill to the median boundary in
-        // place of the tail jobs' redundant whole-prefix fills. The
-        // no-build capture skips this entirely — its jobs never wait for
-        // a snapshot, so a serial fill here would only extend the wall.
-        if let Some(plan) = &spf {
-            #[cfg(feature = "job_trace")]
-            let trace_spf = std::time::Instant::now();
-            // Caller-side span, its own counter (see Snapshot::spf_build_ns):
-            // the build is posting-thread work that the per-job prefill
-            // spans cannot see.
-            match plan {
-                PrefixPlan::Whole { med, share } => {
-                    let build = build_prefix_snapshot(src, level, shape, *med, ldm_mode)
-                        .map(|(upto, snapshot)| PrefixBuild { upto, snapshot });
-                    *share.lock() = build;
-                    share.notify_all();
-                },
-                // The windowed band's LDM-only build: one sequential fill
-                // of the prefix, publishing a snapshot at every cadence
-                // step so each adopting job's own remainder fill stays
-                // bounded wherever the build has reached when the job's
-                // worker picks it up. The final done flag's wake goes out
-                // inside the build.
-                PrefixPlan::Windowed(w) => {
-                    build_ldm_prefix_chain(src, level, shape, w, ldm_mode);
-                },
-                PrefixPlan::SelfFill { .. } => {},
+        // The calling thread's builds run inside the single panic-parking
+        // entry (see `run_caller_builds`): a build panic parks its payload
+        // in the pool's poison slot and wakes every adopter class, so the
+        // scope's join drains instead of waiting on a publish that will
+        // never come. A new build site goes inside this closure.
+        run_caller_builds(&poison, &broadcast_poison, || {
+            // The reach-band shared row-strip build on the calling thread
+            // while the workers encode: one grid fill over the union of the
+            // substitution jobs' reach strips, published as a single final
+            // snapshot every later job adopts. Job zero never reads it. The
+            // build's span posts on its own caller-side counter for the same
+            // reason the shared prefix fill's does: posting-thread work the
+            // per-job spans cannot see.
+            if let Some(gate) = &shared_gate {
+                #[cfg(feature = "job_trace")]
+                let trace_row = std::time::Instant::now();
+                let union_end = (n_jobs - 1) * job_size;
+                let mut bstate = take_slice_state(level, shape, choice, LdmArming::Job);
+                prepare_job_state(
+                    &mut bstate,
+                    level,
+                    shape,
+                    choice,
+                    LdmArming::Job,
+                    0,
+                    ldm_mode,
+                    bal_head,
+                    bt_domain,
+                );
+                bstate
+                    .matcher
+                    .fill_row_strip_shared_build(&src[..union_end], 0);
+                // The build finished with every adopter parked; the publish
+                // step is where the armed panic fires (see `BUILD_PANIC_INPUT`).
+                #[cfg(test)]
+                assert!(!build_panic_armed(src), "injected shared build panic");
+                let shared = Arc::new(bstate.matcher.row_strip_snapshot());
+                return_slice_state(bstate);
+                #[cfg(feature = "job_trace")]
+                crate::encoding::job_trace::add_row_build(trace_row);
+                *gate.lock() = Some(shared);
+                gate.notify_all();
             }
-            #[cfg(feature = "job_trace")]
-            super::job_trace::add_spf_build(trace_spf);
-        }
+
+            // Build the shared prefix fill on the calling thread while the
+            // workers encode: one sequential fill to the median boundary in
+            // place of the tail jobs' redundant whole-prefix fills. The
+            // no-build capture skips this entirely — its jobs never wait for
+            // a snapshot, so a serial fill here would only extend the wall.
+            if let Some(plan) = &spf {
+                #[cfg(feature = "job_trace")]
+                let trace_spf = std::time::Instant::now();
+                // Caller-side span, its own counter (see Snapshot::spf_build_ns):
+                // the build is posting-thread work that the per-job prefill
+                // spans cannot see.
+                match plan {
+                    PrefixPlan::Whole { med, share } => {
+                        let build = build_prefix_snapshot(src, level, shape, *med, ldm_mode)
+                            .map(|(upto, snapshot)| PrefixBuild { upto, snapshot });
+                        #[cfg(test)]
+                        assert!(!build_panic_armed(src), "injected shared build panic");
+                        *share.lock() = build;
+                        share.notify_all();
+                    },
+                    // The windowed band's LDM-only build: one sequential fill
+                    // of the prefix, publishing a snapshot at every cadence
+                    // step so each adopting job's own remainder fill stays
+                    // bounded wherever the build has reached when the job's
+                    // worker picks it up. The final done flag's wake goes out
+                    // inside the build.
+                    PrefixPlan::Windowed(w) => {
+                        build_ldm_prefix_chain(src, level, shape, w, ldm_mode);
+                    },
+                    PrefixPlan::SelfFill { .. } => {},
+                }
+                #[cfg(feature = "job_trace")]
+                super::job_trace::add_spf_build(trace_spf);
+            }
+        });
 
         // The frame checksum is independent of the job split; hash it while
         // the workers are still busy.
@@ -1625,6 +1638,29 @@ impl JobSpfOwned<'_> {
     }
 }
 
+/// Run the calling thread's builds under the pool's panic protocol: a panic
+/// in any build parks its payload in the pool's poison slot and wakes every
+/// adopter class, so the scope's join drains instead of parking on a publish
+/// that will never come; the parked payload resumes to the caller after the
+/// join. This is the one entry for caller-side builds (the shared row strip
+/// and both prefix plans) — a new build site belongs inside the closure,
+/// never beside it.
+fn run_caller_builds(
+    poison: &Mutex<Option<alloc::boxed::Box<dyn std::any::Any + Send>>>,
+    broadcast_poison: &dyn Fn(),
+    builds: impl FnOnce(),
+) {
+    let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(builds)) else {
+        return;
+    };
+    if let Ok(mut p) = poison.lock()
+        && p.is_none()
+    {
+        *p = Some(payload);
+    }
+    broadcast_poison();
+}
+
 /// The serial LDM feed's publication state (the opt rows' far class): one
 /// frame-continuous generation appends far sequences in split order while
 /// `published` advances per block chunk, so a job's span is final once
@@ -1644,6 +1680,32 @@ struct LdmFeedGate {
 #[cfg(test)]
 static FEED_PANIC_INPUT: core::sync::atomic::AtomicPtr<u8> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Test injection: the input base address whose calling-thread builds panic
+/// instead of running (null disables), keyed like `FEED_PANIC_INPUT`.
+#[cfg(test)]
+static BUILD_PANIC_INPUT: core::sync::atomic::AtomicPtr<u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Whether this input's calling-thread builds are armed to panic (see
+/// `BUILD_PANIC_INPUT`).
+#[cfg(test)]
+pub(crate) fn build_panic_armed(src: &[u8]) -> bool {
+    let armed = BUILD_PANIC_INPUT.load(Ordering::Relaxed);
+    !armed.is_null() && armed.cast_const() == src.as_ptr()
+}
+
+/// Adopters that observed the pool poison inside a wait and returned instead
+/// of parking again. The caller-build panic test reads the count, so the pin
+/// does not depend on wall time for the wakeup itself.
+#[cfg(test)]
+pub(crate) static POISON_WAKE_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn note_poison_wake() {
+    POISON_WAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+}
 
 /// One frame-continuous LDM generation pass over the whole declared input
 /// (the serial feed, R89 map): chunk-bounded forward counts like the
@@ -2223,6 +2285,8 @@ fn wait_prefix_build(
             return Some((build.upto, Arc::clone(&build.snapshot)));
         }
         if poison.lock().unwrap().is_some() {
+            #[cfg(test)]
+            note_poison_wake();
             return None;
         }
         guard = share.wait(guard);
@@ -2264,6 +2328,8 @@ fn wait_ldm_snapshot(
                 .cloned();
         }
         if poison.lock().unwrap().is_some() {
+            #[cfg(test)]
+            note_poison_wake();
             return None;
         }
         guard = plan.share.wait(guard);
@@ -3738,6 +3804,80 @@ mod tests {
             .decode_all(&frame, &mut out)
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((n, &out[..n]), (data.len(), &data[..]));
+    }
+
+    /// A panic in the calling thread's shared builds must surface to the
+    /// encode caller: the payload parks in the pool's poison slot, the parked
+    /// adopters see it and drain their slots, the assembly completes, and the
+    /// scope end resumes the unwind. Without the parking entry the scope's
+    /// join waits forever on a publish that will never come, so the encode
+    /// rides a watchdog that fails the test instead of stalling the suite.
+    #[test]
+    fn caller_build_panic_surfaces_and_pool_recovers() {
+        use core::sync::atomic::Ordering;
+
+        let _mem = heavy_mem(HeavyMem::Mid);
+        // One case per calling-thread build: the shared row strip (adopters
+        // park in `SharedRowStripGate::wait`) and the whole-prefix build
+        // (`wait_prefix_build`). The fixtures are the arming classes
+        // `shared_row_strip_bulk_mt_is_pooled_deterministic` and
+        // `mt_midsize_prefix_ldm_keeps_far_repeats` run.
+        for (label, len, workers, adopters) in [
+            ("row strip", 16 << 20, 8, 3),
+            ("whole prefix", (16 << 20) + (512 << 10), 8, 1),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let src = pattern_head(len);
+                let woke = super::POISON_WAKE_COUNT.load(Ordering::Relaxed);
+                super::BUILD_PANIC_INPUT.store(src.as_ptr().cast_mut(), Ordering::Relaxed);
+                let blown = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    compress_slice_mt(
+                        &src,
+                        Level::Balanced,
+                        false,
+                        workers,
+                        None,
+                        None,
+                        None,
+                        crate::LdmMode::Auto,
+                    )
+                }));
+                super::BUILD_PANIC_INPUT.store(core::ptr::null_mut(), Ordering::Relaxed);
+                let payload = blown.expect_err("the build panic must surface to the caller");
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+                assert_eq!(msg, Some("injected shared build panic"), "{label}");
+                let woke = super::POISON_WAKE_COUNT.load(Ordering::Relaxed) - woke;
+                assert!(
+                    woke >= adopters,
+                    "{label}: {woke} adopters woke off the poison, expected at least {adopters}"
+                );
+                // Pool recovery: the poisoned frame's builder states leaked
+                // on the unwind, and the next frame must not stall on them.
+                let frame = compress_slice_mt(
+                    &src,
+                    Level::Balanced,
+                    false,
+                    workers,
+                    None,
+                    None,
+                    None,
+                    crate::LdmMode::Auto,
+                );
+                let mut back = vec![0u8; src.len()];
+                let n = FrameDecoder::new().decode_all(&frame, &mut back).unwrap();
+                assert_eq!((n, &back[..n]), (src.len(), &src[..]), "{label}");
+                let _ = tx.send(());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_secs(30)).is_ok(),
+                "{label}: the build panic deadlocked the pool join"
+            );
+            handle.join().unwrap();
+        }
     }
 
     /// Text-like data: repeating vocabulary with variation, so matches,

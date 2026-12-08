@@ -1022,6 +1022,8 @@ impl SharedRowStripGate<'_> {
                 return Some(Arc::clone(shared));
             }
             if self.poison.lock().unwrap().is_some() {
+                #[cfg(test)]
+                crate::encoding::mt::note_poison_wake();
                 return None;
             }
             guard = self.share.wait(guard);
