@@ -45,7 +45,11 @@ fetch() { # fetch <url> <sha256> <dest>
 
 if [ ! -f jsonreal.raw ]; then
 	fetch "$GH_URL" "$GH_SHA" gh.json.gz
-	gzip -cd ".tmp.gh.json.gz" | head -c $SZ >.jsonreal.tmp
+	# truncate from a decompressed file: piping into `head` kills gzip with
+	# SIGPIPE, which `pipefail` turns into a script exit
+	gzip -cd ".tmp.gh.json.gz" >.tmp.gh.json
+	head -c $SZ .tmp.gh.json >.jsonreal.tmp
+	rm -f .tmp.gh.json
 	mv .jsonreal.tmp jsonreal.raw
 fi
 

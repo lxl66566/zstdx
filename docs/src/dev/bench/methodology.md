@@ -39,13 +39,14 @@ The common harness in `src/common.rs` provides per-round interleaving, warmup, a
 
 ## Procedure for a pass
 
-1. Lock the machine and run the whole pass in one session. Use the shared lock file so a co-tenant run cannot contaminate a cell, because cross-session absolutes drift. `bash bench/pass.sh all` is the driver: one release build, every section against the prebuilt binary under the lock, per-section walls in the summary.
+1. Lock the machine and run the whole pass in one session. Use the shared lock file so a co-tenant run cannot contaminate a cell, because cross-session absolutes drift. `bash bench/pass.sh all` is the driver: one release build, every section against the prebuilt binary under the lock, per-section walls in the summary. The daily set ends with the `micro` section, which records the tourbillon pair table and its verdict counts; it fails the pass only through its delta gate (`--baseline`), never on the suite's absolute verdicts.
 2. Confirm the workspace tests are green and build in release with codegen-units set to 1. The measurement is only meaningful on the shipped profile.
 3. Pick the smallest subcommand that answers the question. Use `ratio` for output sizes, `matrix` with a mode filter for speed, `small` for payloads from 1 KiB to 1 MiB, and `prof` for single-side attribution.
 4. Gate output changes with sizes first. Run `ratio` after every encoder-touching change because it is single-pass, parallel and deterministic, taking about a minute for the full sweep, and diff two captures to attribute size changes. For changes that must not alter output at all, `dump` plus `cmp -r` is the byte-exact gate.
 5. Gate stream-path changes with the stream differential dump. Run `dump <dir> --all-levels --stream` per build and `diff -r` the two directories, which covers 120 frames from 5 shapes by 6 levels by four stream modes. Every frame is roundtrip and interop-gated in-tool. Use this instead of scratch emit-frame loops.
 6. Measure speed with interleaving, warmup and medians, never with a single run. Repeat the measurement a second time before drawing a conclusion, and across times of day trust only a back-to-back same-machine A/B.
 7. Archive the raw table when a pass completes, and record the commit, date, machine, flags and per-side budget beside it.
+8. Compare the tourbillon pairs through their delta gate, keyed on the binary fingerprint, never by eye against an older table: the gate refuses a baseline from another host or another binary, and a movement report is a request for the second run rule 1 already asks for.
 
 The stream differential gate has four sanctioned divergences from the bulk dump. Unpledged MT rides the Growing grid keyed on `--workers`, so never diff across worker counts. Pledged MT differs only on the Balanced row, which covers skewed and text level 9, because the reach probe's stream and bulk verdicts split. Pledged single-thread differs by the 4-byte FCS header field. The open cells have no byte-equal bulk counterpart.
 
@@ -59,6 +60,7 @@ Several one-off tools were deleted because the remaining subcommands cover them.
 4. Judge late-stage micro changes by `perf stat` instruction counts, because wall-clock swings of ±5% to ±25% are usually layout or scheduling noise. Judge end-to-end changes by interleaved wall-clock. Gungraun instruction comparisons are valid only within one build lineage, because rebuilding the same source in a fresh worktree shifts crate hashes and inlining by up to about ±0.9% of instructions. The measurement on 2026-09-23 read json fastest at 30.98M against 31.34M for identical source. Re-baseline the comparison column in the same worktree before reading a delta.
 5. Run small-load criteria as a single-shape, single-size process. Allocator cross-contamination can distort the result by 3x.
 6. For loads in the 10 GB/s class such as text.zst3 and text.zst9, look at cycles rather than wall-clock, or trust only cells below 9 GB/s.
+7. Interleaved pair ratios cancel drift between their two arms, not between two runs. The tourbillon micro suite measured the residual per cell: three back-to-back runs of one binary gave a spread of 0.2 to 17 points, 1.2 points at the median and 1 point or less on 18 of its 51 cells, and a fourth run moved 9 cells by 1.1 to 28 points with no code change. A landing's claim is therefore bounded per cell by that cell's measured A/A width, the suite's daily gate compares against a recorded baseline within it, and a cell reading inside its width carries no verdict for either side. The per-cell widths and the gate live in [tourbillon](tourbillon.md).
 
 ## Measurement conventions
 

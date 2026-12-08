@@ -1,17 +1,25 @@
 ---
 id: tourbillon-micro-suite-growth
 description: "extend the tourbillon micro bench: wider pair grid, pass.sh wiring, upstream ergonomics adoption"
-status: open
+status: done
 priority: 3
 type: task
 created_at: 2026-12-01T18:03:56.105330791Z
-updated_at: 2026-12-07T18:20:00Z
+updated_at: 2026-12-08T16:10:00Z
+done_at: 2026-12-08T16:10:00.000000000Z
 ---
-From the 2026-12-02 tourbillon-micro landing (docs/src/dev/bench/tourbillon.md). The suite covers 30 pair cells plus 9 prefill micros; growth points, none blocking:
+From the 2026-12-02 tourbillon-micro landing (docs/src/dev/bench/tourbillon.md). Closed 2026-12-08 except the growth points recorded at the end.
 
-- Wider pair grid: the pair families cover dec (4 shapes, zst3 only), enc 4m strips (json l1/l3/l9, text l1/l3) and small (json/text x 4k/64k/1m x l1/l9). Candidates for the next widening: the remaining ladder tiers on enc strips (best/opt/ultra), zst1/zst9/zst19 frames for dec, and the real-corpus shapes jsonreal/textreal. Keep the plan-mismatch safety in mind: the harness re-pairs by id across builds, so adding cells is safe, but recorded verdict comparisons should note which cells a run covered.
-- pass.sh wiring: a `micro` section running the tourbillon bench under the machine lock, so the daily pass gates regressed pairs (exit 1) alongside the ratio log.
-- Upstream ergonomics: tourbillon 0.4.1 (adopted 2026-12-07) ships custom arm labels through `AbPairSpec::with_arm_names` and the `--no-ab` flag. The suite names its arms `zstdx` and `zstd`; `--no-ab` stays unused because every cell here is a pair.
-- The small l1 cells read +25 to +50 percent against libzstd across sizes and text/64k/l9 reads +184 percent; these are gate readings on synthetic corpus, recorded here only as the baseline for future verdict movement, not as tracked perf work.
+Wider pair grid: landed. The suite is 51 pairs plus 9 prefill micros (was 21 pairs). `dec` covers every shipped frame of the five core shapes and both real shapes (24 cells, was 4 zst3 cells): `json`/`text`/`skewed` at zst1/zst3/zst9/zst19, `random` and `zeros` at zst1/zst3/zst9, `jsonreal`/`textreal` at zst1/zst3/zst9. `enc` covers 4 MiB strips from the fastest to the best tier on json and text plus the opt tier on text, and the real-corpus strips at l1/l3/l9 (15 cells, was 5). `small` is unchanged. Plan-mismatch safety comes from the ids: they are stable across builds, the real-corpus cells register only when `bench/corpus/<shape>.raw` exists, and the absent shapes are named in one stderr warning so a run's coverage is its own pair table.
 
-2026-12-03 tourbillon 0.3.1 adoption: registrations now carry `Throughput::Bytes`, so both tables print bytes/s per side. The suite runs at the harness default of four layout copies plus one confirmation draw, which costs about fifteen seconds per run, and copy-sensitive micro cells now read inconclusive: text decode (placement), text/4m/l3 (unconfirmed), json/4m/l9 (placement), json/1m/l9 and json/4k/l9 (unconfirmed), text/1m/l9 and text/4k/l9 (unconfirmed). Growth point: those cells need an explicit layout-copies budget, a wider confirm-draws count, or instruction-count gates.
+Priced and rejected: `enc/json/4m/l17` and `l19` (7 and 3 MiB/s, so a 4 MiB pass costs 1.1 s and 2.7 s per pair and the cell cannot reach the pair loop's 10 s cap with one pair per copy) and `enc/text/4m/l19` (0.43 s per pass; the one-pair-per-copy floor samples 6.9 s and the recorded attempt read inconclusive (cap) at 12 pairs).
+
+Cost: the suite went from 25 s warm to about 110 s (about 150 s on a new fingerprint, which re-measures every solo arm): `dec` about 52 s, `enc` about 52 s, `small` about 5 s. A `dec` cell pays about 1.9 s of confirmation redraw, whose sixteen worker processes each re-run the roundtrip gate.
+
+pass.sh wiring: landed as the `micro` section, last in the daily set. Record mode is the default and prints the pair table, the verdict counts and the harness exit code (1 on the recorded synthetic encode regressions) without failing the pass. Gating is a delta gate through `bench/micro_gate.py` (`record`/`gate`/`summary` over the run documents `-- --json` writes), keyed on host, harness version and binary fingerprint, with each cell's measured A/A width as its tolerance; `pass.sh micro --baseline FILE` fails the pass on movement, `--capture-baseline FILE` records one from three suite runs. Rationale: an absolute gate is red on the recorded state and carries no information, and the pair ratio cannot be compared across binaries because the arm layout is drawn at link time.
+
+Copy-sensitive cells: priced, not all resolvable. The harness's doctrine holds: `inconclusive (placement)` and `inconclusive (unconfirmed)` are properties of the drawn layout, and a wider budget makes the gate stricter, not looser (`--confirm-draws 2` turned settled micro cells unconfirmed). What did resolve is the one-pair-per-copy shortcut: the `small` band and the `enc` strips now carry a floor of two pairs per layout copy, where `small/json/4k/l9` and `enc/text/4m/l3` settled at -9.4 and +3.3 percent instead of flipping. The rest is reported but not gateable through the band; the delta gate bounds it per cell instead. The SUITE's 1% noise band stays as it is: widening it would hide the sub-point cells (`dec/skewed/*`, `enc/*real/4m/l3`) whose A/A width is a fraction of a point.
+
+Upstream ergonomics: `AbPairSpec::with_arm_names` is adopted, so the arms report as `<id>/zstdx` and `<id>/zstd`. `--no-ab` stays unused because every cell here is a pair.
+
+Open growth points, in value order: `enc/json/4m/l17` and `l19` if the pair loop ever gets a per-pair cap above 10 s; a wall A/B for the decode cells at the sizes the real corpus actually hits (the real-corpus decode cells now exist, but their `jsonreal` readings sit at parity and stop at `inconclusive (placement)`); and the prefill micros, which are the cheapest cells in the suite and could take the real-corpus shapes.

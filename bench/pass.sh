@@ -5,10 +5,11 @@
 # runs cannot contaminate cells (see docs/src/dev/bench/methodology.md).
 #
 # Usage:
-#   bench/pass.sh [--out DIR] [section ...]
+#   bench/pass.sh [--out DIR] [--baseline FILE | --capture-baseline FILE]
+#                  [section ...]
 #
 # Sections default to the daily set: dec-st dec-mt files-dll files-multi
-# enc-st enc-mt8 enc-mt16 enc-stream small ratio. The name "all" replaces
+# enc-st enc-mt8 enc-mt16 enc-stream small ratio micro. The name "all" replaces
 # the list with the daily set plus the full numeric ladder per shape, the
 # serial streaming ladder over levels 1 to 22, and the real-corpus side
 # sections that feed the README figures, the release gate. The real-world
@@ -23,23 +24,37 @@
 # The output directory defaults under bench/scratch/, which is gitignored;
 # pass --out to place it elsewhere. Logs that back a README figure are
 # copied into bench/data/, which is tracked.
+#
+# The `micro` section runs the tourbillon suite (crates/zstdx-bench,
+# bench micro). It records by default: the pair table, the verdict counts
+# and the harness exit code, which is 1 on the recorded synthetic encode
+# regressions (see docs/src/dev/bench/tourbillon.md) and does not fail
+# the pass. The delta gate is `--baseline FILE`: the section then compares
+# every cell's pair ratio against the recorded baseline within that cell's
+# measured A/A width and fails the pass on movement. `--capture-baseline
+# FILE` records a baseline from three suite runs of the current binary;
+# a baseline describes one binary, so re-capture after a landing.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-BIN=target/release/zstdx-bench
+BIN=${CARGO_TARGET_DIR:-target}/release/zstdx-bench
 LOCK=/tmp/myflock.lock
 
 out=bench/scratch/pass-$(date +%Y%m%d-%H%M%S)
+micro_baseline=""
+micro_capture=""
 sections=()
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out=$2; shift 2 ;;
+        --baseline) micro_baseline=$2; shift 2 ;;
+        --capture-baseline) micro_capture=$2; shift 2 ;;
         -h|--help) grep '^#' "$0" | sed '1d'; exit 0 ;;
         *) sections+=("$1"); shift ;;
     esac
 done
-DAILY=(dec-st dec-mt files-dll files-multi enc-st enc-mt8 enc-mt16 enc-stream small ratio)
+DAILY=(dec-st dec-mt files-dll files-multi enc-st enc-mt8 enc-mt16 enc-stream small ratio micro)
 REAL=(dec-st-real ratio-real enc-st-real enc-stream-mt8-real)
 if [ ${#sections[@]} -eq 0 ]; then
     sections=("${DAILY[@]}")
@@ -101,6 +116,31 @@ run_section() {
         ladder-*)   "$BIN" matrix --mode enc-st --full-ladder --shape "${sec#ladder-}" ;;
         stream-ladder)
             "$BIN" matrix --mode enc-stream --full-ladder --no-mt --parallel 1 --shape json,text,jsonreal,textreal "${ENC_FILES[@]}" ;;
+        micro)
+            # Recorded state: the harness exits 1 on the known synthetic
+            # encode regressions, which the record mode reports rather than
+            # fails on; only the delta gate can redden the pass.
+            local runs=1
+            [ -n "$micro_capture" ] && runs=3
+            local -a docs=()
+            local rc=0 i
+            for i in $(seq 1 "$runs"); do
+                docs+=("$out/micro-run$i.json")
+                cargo bench -q -p zstdx-bench --bench micro -- \
+                    --json "$out/micro-run$i.json" || rc=$?
+            done
+            python3 bench/micro_gate.py summary "${docs[@]}"
+            section_note="harness exit $rc"
+            if [ -n "$micro_baseline" ]; then
+                python3 bench/micro_gate.py gate --baseline "$micro_baseline" \
+                    "${docs[0]}" || return $?
+                section_note="$section_note, gated against $micro_baseline"
+            elif [ -n "$micro_capture" ]; then
+                python3 bench/micro_gate.py record --out "$micro_capture" \
+                    "${docs[@]}" || return $?
+                section_note="$section_note, baseline -> $micro_capture"
+            fi
+            return 0 ;;
         *)          echo "unknown section: $sec" >&2; return 1 ;;
     esac >"$stdout" 2>"$stderr"
 }
@@ -113,11 +153,13 @@ echo "== pass start: ${sections[*]} -> $out =="
 
 names=()
 walls=()
+notes=()
 total=0
 for sec in "${sections[@]}"; do
     echo "== $sec"
     t0=${EPOCHREALTIME/.}
     rc=0
+    section_note=""
     run_section "$sec" "$out/$sec.log" "$out/$sec.err" || rc=$?
     if [ "$rc" -eq 2 ]; then
         echo "   skipped (payload absent)"
@@ -128,13 +170,14 @@ for sec in "${sections[@]}"; do
     ms=$(((10#$t1 - 10#$t0) / 1000))
     names+=("$sec")
     walls+=("$ms")
+    notes+=("$section_note")
     total=$((total + ms))
-    echo "   wall ${ms} ms"
+    echo "   wall ${ms} ms${section_note:+  $section_note}"
 done
 
 echo "== summary =="
 for i in "${!names[@]}"; do
-    printf '%-14s %8d ms  %s
-' "${names[$i]}" "${walls[$i]}" "$out/${names[$i]}.log"
+    printf '%-14s %8d ms  %s  %s
+' "${names[$i]}" "${walls[$i]}" "$out/${names[$i]}.log" "${notes[$i]}"
 done
 printf '%-14s %8d ms\n' "total" "$total"
