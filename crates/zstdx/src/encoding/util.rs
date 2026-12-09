@@ -50,18 +50,14 @@ pub(crate) fn first_diff_byte(xor: u64) -> usize {
     }
 }
 
-/// Number of equal bytes at the high-address end of two native word loads:
-/// the backward scan's run length, the mirror of [`first_diff_byte`].
+/// Number of equal bytes at the high-address end of two little-endian
+/// word loads (`read8`/`load_le64`): the load puts the high-address byte
+/// in the word's high bits on every target, so the scan direction needs
+/// no endianness arm. Unlike [`first_diff_byte`], which pairs with native
+/// loads, this helper pairs with the LE loads the matcher reads.
 #[inline(always)]
 pub(crate) fn equal_tail_bytes(xor: u64) -> usize {
-    #[cfg(target_endian = "little")]
-    {
-        (xor.leading_zeros() >> 3) as usize
-    }
-    #[cfg(target_endian = "big")]
-    {
-        (xor.trailing_zeros() >> 3) as usize
-    }
+    (xor.leading_zeros() >> 3) as usize
 }
 
 /// Returns the minimum number of bytes needed to represent this value, as
