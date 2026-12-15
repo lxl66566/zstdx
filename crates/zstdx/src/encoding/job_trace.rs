@@ -81,8 +81,9 @@ pub struct Snapshot {
     /// The serial LDM feed's chunk generation (`SerialLdmFeed::advance`).
     /// Caller-side.
     pub feed_gen_ns: u64,
-    /// The fast open capture's prefix walk (`fast_prefix_snapshot`'s fill
-    /// plus its snapshot clone). Caller-side.
+    /// The fast open capture's ticketed prefix walk fills
+    /// (`ldm_fill_prefix` on the workers). Worker-side and outside the
+    /// summed job spans.
     pub fast_prefix_ns: u64,
     /// The balanced-store verdict's head sample pass
     /// (`plain_job_balanced_store` over the frame head, once per frame).

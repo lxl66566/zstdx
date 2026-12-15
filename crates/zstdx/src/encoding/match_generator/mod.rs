@@ -3260,10 +3260,6 @@ impl MatchGeneratorDriver {
             debug_assert!(snap.is_none(), "same row params arm LDM identically");
             return;
         };
-        self.ldm_quiet = 0;
-        self.ldm_dead = false;
-        self.ldm_canary = 0;
-        self.ldm_deferred = false;
         match snap {
             Some(s) if origin == 0 => ldm.restore(&s.ldm),
             Some(s) => ldm.restore_shifted(&s.ldm, origin),
@@ -3277,6 +3273,15 @@ impl MatchGeneratorDriver {
         }
         #[cfg(feature = "job_trace")]
         super::job_trace::add_ldm_fill(trace_ldm);
+        self.windowed_ldm_scans(ldm_win);
+    }
+
+    /// The job-start screens of [`Self::windowed_ldm_prefill`], split out
+    /// for the stream core's shared prefix walk whose worker half adopts
+    /// the walk's LDM state in place (see [`Self::adopt_ldm_from`]).
+    #[cfg(feature = "std")]
+    fn windowed_ldm_scans(&mut self, ldm_win: &[u8]) {
+        debug_assert!(self.ldm.is_some());
         // The job-start screens must see the history the LDM serves, not
         // just the chain's reach tail: the incompressibility gate's probe
         // replay and the periodic seed scan run over the window span
@@ -3285,6 +3290,10 @@ impl MatchGeneratorDriver {
         // load-bearing for exactly its reason: a fresh worker's gate
         // otherwise kills far-only blocks before LDM sees them, and a
         // repeat period between the reach and the window loses its seed).
+        self.ldm_quiet = 0;
+        self.ldm_dead = false;
+        self.ldm_canary = 0;
+        self.ldm_deferred = false;
         #[cfg(feature = "job_trace")]
         let trace_uniform = std::time::Instant::now();
         let uniform = super::util::is_uniform(ldm_win);
@@ -3301,6 +3310,30 @@ impl MatchGeneratorDriver {
             )
         {
             self.acquire_seed(ldm_win, ldm_win.len() - HASH_READ);
+        }
+    }
+
+    /// Adopt another driver's LDM fill in place (the stream core's fast
+    /// open capture prefix walk): both drivers carry the same row params,
+    /// so `window`/`stop_mask`/`hash_mask` already agree and the fill
+    /// state transfers wholesale. The caller then runs
+    /// [`Self::windowed_ldm_adopted`] for the job-start screens.
+    #[cfg(feature = "std")]
+    pub(crate) fn adopt_ldm_from(&mut self, other: &Self, origin: u64) {
+        match (self.ldm.as_mut(), other.ldm.as_ref()) {
+            (Some(dst), Some(src)) => dst.copy_from_shifted(src, origin),
+            (None, None) => {},
+            _ => unreachable!("the shared prefix walk matches the job's row params"),
+        }
+    }
+
+    /// The job-start screens for a job whose LDM state
+    /// [`Self::adopt_ldm_from`] already placed at its start: the
+    /// snapshot-free half of [`Self::windowed_ldm_prefill`].
+    #[cfg(feature = "std")]
+    pub(crate) fn windowed_ldm_adopted(&mut self, ldm_win: &[u8]) {
+        if self.ldm.is_some() {
+            self.windowed_ldm_scans(ldm_win);
         }
     }
 

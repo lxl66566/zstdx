@@ -629,3 +629,32 @@ The second spelling removes the most branches and loses the wall by the most. Pe
 The repcode arm split refuses on the R148 arithmetic before a build: its `offset == 0` rejection and repcode select are 117,989 conditional branches, 0.2 percent of the frame, and the class alternates every 1.16 sequences so a separate tight loop pays the selecting branch at its boundary. The fused copy-and-advance iteration is already the base from R148.
 
 Reopening condition: a spelling that removes the two gates at flat `win`/`consumed` liveness, i.e. whose whole-loop register allocation keeps the base build's retired-instruction count, then the 2 percent wall band; or a hardware-event split that puts the 13 to 21 percent branch excess on a term other than the executor's per-sequence edges and the copy.
+
+### The block-granular stage A to B handoff (R151)
+
+The R151 lane opened the first-batch tail directly: publish each completed 128 KiB block of a segment with release semantics so stage B executes the current segment block by block while stage A stages the rest. A per-segment feed carries each block's plan and staged literals and sequences; the producer waits for the consumer's acknowledgement before growing or reusing a staging buffer, and the consumer appends the zero tail per compressed block and absorbs the segment's checksum after the loop. The candidate was byte-exact on `mtcheck` over `bench/corpus` and `bench/big` at workers 2, 4, 8 and 16, parity `--cases 1000 --mt 2,4,8,16` read 0 hard divergences, `smoke.sh decode_mt 60 8` replayed 1252 seeds and fuzzed clean, and all four test suites passed.
+
+Eight position-balanced interleaved rounds at a 500 ms cell budget, against main `c3f77ed6`, do not move the target wall:
+
+| cell | base MiB/s | candidate MiB/s | paired median |
+|---|---:|---:|---:|
+| skewed.zst9 st | 1012 | 929 | -8.25% |
+| skewed.zst9 mt4 | 1538 | 1622 | +7.79% |
+| skewed.zst9 mt8 | 1739 | 1772 | -1.16% |
+| skewed.zst9 mt16 | 1654 | 1798 | +1.41% |
+| skewed.zst19 mt4 | 6283 | 6592 | +4.38% |
+| skewed.zst19 mt8 | 6679 | 6640 | -1.02% |
+| skewed.zst19 mt16 | 6609 | 6512 | -1.71% |
+
+The skewed.zst9 mt8 wall stays near 18.5 ms against the 14 to 16 ms target, and mt16 stays near 19 ms. The mt4 cells gain about 4 to 7 percent, with json.zst3, text.zst3 and dll100.zst3 at +6.91, +5.72 and +4.37 percent, while multi.zst3 loses 3.64 percent; at mt8 those controls read +0.81, +2.50, -0.55 and +1.29 percent, and at mt16 +0.06, +0.15, -1.91 and +0.79 percent. Temporary instrumentation read a first-block wait of 0.04 to 0.18 ms and a summed consumer wait of 0.2 to 3.6 ms on skewed.zst9 mt8, so the first-batch wait had moved off the critical path while the block-serialized execute and the shared staging buffers held the wall. The single-thread skewed.zst9 control then loses 8.25 percent at identical single-thread source, the single-CGU layout tax a `mt.rs` extension pays here.
+
+`piecepipe --depth 0` prices the decoder-side stage-B split at uniform piece cuts, with the emitframe job sizes at eight workers, 4 MiB on skewed.zst9 and 8 MiB on skewed.zst19:
+
+| frame | 128 KiB | 256 KiB | 512 KiB | emitframe job |
+|---|---:|---:|---:|---:|
+| skewed.zst9 | 1.015x | 1.008x | 1.004x | 1.000x (4 MiB) |
+| skewed.zst19 | 1.937x | 1.439x | 1.198x | 1.008x (8 MiB) |
+
+Skewed.zst9 carries 90.8, 84.0 and 72.3 percent crossing sequences at the three cuts, so piece-parallel stage B has no room there. Skewed.zst19's 1.94x bound at 128 KiB and 1.44x at 256 KiB remain available to a piece-DAG executor, with 25.5 and 24.4 percent crossing sequences.
+
+Reopening condition: a handoff that keeps the whole-segment execute shape and keeps producer writes off the consumer's staging lines, and moves skewed.zst9 mt8 to at most 16.5 ms with the single-thread control inside 2 percent; or a stage-B piece DAG on skewed.zst19 that survives the per-piece handoff cost at the 128 or 256 KiB cut. Skewed.zst9's piece ceiling closes the piece-DAG route on that frame.

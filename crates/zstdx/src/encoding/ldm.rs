@@ -673,6 +673,52 @@ impl LdmState {
     }
 
     #[cfg(feature = "std")]
+    /// Adopt another state's fill content in place (the stream core's
+    /// shared prefix walk, see `MtEncoderCore::fast_prefix`): the same
+    /// exact copy as [`Self::restore`] without taking an
+    /// [`LdmSnapshot`].
+    pub(super) fn copy_from(&mut self, other: &LdmState) {
+        debug_assert_eq!(self.table.len(), other.table.len());
+        debug_assert_eq!(self.window, other.window);
+        debug_assert_eq!(self.stop_mask, other.stop_mask);
+        debug_assert_eq!(self.hash_mask, other.hash_mask);
+        self.table.clone_from(&other.table);
+        self.bucket_offsets.clone_from(&other.bucket_offsets);
+        self.rolling = other.rolling;
+        self.fed = other.fed;
+        self.arm = other.arm;
+        self.stale = other.stale;
+    }
+
+    #[cfg(feature = "std")]
+    /// [`Self::copy_from`] with every stored position shifted by `-origin`
+    /// into a job view's coordinates (the same wrapping shift as
+    /// [`Self::restore_shifted`], applied in place).
+    pub(super) fn copy_from_shifted(&mut self, other: &LdmState, origin: u64) {
+        if origin == 0 {
+            self.copy_from(other);
+            return;
+        }
+        debug_assert_eq!(self.table.len(), other.table.len());
+        debug_assert_eq!(self.window, other.window);
+        debug_assert_eq!(self.stop_mask, other.stop_mask);
+        debug_assert_eq!(self.hash_mask, other.hash_mask);
+        self.table.clone_from(&other.table);
+        let shift = origin as u32;
+        for slot in self.table.iter_mut() {
+            if *slot as u32 != 0 {
+                *slot =
+                    (*slot & 0xffff_ffff_0000_0000) | ((*slot as u32).wrapping_sub(shift)) as u64;
+            }
+        }
+        self.bucket_offsets.clone_from(&other.bucket_offsets);
+        self.rolling = other.rolling;
+        self.fed = other.fed.saturating_sub(origin);
+        self.arm = other.arm.saturating_sub(origin);
+        self.stale = other.stale;
+    }
+
+    #[cfg(feature = "std")]
     /// Adopt a snapshot shifted into view coordinates (the pledged
     /// stream's windowed-band adopter, see `windowed_ldm_prefill`): the
     /// stream's job views are strip-based — src's index 0 is the job's
@@ -2036,6 +2082,30 @@ mod tests {
             );
             assert_eq!(gated.fed, ser.fed);
             assert_eq!(gated.rolling, ser.rolling);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn shifted_copy_matches_restore_and_continuation() {
+        let data = rand_bytes(8192, 0x5eed_c0de);
+        let mut walk = LdmState::new(12, 1 << 12);
+        walk.restart(0);
+        walk.fill(&data, 0, 0, 3000);
+        let snap = walk.snapshot();
+        for origin in [0u64, 777] {
+            let mut adopted = LdmState::new(12, 1 << 12);
+            adopted.restart(origin);
+            adopted.copy_from_shifted(&walk, origin);
+            let mut restored = LdmState::new(12, 1 << 12);
+            restored.restart(origin);
+            restored.restore_shifted(&snap, origin);
+            assert!(adopted.snapshot().same_as(&restored.snapshot()));
+            let view = &data[origin as usize..];
+            let from = walk.fed - origin;
+            adopted.fill(view, origin, from, 5000);
+            restored.fill(view, origin, from, 5000);
+            assert!(adopted.snapshot().same_as(&restored.snapshot()));
         }
     }
 

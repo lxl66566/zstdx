@@ -210,12 +210,14 @@ mod trace {
             ms(s.spf_build_ns),
         );
         println!(
-            "  caller builds: chain pub {:>7.2} ms  feed gen {:>7.2} ms  fast prefix {:>7.2} ms  \
-             bal head {:>7.3} ms",
+            "  caller builds: chain pub {:>7.2} ms  feed gen {:>7.2} ms  bal head {:>7.3} ms",
             ms(s.chain_pub_ns),
             ms(s.feed_gen_ns),
-            ms(s.fast_prefix_ns),
             ms(s.bal_head_ns),
+        );
+        println!(
+            "  worker walk: fast prefix {:>7.2} ms (outside the job sums)",
+            ms(s.fast_prefix_ns),
         );
         println!(
             "  row build  {:>8.2} ms (caller-side; the reach-band shared strip — not in the job \

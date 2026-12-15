@@ -981,6 +981,11 @@ pub(crate) enum JobSpf<'a> {
     None,
     Whole(&'a StripSnapshot),
     Windowed(Option<&'a LdmPrefixSnapshot>),
+    /// [`Self::Windowed`] with the job's LDM fill state already adopted in
+    /// place from the stream core's shared prefix walk (see
+    /// `MatchGeneratorDriver::adopt_ldm_from`): only the chain prefill and
+    /// the job-start screens remain.
+    WindowedAdopted,
     /// The stream finish tail's LDM-only adoption (see [`LdmPrefixSnapshot`]):
     /// the shared build filled the whole prefix's LDM state once, and the job
     /// runs its own stock table half over the same span and continues the
@@ -1123,6 +1128,17 @@ pub(crate) fn compress_job_blocks_inner(
                     snap,
                     origin,
                 );
+            }
+        },
+        JobSpf::WindowedAdopted => {
+            if start_cursor <= job.start {
+                state
+                    .matcher
+                    .prefill_job_strip_chain(&src[strip..job.start], strip as u64);
+                let ldm_base = job.start.saturating_sub(overlap) as u64;
+                state
+                    .matcher
+                    .windowed_ldm_adopted(&src[ldm_base as usize..job.start]);
             }
         },
         JobSpf::StripLdm(snap) => {

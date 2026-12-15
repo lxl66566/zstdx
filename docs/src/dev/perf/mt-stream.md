@@ -1328,7 +1328,7 @@ The form moves bytes on the mid-stream adopter class, which the prefix jobs hide
 
 The open fast capture's walk has no such twin: its adopters are exactly the jobs whose window base is the frame start, so the snapshot it banks is the cold fill of a prefix. The dumps confirm that shape: the stream ladder over the fastest, fast, balanced and best rows (112 frames, `{st, mt} × {pledged, open}`) diffs empty, the level-9 stream ladder at workers 8 and 16 (28 frames each, the pledged cells included) diffs empty, and the bulk `--all-levels` ladder (98 frames) diffs empty. `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files.
 
-The read-pump cells keep the sweep's verdict: `dll100.fastest.stream-mt8` is the walk's own cell and its A/B is run there. The balanced cells' capture products stay inert by construction (the chain band needs a pledge, the `opt` feed needs the opt rows), and the two arms' spans read zero on them. The stop is [`FAST_PREFIX_ENGAGED`](../../../../crates/zstdx/src/stream/encoder_mt.rs), and the pin `fast_open_capture_prefix_walk_stands_down` fails loudly if the walk is re-opened without restoring its adopter.
+The read-pump cells keep the sweep's verdict: `dll100.fastest.stream-mt8` is the walk's own cell and its A/B is run there. The balanced cells' capture products stay inert by construction (the chain band needs a pledge, the `opt` feed needs the opt rows), and the two arms' spans read zero on them. That round stopped the caller-side walk at `FAST_PREFIX_ENGAGED`, with the pin `fast_open_capture_prefix_walk_stands_down`. R151 restored the fill on the workers under a ticketed schedule and removed the constant ([worker-ticketed prefix fill](#the-fast-open-captures-worker-ticketed-prefix-fill-r151)).
 
 ## The retirement wait after the caller build stand-downs (R144)
 
@@ -1379,3 +1379,43 @@ The ingest reads the same at both widths because it is the same serial code: 63.
 **The priced change.** The R143 reopen form is the staged prefix scan: partition the prefix over `parallel_fill_lanes` chunks, stage each lane's `SplitHit`s, and run the stock insert sequence over the ordered list, with the freeze recovered from the batch count (a batch is 64 consecutive splits and its checkpoint is the 64th split plus `MIN_MATCH_LENGTH`). The split set is position-pure, so the insert order and every freeze point stay the stock ones and the adoptions are byte-identical. At the measured three-lane rate the 63.5 MiB ingest reads 16 to 18 ms against 30, and the ~3.3 ms serial insert run bounds it; the build reads 25 to 31 ms and the caller saves 12 to 14 ms.
 
 **The gate does not follow it.** Six position-alternating rounds a side on the same binary's latch (rounds in `zstdx-targets/r146-k/ab-w16.txt` and `ab-w8.txt`), medians of each invocation's two-iteration mean wall: `dll100 l9 w16` engaged 602.2 against the stand-down's 511.8 ms, a 90.5 ms deficit. The w8 cell's last three rounds landed inside a co-tenant burst, and its three uncontended ones read 591.9 against 539.4, 52.5 ms. At the recorded 0.7 follow the ingest's 12 to 14 ms buys 8 to 10 ms of wall, so the deficit stays 80 and 44 ms. The ingest is 73 percent of the build's median span; the field cell's six mid-stream tail jobs keep their stock 64 MiB strips and set the makespan, and serving them needs a publication at or above a mid-stream window base, the byte-affecting bucket-phase adoption that stays the operator's call. The stand-down stays, and the refuse is in [negative MT](../negative/mt-stream.md#the-finish-tail-builds-ldm-ingest-hits-its-chain-floor-r146).
+
+## The fast open capture's worker-ticketed prefix fill (R151)
+
+Recorded 2026-12-15 (R151). [R143's stand-down](#the-callers-other-build-products-and-their-stand-downs-r143) left every above-median open-capture job cold-filling its clamped 64 MiB window strip. That round priced the walk as a serial caller fill of 76 to 84 ms. R151 moves the shared prefix fill onto the jobs themselves: posted above-median jobs advance one LDM state in post order and adopt it in place.
+
+**Mechanism.** At engagement the core starts one pooled LDM state at the frame's empty `LdmArming::JobPrefix` start. Each posted above-median job carries a ticket equal to its post-order index. A worker takes the shared mutex when its ticket is next, fills the walk from the last ticket's start to its own frame-absolute start, copies the walk's LDM table into its own state shifted into the job view's coordinates (`LdmState::copy_from_shifted`), and advances the resume point to its own start. It then runs its stock chain prefill and its job-start gate and seed screens (`windowed_ldm_adopted`). The walk fill for `[start_k, start_{k+1})` runs on ticket `k+1`'s worker while ticket `k` parses its own job, so each gap stays off the previous job's critical path. The flush tail's inline job skips the walk; a later posted job cold-fills when that skipped tail put its window base above the walk's resume point. The ticket order fixes the state independently of worker count and claim timing.
+
+The prefix volume falls from 288 to 84 MiB on `dll100`: the ten capture starts fill 0, 4, 8, 12, 20, 28, 36, 52, 68 and 84 MiB, with the walk filling the single contiguous prefix. Below the 64 MiB window the adopted table equals the cold whole-prefix fill. A start past 64 MiB shifts the same continuous fill into view coordinates, which changes the round-robin bucket phase and can move bytes by the bounded bucket-collision amount.
+
+**Trace decomposition.** `jobdecomp bench/big/dll100.raw --level fastest --modes stream-mt --workers 8 --iters 4` on the `job_trace` build, four iterations per side. Milliseconds, means of the four iterations; the ticketed walk span sits outside the summed job spans and is listed separately:
+
+| component | before | after |
+|---|---:|---:|
+| wall | 103.40 | 91.57 |
+| job sum | 409.6 | 238.3 |
+| prefill total | 149.5 | 18.1 |
+| LDM fill inside prefill | 123.6 | 0.0 |
+| seed scan and gate replay | 24.7 | 17.5 |
+| ticketed walk fill, outside job sum | 0.0 | 30.4 |
+| LDM insert run | 50.5 | 6.4 |
+| match | 225.4 | 187.5 |
+| entropy | 33.9 | 32.1 |
+| per-job fixed, ms/job | 14.98 | 1.81 |
+
+The per-job LDM fill disappears from every adopted job and its total fill work drops with the volume. The ticketed walk fill operates on 84 MiB per frame, spread over the tickets and overlapped with earlier jobs' parses. The frame size moves from 24,088,252 to 24,083,460 B.
+
+**Interleaved speed.** `prof enc-stream-read` alternates the baseline binary (`c3f77ed6`) and the landed binary in position-balanced pairs under the heavy lock.
+
+| cell | setting | baseline MiB/s | landed MiB/s | change |
+|---|---|---:|---:|---:|
+| dll100 fastest stream-mt8 | six pairs, 15 iterations each | 1045 mean, 1049 median | 1111 mean, 1127 median | +6.3 percent mean, +6.5 percent pair median |
+| dll100 fastest stream-mt4 | one pair, 3 iterations | 976 | 1070 | +9.6 percent |
+| dll400 fastest stream-mt8 | two pairs, 2 iterations | 793, 850 | 972, 964 | +17.8 percent on the pair means |
+| dll100 fast (level 3) stream-mt8 | one pair, 6 iterations | 848 | 887 | +4.6 percent |
+
+One landed w8 run read 1040 MiB/s, inside the baseline spread. The load average stayed near 10 through these windows, so the direct interleaved pair means carry the verdict.
+
+**Byte price.** The two moved open cells sit far inside the 2 percent bar. `dll100` at level 1 reads 24,088,252 to 24,083,460 B (-4,792 B, -0.020 percent). `dll400` at level 1 reads 88,462,815 to 88,485,075 B (+22,260 B, +0.025 percent). `dll100` at level 3 reads 21,043,523 to 21,041,551 B (-1,972 B, -0.009 percent). The open capture grid is offset-pinned, so w2, w4 and w8 emit the same frame bytes on each file. The full corpus ladders stay byte-identical: the bulk `dump --all-levels` (98 frames) and stream `dump --stream --all-levels --workers 4` (392 frames) both diff empty against the baseline. `emitframe --stream` round-trips the two big files at w2, w4 and w8.
+
+**Gates and pins.** The per-job `fast_prefix_ns` trace span is worker-side, outside the job sums; `jobdecomp` prints it on its own `worker walk` line. `fast_open_capture_prefix_walk_roundtrips` checks the walk's engagement, roundtrip and w4/w8 frame equality on the open capture fixture, and `shifted_copy_matches_restore_and_continuation` pins the shifted in-place adoption against `restore_shifted` plus one continuation. `cargo test -p zstdx` and `cargo test --profile paranoid -p zstdx` pass, the workspace and no-default-features clippy gates pass, and `cargo fmt --all -- --check` is clean.
