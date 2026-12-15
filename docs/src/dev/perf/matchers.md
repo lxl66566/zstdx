@@ -2868,6 +2868,7 @@ Four R146 lanes hand-built a `scan_census` counter patch for one question each (
 | `census blocks=...` | the existing fast-family scan block, per-pair and per-sequence means, including the seed-offset probe counts and the second-position repcode probe and emit counts |
 | `census row:` | `searches` row-search calls including lazy steps, `cands` phase-1 admitted candidates, `cands/search`, `gates/search` collected candidates whose 4-byte beat check passed (extend calls), `improves/search` candidates that extended the best, `ins` every `row_insert` (scan and block-start paths), `fill` `row_insert_fill` (covered fill, LDM catch-up, rep continuation), `scan_ins/search` = `(ins - fill) / searches`, `fill/scan` |
 | `census spec:` | `steps` row scan-body iterations, and the share of them whose speculated `pos + 1` row fault the lazy walk's first attempt took (`lazy`), whose store-gate miss stepped one position (`step1`), and whose miss stepped further (`gone`, nothing faulted that position under the shipped form); `used` is `lazy + step1`. The second group is the loop-top ramp-step class (`miss_count >= 3`, so a miss would step past one): `ramp` its share of `steps`, `ramp_emit` the share of that class the store gate then passed, i.e. the share a ramp-target fault wastes, and the covered total is `used + gone` |
+| `census tail:` | `steps` loop tops within `SPEC_TAIL_BYTES` (256 B) of the segment end, `tail` their share of all steps, `tail_ramp` the ramp-class share of those steps, `tail_ramp_emit` the share of that tail class the store gate passed against `body_ramp_emit` for the rest of the segment, `emits` every store-gate pass and `emit_ext` the share of emissions whose `rep1_row` continuation returned past the emitted match end, i.e. the share the pre-emit `start + ml` fault misses |
 | `census dubt:` | `searches` `find_best_inner` entries, `sorts/search` `insert_dubt1` batch-sort descents, `desc/search` sorted-descent compares, `rep/search` repcode-probe compares |
 | `census cmp:` | per-site mean resolved length `ml`, inherited prefix `start`, `verified = ml - start`, `lt4` calls resolving inside four bytes; `sortcmp/search` is the batch sort's compare count per search |
 | `census sort:` | the batch-sort resolved-length histogram in bands [0,4), [4,8), [8,16), [16,32), [32,64), [64,inf) and the summed bytes per band |
@@ -3518,6 +3519,67 @@ Round ranges (min..max over the six, base / `A` / `B`): `textreal.l6` bulk 1.202
 **Verdict: `B` lands.** It is ahead on six named cells and behind on two inside their spreads, sums to `+3.0` percent of the eleven cells' wall against `A`'s `+2.1`, and its worst reading (`dll100.l9` mt8, -1.1 percent) is that cell's makespan placement band, not the hint. `A` is refused on the measurement as well as its arithmetic: it drops the walk's fault on the ramp-grown emissions to buy the ramp fault, which reads out as the only form that loses the level-6 prose cell that owns the deficit. The landed form is one `if step > 1 && pos + step + hash_read <= end` around the added pair, so a disarmed or un-grown ramp pays nothing, and the frames are byte-identical by construction.
 
 Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-rp/build cargo build --release -j 4 -p zstdx-bench` for the landed tree, `.../build-base`, `.../build-a` and `.../build-b` for the base commit and the two forms (the arms' patches are `state-a.patch` and the landed diff), `.../build-census` with `--features scan_census` for the counters, then `zstdx-bench prof enc 6 1` and `prof enc 9 1` on `bench/corpus/<shape>.raw`. Wall: `.../r147-rp/rot.sh` rotates `base`, `a` and `b` through the three positions over six rounds with one `flock -x` hold per round (`run3.sh`: `matrix --mode enc-st --full-ladder --level 3,6,9 --shape json,text,textreal,jsonreal --file bench/big/dll100.raw --parallel 1 --budget-ms 120`, `matrix --mode enc-stream --no-mt --full-ladder --level 6,9 --shape text,textreal --parallel 1 --budget-ms 120` and `matrix --mode enc-mt --mt-grid --full-ladder --level 9 --file bench/big/dll100.raw --mt-workers 8 --parallel 1 --budget-ms 120`), aggregating with `agg.py base,a,b 6`. Byte gate: `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) `diff -r` empty against the base binary at `c0328c74`.
+
+Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
+### The post-ramp waste and the block tail: both follow-ups refused (R147, ramp2)
+
+The [post-ramp landing](#the-post-ramp-row-fault-two-forms-priced-and-one-lands-r147-ramp) left 2.6 to 7.7 percent of steps with a faulted ramp target that is never visited: the store-gate pass on a grown ramp (`ramp_emit`). This pass asked whether either structural follow-up recovers it. Neither does: the emit form is inside the round set's control band with no dose-response against the class it adds, and the tail form is refuted by the census alone. **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit; a wall delta is the arm's `x` over the base arm's `x` in the same round set.**
+
+**The emit case is already covered where it matters.** The emit path faults the position it selects itself: the pre-emit `start + ml` pair (`row_hash_at` + `row_prefetch`, issued before the literal copy and covered fill, whose shadow is the emission) covers every store-gate pass whose `rep1_row` continuation stops at the match end, and the next loop top's `h` covers the rest just-in-time. The new `emit_ext` counter measures the residual: the share of emissions whose continuation returns past `start + ml`.
+
+**The tail is not concentrated.** `census tail:` splits the loop tops by distance to the segment end (`SPEC_TAIL_BYTES` = 256 B, a few grown-ramp steps). One `prof enc <level> 1` pass per 32 MiB payload, bulk single-thread:
+
+<!-- prettier-ignore -->
+| cell | steps | coverage | ramp | ramp_emit | waste |
+|---|---:|---:|---:|---:|---:|
+| textreal.l6 | 4,930,488 | 99.9% | 12.2% | 40.1% | 4.9% |
+| text.l6 | 3,067,770 | 99.2% | 5.7% | 45.8% | 2.6% |
+| jsonreal.l6 | 1,599,335 | 97.2% | 34.7% | 19.8% | 6.9% |
+| json.l6 | 3,466,464 | 100.0% | 44.0% | 17.4% | 7.7% |
+| textreal.l9 | 3,930,753 | 99.9% | 8.3% | 42.5% | 3.5% |
+| text.l9 | 255,315 | 99.0% | 8.6% | 41.3% | 3.6% |
+| jsonreal.l9 | 1,236,529 | 96.3% | 32.7% | 18.4% | 6.0% |
+
+<!-- prettier-ignore -->
+| cell | emits | `emit_ext` | tail share | tail `ramp_emit` | body `ramp_emit` |
+|---|---:|---:|---:|---:|---:|
+| textreal.l6 | 3,333,019 | 0.4% | 0.2% | 42.3% | 40.1% |
+| text.l6 | 2,471,087 | 1.3% | 0.2% | 43.7% | 45.8% |
+| jsonreal.l6 | 738,720 | 7.1% | 0.2% | 23.7% | 19.8% |
+| json.l6 | 1,319,621 | 3.3% | 0.2% | 17.1% | 17.4% |
+| textreal.l9 | 2,990,213 | 0.3% | 0.2% | 44.8% | 42.4% |
+| text.l9 | 194,035 | 1.1% | 0.1% | 41.2% | 41.3% |
+| jsonreal.l9 | 615,901 | 7.7% | 0.2% | 22.1% | 18.3% |
+
+- **Emit form (a third fault at the emit-selected position).** It adds one pair on the `emit_ext` share of emissions, which is 0.3 to 1.3 percent on the prose cells and 3.3 to 3.8 percent of their steps on the two jsonreal cells, and it removes nothing: the loop-top ramp pair is still issued, because the store-gate outcome is unknown there. The pair is issued after the continuation, so its shadow is a loop condition and one hash, which cannot hide the row-line fetch it names. Two-arm position-balanced rotation, eleven rounds a side, `--parallel 1`, medians; the form reads faster on eight of the nine row cells by 0.3 to 1.6 percent and slower on `dll100.l9` by 1.3, but the unaffected level-3 and chain cells move -1.2 to +0.4 percent in the same round set, so every delta sits inside the control band, and there is no dose-response: `jsonreal.l6`'s 7.1 percent class reads flat while `text.l9`'s 1.1 percent reads -1.6. Refused; the form is `arm-e.patch` in the target dir.
+
+<!-- prettier-ignore -->
+| cell | base `x` | `E` `x` | `E` wall |
+|---|---:|---:|---:|
+| textreal.l6 bulk | 1.209 | 1.205 | -0.3% |
+| textreal.l6 stream | 1.103 | 1.098 | -0.5% |
+| textreal.l9 bulk | 1.238 | 1.229 | -0.7% |
+| textreal.l9 stream | 1.079 | 1.071 | -0.7% |
+| text.l6 bulk | 1.199 | 1.194 | -0.4% |
+| text.l6 stream | 1.115 | 1.102 | -1.2% |
+| text.l9 bulk | 0.888 | 0.874 | -1.6% |
+| json.l6 bulk | 1.052 | 1.045 | -0.7% |
+| json.l6 stream | 0.942 | 0.931 | -1.2% |
+| jsonreal.l6 bulk | 1.077 | 1.077 | flat |
+| jsonreal.l9 bulk | 1.005 | 0.993 | -1.2% |
+| dll100.l9 bulk | 0.940 | 0.952 | +1.3% |
+| dll100.l9 mt8 | 1.782 | 1.827 | +2.5% |
+| textreal.l3 bulk (control) | 1.084 | 1.082 | -0.2% |
+| text.l3 bulk (control) | 1.046 | 1.047 | +0.1% |
+| jsonreal.l3 bulk (control) | 1.183 | 1.180 | -0.3% |
+| json.l3 bulk (control) | 1.068 | 1.055 | -1.2% |
+| json.l9 bulk (chain row) | 0.768 | 0.771 | +0.4% |
+- **Tail form (suppress the fault near the segment end).** The tail is 0.1 to 0.2 percent of steps at 256 B from the end and its waste rate equals the body's within -0.1 to 3.9 points, so the suppression removes pairs that the miss path consumes (the class is 55 to 83 percent misses) on a population too small to measure. The boundary itself cannot be covered from the previous block's tail at all: the next block's first bytes are not in the window while the tail is scanned, so no `row_hash_at` exists for its first scan position until `adopt_window` hands the next block over. Refused on the census; no patch was built.
+
+**What lands.** The two census lines stay (`census tail:`, and the `emits`/`emit_ext` fields), because they close the two questions with the harness instead of a throwaway patch: the emit path's residual is measured at 0.3 to 7.7 percent of emissions and the tail at 0.1 to 0.2 percent of steps with no waste concentration. No encoder branch moves, so the feature-off binary is byte-identical to the base commit `70112afc`.
+
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-r2/census cargo build --release -j 4 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <6|9> 1 bench/corpus/<shape>.raw` from the main checkout, which prints `census spec:` and `census tail:` beside the row block. The timing binary is the same manifest without the feature; its full-ladder bulk (98 frames) and streaming (392 frames) dumps `diff -r` empty against the base binary at `70112afc`. Wall: `.../r147-r2/abf.sh` rotates the two arms through both positions over six rounds of the named-cell grid (`runf.sh`, `--budget-ms 60`) and `.../abf2.sh` adds six cheap-grid rounds (`runf2.sh`, `--full-ladder --level 3,6,9 --shape json,text,textreal,jsonreal --budget-ms 60`); round 12 was cut by its 60 s timeout at 9 of 14 cells and `aggf.py` drops it. The arm's source is `zstdx-targets/r147-r2/arm-e.patch` beside `zstdx-bench-e`.
 
 Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
 

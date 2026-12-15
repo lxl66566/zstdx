@@ -140,6 +140,20 @@ pub enum Ev {
     /// loop top, i.e. the iterations a ramp-target fault would cover, that
     /// then passed the store gate: the ramp fault is wasted there.
     RowSpecRampEmit,
+    /// Loop iterations whose segment has at most `SPEC_TAIL_BYTES` left.
+    RowSpecTailSteps,
+    /// Ramp-class loop iterations (`miss_count >= 3` at the loop top) in the
+    /// tail (`RowSpecTailSteps`).
+    RowSpecTailRamp,
+    /// Ramp-class tail iterations that passed the store gate: the ramp fault
+    /// wasted at the segment end.
+    RowSpecTailRampEmit,
+    /// Loop iterations that passed the store gate (every emission).
+    RowEmitSteps,
+    /// Emissions whose `rep1_row` continuation returned past the emitted match
+    /// end, i.e. whose emit-selected next scan position differs from the
+    /// pre-emit `start + ml` fault.
+    RowEmitRep1Extend,
     /// DUBT searches entered.
     DubtSearches,
     /// DUBT batch-sort descents (one per unsorted-chain candidate).
@@ -370,6 +384,10 @@ pub fn report() {
     let spec_step1 = get(Ev::RowSpecStep1);
     let spec_stepn = get(Ev::RowSpecStepN);
     let spec_ramp_emit = get(Ev::RowSpecRampEmit);
+    let tail_steps = get(Ev::RowSpecTailSteps);
+    let tail_ramp = get(Ev::RowSpecTailRamp);
+    let tail_ramp_emit = get(Ev::RowSpecTailRampEmit);
+    let emits = get(Ev::RowEmitSteps);
     std::println!(
         "census spec: steps={} used={:.3} lazy={:.3} step1={:.3} gone={:.3} ramp={:.3} \
          ramp_emit={:.3}",
@@ -380,6 +398,20 @@ pub fn report() {
         spec_stepn as f64 / row_steps as f64,
         (spec_stepn + spec_ramp_emit) as f64 / row_steps as f64,
         spec_ramp_emit as f64 / (spec_stepn + spec_ramp_emit).max(1) as f64,
+    );
+    std::println!(
+        "census tail: steps={} tail={:.3} tail_ramp={:.3} tail_ramp_emit={:.3} \
+         body_ramp_emit={:.3} emits={} emit_ext={:.3}",
+        tail_steps,
+        tail_steps as f64 / row_steps as f64,
+        tail_ramp as f64 / tail_steps.max(1) as f64,
+        tail_ramp_emit as f64 / tail_ramp.max(1) as f64,
+        (spec_ramp_emit - tail_ramp_emit) as f64
+            / (spec_stepn + spec_ramp_emit)
+                .saturating_sub(tail_ramp)
+                .max(1) as f64,
+        emits,
+        get(Ev::RowEmitRep1Extend) as f64 / emits.max(1) as f64,
     );
     let dubt_searches = get(Ev::DubtSearches).max(1);
     let site_mean = |site: CmpSite| -> (f64, f64) {

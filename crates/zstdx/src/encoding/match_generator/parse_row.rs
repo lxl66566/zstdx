@@ -37,6 +37,11 @@ pub(super) const ROW_TAG_MASK: u32 = (1 << ROW_TAG_BITS) - 1;
 /// (see [`row_unpack`]).
 pub(super) const POS24_MASK: u32 = 0x00ff_ffff;
 
+/// Scan-tail span for the block-boundary speculation census: a loop top
+/// within this many bytes of the segment end.
+#[cfg(feature = "scan_census")]
+const SPEC_TAIL_BYTES: u64 = 256;
+
 /// Full row hash of the `width`-byte window at `idx`: the top
 /// `hash_log - ROW_LOG + ROW_TAG_BITS` bits of the width hash, as a u32 —
 /// the bits above the tag select the row (`>> ROW_TAG_BITS << ROW_LOG`
@@ -718,6 +723,11 @@ impl MatchGeneratorDriver {
             let idx = (pos - win_base) as usize;
             #[cfg(feature = "scan_census")]
             census::add(census::Ev::RowSteps, 1);
+            #[cfg(feature = "scan_census")]
+            census::add(
+                census::Ev::RowSpecTailSteps,
+                (end - pos <= SPEC_TAIL_BYTES) as u64,
+            );
             let h = row_hash_at(win, idx, hash_log, ROW_LOG, width);
             // Pipelining of the next position's rows (the chain loop's
             // pre1): the tag and hash rows of the position the lazy walk
@@ -738,6 +748,11 @@ impl MatchGeneratorDriver {
                     row_prefetch::<ROW_LOG>(tables, hs);
                 }
             }
+            #[cfg(feature = "scan_census")]
+            census::add(
+                census::Ev::RowSpecTailRamp,
+                ((miss_count >= 3) && end - pos <= SPEC_TAIL_BYTES) as u64,
+            );
             // Row search from the full hash, called directly at both sites (the
             // chain loop's chain_search discipline: an outlined search pays its
             // calling convention per position, and the closure form was
@@ -868,6 +883,13 @@ impl MatchGeneratorDriver {
             }
             #[cfg(feature = "scan_census")]
             census::add(census::Ev::RowSpecRampEmit, (miss_count >= 3) as u64);
+            #[cfg(feature = "scan_census")]
+            census::add(
+                census::Ev::RowSpecTailRampEmit,
+                ((miss_count >= 3) && end - pos <= SPEC_TAIL_BYTES) as u64,
+            );
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowEmitSteps, 1);
             miss_count = 0;
 
             // Lazy evaluation: the chain loop's literal-aware alternating
@@ -1029,6 +1051,8 @@ impl MatchGeneratorDriver {
             } else {
                 pos = emit.rep1_row::<ROW_LOG>(win, anchor, end, &mut rep, ramp);
             }
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowEmitRep1Extend, (pos > anchor) as u64);
             anchor = pos;
             };
         }
