@@ -1083,6 +1083,10 @@ fn run_claimed_job(
                             *ldm,
                             *first as u64,
                             job.ldm_mode,
+                            // The build and the adoption are the chain
+                            // form's (`StripSnapshot`,
+                            // `adopt_strip_snapshot`), so the frame's row
+                            // verdict cannot ride here.
                             &[],
                             job.bt_domain,
                             job.opt_fill,
@@ -1555,6 +1559,12 @@ impl MtEncoderCore {
             return fill;
         }
         debug_assert_eq!(self.buf_base, 0);
+        // The sample is the frame head the bulk planner screens: a row-16
+        // job's staging clears the scan span, and a shorter stream has its
+        // whole frame buffered here.
+        debug_assert!(
+            self.input_len() >= far_screen::SCREEN_SPAN || self.pos <= self.input_len() as u64
+        );
         let fill = MatchGeneratorDriver::opt_strip_fill(self.level, self.input());
         *self.opt_fill.insert(fill)
     }
@@ -1579,6 +1589,12 @@ impl MtEncoderCore {
         // the first job preparation always precedes it (it precedes the
         // first post, which needs a job's worth of staged bytes).
         debug_assert_eq!(self.buf_base, 0);
+        // The sample is the frame head the bulk dispatch and the ST entry
+        // read: a job's worth of staging clears the sample span, and a
+        // shorter stream has its whole frame buffered here.
+        debug_assert!(
+            self.input_len() >= BALANCED_STORE_HEAD_SPAN || self.pos <= self.input_len() as u64
+        );
         let head = &self.input()[..self.input_len().min(BALANCED_STORE_HEAD_SPAN)];
         let len = match self.shape.len {
             Some(n) => Some(n),
@@ -4861,6 +4877,33 @@ mod tests {
         // The bar and the row.
         assert!(!gated(Level::Balanced, 64, 8 * mib - 1));
         assert!(!gated(Level::Fast, 64, 8 * mib + 4096));
+    }
+
+    /// A flush below the probe's size bar resolves the chain for the frame
+    /// and the verdict is final: the same wide head that arms past the bar
+    /// stays on the chain once the stream has flushed short of it, so no
+    /// later write can move the frame's storage.
+    #[test]
+    fn frame_bal_head_latches_a_short_flush_to_the_chain() {
+        let mib = 1024 * 1024;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<u8> = (0..9 * mib)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 33) as u8) % 64
+            })
+            .collect();
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        core.write(&data[..4 * mib]).unwrap();
+        core.flush_block();
+        assert!(matches!(core.bal_store, FrameBalStore::Chain));
+        core.write(&data[4 * mib..]).unwrap();
+        assert!(matches!(core.bal_store, FrameBalStore::Chain));
+        // The control: the same bytes without the short flush clear the bar
+        // and take the row twin.
+        let mut reference = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        reference.write(&data).unwrap();
+        assert!(reference.frame_bal_head().is_some());
     }
 
     /// The pledged chain-row capture's engagement predicate at its

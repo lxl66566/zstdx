@@ -2842,6 +2842,68 @@ mod mt {
         assert_eq!(stream, bulk, "the pledged stream left the bulk storage");
         assert_both_decoders(&stream, &data, "pledged stream mt storage");
     }
+
+    /// The storage verdict is per frame and the pooled job state hands none
+    /// of it across frames: a pledged text frame (the row verdict) sits
+    /// between two pledged json frames (the chain verdict) and still reads
+    /// its bulk twin's bytes, as do both chain frames. A row parse left in
+    /// the pool would move the later chain frame, and a chain reset would
+    /// move the row frame.
+    #[cfg(all(test, feature = "std"))]
+    #[test]
+    fn pledged_stream_mt_storage_is_pooled_deterministic() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let (Ok(row), Ok(chain)) = (
+            std::fs::read("../../bench/corpus/text.raw"),
+            std::fs::read("../../bench/corpus/json.raw"),
+        ) else {
+            std::println!("skipping: text.raw/json.raw not present (bench corpus)");
+            return;
+        };
+        let level = Level::Balanced;
+        let pledged = |data: &[u8]| {
+            let opts = EncoderOptions::new(level)
+                .workers(4)
+                .checksum(false)
+                .pledged_size(Some(data.len() as u64));
+            let bulk = bulk::compress_with(data, &opts).unwrap();
+            let stream = encode_write(data, usize::MAX, level, 4, false, Some(data.len() as u64));
+            (bulk, stream)
+        };
+        let (chain_bulk, chain_first) = pledged(&chain);
+        let (row_bulk, row_stream) = pledged(&row);
+        let (_, chain_last) = pledged(&chain);
+        assert_eq!(row_stream, row_bulk, "the row frame after a chain frame");
+        assert_eq!(chain_first, chain_bulk, "the first chain frame");
+        assert_eq!(
+            chain_last, chain_bulk,
+            "the chain frame after the row frame"
+        );
+        assert_both_decoders(&row_stream, &row, "pooled row frame");
+    }
+
+    /// A stream that ends below the probe's size bar keeps the chain: the
+    /// short pledged frame parses the bulk dispatch's bytes, whose verdict
+    /// the declared length already holds on the chain.
+    #[cfg(all(test, feature = "std"))]
+    #[test]
+    fn short_pledged_stream_mt_keeps_the_chain() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let Ok(data) = std::fs::read("../../bench/corpus/text.raw") else {
+            std::println!("skipping: text.raw not present (bench corpus)");
+            return;
+        };
+        let data = &data[..4 * 1024 * 1024];
+        let level = Level::Balanced;
+        let opts = EncoderOptions::new(level)
+            .workers(4)
+            .checksum(false)
+            .pledged_size(Some(data.len() as u64));
+        let bulk = bulk::compress_with(data, &opts).unwrap();
+        let stream = encode_write(data, usize::MAX, level, 4, false, Some(data.len() as u64));
+        assert_eq!(stream, bulk, "the short pledged stream left the chain");
+        assert_both_decoders(&stream, data, "short pledged stream");
+    }
 }
 
 #[cfg(feature = "std")]

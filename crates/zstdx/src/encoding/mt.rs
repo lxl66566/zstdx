@@ -963,8 +963,10 @@ pub(crate) fn head_predicts_keep(head: &[u8]) -> bool {
 /// row-store twins. Dictionary frames keep the chain like the ST
 /// dictionary entry, which never resolves a verdict. The pledged and
 /// open stream cores resolve the same verdict per frame (see
-/// `MtEncoderCore::frame_bal_store`), so a stream job parses the storage
-/// the bulk dispatch chose for its frame.
+/// `MtEncoderCore::frame_bal_head`), so a stream job parses the storage
+/// the bulk dispatch chose for its frame; the unpledged finish tail's
+/// shared prefix fill jobs keep the chain (their snapshots are the
+/// chain form, see `JobSpfStream::Whole`).
 /// The reach-band shared strip's arming class (see `compress_slice_mt`):
 /// the storage substitution armed a plain-lattice frame — no shared
 /// prefix fill, no deep rows, no opt feed, no dictionary, no donation (a
