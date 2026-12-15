@@ -280,20 +280,18 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     // in-window candidates behind one stale entry.
     let row_mask = (1usize << ROW_LOG) - 1;
     let head = t.head(hash) as usize & row_mask;
-    if head != 0 {
-        // The rotated field spans exactly the row's entries. At ROW_LOG 6
-        // the field is the whole u64 and `1u64 << entries` would overflow
-        // (debug panic; release x86 masks the count to 0, the mask
-        // collapses to 0 and the row would find nothing) — the full-row
-        // case rotates without a mask instead. `head` sits in [1,
-        // row_mask] here, so the other shift is always in range.
-        matches = if ROW_LOG >= 6 {
-            matches.rotate_right(head as u32)
-        } else {
-            ((matches >> head) | (matches << (row_mask + 1 - head)))
-                & ((1u64 << (row_mask + 1)) - 1)
-        };
-    }
+    // The rotated field spans exactly the row's entries. At ROW_LOG 6
+    // the field is the whole u64 and `1u64 << entries` would overflow
+    // (debug panic; release x86 masks the count to 0, the mask
+    // collapses to 0 and the row would find nothing) — the full-row case
+    // rotates without a mask instead. `head` sits in [0, row_mask]; at 0
+    // the shift pair shifts by the full row width, which the mask drops,
+    // so the identity needs no separate branch.
+    matches = if ROW_LOG >= 6 {
+        matches.rotate_right(head as u32)
+    } else {
+        ((matches >> head) | (matches << (row_mask + 1 - head))) & ((1u64 << (row_mask + 1)) - 1)
+    };
     // Oldest usable candidate distance: within the level window and
     // inside the live window buffer. The phase-1 loop works entirely in
     // the 24-bit wrap domain: `((pos + 1) - entry) mod 2^24` IS the true
@@ -674,12 +672,6 @@ impl MatchGeneratorDriver {
         let mut seed_budget = self.seed_budget;
         let lit_lens = &self.lit_lens;
 
-        // Row search from the full hash, inlined at both call sites (the
-        // chain loop's chain_search discipline: an outlined search pays
-        // its calling convention per position).
-        let search = |win: &[u8], pos: WinPos, hash: u32, bound: u64| -> (usize, usize) {
-            row_search::<ROW_LOG, RAMPED>(win, tables, pos, hash, bound, attempts, max_window, ramp)
-        };
         // Long-distance candidates of this block ([`Self::ldm_generate`]):
         // `ldm_i` is the first unconsumed one, each ending a segment at
         // its split. The `LDM = false` instantiation binds the empty
@@ -722,8 +714,20 @@ impl MatchGeneratorDriver {
                 let hn = row_hash_at(win, idx + 1, hash_log, ROW_LOG, width);
                 row_prefetch::<ROW_LOG>(tables, hn);
             }
-            let (mut best_len, mut best_cand) =
-                search(win, WinPos::new(win_base, pos), h, end);
+            // Row search from the full hash, called directly at both sites (the
+            // chain loop's chain_search discipline: an outlined search pays its
+            // calling convention per position, and the closure form was
+            // outlined by LLVM).
+            let (mut best_len, mut best_cand) = row_search::<ROW_LOG, RAMPED>(
+                win,
+                tables,
+                WinPos::new(win_base, pos),
+                h,
+                end,
+                attempts,
+                max_window,
+                ramp,
+            );
             // Gap bound (C's per-gap compressor call counts to the gap
             // end): a row candidate's forward run stops at the split —
             // the wholesale emission owns the bytes from there.
@@ -898,8 +902,16 @@ impl MatchGeneratorDriver {
                         }
                         // Row search at the stepped position, on the piped
                         // hash above.
-                        let (mut len2, cand2) =
-                            search(win, WinPos::new(win_base, p2), hash2, end);
+                        let (mut len2, cand2) = row_search::<ROW_LOG, RAMPED>(
+                            win,
+                            tables,
+                            WinPos::new(win_base, p2),
+                            hash2,
+                            end,
+                            attempts,
+                            max_window,
+                            ramp,
+                        );
                         if $ldm {
                             len2 = len2.min((end - p2) as usize);
                         }

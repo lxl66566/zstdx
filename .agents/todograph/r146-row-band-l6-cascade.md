@@ -1,0 +1,22 @@
+---
+id: r146-row-band-l6-cascade
+description: The lazy band's level-6 row matcher loses to libzstd-6 on every compressible shape while level 3 above and level 9 below sit at parity or ahead
+status: open
+priority: 2
+type: task
+tags: [encode, matchers, row-band]
+created_at: 2026-12-14T09:48:25.54462092Z
+updated_at: 2026-12-14T11:06:58.808101328Z
+---
+The R146 encode-speed census reads bulk single-thread level 6 against libzstd-6 at json x1.102, text x1.189, jsonreal x1.100, textreal x1.228 and dll100 x1.153, with skewed x0.043 and random x0.735 winning. The same ladder reads level 3 at 1.092 or below and level 9 at 0.771 to 1.014 on the structured payloads, so the deficit is the row(20, 4, W21, 16 attempts, lazy 1) geometry on this box, worth 0.263 s across the five losing cells of the census, behind the two textreal.l13 cells at 1.272 s. No mechanism is attributed yet. Grid and ranking: docs/src/dev/perf/matchers.md ('The R146 encode-speed census').
+
+## Attribution (r146-textreal69)
+
+Measured on both prose cells at levels 3, 6 and 9 with `dump --levels`, `stmdiff` on a `cfg_dump,seq_dump` build, `seqstats --ref-frame` and `perf`. The row resolves identically for textreal and text at every level, so no per-shape verdict flips: level 3 is `dfast(H17, W21)`, level 6 `row(rowLog 4, H19, W21, 8 attempts, lazy 1, min_match 5)`, level 9 `chain(C20, H21, W26, reach 4 MiB) + DUBT head + LDM 32,768 x 16`, with `light=false`, `deep=false` and store Chain at 3 and 6.
+
+Between 3 and 6 the frame falls 7.5 percent (textreal 11.90 to 11.00 MB) and 11.0 percent (text 8.38 to 7.46 MB), sequences fall 11.0 and 13.8 percent, block widths stay the fixed 256 x 128 KiB grid, and the MT geometry stays 16 jobs x 2 MiB with a 2 MiB strip. Level 6 runs 3.55x (textreal) and 4.09x (text) level 3's instructions at only 2.50x and 2.71x its cycles, so the wall gap is the row body's instruction volume per probe. `perf record` puts 43.3 percent in `start_matching_row` and 48.2 in its emit-and-fill closure on textreal (43.8 and 47.3 on text), whose hot blocks are the row search's phase-1 candidate collection and the per-probe insert. Emission volume is not the cause: at level 6 we emit 10 percent fewer sequences than libzstd at frames 0.45 and 0.21 percent larger.
+
+Text's level-9 win is a corpus artifact: W26 covers the tiled payload, collapsing the parse to 195,252 sequences at mean ML 171.12 (frame 0.64 MB) where textreal keeps 2.95M at 10.21 and reads the same deficit as level 6 (x1.228). The level-6 row is libzstd's own L6 geometry, so the table's attempts or the row's storage are the only level-keyed levers and both move bytes; that is the operator's call. Reopen with a byte-identical form that cuts level 6's instructions per prose probe without moving the attempts budget or the storage, priced against textreal.l6 and text.l6. Record: docs/src/dev/perf/matchers.md, 'The level-6 cascade on the real corpus (R146)'.
+## Row probe split (r146-rowscan)
+
+`perf record -F 4000` and `perf annotate` over `prof enc 6 8` on textreal split the level-6 probe: the row search's closure is 46.9 percent of the cell, the scan body with the emit-and-fill inlined 43.5, `encode_sequences` 4.7. Inside the probe, phase-1 collection is 17.1 percent of the cell at 20 instructions per collected candidate against libzstd's 11 (the packed 24-bit entry pays a distance `sub`/`and`, a reach `lea`/`cmp`, a candidate `sub` and an explicit sentinel test), and the closure's own entry and exit was outlined by LLVM against the source's stated inline intent, 4.9 percent. Landed: the two call sites call `row_search` directly so its `#[inline(always)]` binds, and the `head != 0` rotation guard is gone. textreal.l6 1.219 to 1.203, text.l6 1.212 to 1.197, jsonreal.l6 1.097 to 1.070, dll100.l6 flat, level-3 controls inside their ranges, textreal.l6 instructions -4.6 percent at -1.1 cycles. Byte-identical over the 490-frame all-levels intersection plus an explicit 140-frame dump of rows 5-8. The residue is the phase-1 per-candidate packing bookkeeping, eight instructions a candidate on the 17.1 percent piece; reopen with a 24-bit entry form whose distance check is one compare without widening the row off its single cache line. Record: docs/src/dev/perf/matchers.md, 'The level-6 row probe's split (R146)'.
