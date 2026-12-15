@@ -37,9 +37,10 @@ use super::{
     frame_header::FrameHeader,
     ldm::{LdmSeq, LdmState},
     match_generator::{
-        BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
-        LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver, OptStripFill, RowSharedStrip,
-        SPF_MIN_PREFIX, SPF_SEG, StripSnapshot, balanced_store, bt_domain_class, ldm_head_parses,
+        BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
+        BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
+        OptStripFill, RowSharedStrip, SPF_MIN_PREFIX, SPF_SEG, StripSnapshot, balanced_store,
+        bt_domain_class, ldm_head_parses,
     },
     reach_probe,
 };
@@ -510,7 +511,7 @@ pub fn compress_slice_mt(
         // The twin's chain reach (see `balanced_row_params`: the row's
         // search domain, one step under the 24-bit entry wrap).
         (
-            1 << 24,
+            BALANCED_ROW_REACH,
             Some(Arc::new(Monitor::new(None::<Arc<RowSharedStrip>>))),
         )
     } else {

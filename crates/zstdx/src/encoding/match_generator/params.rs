@@ -1227,6 +1227,10 @@ pub(crate) fn balanced_store(head: &[u8]) -> BalancedStore {
 /// (the exact-twin scans read 0 on both), so the choice is per class.
 const BALANCED_ROW_HEAD_COLD_START: bool = false;
 
+/// The row twin's chain reach: its search domain, one step under the
+/// 24-bit packed row entry's wrap (see [`balanced_row_params`]).
+pub(crate) const BALANCED_ROW_REACH: usize = 1 << 24;
+
 /// The balanced row's row-storage twin (see [`BalancedStore`]): libzstd's
 /// own L9 geometry (H21 at rowLog 4, 15 attempts, lazy2) at this ladder's
 /// W26 window and LDM far domain, with the search domain capped at W24 —
@@ -1235,7 +1239,10 @@ const BALANCED_ROW_HEAD_COLD_START: bool = false;
 /// phantom in-window candidates, and LDM owns the classes beyond the cap
 /// through generate's `offset > reach` retain bar.
 const fn balanced_row_params(store: BalancedStore) -> LevelParams {
-    let p = with_ldm(with_chain_reach(row(21, 4, 1 << 26, 16, 2), 1 << 24));
+    let p = with_ldm(with_chain_reach(
+        row(21, 4, 1 << 26, 16, 2),
+        BALANCED_ROW_REACH,
+    ));
     match store {
         BalancedStore::RowHead if BALANCED_ROW_HEAD_COLD_START => with_head(p),
         _ => p,

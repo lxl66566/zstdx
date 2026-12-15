@@ -5516,9 +5516,9 @@ use params::params_for_level;
 #[cfg(feature = "std")]
 pub(crate) use params::row_light_head_band;
 pub(crate) use params::{
-    BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
-    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, ROW_ATTEMPTS_HEAD_SPAN,
-    balanced_store, bt_domain_class,
+    BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain,
+    LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill,
+    ROW_ATTEMPTS_HEAD_SPAN, balanced_store, bt_domain_class,
 };
 use params::{
     BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,
