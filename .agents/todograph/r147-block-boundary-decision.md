@@ -1,12 +1,13 @@
 ---
 id: r147-block-boundary-decision
 description: "Operator decision: adopt a content-adaptive block boundary for the dll100 rows, or keep the fixed 128 KiB cut (R147 priced both rules)."
-status: open
+status: done
 priority: 2
 type: decision
 tags: [encoding, ratio]
 created_at: 2026-12-14T16:28:45.496347596Z
-updated_at: 2026-12-14T16:28:45.496347596Z
+updated_at: 2026-12-14T19:08:02.110200347Z
+done_at: 2026-12-14T19:08:02.110200347Z
 ---
 R147 priced two content-adaptive boundary rules on the encode path: match-stream stationarity (adjacent 8 KiB chunk matched-byte density) and literal/code histogram divergence against the block prefix, both oracle-gated by the post-parse estimator. Frame bytes were measured against the fixed cut at 32/128/256 KiB on textreal, dll100, jsonreal and json, bulk-ST and stream-mt8, with json.fastest as the wall-sensitive control.
 

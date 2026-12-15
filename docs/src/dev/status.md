@@ -51,6 +51,10 @@ On adjusted bands from 64 KiB to 4 MiB of json and text, ratio is at parity with
 
 ### Ladder measurements
 
+The current rung-by-rung table ran 2026-12-14 on all 22 rungs across five payloads with `matrix --mode enc-st --full-ladder`, interleaved medians, and it is the ladder's reference: no rung is Pareto-dominated on all five payloads, and we are both denser and faster than libzstd on text 18-22, jsonreal 9/11/12/14/15 and json 9 and above. On four payloads the tightest dominated near-miss is level 8 against level 9, 1 to 2 percent of wall on textreal and jsonreal, so those two rungs keep their separate parameters.
+
+The Best tier's job grid is one equal segment per worker rather than a pin, gated on three classes: the deep-LDM band, payloads under the far screen's 4 MiB span, and a `Dense` head whose far-screen sample fills the twin bar. It reads `textreal.best` 16 to 34.5 MiB/s at mt8 and 18 to 42.5 at mt16, `jsonreal.best` 43 to 139 and 45 to 125, `json.best` 71 to 377 and 73 to 474, at +0.4 percent or less size and with `text.best` and `dll100.best` pinned. The far sort's `SORT_AGE_CAP` holds the batch-sort descent at 2 MiB, which reads `dll100.best` bulk-mt8 1.530 to 1.084 of libzstd's wall at +0.06 percent size. See [mt-stream](perf/mt-stream.md) and [matchers](perf/matchers.md).
+
 The first ladder A/B ran 2026-09-12 on 32 MiB json and text against the libzstd CLI at the same level. json is at parity or denser on every row except the dfast rows at +0.2% to +0.3% and the opt rows at +0.1% to +0.4%. Chain rows are 13% to 17% denser and rows 13-15 are 9% to 10% denser. text rows 1-8 are far denser through the window, rows 9-12 are 2.6% to 2.7% behind libzstd's row matcher, rows 13-16 are 0.4% to 5% denser, and rows 17-22 are 0.2% to 0.3% behind.
 
 Two inversions are known. Our deep-chain rows 10-12 sit between our opt rows 13-16 on json, because the chain is strong there, and libzstd's own ladder inverts json levels 1 and 3 by 15% in the same direction. Greedy row 5 trails dfast row 4 on interleaved-random shapes, which mirrors libzstd's 1% to 5% inversion. All 22 levels across 5 corpora roundtrip through the libzstd CLI.

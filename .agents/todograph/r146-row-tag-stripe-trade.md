@@ -1,12 +1,13 @@
 ---
 id: r146-row-tag-stripe-trade
 description: "R146: the row's tag stripe is byte-identical and wall-only, 1.9 percent slower on textreal.l9 and 6.5 on jsonreal.l9, 1.9 faster on textreal.l6; operator trade"
-status: open
+status: done
 priority: 2
 type: decision
 tags: [encode, matchers, row-rows, decision, ratio]
 created_at: 2026-12-14T14:57:06.008188749Z
-updated_at: 2026-12-14T14:57:06.008188749Z
+updated_at: 2026-12-14T19:08:02.1091092Z
+done_at: 2026-12-14T19:08:02.1091092Z
 ---
 ## Current state
 

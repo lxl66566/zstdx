@@ -1,12 +1,13 @@
 ---
 id: r146-best-tree-domain-frontier-swept
 description: "The Best tier's tree-domain frontier swept at level 13: the Dense class's 2 MiB point is 0.72x wall for +2.04 percent size, vetoed by text at +1005.9 percent"
-status: open
+status: done
 priority: 2
 type: decision
 tags: [encode, matchers, tree-rows, ratio, decision]
 created_at: 2026-12-14T11:04:33.464902825Z
-updated_at: 2026-12-14T14:51:14.219164268Z
+updated_at: 2026-12-14T19:08:02.109496798Z
+done_at: 2026-12-14T19:08:02.109496798Z
 ---
 ## Current state
 

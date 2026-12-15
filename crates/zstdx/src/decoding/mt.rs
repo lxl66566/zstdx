@@ -69,6 +69,8 @@ use super::{
     sequence_execution::wildcopy_match,
     sequence_section_decoder::decode_sequences_into,
 };
+#[cfg(debug_assertions)]
+use crate::stream::encoder_core::vec_poison;
 use crate::{
     blocks::{
         block::BlockType,
@@ -206,6 +208,13 @@ pub(super) struct DecodedSegment {
 /// workers while the calling thread consumes, so buffers return across
 /// threads. Contents are never observable across uses (staging overwrites
 /// exactly what execution reads).
+///
+/// The spare capacity past a returned buffer's staged length is armed with
+/// the debug poison wall on parking and asserted on the next take (the
+/// encoder's pooled-buffer protocol, see
+/// `stream::encoder_core::vec_poison`). A reader or handoff step writing
+/// into the parked slack panics at the next reuse instead of handing the
+/// next decode the previous call's bytes.
 struct StagingPool {
     bufs: Mutex<Vec<StagingBuf>>,
     /// Retained-buffer budget; over it, buffers free normally.
@@ -228,6 +237,13 @@ fn staging_take() -> StagingBuf {
     });
     match pool.bufs.lock().unwrap().pop() {
         Some(mut b) => {
+            // Enforced before the clear erases the staged lengths the wall
+            // is keyed on. Consumers only read the staged bytes.
+            #[cfg(debug_assertions)]
+            {
+                vec_poison::assert(&b.literals, "mt staging literals (take)");
+                vec_poison::assert(&b.sequences, "mt staging sequences (take)");
+            }
             b.literals.clear();
             b.sequences.clear();
             pool.retained.fetch_sub(
@@ -243,13 +259,21 @@ fn staging_take() -> StagingBuf {
     }
 }
 
-fn staging_put(bufs: StagingBuf) {
+fn staging_put(mut bufs: StagingBuf) {
     let bytes = bufs.literals.capacity() + bufs.sequences.capacity() * size_of::<Sequence>();
     let pool = STAGING_POOL.get_or_init(|| StagingPool {
         bufs: Mutex::new(Vec::new()),
         retained: AtomicUsize::new(0),
     });
     if pool.retained.load(Ordering::Relaxed) + bytes <= STAGING_POOL_MAX_BYTES {
+        // The wall keys off the staged length, so it is armed after the
+        // segment finished growing the buffers, never at take time where
+        // growth would move the allocation.
+        #[cfg(debug_assertions)]
+        {
+            vec_poison::fill(&mut bufs.literals);
+            vec_poison::fill(&mut bufs.sequences);
+        }
         pool.retained.fetch_add(bytes, Ordering::Relaxed);
         pool.bufs.lock().unwrap().push(bufs);
     }
@@ -3117,7 +3141,9 @@ mod tests {
     /// Repeated decodes over alternating inputs must stay byte-exact: the
     /// pool reuses worker threads and staging buffers across calls, and
     /// every reuse re-initializes what execution reads (scratch tables
-    /// reset per segment, staging overwritten exactly).
+    /// reset per segment, staging overwritten exactly). The alternation
+    /// also pins the staging poison wall: each take asserts the parked
+    /// slack past the previous call's staged length.
     #[test]
     fn repeated_decodes_stay_identical() {
         let a = textish(6 * 1024 * 1024);
