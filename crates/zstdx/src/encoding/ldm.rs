@@ -1690,6 +1690,41 @@ mod tests {
         );
     }
 
+    /// A fill split at arbitrary interior bases leaves the union fill's
+    /// exact table state: the deferred gated-run fill rides this (the run's
+    /// per-block fills are skipped, so nothing inserts between the split
+    /// fills, and the continuation entry carries the rolling state).
+    #[test]
+    fn union_fill_matches_split_fills() {
+        for seed in [0x00dd_ba11, 0x5eed_5eed, 0x1234_5678] {
+            let data = rand_bytes(1 << 19, seed);
+            let win = &data[..];
+            let cut_sets: [&[u64]; 3] = [&[1 << 14], &[1 << 14, (1 << 17) + 123], &[
+                4096, 8192, 65536,
+            ]];
+            for cuts in cut_sets {
+                let end = 1u64 << 19;
+                let mut whole = LdmState::new(20, 1 << 20);
+                whole.restart(0);
+                whole.fill(win, 0, 0, end);
+                let mut split = LdmState::new(20, 1 << 20);
+                split.restart(0);
+                let mut base = 0u64;
+                for &cut in cuts {
+                    split.fill(win, 0, base, cut);
+                    base = cut;
+                }
+                split.fill(win, 0, base, end);
+                assert!(
+                    whole.snapshot().same_as(&split.snapshot()),
+                    "table diverged: seed {seed:x} cuts {cuts:?}"
+                );
+                assert_eq!(whole.fed, split.fed);
+                assert_eq!(whole.rolling, split.rolling);
+            }
+        }
+    }
+
     /// The parallel fill is bit-identical to the stock serial loop on
     /// every lane-partition shape: position-pure checkpoints give the
     /// same splits, the joiner inserts in position order, and the exit

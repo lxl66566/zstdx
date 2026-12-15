@@ -1537,6 +1537,14 @@ fn gated_block_stays_match_history() {
             driver.skip_if_incompressible(),
             "first block must gate at {level:?}"
         );
+        // The full-window population defers the gated run's LDM fill to the
+        // scan below; the mid-size rows and the tree rows keep their own
+        // arms (skip or fill).
+        assert_eq!(
+            driver.ldm_deferred,
+            level == crate::Level::Balanced,
+            "deferral arm at {level:?}"
+        );
         driver.block_tail()[..block.len()].copy_from_slice(&block);
         driver.commit_block(block.len());
         assert!(
@@ -1561,6 +1569,9 @@ fn gated_block_stays_match_history() {
             got_triple,
             "duplicate must match the gated block at {level:?}"
         );
+        // The parse above is the deferred run's consumer: its LDM fill ran
+        // there, over the union span.
+        assert!(!driver.ldm_deferred, "a scan flushes the run at {level:?}");
     }
 }
 

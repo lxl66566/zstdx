@@ -453,6 +453,11 @@ pub struct MatchGeneratorDriver {
     /// Whether the mid-size population's alphabet gate already ran (once
     /// per frame, at the first parsed or filled block).
     ldm_checked: bool,
+    /// A run of gated blocks left the LDM fill pending (see
+    /// [`Self::ldm_fill_through`]): the run needs no candidates until a
+    /// scan, and an incompressible run that never reaches one needs no
+    /// indexing at all.
+    ldm_deferred: bool,
     /// Set by [`Self::prefill_window`]: this driver parses job strips (or a
     /// dictionary prefill), not a frame-continuous stream. Gates the opt
     /// fill-lag clamp, whose output-neutrality is proven for
@@ -1427,6 +1432,7 @@ impl MatchGeneratorDriver {
             ldm_dead: false,
             ldm_canary: 0,
             ldm_checked: false,
+            ldm_deferred: false,
             strip_parse: false,
             dict_row: false,
             dict_prefix: false,
@@ -1513,6 +1519,7 @@ impl MatchGeneratorDriver {
             ldm_dead: false,
             ldm_canary: 0,
             ldm_checked: false,
+            ldm_deferred: false,
             strip_parse: false,
             dict_row: false,
             dict_prefix: false,
@@ -2254,6 +2261,13 @@ impl MatchGeneratorDriver {
     pub fn adopt_window(&mut self, data: &[u8], base: u64) {
         debug_assert!(self.ext.is_some() || self.win.is_empty());
         debug_assert_ne!(data, &[][..]);
+        // The outgoing window is the last one that holds a deferred LDM
+        // span's head: flush before the incoming window's base rises past
+        // it (the owned-window path flushes in `block_tail` instead).
+        if self.ldm_deferred && self.ldm.as_ref().is_some_and(|ldm| base > ldm.fed()) {
+            let end = self.win_base + self.ext.as_ref().map_or(0, |e| e.len) as u64;
+            self.ldm_fill_through(end);
+        }
         self.ext = Some(ExtWindow {
             data: data.as_ptr(),
             len: data.len(),
@@ -2658,6 +2672,7 @@ impl MatchGeneratorDriver {
         self.ldm_canary = 0;
         if let Some(ldm) = &mut self.ldm {
             ldm.restart(strip_base);
+            self.ldm_deferred = false;
             if strip_win.len() >= super::ldm::MIN_MATCH_LENGTH {
                 ldm.fill(
                     strip_win,
@@ -2748,6 +2763,7 @@ impl MatchGeneratorDriver {
             self.params.strategy,
             Strategy::Chain(_) | Strategy::Row(_)
         ));
+        self.ldm_deferred = false;
         if let Some(ldm) = self.ldm.as_mut() {
             debug_assert_eq!(ldm.fed(), base + from);
             if data.len() as u64 > from {
@@ -3160,6 +3176,7 @@ impl MatchGeneratorDriver {
         self.ldm_quiet = 0;
         self.ldm_dead = false;
         self.ldm_canary = 0;
+        self.ldm_deferred = false;
         match snap {
             Some(s) if origin == 0 => ldm.restore(&s.ldm),
             Some(s) => ldm.restore_shifted(&s.ldm, origin),
@@ -3210,6 +3227,7 @@ impl MatchGeneratorDriver {
     pub(crate) fn install_ldm_feed(&mut self, feed: Vec<LdmSeq>) {
         self.ldm_parked = self.ldm.take().or_else(|| self.ldm_parked.take());
         self.ldm_feed = Some(feed);
+        self.ldm_deferred = false;
         self.ldm_quiet = 0;
         self.ldm_dead = false;
         self.ldm_canary = 0;
@@ -3411,6 +3429,7 @@ impl MatchGeneratorDriver {
             // build's snapshot carries no LDM state at all.
         } else if let Some(ldm) = &mut self.ldm {
             ldm.restart(base);
+            self.ldm_deferred = false;
             self.ldm_quiet = 0;
             self.ldm_dead = false;
             self.ldm_canary = 0;
@@ -4057,6 +4076,7 @@ impl MatchGeneratorDriver {
         // LDM: adopt the captured fill state; the stale (fill-skipped)
         // form is a plain deferred restart; a captured `None` disarms the
         // live state (parked rather than dropped when a spot is free).
+        self.ldm_deferred = false;
         match (&image.ldm, image.ldm_stale) {
             (Some(snap), false) => {
                 if self
@@ -4376,6 +4396,7 @@ impl Matcher for MatchGeneratorDriver {
         if let Some(ldm) = &mut self.ldm {
             ldm.restart(0);
         }
+        self.ldm_deferred = false;
         // The gate's repeat probe is history, not capacity: a pooled state
         // starts each frame as a fresh one (see `seed_gate_probe`).
         if !self.probe.is_empty() {
@@ -4451,6 +4472,11 @@ impl Matcher for MatchGeneratorDriver {
         if self.win.len() + self.slice_size > self.win.capacity() {
             let keep = self.win.len().min(self.params.window);
             let drop = self.win.len() - keep;
+            // The compaction drops this window's head: a deferred LDM span
+            // reads those bytes, so it fills before they move out.
+            if self.ldm_deferred {
+                self.ldm_fill_through(self.win_base + self.win.len() as u64);
+            }
             self.win.copy_within(drop.., 0);
             self.win.truncate(keep);
             self.win_base += drop as u64;
@@ -5187,10 +5213,49 @@ impl MatchGeneratorDriver {
         {
             return;
         }
-        if let Some(ldm) = &mut self.ldm {
-            let win = window_slice(&self.win, self.ext.as_ref());
-            ldm.fill(win, self.win_base, self.block_start, self.block_end);
+        if self.ldm.is_none() {
+            return;
         }
+        if why == LdmFill::Skipped {
+            // Deferred to the next consumer: a gated run that never reaches
+            // a scan needs no candidates, and the flushing fill indexes the
+            // union span in the per-block fills' own insert order.
+            self.ldm_deferred = true;
+            return;
+        }
+        if self.ldm_deferred {
+            // The union span: the gated run this block follows, then this
+            // block.
+            self.ldm_fill_through(self.block_end);
+            return;
+        }
+        // No run pending: index this block alone. A fed position below the
+        // block start is the mid-size population's skipped run, which the
+        // next `generate` re-arms across instead of indexing.
+        let win = window_slice(&self.win, self.ext.as_ref());
+        self.ldm
+            .as_mut()
+            .unwrap()
+            .fill(win, self.win_base, self.block_start, self.block_end);
+    }
+
+    /// Fill the LDM index from its fed position through `end`, covering
+    /// whatever [`Self::ldm_fill_block`] deferred: one pass over the union
+    /// span inserts the same splits in the same order the per-block fills
+    /// would have (every deferred block's fill was skipped, so nothing
+    /// inserted in between), and the rolling state is continuous across
+    /// the span. Callers only reach here while the window still holds the
+    /// span's bytes.
+    fn ldm_fill_through(&mut self, end: u64) {
+        self.ldm_deferred = false;
+        let Some(ldm) = &mut self.ldm else { return };
+        let base = ldm.fed();
+        if end <= base {
+            return;
+        }
+        let win = window_slice(&self.win, self.ext.as_ref());
+        debug_assert!(self.win_base <= base);
+        ldm.fill(win, self.win_base, base, end);
     }
 
     /// The mid-size population's alphabet gate ([`LDM_SYMS_MIN`]): run
@@ -5228,6 +5293,7 @@ impl MatchGeneratorDriver {
             // next frame, and the re-allocation churned megabytes on
             // low-alphabet shapes (the zeros regression's residue).
             self.ldm_parked = self.ldm.take();
+            self.ldm_deferred = false;
             self.ldm_seqs.clear();
         }
     }
@@ -5274,6 +5340,12 @@ impl MatchGeneratorDriver {
             let hi = feed.partition_point(|s| s.split < self.block_end);
             self.ldm_seqs.extend_from_slice(&feed[lo..hi]);
             return;
+        }
+        // The gated run below comes first: a latched-off generator still
+        // owes the fill its rolling state, and the flush is a no-op when
+        // nothing was deferred.
+        if self.ldm_deferred {
+            self.ldm_fill_through(self.pos);
         }
         if self.ldm_dead {
             self.ldm_canary += 1;
