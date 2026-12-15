@@ -633,3 +633,31 @@ Every one of the eighteen target pairs favors the core-keyed split, and the cont
 The locked interleaved `matrix --mode enc-stream --level 1 --owned --parallel 1 --budget-ms 150` reads textreal.fastest.stream-mt8 742 MiB/s against the same run's 951 MiB/s bulk-mt8 ceiling, dll100 1074 against 1083, jsonreal 1659 against 1673, json 4446 against 4128 and text 1945 against 2024. The gates were byte-identical outputs between the two arms over the corpus dump at all levels (42 frames) and the stream ladder at w4 (168 frames, st, mt, pledged and open), which is this change's whole byte contract by construction, plus the four suites green at 607 debug, 328 no-default-features, 602 release and 607 paranoid, and the renamed pin `gated_fill_matches_serial_whatever_the_lane_split`, which drives both the split and the one-lane arm through the new registration and compares the table against `fill_serial`.
 
 The remaining term on the makespan is the per-job prefix fill itself, 20 MiB of the 47.1 ms job on a 32 MiB frame whose six jobs sum 72 MiB of prefixes. It cannot be carried across jobs on this class: the burst has fewer jobs than workers, so no worker runs two of them, and the cross-job carry family is falsified on its own bars (see [negative](../negative/mt-stream.md)). What the lane split removes is only the serial fraction of that fill.
+
+## Row 16's MT strip coverage
+
+The absolute-wall census that crossed the ladder's MT column found a self-gap at the first btopt row: on `bench/corpus/text.raw` level 16 bulk-MT reads 1,695,727 B at four and at eight workers against 576,621 B single-threaded, 2.94x the same row's own frame, while every neighboring row reads within 105 B of its single-threaded form. The census's reference column also mis-attributed that 576,621 B to libzstd: `zstd -16` on the same corpus reads 722,443 B at T1 and T4 and 576,045 with `--long=26`, and `zstd -17` reads 571,909 at both worker counts, so the 2.94x sits between our own rows and the reference's own MT equals its ST at this level.
+
+<!-- prettier-ignore -->
+| text.raw | w1 | w4 | w8 | MT job |
+|---|---:|---:|---:|---:|
+| l9 | 642,452 | 642,477 | 642,477 | 4 MiB |
+| l13 | 620,505 | 620,610 | 620,610 | 16 MiB |
+| l14 | 614,663 | 614,775 | | 16 MiB |
+| l15 | 612,351 | 612,463 | | 16 MiB |
+| l16, stock | 576,621 | 1,695,727 | 1,695,727 | 4 MiB |
+| l16, landed | 576,621 | 576,716 | 576,716 | 4 MiB |
+| l17 | 575,769 | 575,811 | | 8 MiB |
+| l18 | 567,433 | 567,459 | | 8 MiB |
+| l19 | 566,481 | 566,507 | 566,507 | 8 MiB |
+| l22 | 566,481 | 566,485 | 566,485 | 32 MiB |
+
+The gap scales with job size alone at row 16 and reproduces identically at w4 and w8: 1,041,763 B at w2 (8 MiB jobs), 1,352,239 at w3 (5.3 MiB), and 1,695,727 from w5 (4 MiB, the row's minimum) through w16. Row 16 on the other shapes reads json +0.01%, skewed -0.001%, zeros and random identical, jsonreal +1.66%, textreal +1.93% and dll100 +0.91% over their single-threaded frames, so the corpus that carries the gap is `text`.
+
+`text.raw` is one 2,932,084 B unit repeated 12 times (byte-exact at every offset), and its single-threaded row finds that period from any position through the frame-wide search. An MT job only sees its strip: the non-ultra opt rows' lazy tree fill bounded the dense admission to half the reach (`opt_tree_strip = reach/2`), 2 MiB at row 16 and 4 MiB at rows 17-19, so row 16's job could not index the twin of its own first 0.93 MiB. `stmdiff` reads 573,419 sequences against the ST frame's 196,502 and an average match length of 58 against 170: 24.7 MB of the frame is at the exact period offset, 8.5 MB fragments into 5-63 B matches, and the matched coverage differs by 0.10 MiB, so the cell loses parse density rather than candidates.
+
+The landed bound is one ring of the strip's tail instead of half the reach: `1 << bt_log` positions (4 MiB on rows 16-19), which the fill cannot profitably exceed because the ring is keyed by the position's low bits and the tail rewrites the head's slots. Row 16's strip equals its ring (4 MiB) and is now filled whole; row 17's 8 MiB strip already held a ring in its half, so rows 17-22 and every ultra row keep their bytes by construction. Measured, `dump --all-levels`, the bulk mt4 grid and `dump --stream --all-levels` are byte-identical against the base build at every cell (the ladder's dump levels are 1, 3, 9, 13, 17 and 19), and the moved cells are row 16's alone: text 1,695,727 -> 576,716 (-66.0%), textreal 9,674,074 -> 9,640,647 (-0.35%), jsonreal 3,015,908 -> 2,981,210 (-1.15%), dll100 17,570,795 -> 17,545,239 (-0.15%), skewed 16,813,216 -> 16,813,060, json 4,585,379 -> 4,585,833 (+454 B) and zeros/random unchanged. The json frame is the trade's payer: row 16 is fill-bound there and the denser strip buys no candidates.
+
+The paired wall A/B (five alternating rounds of `emitframe`, encode plus the roundtrip gate) prices both ends: text l16 mt4 524 to 427 ms (x0.82, every round <= x0.93) and mt8 x0.98; json l16 mt4 1,238 to 1,407 ms (x1.14, every round 1.12 to 1.17, for the +454 B); dll100 l16 mt4 x1.02; the controls text l17 x1.00, json l17 x1.01, dll100 l17 x1.00 and text l19 x0.98. The landing is therefore text-dominant and prices json's row-16 wall cost rather than hiding it. All four suites are green (607 debug, 602 release, 328 no-default-features, 607 paranoid), including the pooled-state and artifact-walker regressions.
+
+Reopen the bound on a per-frame statistic: the static one-ring fill serves the tiled shape and prices json, so a frame whose head carries no far twin (`bt_domain_class`'s 8-byte-key scan, R134) could keep the stock half-reach strip while a tiled head takes the whole ring. Tracked as todograph item `mt-strip-fill-bound-per-frame`.

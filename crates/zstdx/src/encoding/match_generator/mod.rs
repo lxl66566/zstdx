@@ -903,21 +903,22 @@ impl MatchGeneratorDriver {
         params_for(level, shape).window as u64
     }
 
-    /// The opt family's tree-filled share of a job strip: libzstd zstdmt's
-    /// default overlap for btopt/btultra is half the window
-    /// (`ZSTDMT_overlapLog_default` 8); btultra2 keeps the whole window
-    /// (9). The strip tree-fill is the tier's largest per-job cost
-    /// (40-73% of summed job time across shapes; see dev/perf), so the
-    /// non-ultra rows' lazy tree fill covers only the tail half of the
-    /// strip while the LDM table (the far class's server on armed frames)
-    /// still ingests the whole strip — the full-strip tree form is
-    /// dll100-gated (see dev/negative). Ultra keeps the full domain —
-    /// the density flagship's row, C's btultra2 parity.
+    /// The opt family's tree-filled share of a job strip: one ring's worth
+    /// (`1 << bt_log` positions), because the ring is keyed by the
+    /// absolute position's low bits — the strip's tail rewrites the head's
+    /// slots once the fill passes the ring, and filling less than the ring
+    /// drops its oldest candidates. The strip tree-fill is the tier's
+    /// largest per-job cost (40-73% of summed job time across shapes; see
+    /// dev/perf), so the non-ultra rows stop at the ring; their strips are
+    /// the reach, one or two rings wide. The LDM table inside the prefill
+    /// still ingests the whole strip (the far class's server on armed
+    /// frames). Ultra keeps the full domain — the density flagship's row,
+    /// C's btultra2 parity.
     #[cfg(feature = "std")]
     fn opt_tree_strip(p: &LevelParams) -> u64 {
         let reach = p.chain_reach.unwrap_or(p.window) as u64;
         match p.strategy {
-            Strategy::Opt(knobs) if !knobs.ultra => reach / 2,
+            Strategy::Opt(knobs) if !knobs.ultra => reach.min(1 << knobs.bt_log),
             _ => reach,
         }
     }
@@ -2400,7 +2401,7 @@ impl MatchGeneratorDriver {
     /// origin, advanced by the per-job reset).
     /// An MT job adopting `data` as its history strip at absolute offset
     /// `base`: [`Self::prefill_window`]'s full semantics, with the opt
-    /// rows' tree fill bounded to the strip's tail half
+    /// rows' tree fill bounded to one ring of the strip's tail
     /// ([`Self::opt_tree_strip`]) — an assignment, not a further min: a
     /// fresh state's cursor sits at 0 and a pooled one at the previous
     /// job's end, and both must land on the bound, not under it. The LDM
