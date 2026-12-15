@@ -64,12 +64,36 @@ pub(crate) fn pays_for_offset_lit(
         return true;
     }
     let price = (idx - cand).ilog2() as usize + 7;
-    let k = ml.min(6);
-    let mut cost = 0usize;
-    for &b in &win[idx..idx + k] {
-        cost += lit_lens[b as usize] as usize;
+    // Every literal code length is at least one bit (uncovered symbols map
+    // to the 11-bit cap), so a match at least as long as the offset's
+    // price clears it whatever the covered bytes are.
+    if ml >= price {
+        return true;
     }
-    let pays = cost * ml >= price * k;
+    let pays = if ml >= 6 {
+        let w = &win[idx..idx + 6];
+        let cost = lit_lens[w[0] as usize] as usize
+            + lit_lens[w[1] as usize] as usize
+            + lit_lens[w[2] as usize] as usize
+            + lit_lens[w[3] as usize] as usize
+            + lit_lens[w[4] as usize] as usize
+            + lit_lens[w[5] as usize] as usize;
+        cost * ml >= price * 6
+    } else if ml == 5 {
+        let w = &win[idx..idx + 5];
+        let cost = lit_lens[w[0] as usize] as usize
+            + lit_lens[w[1] as usize] as usize
+            + lit_lens[w[2] as usize] as usize
+            + lit_lens[w[3] as usize] as usize
+            + lit_lens[w[4] as usize] as usize;
+        cost * 5 >= price * 5
+    } else {
+        let mut cost = 0usize;
+        for &b in &win[idx..idx + ml] {
+            cost += lit_lens[b as usize] as usize;
+        }
+        cost * ml >= price * ml
+    };
     #[cfg(feature = "scan_census")]
     {
         use crate::encoding::match_generator::census::{self, Ev};
@@ -101,4 +125,19 @@ pub(super) fn lit_value(win: &[u8], idx: usize, len: usize, lit_lens: &[u8; 256]
         + (lit_lens[win[idx + 2] as usize] as i32).min(6)
         + (lit_lens[win[idx + 3] as usize] as i32).min(6);
     s * len as i32 / 4
+}
+
+/// [`lit_value`] over a table already clamped to 6 bits per byte (the row
+/// scan builds it once per block). The product's arithmetic shift is exact
+/// because the clamped sum and the match length are non-negative.
+#[inline(always)]
+pub(super) fn lit_value_clamped(win: &[u8], idx: usize, len: usize, lit_clamp: &[u8; 256]) -> i32 {
+    // SAFETY: every caller's candidate is at least `MIN_MATCH` long and
+    // the scan's bar keeps the four reads inside the window.
+    let w = unsafe { crate::bit_io::load_le32(win.as_ptr().add(idx)) };
+    let s = lit_clamp[(w & 0xff) as usize] as i32
+        + lit_clamp[((w >> 8) & 0xff) as usize] as i32
+        + lit_clamp[((w >> 16) & 0xff) as usize] as i32
+        + lit_clamp[(w >> 24) as usize] as i32;
+    (s * len as i32) >> 2
 }

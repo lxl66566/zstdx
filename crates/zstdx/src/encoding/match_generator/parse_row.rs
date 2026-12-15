@@ -321,7 +321,7 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     let mut remaining = attempts.min(CAND_CAP);
     while matches != 0 && remaining > 0 {
         let age = matches.trailing_zeros() as usize;
-        matches &= matches - 1;
+        matches &= !(1u64 << age);
         let slot = (head + age) & row_mask;
         debug_assert!(slot < 1usize << ROW_LOG);
         // SAFETY: slot ranges over [0, entries) — the row base's own span.
@@ -412,7 +412,7 @@ pub(super) fn row_insert<const ROW_LOG: u32>(t: RowHandle, hash: u32, abs: u64) 
     // contract); the slot masks to the row width and the entry store
     // stays inside that row (row_base's contract).
     unsafe {
-        let slot = (*hp).wrapping_sub(1) as usize & ((1usize << ROW_LOG) - 1);
+        let slot = usize::from(*hp).wrapping_sub(1) & ((1usize << ROW_LOG) - 1);
         *hp = slot as u8;
         *t.row_base::<ROW_LOG>(hash).add(slot) = row_entry(hash, abs);
     }
@@ -688,6 +688,12 @@ impl MatchGeneratorDriver {
         let mut seed_hits = self.seed_hits;
         let mut seed_budget = self.seed_budget;
         let lit_lens = &self.lit_lens;
+        // The lazy walk prices literals at six bits per byte at most; one
+        // clamped table per block replaces four compares per candidate.
+        let mut lit_clamp = [0u8; 256];
+        for (dst, &len) in lit_clamp.iter_mut().zip(lit_lens.iter()) {
+            *dst = len.min(6);
+        }
 
         // Long-distance candidates of this block ([`Self::ldm_generate`]):
         // `ldm_i` is the first unconsumed one, each ending a segment at
@@ -905,7 +911,7 @@ impl MatchGeneratorDriver {
                 #[cfg(feature = "scan_census")]
                 census::add(census::Ev::RowSpecLazy, 1);
                 let mut best_v =
-                    lit_value(win, (best_pos - win_base) as usize, best_len, lit_lens);
+                    lit_value_clamped(win, (best_pos - win_base) as usize, best_len, &lit_clamp);
                 'lazy: loop {
                     for (attempt, &(rep_mul, rep_m, search_m)) in
                         [(3i32, 1i32, 4i32), (4, 1, 7)].iter().enumerate()
@@ -942,7 +948,7 @@ impl MatchGeneratorDriver {
                                     if 6 * ml as i32 * rep_mul / 4
                                         > best_v * rep_mul / 4 - best_price + rep_m
                                     {
-                                        let v = lit_value(win, idx2, ml, lit_lens);
+                                        let v = lit_value_clamped(win, idx2, ml, &lit_clamp);
                                         if v * rep_mul / 4
                                             > best_v * rep_mul / 4 - best_price + rep_m
                                         {
@@ -981,7 +987,7 @@ impl MatchGeneratorDriver {
                         };
                         if len2 >= min_match {
                             if 6 * len2 as i32 - price2 > best_v - best_price + search_m {
-                                let v2 = lit_value(win, idx2, len2, lit_lens);
+                                let v2 = lit_value_clamped(win, idx2, len2, &lit_clamp);
                                 if v2 - price2 > best_v - best_price + search_m {
                                     best_len = len2;
                                     best_cand = cand2;

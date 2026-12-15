@@ -238,6 +238,28 @@ The ceiling is set by publication, and boundary knowledge does not enter it. A p
 
 Reopening condition: an encoder-side deep-offset guarantee at decoder-chosen cuts, which is proposal 9's arming decision and not a decoder change, or a decoder-side form that executes a piece's opening few hundred bytes without the predecessor's output, priced against the 73 percent of the plain-frame wall the serial execute owns.
 
+### Deep-level ramp and decoder-only piece decode (R151)
+
+The ramp cannot reach levels 17 to 19. `arm_ramp` refuses `Strategy::BtLazy` and `Strategy::Opt`, and levels 13 to 22 select those strategies, so `ZSTDX_MT_RAMP_BYTES` panics at level 19. The ramp was re-priced on its armable levels against the same frame generator. At worker count 8 and D=2 MiB with a 4 MiB job lattice, skewed level 9 read 16,782,957 B against 16,785,662 B stock (-0.016%), skewed level 3 read 17,411,187 against 17,479,083 (-0.388%), and the ratio sweep stayed within about 1.5% on the json cells. Text balanced lost 24% bulk and stream bytes, so a default arm also needs a class screen.
+
+The decode wall on those armed frames does not justify that ratio risk. Level-9 skewed, serial-B against piece decode, read 3041 against 3117 at single-thread, 6419 against 4663 at mt4, 5526 against 5171 at mt8 and 5066 against 4890 at mt16 MiB/s. Level-3 skewed read 723 against 731, 2426 against 2765, 2819 against 3068 and 2669 against 2998 MiB/s; the mt8 gain is about 9% on a level whose stock wall is already low and whose armed ratio move is class-dependent. Level 19 cannot enter this arm at all.
+
+The decoder-only alternative was built on a plain frame with no ramp. Pieces tile staged blocks at 128 KiB, with repcode history resolved at every cut, engagement counted at runtime, and a serial fallback over already-staged segments. The piece-pipeline ceiling on stock skewed.zst19 is 1.937x at 128 KiB and 1.439x at 256 KiB, with 25.5% of sequences crossing a 128 KiB cut. The direct executor reads external sources final before a piece starts, so it cannot use the pipeline's simultaneous source production.
+
+On the stock cells, checksummed medians in MiB/s were:
+
+| cell | serial-B | piece |
+|---|---:|---:|
+| skewed.zst19 mt4 | 6280 to 6390 | 6116 |
+| skewed.zst19 mt8 | 6680 to 6880 | 6045 |
+| skewed.zst19 mt16 | 6440 to 6590 | 5847 |
+| skewed.zst9 mt4 to mt16 | 1499 to 1602 | about 1100 to 1300 |
+| text.zst19 mt8 | 7508 to 7521 | 9400 to 10067 |
+
+With checksum verification disabled, skewed.zst19 serial-B read 9.26 to 9.58, 10.42 to 10.87 and 10.34 to 10.92 GiB/s at mt4, mt8 and mt16, while the piece executor read 6903, 7602 and 7086 MiB/s. The crossing reads hit the piece-start boundary with shallow sources, so a piece waits for its predecessor's whole final prefix; the piecepath also spends worker time on stage B that the serial path leaves on the caller. Text gains because its high ratio makes stage-A staging cheap and its crossing sources deep, but skewed regresses at every target worker count. Smaller pieces raise the crossing fraction; larger pieces lower the ceiling. The tree keeps serial stage B as the default for plain frames.
+
+Reopening needs a piece executor that copies a match from source chunks as their watermark advances, with the caller and workers balanced so stage A does not starve, and measured byte-exact parity under the 1000-case sweep. It also needs a ratio-safe screen before any ramp default on levels below 13.
+
 ### Ramp-armed piece decode as the shipped default
 
 The idea was the R100 map's proposal 9: default-arm the deep-offset ramp on the level-3-class rows at D equal to the row window behind the head-class distinct-bar screens — a bar between 102 and 108 arming dll and holding text, json arming on its own measured bar — so the idle piece executor engages by default through its own measured validation and every zstdx level-3-class frame decodes piece-parallel. The row carried the operator's st-mt byte-identity decision, the frame-continuous `arm_ramp` extension ramping bulk ST and the pledged streams at the virtual job lattice the size or pledge derives; it was never built, because the row died on its own gates by arithmetic on the base tree, measured on 2026-11-06 at 8fadcf9d with the env-paired machinery and no lever build.

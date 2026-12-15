@@ -1914,3 +1914,67 @@ The row knobs price the same exchange. Two arms clear their chord anywhere: H20 
 The mechanism is the chain walk. The level table's own comment prices the link chase at about 66 cycles per step over a 4-6 MiB two-table working set, and a W21 chain is a 1 to 8 MiB link table behind a 2 MiB head table, which is that set, where the row reads one cache line per row. The recorded level-9 chain point, textreal 45.55 against the row's 56.66 MiB/s, is a C20 table with that row's extras, so its distance to the row does not transfer to a bare chain at W21. The residue is the level-6 row body's instruction volume per probe, which the R146 attribution owns and which this refusal leaves as the item's only lever.
 
 **Residue.** The eight-arm latch is the table above; it is a throwaway and stays unlanded. **Reopen condition:** a level-6 form that is byte-identical at the stock geometry, or a class substitution whose table keeps every step in L1; the W21 chain is refused on the curve, not on its own cell.
+
+### The intra-frame interleaved block-stream split (R151)
+
+An R151 structural candidate splits a frame's 128 KiB blocks into even and odd streams with independent matcher tables, parses both in lockstep in one thread, and emits the blocks back in frame order. Repcodes and entropy tables follow the previous block in output order, so each stream must be self-consistent: three literal offsets before a rep, and no reuse of its own previous Huffman or FSE tables. Three table-ownership layouts are legal. Each is priced by throwaway latches on one binary at level 13 over the four 32 MiB corpora, and every proxy frame decodes byte-identically with the `zstd` CLI.
+
+**Layouts and size.** The full constraint is the rep gate plus forbidding entropy reuse. Layout A duplicates the table per stream; B shares one ring and duplicates the heads, with each lane taking one block parity; C clears the table each block and bounds the cross-stream density loss from above. Percent is frame bytes over base: textreal 10,066,586, jsonreal 2,876,056, json 4,635,395, text 620,701.
+
+<!-- prettier-ignore -->
+| build | textreal | jsonreal | json | text |
+|---|---:|---:|---:|---:|
+| self-consistent blocks (rep, no entropy reuse) | +0.017% | +0.129% | +0.216% | +0.649% |
+| A, nb=16 | +1.180% | +0.525% | +0.220% | +1.643% |
+| A, nb=32 | +0.226% | +0.147% | +0.209% | +0.442% |
+| B, nb=16 | +5.137% | +13.958% | +1.105% | +402.8% |
+| B, nb=32 | +4.799% | +13.803% | +1.105% | +396.7% |
+| C, clear each block | +22.490% | +60.407% | +0.624% | +1267.8% |
+
+The rep gate alone costs +13 B on textreal and +615 B on jsonreal; forbidding all entropy reuse costs +1,707 B and +3,113 B. Layout B's `text` column reflects the 4 KiB reach of that cell: a 128 KiB block clear or parity split leaves too little history for its matches.
+
+**Work of layout A.** Each lane's table covers the full window, so every position is filled and sorted once per lane and the three index-maintenance buckets (fill 3.9%, unsorted chain walk 8.4%, batch sort 10.1% of samples) double, matching the measured +22.9% instructions at nb=16. The table footprint doubles from 48 to 96 MiB alongside the 32 MiB window. perf stat on `textreal.l13`:
+
+<!-- prettier-ignore -->
+| build | cycles | instructions | IPC | L1 dTLB miss | L1 demand fills |
+|---|---:|---:|---:|---:|---:|
+| base | 14.177G | 14.545G | 1.026 | 57.3M | 173.1M |
+| A, nb=16 | 23.041G | 17.871G | 0.776 | 124.6M | 206.1M |
+| A, nb=32 | 30.792G | 21.948G | 0.713 | 180.1M | 268.6M |
+
+The alternating-block emulation runs one pass per lane, and an interleave cannot beat its slower lane, so the per-lane floor is half the emulated cycles: 0.813x base at nb=16 and 1.086x at nb=32.
+
+**Verdict: refused, no encoder code lands.** On the serial session ladder, `textreal.l13` is 10,066,586 B at 13 MiB/s against l12's 10,265,054 B at 34 MiB/s, a chord slope of 49.2 ln-speed per ln-bytes, so +1.180% bytes needs 1.782x and +0.226% needs 1.117x. Both walls (0.561x and 0.895x) sit below the per-lane floors (0.813x and 1.086x). `jsonreal.l13` needs 1.023x at +0.147%, and layout B exceeds l12's bytes at +13.8%. Layout C reads 12,330,595 B at 0.917 s against the base 10,066,586 B at 2.66 s. **Reopen condition:** a per-stream ownership layout that keeps 1x candidate density and holds one lane's own pass below 0.56x of a baseline `textreal.l13` frame with at most about 0.2% extra bytes.
+
+
+### The DUBT fill head prefetch and ring narrowing (R151 lane A)
+
+R151 lane A targeted the two Best-tier cells the R146 census left with the largest btlazy gap: `textreal.l13` bulk-ST at x1.285 with 0.760 s of the 32 MiB frame's deficit, and `dll100.best` bulk-ST at x1.079. Every number below is wall on `prof enc 13 1` from the lane's release bench. The clean baseline reads textreal 2.343 s and dll100 2.637 s; position-balanced interleaved rounds alternate the two binaries per round.
+
+**The measured structure.** The `scan_census` probe on textreal reads 10,217,089 searches, 1.640 sorts per search, 5.174 descent steps per search and 0.015 rep candidates per search; dll100 reads 17,615,317 searches, 1.022 sorts and 3.000 descent steps. On textreal the descent histogram over the eight ring-depth bins is 9.13, 8.23, 7.34, 6.41, 5.43, 4.43, 3.49 and 8.40 million steps, and the sort histogram is 16.30, 15.00, 13.13, 10.94, 8.69, 6.59, 4.79 and 8.90 million. The descent age histogram over the probe's eight buckets reads 0.68, 3.39, 3.11, 4.53, 6.55, 10.10, 13.21 and 11.29 million steps, and the sort age histogram reads 1.38, 7.30, 6.52, 9.42, 12.97, 17.77, 20.03 and 8.95 million; most steps sit in the older buckets, so the misses sit in the wide ring's random head-table fall-through and in the tree descent, not in the near ring's hot lines. `perf record` IBS and op sampling could not attribute user-space addresses under `perf_event_paranoid=2`, so the candidates below use wall and the census counters only.
+
+**Ring narrowing: 6 B per position.** A two-slot u32 ring costs 8 B per position and 32 MiB at the dense `bt_log=22` row, 64 MiB at the far `bt_log=23` row. Storing two 24-bit relative child links cuts that to 6 B per position, 24 MiB and 48 MiB, and keeps 24 bits per link because the largest reach is 8 MiB positions. The rewrite is byte-identical at textreal l13: the paranoid emitframe output compares equal to the baseline frame byte for byte. It loses on the load chain. An eight-round position-balanced A/B reads textreal +0.24 percent mean, +1.19 percent median, and dll100 +3.85 percent mean, +4.43 percent median. The extra subtract and multiply by six on every dependent child decode outweigh the smaller footprint, so the form is refused before a ladder dump.
+
+The same geometry sweep refused the adjacent forms without landing code. Widening the ring stride from two u32 slots to three, four or six slots reads slower on both cells, and the ring-reach cap on the descent span and admission window passes the level-9 bulk dump byte-identically but shows no isolated 2 percent gain on the two target cells. Both stay unlanded and the ring remains the stock u32 layout.
+
+**Head-table prefetch in the fill.** Each fill writes three stores per position: the ring pair and the random head-table update. Prefetching the head-table entry `FILL_PREFETCH_DISTANCE` positions ahead hides that load's latency with no output change, because the prefetch is a cache hint. The distance sweep on the two target cells reads:
+
+<!-- prettier-ignore -->
+| distance | textreal | dll100 |
+|---|---|---|
+| 8 | -0.32% | -0.72% |
+| 32 | -1.09% | -1.59% |
+| 64 | -2.05% | -0.74% |
+| 128 | -2.81% mean / -2.75% median | -1.48% mean / -1.56% median |
+| 256 | -1.61% | -1.14% |
+| 512 | -1.21% | +1.36% |
+
+The 128 row is an eight-round position-balanced A/B; 256 and 512 are four-round sessions on the same alternation. Distance 128 is the peak and clears the 2 percent textreal bar. It also fails the no-regression gate on the other Best cells. At level 13, four-round A/B reads json -0.58 percent, jsonreal +1.16 percent, text -4.30 percent and skewed +15.49 percent; an eight-round recheck reads jsonreal -1.48 percent and skewed +18.42 percent, 0.057 s to 0.0675 s. The skewed loss is repeatable and much larger than the textreal gain.
+
+The skewed head has 16 distinct bytes in its 8 KiB sample, so its btlazy row resolves to the near domain (`bt_log=12`, 4096 ring positions, 32 KiB). Its head-table entries stay hot, and the fill is the whole hot loop at about 4.8 cycles per position; the prefetch work and the split-loop codegen add roughly 0.4 cycles per position. Gating the prefetch to `bt_len >= 2<<20` (dense and far rings only) removes the prefetch from skewed's execution but the branch and second fill loop still read skewed +12.28 percent on a four-round A/B, while dll100 reads -2.05 percent and text -6.11 percent. A split `fill_range_pf` helper, keeping the stock narrow fill loop untouched, reads skewed 0.062 to 0.063 s against 0.055 to 0.056 s and textreal 2.408 s against 2.335 s. The fill loop is codegen-layout sensitive, and neither spelling preserves the skewed cell.
+
+**Verdict: refused, no encoder code lands.** The worktree returns to `c3f77ed6`, and no dump or frame regression exists because the only touched code was reverted. **Reopen condition:** a ring or tree layout that removes a dependent load while keeping the narrow fill loop instruction-identical, or a wide-ring miss fix that clears 2 percent on textreal in the same position-balanced A/B where json, jsonreal, text, dll100 and skewed all stay within 1 percent. The 128-distance prefetch is the measured near miss and needs a codegen-stable way to exclude the near domain before it can be re-priced.
+
+## Level-6 row search and insert forms (R151 F)
+
+The R146 residual named the level-6 row body's instruction volume per probe as the band's lever, and a callgrind breakdown against libzstd puts that volume in the priced scan rather than the row search (see the R151 F record in `perf/matchers.md`). Byte-identical row-search and row-insert forms do not convert even on instructions. The punctured-mask forms (`t = (pos-1-entry) & MASK`, `rel = ~t`, probe pointer `q = idx + ml - 3`, and the fused one-deep pipeline) cut 2.1 to 2.8 percent instructions on `textreal.l6` but cycles stay flat or rise 0.3 to 1.3 percent, and a six-round interleaved A/B reads 1.5 percent slower on the deepest form. Removing the candidate prefetch raises cycles 4.35 percent while cutting 1.8 percent instructions. Batching the covered fill's row prefetch in 16-position blocks adds 6 percent instructions and 2.6 percent cycles; removing the covered fill entirely cuts 18.6 percent instructions but only 2.9 percent cycles. **Reopen condition:** a row search form that also lowers cycles, or a candidate-collection layout whose additional instructions retire under the existing prefetch stalls.

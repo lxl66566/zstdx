@@ -158,7 +158,25 @@ The plan's remaining form needs block k+1's histogram before block k's tables ar
 
 A min-cost symbol-to-state assignment for the FSE table construction, the second candidate, is size-neutral by construction. An entry's width is its normalized probability's `deltaNbBits`, a per-symbol constant, and the spread only decides which states carry a symbol. No assignment moves one bit of the stream, so the cost dimension of that candidate is decode-side layout alone.
 
-Recorded as todo `r137-frame-entropy-plan-known-cost`: the one open slice is measured-cost repeat pricing inside a bounded tie band, where the extra table build is paid only on blocks whose decision can flip.
+The remaining slice, measured-cost repeat pricing inside a bounded tie band, is priced in [Measured-cost repeat tie band](#measured-cost-repeat-tie-band).
+
+### Measured-cost repeat tie band
+
+The slice priced the repeat-versus-fresh sequence-table decision with the per-block measured fresh cost, paying the extra table build only on blocks whose decision sits inside a tie band. The landed decision compares `H*n + desc_est` against the repeat ideal cost. With one single-threaded bulk encode per cell on the four 32 MiB corpus shapes plus dll100 at levels 3, 9, 13 and 19, checksums off, the estimate misses the measured fresh model `desc_real + sum c*log2(T/q) + L` by +60.2, +31.2, +48.3 and +10.9 bits per block mean, with worst blocks 413, 298, 287 and 1,643 bits over 2,901, 3,225, 2,328 and 16,883 decision points. The error decomposes into the normalization overhead `sum c*log2(T/q) - H*n` at +72.2, +43.6, +51.8 and +28.3 bits mean, the final-state `L` bits at +8.6, +8.2, +8.6 and +7.8, and the description estimate bias `desc_real - desc_est` at -12.0, -12.1, -3.5 and -16.8 bits. The two sides stay in one unit only after the fresh side includes `L` and `desc_real`, both measured per block. The exact serialized model replaces `sum c*log2(T/q)` with the actual per-channel transition bit count plus `acc_log`; its residual against the ideal model reads -61.1, -30.5, -44.6 and -30.9 bits mean and 430, 920, 482 and 426 bits worst, inside a 512-bit band.
+
+Three models were priced end to end on 16 cells (json, text, jsonreal and textreal at levels 3, 9, 13 and 19, bulk single-thread, checksums off), each cell as frame size delta against the landed encoder, negative meaning smaller. dll100 at the same four levels adds the 20th cell.
+
+<!-- prettier-ignore -->
+| model | band 8 | band 16 | band 32 | band 64 | band 128 | band 256 | band 512 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| entropy bound | +0.00010% | -0.00064% | -0.00162% | -0.00311% | -0.00401% | -0.00440% | -0.00450% |
+| exact serialized | - | - | -0.00228% | - | -0.00449% | - | -0.00513% |
+
+The FSE bit-cost model reads -0.00221% at band 512 and at the unbounded band, with its worst cell json.ultra +210 B (+0.00465%). All three sequence models saturate at the 512-bit band: bands 512 and 1e9 emit identical frames on all 16 cells. The 20-cell geo-mean gain is 0.00376% for the entropy-bound model and 0.00432% for the exact serialized model; dll100 moves -134/-197/-199/-103 B and -221/-235/-223/-157 B at levels 3, 9, 13 and 19. The worst cell for the entropy-bound and exact models is json.balanced +241 B (+0.00517%). Exact pricing raises the 16-cell gain from 0.00450% to 0.00513%, so model choice moves the decision ceiling by 0.0006%.
+
+The literal decision was priced the same way. Its landed compare uses the entropy estimate, and exact per-stream byte accounting changes the decision on 14 of 150 tie-band hits over the 16 cells, 10 B of local gain with a worst comparison error of 2 B. The frame delta is +0.00002% on 16 cells, worst json.best +11 B, so the literal tie band is a net regression on these cells.
+
+A 512-bit band already holds every observed flip for all three sequence models. At the current estimate error, the exact per-block decision ceiling is 0.0051% of 16-cell geo-mean gain and 0.0043% including dll100, about 20x below the 0.1% gate. Reopen this slice only if a change to the sequence estimate or the table description model cuts the per-block comparison error by about 20x, which puts the mean error near 3 bits per block; a narrower band, an exact fresh model or an exact serialized fresh model cannot reach the gate. The frame-level table plan records no open slice, so todo `r137-frame-entropy-plan-known-cost` is closed.
 
 ### Unconditional lazy+ selection on multi-block frames
 
