@@ -4030,6 +4030,39 @@ The medians agree (`textreal.l6` 2.0878 to 2.0411, -2.24 percent), and every con
 
 Reproduction: build `zstdx-bench` in release with `-C debuginfo=2 -C strip=none`, time base and candidate with `perf stat -x, -e instructions,cycles,branch-misses,l1d-load-misses` on `prof enc 6 4 bench/corpus/textreal.raw`, and alternate the two binaries on the cells above. The row-search variants that were measured and refused are recorded in `negative/matchers.md`.
 
+## Row tag mask and candidate admission (R151 T)
+
+The R151 F breakdown left two byte-identical costs in the row band: candidate admission and the row tag mask. Both sit before candidate verification, so their instructions and latency add to every search.
+
+Candidate admission works in the 24-bit wrap domain. The reach test now compares `t = (pos32 - 1 - entry) & POS24_MASK` against `reach`. This admits `d = t + 1` in `[1, reach]` and drops the separate `lea` from the loop; the candidate index is `(idx - 1) - t`. The sentinel test `entry == 0` belongs to `tag == 0` searches because an unwritten row slot is zero and carries tag zero. A written slot whose low 24 bits are zero lies at a 16 MiB wrap and keeps a nonzero tag byte, so the reach compare resolves it like any other entry. The collection loop is instantiated twice and the tag-zero copy keeps the sentinel test.
+
+The x86_64 tag mask compares four lanes per 128-bit chunk as before, then saturates the four 32-bit lane masks to 16-bit and 8-bit lanes in slot order (`packssdw`, `packsswb`) and reads one 16-bit `movemask_epi8` per sixteen entries. The previous form shifted and ORed four 4-bit lane masks through a serial chain. `ROW_LOG` in `[4, 6]` covers one to four groups, and the scalar path keeps the same bit order.
+
+Position-balanced interleaved A/B on 32 MiB cells, mean seconds per encode:
+
+<!-- prettier-ignore -->
+| cell | pairs | base | candidate | delta |
+|---|---:|---:|---:|---:|
+| textreal.l6 | 6 | 0.3377 | 0.3323 | -1.58% |
+| textreal.l9 | 6 | 0.5268 | 0.5187 | -1.55% |
+| jsonreal.l6 | 2 | 0.1155 | 0.1130 | -2.16% |
+| jsonreal.l9 | 2 | 0.1445 | 0.1370 | -5.19% |
+| text.l6 | 2 | 0.2705 | 0.2670 | -1.29% |
+| text.l9 | 2 | 0.0390 | 0.0375 | -3.85% |
+| skewed.l6 | 2 | 0.0135 | 0.0130 | -3.70% |
+| skewed.l9 | 2 | 0.0195 | 0.0195 | 0.00% |
+| dll100.l6 (100 MiB) | 2 | 0.6235 | 0.6090 | -2.33% |
+| dll100.l9 (100 MiB) | 2 | 0.6325 | 0.6080 | -3.87% |
+| textreal.l1 | 2 | 0.1070 | 0.1070 | 0.00% |
+| textreal.l3 | 2 | 0.1285 | 0.1275 | -0.78% |
+| textreal.l13 | 2 | 2.3795 | 2.4025 | +0.97% |
+
+`perf stat` on `prof enc 6 2` and `prof enc 9 2` over `bench/corpus/textreal.raw` reads instructions 10.7135G to 10.4861G (-2.12%) at level 6 and 16.2528G to 15.7680G (-2.98%) at level 9, with branch misses 41.01M to 40.02M and 71.46M to 66.15M. A build with only the admission change read -1.15% and -2.17% instructions, which leaves about -1.0% and -0.8% for the packed mask. Cycles read 3.6796G to 3.6157G (-1.74%) at level 6; the level-9 cycle counter was noisy against its wall result.
+
+Bytes are unchanged: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream ladder both diff empty against `zstdx-targets/r151-base`. Gates: `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` pass, `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit clean with the pre-existing warnings, and `cargo fmt --all -- --check` is clean.
+
+The round's 2 percent wall bar is not met. The level-6 and level-9 prose cells read -1.58 and -1.55 percent. The remaining gap sits in candidate volume and the scan body, since these changes remove instructions and mask latency without changing the candidate set or the search count. Level 13 reads +0.97 percent while its path does not instantiate the row strategy. Reopen condition: a byte-identical form that reduces row candidate volume or another scan-path instruction stream at the same candidate set.
+
 ## Level-1 Fastest steady loop pair-constant split (R151 M)
 
 The R151 re-check priced the 2 percent bar on the Fastest row's prose cells at 7.7 Ir per probed position. The steady pair loop still carried a runtime `pair_len`, because the last iteration of a segment can hold only one position. A steady loop over full pairs (`pos < end - hash_read`) folds `pair_len` to the constant 2, and the single tail position left when a segment ends exactly `HASH_READ` bytes from the cursor moves to an out-of-line cold helper (`fast_scan_tail`). That helper runs once per segment, so the hot loop keeps its footprint and alignment; the earlier in-function epilogue instantiation cost 3 percent of instructions and 7 percent of wall through block displacement.

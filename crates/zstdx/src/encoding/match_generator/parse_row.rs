@@ -26,7 +26,7 @@
 //! position admits the unique candidate in `[pos - 2^24, pos)`, which the
 //! window check (≤ 4 MiB) arbitrates.
 
-use core::{mem::MaybeUninit, num::NonZero};
+use core::mem::MaybeUninit;
 
 use super::*;
 
@@ -166,16 +166,20 @@ pub(super) fn row_entry(hash: u32, abs: u64) -> u32 {
 /// Match mask of `tag` against the row's packed entries (libzstd's
 /// `ZSTD_row_getMatchMask` without the head rotation — slots are
 /// position-indexed here): bit i is set iff entry i's tag equals `tag`.
-/// x86_64: one SSE2 load+shift+compare+movemask per FOUR entries — a
-/// chunk of four packed u32s yields one bit per entry by comparing whole
-/// lanes (the shift puts the tag in the lane's low byte and zeroes the
-/// rest) and taking the lane sign bit, so `entries / 4` chunks cover the
-/// row (baseline ISA, no runtime detection); otherwise a scalar
-/// fallback with identical semantics. A byte-granular movemask over the
-/// shifted lanes was this port's founding trap: it returns one bit per
-/// BYTE with the entry's bit at stride 4, so reading the bit index as a
-/// slot index searched only entries 0/4/8/12 and tag-verified only
-/// entry 0 — three quarters of every row invisible (text.l5 +42% size).
+/// x86_64: one SSE2 shift+compare per FOUR entries, packed in a tree
+/// down to one movemask per SIXTEEN entries — each chunk of four packed
+/// u32s compares whole lanes (the shift puts the tag in the lane's low
+/// byte and zeroes the rest), the 32-bit lane masks saturate to 16-bit
+/// and then 8-bit lanes in slot order, and the byte movemask yields one
+/// bit per entry directly, so `entries / 16` loads cover a 16-entry
+/// group and `ROW_LOG` in [4, 6] needs one to four groups (baseline
+/// SSE2, no runtime detection). The alternative per-chunk 4-bit
+/// movemasks cost two dependent shifts/ors per chunk and twice the
+/// instructions. A byte-granular movemask with the lanes shifted only
+/// to byte 0 was this port's founding trap: it returns one bit per BYTE
+/// with the entry's bit at stride 4, so reading the bit index as a slot
+/// index searched only entries 0/4/8/12 and tag-verified only entry 0 —
+/// three quarters of every row invisible (text.l5 +42% size).
 #[inline(always)]
 pub(super) fn row_match_mask<const ROW_LOG: u32>(row: *const u32, tag: u8) -> u64 {
     let entries = 1usize << ROW_LOG;
@@ -185,17 +189,32 @@ pub(super) fn row_match_mask<const ROW_LOG: u32>(row: *const u32, tag: u8) -> u6
         use core::arch::x86_64::*;
         // SAFETY: the row spans `entries` u32 slots (the caller's bounds).
         let want = unsafe { _mm_set1_epi32(tag as i32) };
-        for c in (0..entries / 4).rev() {
-            // SAFETY: `c * 4 + 3 < entries`, inside the row's slot span.
-            let chunk = unsafe { _mm_loadu_si128(row.add(c * 4).cast()) };
-            // SAFETY: baseline SSE2 register ops on the loaded chunk.
-            let tags = unsafe { _mm_srli_epi32(chunk, 24) };
-            // SAFETY: baseline SSE2 register ops.
-            let eq = unsafe { _mm_cmpeq_epi32(tags, want) };
-            m = (m << 4)
-                // SAFETY: baseline SSE2 register op; the transmute keeps the
-                // lane bits intact.
-                | unsafe { _mm_movemask_ps(core::mem::transmute::<__m128i, __m128>(eq)) } as u64;
+        for g in (0..(entries >> 4)).rev() {
+            // SAFETY: the row spans `entries` u32 slots (the caller's bounds).
+            let base = unsafe { row.add(g << 4) };
+            // SAFETY: `g * 16 + 15 < entries`, inside the row's slot span.
+            let (c0, c1, c2, c3) = unsafe {
+                (
+                    _mm_loadu_si128(base.cast()),
+                    _mm_loadu_si128(base.add(4).cast()),
+                    _mm_loadu_si128(base.add(8).cast()),
+                    _mm_loadu_si128(base.add(12).cast()),
+                )
+            };
+            // SAFETY: baseline SSE2 register ops on the loaded chunks.
+            let (e0, e1, e2, e3) = unsafe {
+                (
+                    _mm_cmpeq_epi32(_mm_srli_epi32(c0, 24), want),
+                    _mm_cmpeq_epi32(_mm_srli_epi32(c1, 24), want),
+                    _mm_cmpeq_epi32(_mm_srli_epi32(c2, 24), want),
+                    _mm_cmpeq_epi32(_mm_srli_epi32(c3, 24), want),
+                )
+            };
+            // SAFETY: baseline SSE2 pack ops; all-ones lanes stay -1.
+            let bytes =
+                unsafe { _mm_packs_epi16(_mm_packs_epi32(e0, e1), _mm_packs_epi32(e2, e3)) };
+            // SAFETY: baseline SSE2 register op; bit i is lane i's sign.
+            m = (m << 16) | unsafe { _mm_movemask_epi8(bytes) } as u64;
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -304,13 +323,15 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     // the 24-bit wrap domain: `((pos + 1) - entry) mod 2^24` IS the true
     // distance (the packing bias cancels), so the reach check and the
     // candidate rebuild are one u32 subtraction each — no 64-bit rebuild
-    // per candidate. The sentinel (entry 0) is filtered explicitly: it
-    // would otherwise resolve to distance `pos + 1` — in-window at the
-    // frame head — and rebuild to a wrapped index just below the window
-    // start. A dist of 0 (a slot holding this very position) wraps the
-    // `d - 1` compare to u32::MAX and dies on the same check.
+    // per candidate. The reach compare is done on the biased `d - 1`:
+    // `(pos32 - 1 - entry) & MASK < reach` admits exactly `d ∈ [1,
+    // reach]`, and a dist of 0 (a slot holding this very position) wraps
+    // to u32::MAX and dies on the same check. The candidate then reads
+    // `(idx - 1) - (d - 1)`, so neither the distance nor a narrow type is
+    // materialized.
     let reach = (pos_abs - win_base).min(max_window) as u32;
-    let pos32 = (idx as u32).wrapping_add(win_base as u32).wrapping_add(1);
+    let pos32m1 = (idx as u32).wrapping_add(win_base as u32);
+    let idxm1 = (idx as u32).wrapping_sub(1);
     // Phase 1: collect the row's in-window tag matches, prefetching each
     // candidate's window line as it is found. Every slot below `n` is
     // written before the phase-2 read, so the buffer starts
@@ -319,37 +340,45 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     let mut cands = [const { MaybeUninit::<u32>::uninit() }; CAND_CAP];
     let mut n = 0usize;
     let mut remaining = attempts.min(CAND_CAP);
-    while matches != 0 && remaining > 0 {
-        let age = matches.trailing_zeros() as usize;
-        matches &= !(1u64 << age);
-        let slot = (head + age) & row_mask;
-        debug_assert!(slot < 1usize << ROW_LOG);
-        // SAFETY: slot ranges over [0, entries) — the row base's own span.
-        let entry = unsafe { *row.add(slot) };
-        if entry & POS24_MASK == 0 {
-            continue;
-        }
-        let d = pos32.wrapping_sub(entry) & POS24_MASK;
-        if d.wrapping_sub(1) >= reach {
-            continue;
-        }
-        // The admission compare proved the distance ∈ [1, reach], so it is
-        // NonZero-typed from the admission to its use: the dist-0
-        // self-compare class stays unrepresentable past the gate.
-        debug_assert!(d != 0);
-        // SAFETY: the compare above admits the distance into [1, reach]
-        // (reach is window-bounded, far below u32::MAX), so it is nonzero.
-        let d = unsafe { NonZero::new_unchecked(d) };
-        let cand = (idx as u32).wrapping_sub(d.get());
-        // SAFETY: the reach check bounds the candidate below and the
-        // scan's HASH_READ margin above; prefetch tolerates any address
-        // regardless.
-        unsafe { prefetch_l1(win.as_ptr().add(cand as usize).cast()) };
-        cands[n].write(cand);
-        n += 1;
-        remaining -= 1;
-        #[cfg(feature = "scan_census")]
-        census::add(census::Ev::RowCands, 1);
+    // An unwritten zero entry has tag 0, so the sentinel test only belongs
+    // to a `tag == 0` search. On any other tag a written entry whose low
+    // 24 bits are zero (a position at the 16 MiB wrap) carries the same
+    // nonzero top byte and resolves through the reach compare above like
+    // every other entry; the zero-state sacrifice is the tag-0 entry at
+    // that position, which packs to 0 and reads as the sentinel again.
+    macro_rules! collect {
+        ($sentinel:literal) => {
+            while matches != 0 && remaining > 0 {
+                let age = matches.trailing_zeros() as usize;
+                matches &= !(1u64 << age);
+                let slot = (head + age) & row_mask;
+                debug_assert!(slot < 1usize << ROW_LOG);
+                // SAFETY: slot ranges over [0, entries) — the row base's own span.
+                let entry = unsafe { *row.add(slot) };
+                if $sentinel && entry == 0 {
+                    continue;
+                }
+                let t = pos32m1.wrapping_sub(entry) & POS24_MASK;
+                if t >= reach {
+                    continue;
+                }
+                let cand = idxm1.wrapping_sub(t);
+                // SAFETY: the reach check bounds the candidate below and the
+                // scan's HASH_READ margin above; prefetch tolerates any address
+                // regardless.
+                unsafe { prefetch_l1(win.as_ptr().add(cand as usize).cast()) };
+                cands[n].write(cand);
+                n += 1;
+                remaining -= 1;
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::RowCands, 1);
+            }
+        };
+    }
+    if tag == 0 {
+        collect!(true);
+    } else {
+        collect!(false);
     }
     // Phase 2: verify the collected candidates (their loads are in
     // flight from the phase-1 prefetches).
