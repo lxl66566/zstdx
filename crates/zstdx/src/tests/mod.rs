@@ -1158,12 +1158,25 @@ fn forced_window_caps_the_far_class_lift() {
 /// rounded to 1 MiB by the length clamp) and inside the far domain the
 /// capture raises the frame to.
 #[cfg(all(test, feature = "std"))]
+/// A far-class multithreaded fixture (32 MiB): the far screen's lag
+/// boundary is its 1 MiB opening, so the source opens novel apart from one
+/// 16 KiB pair (the cheap-reject bar) and the tiled body from 1 MiB on
+/// carries the far twin mass past that boundary, where its repeats sit
+/// past the fast rows' stock window (768 KiB, rounded to 1 MiB by the
+/// length clamp) and inside the far domain the capture raises the frame
+/// to.
 fn far_class_mt_source() -> Vec<u8> {
+    const MIB: usize = 1 << 20;
     let tile = ldm_text_tile();
-    let head = tile[..768 * 1024].to_vec();
+    let mut state = 0x5e37_79b9_7f4a_7c15u64;
     let mut data = Vec::with_capacity(32 << 20);
-    data.extend_from_slice(&head);
-    data.extend_from_slice(&head);
+    data.extend((0..MIB).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 32) as u8
+    }));
+    data.copy_within(..16 << 10, 128 << 10);
     while data.len() < 32 << 20 {
         data.extend_from_slice(&tile);
     }

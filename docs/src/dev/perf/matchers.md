@@ -1206,7 +1206,11 @@ The paying classes' tax is the accept-side scan span: jsonreal's accept moved fr
 
 ### The accept bar's fill lag (R138)
 
-R137's bar counted twins. R138 keys the same count on where it fills: the count must reach `TWIN_ACCEPT` past `REJECT_SPAN`, the 1 MiB near span the twinless-opening reject already uses. The fill lag separates the classes where the count does not. Measured on the 4 MiB samples: jsonreal fills the bar at 0.89 MiB, dll32 and dll100 at 3.56 MiB, textreal carries 879 twins over the whole sample, and the twins at 1 MiB read 108 for dll32 and dll100 against 260 for textreal.
+R137's bar counted twins. R138 keys the same count on where it fills: the count must reach `TWIN_ACCEPT` past `REJECT_SPAN`, the 1 MiB near span the twinless-opening reject already uses. The fill lag separates the classes where the count does not.
+
+R138 also priced the scan's own cost (see [negative](../negative/mt-stream.md)). The pass pays one table probe per trigger, which dwarfs the walk it rides on, so the grid coarsened from 1 in 64 bytes to 1 in 256 (`TRIGGER_MASK` top 8 bits) and the bar scales with it to `TWIN_ACCEPT = 512`, the same density class: textreal 277 twins, dll100 3,627, jsonreal 5,317 and the tiled text head 6,107. The walk covers the sample's 1 MiB opening first and the rest from both ends inward (`WALK_CHUNK`, `twin_chunk`), so a class's accept stops where its evidence sits. A twin needs both of its copies, so every chunk is primed with the 64 bytes below it and the count is the straight walk's.
+
+The fill lag re-measured on the 4 MiB samples: jsonreal fills the bar at 0.52 MiB, dll32 and dll100 in their last quarter MiB (3.86 MiB in walk order), and the prose head never does, carrying 277 twins over the whole sample against the 1.85x margin the bar leaves it. jsonreal's opening carries 1,227 twins where dll32's carries 35, so the 1 MiB boundary sits 1.9x over the near fill and 3.7x under the far one.
 
 The frontier, measured 2026-12-11 with the screen forced to reject in one binary, position-rotating rounds, walls in MiB/s of raw (two rounds each):
 

@@ -13,7 +13,7 @@
 //! Sampling mirrors the LDM split pass's own trick: a per-byte gear hash
 //! (bit `n` of the state depends on the last `n` bytes, so the whole
 //! state is a function of exactly the last 64 bytes) whose trigger
-//! condition — top 6 bits all zero — fires at content-relative positions,
+//! condition — top 8 bits all zero — fires at content-relative positions,
 //! so two copies of one fragment trigger identically whatever their
 //! absolute offsets. A position-grid sample would miss every misaligned
 //! twin. Fingerprint equality is 64-bit, so a random head produces
@@ -31,32 +31,40 @@ use super::{
     util::is_uniform,
 };
 
-/// Head sample the screen reads. dll32's head measures 0.6% / 1.3% /
-/// 22.6% twin density at 1 / 2 / 4 MiB — the 2-4 MiB distance class
-/// dominates (13.0K of 13.6K twins at 4 MiB), so the span must reach
-/// past it for the verdict to see more than the near-field tail.
+/// Head sample the screen reads. dll32's head carries 35, 296, 355 and
+/// 3,627 twins at its 1, 2, 3 and 4 MiB points, so the 3-4 MiB distance
+/// class holds 3.3K of them and the span must reach past it for the
+/// verdict to see more than the near-field tail.
 pub(crate) const SCREEN_SPAN: usize = 4 << 20;
 
 /// Twins (duplicate window fingerprints) an accepted head must show, the
 /// far-repeat density class. Measured over 4 MiB head samples of the
-/// encode cells: textreal carries 879 twins, text, json, skewed, random
-/// and zeros 0, dll100 13,865 and jsonreal 21,045. The count alone does
-/// not separate jsonreal from the paying classes (21,045 against 13,865),
-/// so the fill's lag carries the verdict: jsonreal fills the bar at
-/// 0.89 MiB, dll32 and dll100 at 3.56 MiB. The prose head rejects at the
-/// sample's end, paying the whole scan (dll100 carries 796 twins at
-/// 3 MiB against its 13.9K at 4).
-const TWIN_ACCEPT: usize = 4096;
+/// encode cells: textreal carries 277 twins, json, skewed, random and
+/// zeros 0, dll100 3,627, jsonreal 5,317 and the tiled text head 6,107.
+/// The count alone does not separate jsonreal from the paying classes
+/// (5,317 against 3,627), so the fill's lag carries the verdict (see
+/// [`BarLag::Far`]). The bar sits 1.85x over the prose head, and the
+/// prose head rejects at the sample's end, paying the whole scan.
+const TWIN_ACCEPT: usize = 512;
 
-/// The near span, both early rejects' boundary. A head whose first
-/// [`REJECT_SPAN`] bytes show fewer than [`REJECT_TWINS`] twins is sparse:
-/// the rejected class pays the span scan, not the whole sample (a random
-/// 32 MiB head at the fastest row measured −19% wall before it). dll32's
-/// first MiB carries ~100 twins (its twin mass sits past 2 MiB); the
-/// miss-class is a far-class source whose head opens with a novel run this
-/// long — it stays stock (a missed arming, never a broken one). A head
-/// that fills [`TWIN_ACCEPT`] inside the span is the near-repeat class,
-/// which the far capture cannot pay for (see [`BarLag::Far`]).
+/// Sample chunk the twin walk covers per early-exit step (see
+/// [`twin_scan`]). A chunk is the accept's granularity: the far classes
+/// reach the bar inside their first few chunks, so their accept stops
+/// there.
+const WALK_CHUNK: usize = 256 << 10;
+
+/// The near span: the walk's opening, the reject heuristic's sample, and
+/// the lag boundary. A head whose first [`REJECT_SPAN`] walked bytes show
+/// fewer than [`REJECT_TWINS`] twins is sparse: the rejected class pays
+/// the span scan, not the whole sample (a random 32 MiB head at the
+/// fastest row measured −19% wall before it). dll32's opening carries 35
+/// twins (its twin mass sits past 3 MiB); the miss-class is a far-class
+/// source whose head opens with a novel run this long — it stays stock
+/// (a missed arming, never a broken one). A head that fills
+/// [`TWIN_ACCEPT`] inside the span is the near-repeat class, which the
+/// far capture cannot pay for (see [`BarLag::Far`]): jsonreal fills at
+/// 0.52 MiB, 1.9x under this boundary, and dll32 at 3.86 MiB, 3.7x past
+/// it.
 const REJECT_SPAN: usize = 1 << 20;
 const REJECT_TWINS: usize = 8;
 
@@ -136,9 +144,12 @@ const fn gear_table() -> [u64; 256] {
 /// Window size the trigger and fingerprint read (LDM's
 /// `MIN_MATCH_LENGTH`).
 const WIN: usize = 64;
-/// Trigger mask: the gear state's top 6 bits — one trigger per ~64 bytes
-/// on random content (LDM's `HASH_RATE_LOG`).
-const TRIGGER_MASK: u64 = u64::MAX << 58;
+/// Trigger mask: the gear state's top 8 bits — one trigger per ~256 bytes
+/// on random content. The judgement costs one table probe per trigger,
+/// which dwarfs the walk it rides on, so the grid is coarser than LDM's
+/// own `HASH_RATE_LOG` rate: a class's twin count scales with the grid,
+/// and [`TWIN_ACCEPT`] names the same density class on this one.
+const TRIGGER_MASK: u64 = u64::MAX << 56;
 
 /// 64-byte window fingerprint: an 8-lane multiply-xor fold, one lane
 /// per 8-byte tile of the window, with a splitmix-style finalizer
@@ -264,7 +275,7 @@ pub(crate) fn screen(head: &[u8]) -> FarHead {
 /// The head sample's far-twin density on its own, without the alphabet bar:
 /// the same sampling pass [`screen`] runs. The narrow-alphabet classes
 /// carry exact content-aligned twins well past the screen's own gate — the
-/// tiled `text` head reads 23,728 twins over 4 MiB and 102 sampled symbols
+/// tiled `text` head reads 6,107 twins over 4 MiB and 102 sampled symbols
 /// — so a caller keying on repeat distance alone (the opt rows' MT strip
 /// fill bound, see `MatchGeneratorDriver::opt_strip_fill`) reads this.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
@@ -279,51 +290,114 @@ enum BarLag {
     /// Anywhere in the sample: [`far_twin_density`], the opt rows'
     /// strip-fill bound, reads repeat distance alone.
     Any,
-    /// Past [`REJECT_SPAN`] only. A head that fills the bar inside the near
-    /// span repeats at near distance, where the far capture pays wall for
-    /// little density: a 4 MiB jsonreal head fills it at 0.89 MiB and the
-    /// armed capture reads +2.2 percent at stream level 1 for 3.0x the
-    /// open stream-mt wall (see docs/src/dev/perf/matchers.md). dll32 and
-    /// dll100 fill it at 3.56 MiB, and their frames read 43 to 214
+    /// Past the near span only. A head that fills the bar inside
+    /// [`REJECT_SPAN`] repeats at near distance, where the far capture pays
+    /// wall for little density: a 4 MiB jsonreal head fills it at 0.52 MiB
+    /// and the armed capture reads +2.2 percent at stream level 1 for 3.0x
+    /// the open stream-mt wall (see docs/src/dev/perf/matchers.md). dll32
+    /// and dll100 fill it at 3.86 MiB, and their frames read 43 to 214
     /// percent sparser with the capture demoted.
     Far,
 }
 
-/// The content-aligned twin count: `true` when the bar fills at the [`BarLag`]
-/// rule, `false` at the sample's end, and `false` at [`REJECT_SPAN`] for a
-/// twinless opening so a sparse head stops the scan early. A trigger that
-/// fires accepts only a window fingerprint already in the table.
+/// The content-aligned twin count: `true` when the bar fills at the
+/// [`BarLag`] rule, `false` at the sample's end, and `false` past
+/// [`REJECT_SPAN`] for a twinless opening so a sparse head stops the scan
+/// early. A trigger that fires accepts only a window fingerprint already
+/// in the table.
 fn twin_scan(head: &[u8], lag: BarLag) -> bool {
-    // One slot per ~48 bytes of head (expected inserts: one per ~64
-    // bytes) keeps the load factor under two thirds; 4 MiB heads land at
-    // 128 Ki slots — 1 MiB, L2-resident.
+    // One slot per ~48 bytes of head (expected inserts: one per ~256
+    // bytes on the trigger grid) keeps the load factor far under two
+    // thirds; 4 MiB heads land at 128 Ki slots — 1 MiB, L2-resident.
     let slots = (head.len() / 48).next_power_of_two();
     let mask = slots - 1;
     let mut table = vec![0u64; slots];
     let mut twins = 0usize;
+    // A twin needs both of its copies, so the walk order is the accept's
+    // span. The sample's opening runs first, which is also the lag
+    // boundary's sample: a class whose repeats live inside it (jsonreal's
+    // half MiB) fills the bar there, and the twinless class stops at its
+    // end.
+    let opening = head.len().min(REJECT_SPAN);
+    let mut start = 0usize;
+    while start < opening {
+        let lo = (start + WALK_CHUNK).min(opening);
+        // A fill inside the opening is the near-repeat class: it reads
+        // repeat distance alone, which is the capture's blind side.
+        if twin_chunk(head, &mut table, mask, start, lo, &mut twins) {
+            return lag == BarLag::Any;
+        }
+        start = lo;
+    }
+    if opening == REJECT_SPAN && twins < REJECT_TWINS {
+        return false;
+    }
+    // The rest runs from both ends inward. The far classes pair distant
+    // copies: dll32's opening carries 35 twins and its last quarter MiB
+    // another 1,022, so its bar is reached as soon as the tail joins the
+    // opening, and the middle is never read.
+    let (mut low, mut high) = (opening, head.len());
+    let mut from_tail = true;
+    while high > low {
+        let (lo, hi) = if from_tail {
+            (high.saturating_sub(WALK_CHUNK).max(low), high)
+        } else {
+            (low, (low + WALK_CHUNK).min(high))
+        };
+        if twin_chunk(head, &mut table, mask, lo, hi, &mut twins) {
+            return true;
+        }
+        if from_tail {
+            high = lo;
+        } else {
+            low = hi;
+        }
+        from_tail = !from_tail;
+    }
+    false
+}
+
+/// Walk one chunk `[lo, hi)` of the sample, `true` at [`TWIN_ACCEPT`]. The
+/// chunk is primed with the [`WIN`] bytes below it, so every position is
+/// counted with its own window whatever chunk order the walk takes, and
+/// the walk reports the straight walk's count.
+fn twin_chunk(
+    head: &[u8],
+    table: &mut [u64],
+    mask: usize,
+    lo: usize,
+    hi: usize,
+    twins: &mut usize,
+) -> bool {
     let mut h = 0xffff_ffff_0000_0000u64;
     let mut i = 0usize;
-    while i + 4 <= head.len() {
+    if lo >= WIN {
+        // The chain state at `lo` is a function of the [`WIN`] bytes below
+        // it; the primed positions belong to the chunk that covers them.
+        i = lo - WIN;
+        while i < lo {
+            h = gear4(&GEAR_TAB, &head[i..], h).3;
+            i += 4;
+        }
+    }
+    while i + 4 <= hi {
         let (c1, c2, c3, c4) = gear4(&GEAR_TAB, &head[i..], h);
         h = c4;
-        if c1 & TRIGGER_MASK == 0 && twin_at(head, &mut table, mask, i) {
-            twins += 1;
+        if c1 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i) {
+            *twins += 1;
         }
-        if c2 & TRIGGER_MASK == 0 && twin_at(head, &mut table, mask, i + 1) {
-            twins += 1;
+        if c2 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 1) {
+            *twins += 1;
         }
-        if c3 & TRIGGER_MASK == 0 && twin_at(head, &mut table, mask, i + 2) {
-            twins += 1;
+        if c3 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 2) {
+            *twins += 1;
         }
-        if c4 & TRIGGER_MASK == 0 && twin_at(head, &mut table, mask, i + 3) {
-            twins += 1;
+        if c4 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 3) {
+            *twins += 1;
         }
         i += 4;
-        if twins >= TWIN_ACCEPT {
-            return lag == BarLag::Any || i > REJECT_SPAN;
-        }
-        if i == REJECT_SPAN && twins < REJECT_TWINS {
-            return false;
+        if *twins >= TWIN_ACCEPT {
+            return true;
         }
     }
     false
@@ -435,11 +509,11 @@ mod tests {
 
     /// The bar's classes on the sample's span: a twinless head rejects at
     /// [`REJECT_SPAN`], a head carrying the prose class's twin mass (48
-    /// 1 KiB pairs, the textreal cell's scale on a 4 MiB sample) rejects,
-    /// a duplicated block inside the near span rejects (the jsonreal
-    /// class, whose bar fills at 0.89 MiB), and a head that keeps the
-    /// twinless opening open and then fills the bar past the span arms
-    /// (the dll class, whose bar fills at 3.56 MiB).
+    /// 1 KiB pairs, the textreal cell's scale) rejects, a duplicated block
+    /// inside the near span rejects (the jsonreal class, whose bar fills at
+    /// 0.52 MiB), and a head that keeps the opening open and then fills
+    /// the bar past the span arms (the dll class, whose bar fills at
+    /// 3.86 MiB).
     #[test]
     fn twin_accept_bar_separates_prose_from_duplicated_blocks() {
         let base: Vec<u8> = (0..SCREEN_SPAN)
@@ -453,7 +527,7 @@ mod tests {
         assert_eq!(screen(&base), FarHead::Sparse);
         assert_eq!(screen(&prose), FarHead::Sparse);
         let mut near = base.clone();
-        near.copy_within(..512 << 10, 128 << 10);
+        near.copy_within(..512 << 10, 512 << 10);
         assert_eq!(screen(&near), FarHead::Sparse);
         let mut far = base.clone();
         far.copy_within(..64 << 10, 512 << 10);
@@ -461,6 +535,24 @@ mod tests {
             1280 << 10..(1280 << 10) + (512 << 10),
             (1280 << 10) + (512 << 10),
         );
+        assert_eq!(screen(&far), FarHead::FarRepeats);
+    }
+
+    /// A pair whose copies straddle the walk chunks is counted once the
+    /// second copy is walked, and the walk's opening reject keeps a
+    /// far-class source with a sparse opening (the dll32 shape, whose bar
+    /// is reached by its tail chunks).
+    #[test]
+    fn twin_walk_counts_pairs_across_the_walk_chunks() {
+        let base: Vec<u8> = (0..SCREEN_SPAN)
+            .map(|i| mix64(i as u64 ^ 0x2f) as u8)
+            .collect();
+        let mut far = base.clone();
+        for k in 0..40 {
+            let a = (128 << 10) + k * (8 << 10);
+            far.copy_within(a..a + 1024, a + (32 << 10));
+        }
+        far.copy_within(2 << 20..(2 << 20) + (512 << 10), 3 << 20);
         assert_eq!(screen(&far), FarHead::FarRepeats);
     }
 }

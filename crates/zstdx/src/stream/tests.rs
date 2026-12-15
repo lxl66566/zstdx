@@ -3520,15 +3520,15 @@ mod mt_dict {
         assert_eq!(decode_with_dict(&a, &raw), data);
     }
 
-    /// Far-class payload (dll-shaped, R54's capture fixture): a 512 KiB
+    /// Far-class payload (dll-shaped, R54's capture fixture): a 256 KiB
     /// head drawn from a pool of 96 random 64-byte blocks — the 8-gram
     /// repeats pass the capture head screen (whose odd stride defeats any
-    /// single-period tiling) and the dense 64-byte twins clear the far
-    /// screen's cheap-rejection bar — then 3 MiB random units tiled: the
-    /// unit period sits past the fast rows' stock window (the far class
-    /// the W26 widening pays for) and inside the chain reach, with an
-    /// 8-byte motif every 2 KiB keeping blocks matchable for the
-    /// incompressibility gate.
+    /// single-period tiling), and its twin mass stays under the far
+    /// screen's bar inside the 1 MiB near span — then 3 MiB random units
+    /// tiled: the unit period sits past the fast rows' stock window and
+    /// past the screen's near span (the far class the W26 widening pays
+    /// for) and inside the chain reach, with an 8-byte motif every 2 KiB
+    /// keeping blocks matchable for the incompressibility gate.
     fn far_class_payload(len: usize) -> Vec<u8> {
         const MIB: usize = 1024 * 1024;
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -3553,7 +3553,7 @@ mod mt_dict {
         }
         let mut data = Vec::with_capacity(len);
         let mut pick = 0xdead_beef_cafeu64;
-        while data.len() < 512 * 1024 {
+        while data.len() < 256 * 1024 {
             pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1);
             data.extend_from_slice(&blocks[(pick >> 33) as usize % 96]);
         }
