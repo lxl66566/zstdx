@@ -38,7 +38,7 @@ The ladder geometry in `params_for_*` and `adjust_params` is `const fn`. A `cons
 
 ### Debug detection
 
-Poison margins live in `encoding::poison` under `cfg(debug_assertions)`. They cover the owned streaming window, with a fill at `block_tail` staging and asserts at block commit and call exits. They also cover the ST and MT stream cores' `staged`, `output`, per-job and donation slack, the LDM split staging batches, and the pooled `BlockScratch` staging. An intra-allocation touch past a logical length panics with a checkpoint name.
+Poison margins live in `encoding::poison` under `cfg(debug_assertions)`. They cover the owned streaming window, with a fill at `block_tail` staging and asserts at block commit and call exits. They also cover the ST and MT stream cores' `staged`, `output`, per-job and donation slack, the LDM split staging batches, and the pooled `BlockScratch` staging. An intra-allocation touch past a logical length panics with a checkpoint name. The overrun asserts also pin each parse site's staging reserve: the ultra seed parse stages a wider span into the block literals buffer, and its own reserve is what keeps the 8-byte literal stores inside the allocation.
 
 ### Release-codegen detection
 

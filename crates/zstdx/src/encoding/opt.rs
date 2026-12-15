@@ -1759,6 +1759,13 @@ pub(crate) fn run_block<const ULTRA: bool>(
             block_start
         };
         if seed_end - seed_start > PREDEF_THRESHOLD as u64 {
+            // The seed parse stages its literals into the same buffer as the
+            // real block, whose reserve (`start_matching_codes`) covers only
+            // the block's span. A job whose first block is shorter than the
+            // seed span (a tail job) leaves that reserve below the seed's
+            // staged bytes, and `push_seq_packed`'s 8-byte literal stores run
+            // past the Vec. Establish the seed span's own reserve here.
+            literals.reserve((seed_end - seed_start) as usize + 8);
             let saved_rep = *rep;
             let saved_pending = *rep_pending;
             // Re-base the window slice to the span so candidates and fills
@@ -2955,5 +2962,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `run_block`'s ultra job-boundary seed parse stages literals into the
+    /// block buffer, and `start_matching_codes` reserves only the real
+    /// block's span. A job whose first block is shorter than the seed span
+    /// (a tail job) therefore needs the seed to establish its own reserve;
+    /// without it `push_seq_packed`'s 8-byte literal store runs past the
+    /// Vec and corrupts the allocator.
+    #[test]
+    fn ultra_seed_parse_reserves_its_literal_span() {
+        let strip = 4096usize;
+        let block_len = 24usize;
+        let mut win = Vec::with_capacity(strip + block_len);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        while win.len() < strip + block_len {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            win.push((state >> 33) as u8 & 3);
+        }
+        let knobs = OptKnobs {
+            search_log: 4,
+            sufficient_len: 64,
+            min_match: 4,
+            mls: 5,
+            bt_log: 10,
+            insert_log: 2,
+            hash3_log: 0,
+            ultra: true,
+            pays_gate: false,
+        };
+        let mut table = alloc::vec![0u32; 1 << 10];
+        let mut bt = alloc::vec![0u32; 2 << 10];
+        let mut hash3 = Vec::new();
+        let mut next_update = 0u64;
+        let mut opt_state = OptState::new();
+        let mut scratch = OptScratch::new();
+        let mut rep = [1, 4, 8];
+        let mut rep_pending = 0u8;
+        let mut literals = Vec::new();
+        // The real block's reserve, as `start_matching_codes` establishes it.
+        literals.reserve(block_len + 8);
+        let mut seqs = Vec::new();
+        let mut origin = 0u64;
+        let _ = run_block::<true>(
+            &knobs,
+            &win,
+            0,
+            strip as u64,
+            (strip + block_len) as u64,
+            1 << 20,
+            0,
+            0,
+            &[],
+            &mut origin,
+            &mut table,
+            &mut bt,
+            &mut hash3,
+            &mut next_update,
+            &mut opt_state,
+            &mut scratch,
+            &mut rep,
+            &mut rep_pending,
+            &mut literals,
+            &mut seqs,
+            false,
+            false,
+        );
+        assert!(literals.capacity() >= strip + 8);
     }
 }
