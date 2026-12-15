@@ -3672,6 +3672,57 @@ Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-r2/census
 
 Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
 
+### The DUBT compares from byte zero (R151 lane J)
+
+The Best tier's DUBT walks carry the compare volume R146 measured in `insert_dubt1` and the sorted descent. Both walks entered `count` at the carried common prefix `min(common_smaller, common_larger)`, so every compare re-read the shared prefix and paid the count primitive's entry path. This round removes the prefix carries and starts every compare at byte 0.
+
+At each node the walk reads the node's own first window word once, plus its second word when 16 bytes remain. A candidate's first word is XORed with the node's word. A nonzero difference gives the match length through `first_diff_byte` and the tree order through `ord_word`; an equal first word probes the second word the same way. Only an equal 16-byte prefix calls `count`, from offset 16. `ord_word` compares the first differing byte inside a native-endian word: `swap_bytes` before the unsigned compare on little-endian, and the direct compare on big-endian. Window reads are unaligned `u64` loads under the block-end guards, and every candidate index sits below the node by tree order. The result is exact because every byte below the first difference is equal.
+
+**Event counts.** `scan_census` over `prof enc 13 1` keeps every count at the base value. On `textreal`, searches 10,217,089, sort/search 1.640, desc/search 5.174, rep/search 0.015, and sort/desc `lt4` 530,847 and 525,787. On `dll100`, searches 17,615,317, sort/search 1.022, desc/search 3.000, rep/search 0.228, and `lt4` 911,866 and 2,693,518. The resolved-length statistics are unchanged. Only the census's starting-offset statistic reads zero, because every compare now starts at byte 0.
+
+**Instructions.** Callgrind on one `prof enc 13 1 bench/corpus/textreal.raw` pass, inclusive cost off:
+
+<!-- prettier-ignore -->
+| site | base Ir | landed Ir | delta |
+|---|---:|---:|---:|
+| whole encode | 14,449.55M | 11,827.28M | -18.15% |
+| `DubtFinder<5,true>::find_best_inner` | 8,747.23M | 6,863.85M | -21.53% |
+| `DubtFinder<5,true,false>::find_best_inner` | 3,318.79M | 2,585.49M | -22.10% |
+| `DubtFinder<5>::find_best_inner` | 27.912M | 25.709M | -7.89% |
+| `btlazy::run_block_lazy` | 1,904.996M | 1,904.996M | 0 |
+| `encode_sequences` | 268.734M | 268.734M | 0 |
+| `btlazy::rep_probe::<true>` | 81.637M | 81.637M | 0 |
+
+The tree instantiations carry 99.8 percent of the saving. `perf stat` over `prof enc 13 1` reads the two target cells:
+
+<!-- prettier-ignore -->
+| cell | base Ir | landed Ir | delta | base cycles | landed cycles | delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `textreal.l13` | 14,545.4M | 11,924.9M | -18.01% | 14,080.3M | 13,635.2M | -3.16% |
+| `dll100.l13` | 19,842.7M | 17,560.4M | -11.50% | 16,143.9M | 15,644.6M | -3.09% |
+
+**Wall.** Position-balanced interleaved `prof enc` sessions on one pinned core under the machine lock, with the two binaries alternating first position. The table reports the median time per arm and the ratio of those medians:
+
+<!-- prettier-ignore -->
+| cell | iterations | pairs | base s | landed s | landed/base |
+|---|---:|---:|---:|---:|---:|
+| `textreal.l13` (`textreal.best`) | 1 | 8 | 2.671 | 2.548 | 0.954 |
+| `dll100.l13` (`dll100.best`) | 1 | 8 | 2.974 | 2.787 | 0.937 |
+| `jsonreal.l13` | 1 | 8 | 0.684 | 0.667 | 0.975 |
+| `text.l13` | 1 | 8 | 0.179 | 0.175 | 0.978 |
+| `skewed.l13` | 10 | 8 | 0.559 | 0.559 | 1.000 |
+| `json.l13` | 1 | 8 | 0.401 | 0.390 | 0.971 |
+| `random.l13` | 20 | 8 | 0.273 | 0.272 | 0.996 |
+| `textreal.l19` (ultra) | 1 | 16 | 10.030 | 10.044 | 1.001 |
+
+The ten-iteration `skewed` and twenty-iteration `random` rows replace the single-iteration timings, which quantize at 0.057 s and 0.015 s. The `textreal.ultra` row pools two eight-pair sessions. On that cell a `perf stat` pass reads instructions 66.480G to 66.474G and cycles 55.224G to 52.905G, so the landed binary adds no work to the optimal parser's path.
+
+A first form probed only the first word and left later comparisons to `count`. It cut `textreal` whole-encode callgrind to 13,004.84M (-10.0%) while cycles stayed at 14.53 to 14.60G against the base 14.08 to 14.57G and wall stayed flat. The second own word is what turns the instruction cut into cycles, so that form was dropped.
+
+**Gates.** `dump --all-levels` (98 bulk frames) and `dump --all-levels --stream --workers 4` (392 stream frames) diff empty against `/root/programs/fork/zstdx-targets/r151-base/{bulk,stream}`. `cargo test -p zstdx` and `cargo test --profile paranoid -p zstdx` pass with 643 tests each. `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets`, and `cargo fmt --all -- --check` exit 0.
+
+Reproduction. The two A/B binaries are `zstdx-targets/r151-j/out/bench-base` and `bench-final2`, driven by `out/final-ab.sh` and `out/final-extra.sh` with `taskset -c 16 <binary> prof enc <level> <iterations> <payload>`. The callgrind run is `valgrind --tool=callgrind --callgrind-out-file=<out> <binary> prof enc 13 1 bench/corpus/textreal.raw` and the counter run is `perf stat -e instructions,cycles <binary> prof enc 13 1 <payload>`. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
 ## Content-adaptive block boundaries (R147)
 
 The frame's blocks sit on the fixed 128 KiB cap grid, and the R140 census already priced the cap itself: 128 KiB is the densest grid on 27 of 28 cells and the whole sub-cap direction is a loss. This round prices the other direction on the same axis: two content-adaptive boundary rules that keep the cap, but cut full blocks at a content boundary. The rules are cheap encode-path candidates, not ports: the first cuts at the strongest adjacent-8 KiB-chunk change in matched-byte density (the permitted stationarity form over the parse's own candidate density), the second cuts where the block's literal and packed-code histograms stop matching its prefix (normalized L1 per stream, summed). Both replace the stock post-parse splitter when armed and both are oracle-gated: the caller runs the real table-build estimator over the proposed cut and commits only when the two halves estimate smaller than the whole range, so the measured bytes are the best case for each rule's cut choice, not a heuristic's guess. The arm is a throwaway build; nothing in the tree changed.

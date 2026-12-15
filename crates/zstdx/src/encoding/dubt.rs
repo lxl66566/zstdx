@@ -46,10 +46,27 @@
 //! compares, never falsify a match — every candidate's bytes are verified
 //! before use.
 
-use super::opt::{
-    Match, OPT_NUM, count_from, count_from_long, hash3_at, hash4_at, hash5_at, hit3, prefetch_l1,
-    read4,
+use super::{
+    opt::{
+        Match, OPT_NUM, count_from, count_from_long, hash3_at, hash4_at, hash5_at, hit3,
+        prefetch_l1, read4,
+    },
+    util::first_diff_byte,
 };
+
+/// Whether the candidate's byte is lower at the first differing byte
+/// address of two native-endian window words.
+#[inline(always)]
+fn ord_word(cand: u64, own: u64) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        cand.swap_bytes() < own.swap_bytes()
+    }
+    #[cfg(target_endian = "big")]
+    {
+        cand < own
+    }
+}
 
 /// Offset price class (`highbit32(offBase)`); ~free for repcodes and for
 /// "no candidate".
@@ -384,18 +401,42 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             unsort_idx < curr_idx,
             "the prune bound must be a window index below the node"
         );
-        let mut common_smaller = 0usize;
-        let mut common_larger = 0usize;
+        // Compares start at byte 0: the node's own first two window words
+        // are loop-invariant, and probing them in order resolves the first
+        // mismatch. Bytes below the mismatch are equal, so the resolved
+        // length and the first differing byte are exact.
+        let block_end_idx = self.block_end_idx;
+        let room = block_end_idx - curr_idx;
+        let (w0, w8) = if room >= 16 {
+            // SAFETY: `curr_idx + 16 <= block_end_idx <= win.len()`.
+            unsafe {
+                let base = self.win.as_ptr().add(curr_idx);
+                (
+                    base.cast::<u64>().read_unaligned(),
+                    base.add(8).cast::<u64>().read_unaligned(),
+                )
+            }
+        } else if room >= 8 {
+            // SAFETY: `curr_idx + 8 <= block_end_idx <= win.len()`.
+            unsafe {
+                (
+                    self.win
+                        .as_ptr()
+                        .add(curr_idx)
+                        .cast::<u64>()
+                        .read_unaligned(),
+                    0,
+                )
+            }
+        } else {
+            (0, 0)
+        };
         let mut dummy = 0u32;
         // SAFETY: ring slots are masked by construction (debug-pinned at
         // each raw site); window reads stay inside the block (count_from
-        // caps at block_end and the equal-tail break precedes the ordering
-        // byte compare).
-        // The chain-link local keeps the raw slot value with only its
-        // pack/dist crossings typed: the fully-typed local re-rolls this
-        // inlined body's register allocation and costs json.best +1.4% Ir,
-        // while the crossings alone are codegen-identical to the base form.
+        // caps at block_end and the first-word probe requires `room >= 8`).
         unsafe {
+            let win = self.win.as_ptr();
             let bt = self.bt.as_mut_ptr();
             let own = 2 * (curr_low as usize & self.bt_mask);
             debug_assert!(own + 1 < self.bt.len());
@@ -409,27 +450,60 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 }
                 nb -= 1;
                 let cidx = PackedPos::from_slot(v).index(win_low);
-                let mut ml = common_smaller.min(common_larger);
-                #[cfg(feature = "scan_census")]
-                let start = common_smaller.min(common_larger);
-                ml = Self::count(self.win, curr_idx, cidx, ml, self.block_end_idx);
+                let mut below: Option<bool> = None;
+                let mut at_end = false;
+                let ml;
+                if room >= 8 {
+                    // SAFETY: `cidx < curr_idx` (tree order), so
+                    // `cidx + 8 <= curr_idx + room <= block_end_idx`.
+                    let cw = win.add(cidx).cast::<u64>().read_unaligned();
+                    let diff = w0 ^ cw;
+                    if diff != 0 {
+                        ml = first_diff_byte(diff);
+                        below = Some(ord_word(cw, w0));
+                        #[cfg(feature = "job_trace")]
+                        super::job_trace::add_cmp(ml);
+                    } else if room >= 16 {
+                        // SAFETY: `cidx + 16 <= block_end_idx <= win.len()`.
+                        let cw8 = win.add(cidx + 8).cast::<u64>().read_unaligned();
+                        let diff8 = w8 ^ cw8;
+                        if diff8 != 0 {
+                            ml = 8 + first_diff_byte(diff8);
+                            below = Some(ord_word(cw8, w8));
+                            #[cfg(feature = "job_trace")]
+                            super::job_trace::add_cmp(ml);
+                        } else {
+                            ml = Self::count(self.win, curr_idx, cidx, 16, block_end_idx);
+                            at_end = curr_idx + ml >= block_end_idx;
+                        }
+                    } else {
+                        ml = Self::count(self.win, curr_idx, cidx, 8, block_end_idx);
+                        at_end = curr_idx + ml >= block_end_idx;
+                    }
+                } else {
+                    ml = Self::count(self.win, curr_idx, cidx, 0, block_end_idx);
+                    at_end = curr_idx + ml >= block_end_idx;
+                }
                 #[cfg(feature = "scan_census")]
                 crate::encoding::match_generator::census::cmp(
                     crate::encoding::match_generator::census::CmpSite::Sort,
                     ml as u64,
-                    start as u64,
+                    0,
                 );
-                // An equal tail cannot order the candidate; stop to keep
-                // the tree consistent.
-                if curr_idx + ml >= self.block_end_idx {
+                if at_end {
                     break;
                 }
+                debug_assert!(cidx + ml < self.win.len() && curr_idx + ml < self.win.len());
                 debug_assert!(2 * (v as usize & self.bt_mask) + 1 < self.bt.len());
                 let node = bt.add(2 * (v as usize & self.bt_mask));
-                debug_assert!(cidx + ml < self.win.len() && curr_idx + ml < self.win.len());
-                if *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(curr_idx + ml) {
+                let cand_below = match below {
+                    Some(b) => b,
+                    None => {
+                        *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(curr_idx + ml)
+                    },
+                };
+                if cand_below {
                     *smaller = v;
-                    common_smaller = ml;
                     if cidx <= unsort_idx {
                         smaller = &raw mut dummy;
                         break;
@@ -438,7 +512,6 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     v = *node.add(1);
                 } else {
                     *larger = v;
-                    common_larger = ml;
                     if cidx <= unsort_idx {
                         larger = &raw mut dummy;
                         break;
@@ -686,8 +759,6 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // tie-breaks) of the array loop the fusion replaced.
             *self.table.as_mut_ptr().add(h) = PackedPos::pack(pos).slot();
             let mut cand = head;
-            let mut common_smaller = 0usize;
-            let mut common_larger = 0usize;
             let mut nb = self.nb_compares;
             let mut dummy = 0u32;
             let own = PackedPos::pack(pos).ring_base(self.bt_mask);
@@ -702,21 +773,71 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // window-index domain; a window shorter than the ring admits
             // nothing past it (`cidx >= 1` by construction).
             let prune_idx = idx.saturating_sub(ring_half);
+            // Compares start at byte 0: the read position's first two window
+            // words are loop-invariant across the walk, and probing them in
+            // order resolves the first mismatch.
+            let block_end_idx = self.block_end_idx;
+            let room = block_end_idx - idx;
+            // SAFETY: `idx + HASH_READ <= block_end_idx <= win.len()`.
+            let w0 = self.win.as_ptr().add(idx).cast::<u64>().read_unaligned();
+            let w8 = if room >= 16 {
+                // SAFETY: `idx + 16 <= block_end_idx <= win.len()`.
+                self.win
+                    .as_ptr()
+                    .add(idx + 8)
+                    .cast::<u64>()
+                    .read_unaligned()
+            } else {
+                0
+            };
             while nb > 0 {
                 if !admit.admits(cand) {
                     break;
                 }
                 nb -= 1;
                 let cidx = cand.index(win_low);
-                let mut ml = common_smaller.min(common_larger);
-                ml = Self::count(self.win, idx, cidx, ml, self.block_end_idx);
+                let mut below: Option<bool> = None;
+                let mut at_end = false;
+                let ml;
+                {
+                    // SAFETY: `cidx < idx` (tree order), so
+                    // `cidx + 8 <= block_end_idx <= win.len()`.
+                    let cw = self.win.as_ptr().add(cidx).cast::<u64>().read_unaligned();
+                    let diff = w0 ^ cw;
+                    if diff != 0 {
+                        ml = first_diff_byte(diff);
+                        below = Some(ord_word(cw, w0));
+                        #[cfg(feature = "job_trace")]
+                        super::job_trace::add_cmp(ml);
+                    } else if room >= 16 {
+                        // SAFETY: `cidx + 16 <= block_end_idx <= win.len()`.
+                        let cw8 = self
+                            .win
+                            .as_ptr()
+                            .add(cidx + 8)
+                            .cast::<u64>()
+                            .read_unaligned();
+                        let diff8 = w8 ^ cw8;
+                        if diff8 != 0 {
+                            ml = 8 + first_diff_byte(diff8);
+                            below = Some(ord_word(cw8, w8));
+                            #[cfg(feature = "job_trace")]
+                            super::job_trace::add_cmp(ml);
+                        } else {
+                            ml = Self::count(self.win, idx, cidx, 16, block_end_idx);
+                            at_end = idx + ml >= block_end_idx;
+                        }
+                    } else {
+                        ml = Self::count(self.win, idx, cidx, 8, block_end_idx);
+                        at_end = idx + ml >= block_end_idx;
+                    }
+                }
                 #[cfg(feature = "scan_census")]
                 crate::encoding::match_generator::census::cmp(
                     crate::encoding::match_generator::census::CmpSite::Descent,
                     ml as u64,
-                    common_smaller.min(common_larger) as u64,
+                    0,
                 );
-                let at_end = idx + ml >= self.block_end_idx;
                 if ml > best_len {
                     if self.win_base + cidx as u64 + ml as u64 > match_end {
                         match_end = self.win_base + cidx as u64 + ml as u64;
@@ -760,9 +881,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     bt.add(PackedPos::from_slot((pair >> 32) as u32).ring_base(self.bt_mask)),
                 );
                 debug_assert!(cidx + ml < self.win.len() && idx + ml < self.win.len());
-                if *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(idx + ml) {
+                let cand_below = match below {
+                    Some(b) => b,
+                    None => *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(idx + ml),
+                };
+                if cand_below {
                     *smaller = cand.slot();
-                    common_smaller = ml;
                     if cidx <= prune_idx {
                         smaller = &raw mut dummy;
                         break;
@@ -771,7 +895,6 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     cand = PackedPos::from_slot((pair >> 32) as u32);
                 } else {
                     *larger = cand.slot();
-                    common_larger = ml;
                     if cidx <= prune_idx {
                         larger = &raw mut dummy;
                         break;

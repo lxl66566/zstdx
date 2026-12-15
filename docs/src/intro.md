@@ -37,5 +37,5 @@ A topical knowledge base for zstdx development. It holds the current status, the
 | SeqWord, packed sequence stream | A 24-byte single-stream sequence representation with u32 codes, u64 add-bits and u8 widths, emitted directly by the matcher. |
 | rep0, rep1, repcode | The zstd repeated offset mechanism. |
 | gain gate | The chain store decision `ml*4 ≥ ilog2(offset)+7`. |
-| Six corpus shapes | json (semi-structured), text (flattened source code), skewed (16-letter alphabet), random and zeros, 32 MiB each, plus dll100 (100 MB of concatenated system ELF binaries from `bench/gen_big.sh`). |
+| Six corpus shapes | json (semi-structured), text (flattened source code), skewed (16-letter alphabet), random and zeros, 32 MiB each, plus dll100 (100 MiB deterministic dll-style payload from `bench/gen_big.sh`; legacy system-binary concatenation available). |
 | dump cross-check | A byte-level output snapshot comparison across all levels. It is a free regression probe for changes that must leave the output unchanged. |
