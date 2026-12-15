@@ -138,26 +138,13 @@ pub(in crate::encoding) fn hash5_at(win: &[u8], idx: usize, log: u32) -> usize {
     (((v << 24).wrapping_mul(889523592379)) >> (64 - log)) as usize
 }
 
-/// Longest common prefix of `win[i..]` and `win[j..]` in u64 chunks. `i` is
-/// the current scan position and `j` a candidate strictly before it, so
-/// bounding by `i` also bounds `j`.
+/// Longest common prefix of `win[i..]` and `win[j..]`. `i` is the current
+/// scan position and `j` a candidate strictly before it, so bounding by `i`
+/// also bounds `j`.
 ///
-/// On x86-64 the scan loop is hand-written with a phase-proof entry: a hot
-/// loop straddling a 64-byte icache/op-cache line boundary loses ~8% of the
-/// enclosing cell to frontend uop delivery on Zen4 (R32, text.fast stream
-/// solo; binary-patch confirmation: the same loop fully inside one 64B
-/// line, or straddling only a 32B fetch window inside a line, runs at base
-/// speed), and no stable lever pins a loop's line phase (rustc drops
-/// inline-asm `.p2align` directives). The x86-64 path below emits two
-/// identical 27-29-byte loop copies whose heads land 32-33 bytes apart and
-/// enters, at runtime, 32 bytes into copy 1 — its head or, when a load
-/// base is rbp/r13 and copy 2 slips to +33, the pad byte just before that
-/// head — so the entry always sits at line phase <= 31 and the executing
-/// surrounding code. Even the never-observed both-bases-disp8 case (copy 2
-/// at +34, entry two pad bytes early, head phase <= 33) keeps the whole
-/// copy inside one line: 33 + 29 <= 63.
-/// loop never straddles a 64B line, whatever address the linker gives the
-/// surrounding code.
+/// On x86-64 one 16-byte SSE2 byte-mask compare answers every run shorter
+/// than 16 bytes in a single branch, and longer runs step 16 bytes at a time.
+/// The sub-16 remainder under `limit` goes to an outlined cold tail.
 #[inline(always)]
 pub(in crate::encoding) fn extend_match(win: &[u8], i: usize, j: usize) -> usize {
     extend_match_lim(win, i, j, win.len() - i)
@@ -277,76 +264,56 @@ pub(super) fn extend_match_portable(win: &[u8], i: usize, j: usize, limit: usize
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn extend_match_aligned(win: &[u8], i: usize, j: usize, limit: usize) -> usize {
-    let mut len = 0usize;
-    if limit >= 8 {
-        let lim8 = limit - 8;
-        let diff: u64;
-        // SAFETY: baseline x86-64 instructions only. Reads exactly
-        // win[i+len..i+len+8] and win[j+len..j+len+8] while len <= limit-8
-        // (i + len + 8 <= win.len(); j <= i bounds the other read); writes no
-        // memory and touches no stack.
-        unsafe {
-            core::arch::asm!(
-                // Entry stub: entering at +32 from copy 1 (its head or, if
-                // copy 2 slipped to +33, the pad byte just before it) always
-                // lands at line phase <= 31, so the executing copy never
-                // straddles a 64B line. Branchless select: k = t & 32 is 0
-                // or 32 (the line-phase bit); the indirect jump's target is
-                // constant per load, so it predicts.
-                "leaq 1f(%rip), {t}",
-                "movq {t}, {k}",
-                "andq $32, {k}",
-                "addq {k}, {t}",
-                "jmp *{t}",
-                // Loop copy 1: 27 bytes with register-independent encodings
-                // (cmp/ja guard before the loads, optimistic advance before
-                // the compare) + 5 pad bytes; copy 2 starts at +32, or +33
-                // when a load base is rbp/r13 (disp8) — the entry then
-                // executes the last pad nop first.
-                "1:",
-                "cmpq {lim}, {len}",
-                "ja 4f",
-                "movq ({wi},{len},1), {a}",
-                "movq ({wj},{len},1), {b}",
-                "addq $8, {len}",
-                "cmpq {b}, {a}",
-                "je 1b",
-                "xorq {b}, {a}",
-                "jmp 5f",
-                ".byte 0x90,0x90,0x90,0x90,0x90",
-                // Loop copy 2; its backedge and exit displacements differ from
-                // copy 1's, everything else is identical.
-                "2:",
-                "cmpq {lim}, {len}",
-                "ja 4f",
-                "movq ({wi},{len},1), {a}",
-                "movq ({wj},{len},1), {b}",
-                "addq $8, {len}",
-                "cmpq {b}, {a}",
-                "je 2b",
-                "xorq {b}, {a}",
-                "jmp 5f",
-                "4:", // length-limited exit
-                "xorq {a}, {a}",
-                "5:",
-                wi = in(reg) win.as_ptr().add(i),
-                wj = in(reg) win.as_ptr().add(j),
-                lim = in(reg) lim8,
-                len = inout(reg) len,
-                // early (not late) outs: the template reads {wj} after writing
-                // {a} (first load then second load), so a lateout sharing {wj}'s
-                // register would corrupt the second load's base.
-                a = out(reg) diff,
-                b = out(reg) _,
-                t = out(reg) _,
-                k = out(reg) _,
-                options(nostack, att_syntax)
-            );
+    if limit < 16 {
+        return extend_match_tail(win, i, j, 0, limit);
+    }
+    // First 16 bytes: one SSE2 byte-mask compare answers every run shorter
+    // than 16 without a per-8-byte loop branch.
+    let eq = sse2_diff_mask(win, i, j);
+    if eq != 0 {
+        return eq.trailing_zeros() as usize;
+    }
+    // Longer runs step 16 bytes at a time.
+    let mut len = 16usize;
+    while len + 16 <= limit {
+        let eq = sse2_diff_mask(win, i + len, j + len);
+        if eq != 0 {
+            return len + eq.trailing_zeros() as usize;
         }
-        if diff != 0 {
-            // The mismatching pair already advanced `len` by 8.
-            return len - 8 + (diff.trailing_zeros() >> 3) as usize;
+        len += 16;
+    }
+    extend_match_tail(win, i, j, len, limit)
+}
+
+/// Bit `k` of the result is set when `win[i + k] != win[j + k]` for the
+/// 16-byte chunk at `(i, j)`. Callers guarantee `i + 16 <= win.len()` and
+/// `j <= i`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn sse2_diff_mask(win: &[u8], i: usize, j: usize) -> u32 {
+    // SAFETY: both unaligned 16-byte loads read inside the window by the
+    // caller's bound.
+    unsafe {
+        let a = core::arch::x86_64::_mm_loadu_si128(win.as_ptr().add(i).cast());
+        let b = core::arch::x86_64::_mm_loadu_si128(win.as_ptr().add(j).cast());
+        let eq = core::arch::x86_64::_mm_movemask_epi8(core::arch::x86_64::_mm_cmpeq_epi8(a, b));
+        (!(eq as u32)) & 0xffff
+    }
+}
+
+/// Remainder of [`extend_match_aligned`]: at most 15 bytes below the limit,
+/// reached when a run covers every 16-byte chunk or the limit sits near the
+/// window end. Outlined so the inlined fast path keeps its footprint.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn extend_match_tail(win: &[u8], i: usize, j: usize, mut len: usize, limit: usize) -> usize {
+    if len + 8 <= limit {
+        let x = read8(win, i + len) ^ read8(win, j + len);
+        if x != 0 {
+            return len + first_diff_byte(x);
         }
+        len += 8;
     }
     while len < limit && win[i + len] == win[j + len] {
         len += 1;

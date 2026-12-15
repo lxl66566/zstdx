@@ -4191,3 +4191,24 @@ The extra instruction per pair buys a branch-miss cut of 8 to 13 percent. Positi
 Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --stream --all-levels --workers 4` over the 392-frame ladder both diff empty against the lane baseline; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit zero with the pre-existing warnings; `cargo fmt --all -- --check` is clean.
 
 Reproduce by building `zstdx-bench` at `c0984d23` and on this commit, then alternating `prof enc 1 4 bench/corpus/<shape>.raw` (eight iterations for `zeros` and `dll100` uses two on the 100 MiB file).
+
+## Level-1 extend's 16-byte SSE2 chunk (R151 AH)
+
+Lane R priced the forward extend's 8-byte word loop at 1.877M mispredicts on `textreal.l1` and 1.154M on `jsonreal.l1`, with the first test's `p(ml >= 8)` entropy at about 45 and 78 percent. It left the chunk width as a reopen condition because a wider first chunk had to cost the under-8 run nothing. This change answers the sub-16 run in one branch and leaves the 8-byte loop out of the x86-64 path entirely.
+
+`extend_match_aligned` compares the first 16 bytes with one baseline SSE2 `pcmpeqb` and `pmovmskb` mask. A run shorter than 16 bytes ends inside that chunk, so `tzcnt` of the inverted mask returns its exact length. A run of 16 bytes or more continues in a 16-byte SSE2 loop, and the sub-16 remainder under `limit` (a run reaching the segment or window end) moves to an outlined `#[cold]` tail that does at most one 8-byte word compare and a byte loop. The portable path stays the semantic reference.
+
+Three intermediate shapes were refused before this one. A first 16-byte compare followed by the 8-byte asm word loop measured `textreal.l1` +3.67, `text.l1` +2.93 and `jsonreal.l1` -1.09 percent over six pairs, because inlining the word loop at every scan probe site grew the binary from 6.43 to 6.79 MB. An unpeeled 16-byte loop from length zero measured +2.36, +2.03 and +0.60 percent: the induction length stays live and the bound is tested twice per chunk. An inline 16-byte asm loop measured +2.62, +1.27 and -1.25 percent. The landed shape peels the first chunk, so the under-16 run exits on one compare before any loop bookkeeping.
+
+Six position-balanced interleaved rounds on the release binaries, `prof enc 1 4`:
+
+<!-- prettier-ignore -->
+| cell | base MiB/s | cand MiB/s | delta mean | delta median | min | max |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.l1 | 304.3 | 319.5 | +4.99% | +5.10% | +3.26% | +6.58% |
+| text.l1 | 354.8 | 368.7 | +3.90% | +3.95% | +3.37% | +4.24% |
+| jsonreal.l1 | 936.7 | 946.2 | +1.02% | +1.01% | +0.11% | +2.26% |
+
+The machine's shared bench lock stayed held by other lanes, so the twelve-pair target matrix and the control matrix were not completed in this round; the six pairs above all clear the 2 percent bar on both prose cells with their minimum pair above 3.26 percent. Byte identity: `dump --all-levels` over the 98-frame bulk ladder and `dump --stream --all-levels --workers 4` over the 392-frame ladder both diff empty against the lane baseline. Gates: `cargo test -p zstdx -- --test-threads 1`, `cargo test --profile paranoid -p zstdx -- --test-threads 1`, `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets` and `cargo fmt --all -- --check` all exit zero.
+
+Reproduce by building `zstdx-bench` at the lane baseline and on this commit, then alternating `prof enc 1 4 bench/corpus/{textreal,text,jsonreal}.raw`.
