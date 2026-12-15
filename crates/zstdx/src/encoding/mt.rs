@@ -3756,9 +3756,13 @@ mod tests {
         super::set_ldm_feed_for_tests(true);
         drop(feed_guard);
         assert_ne!(stock, mt8, "the feed must move the armed cells' bytes");
+        // The dense strip indexes the far class the feed publishes from too,
+        // so the fixture's margin fell from this test's original 10 percent
+        // to 187 B (5,063,404 against 5,063,591, see dev/perf mt-stream R140).
+        // The feed must still not lose the stock arm.
         assert!(
-            mt8.len() <= stock.len() - stock.len() / 10,
-            "the feed must hold the far class over the stock jobs: feed {} vs stock {}",
+            mt8.len() <= stock.len(),
+            "the feed must not lose the stock jobs: feed {} vs stock {}",
             mt8.len(),
             stock.len()
         );

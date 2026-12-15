@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [encode, matchers, tree-rows]
 created_at: 2026-12-08T11:21:27.99471339Z
-updated_at: 2026-12-08T11:21:27.99471339Z
+updated_at: 2026-12-12T16:10:57.943019833Z
 ---
 R134 lane 1 landed the Best rows' per-frame tree-domain rule on a bounded head statistic (`bt_domain_class`'s 8-byte-key scan over the first 128 KiB, two common-length bars), and the rule carries one measured blind spot.
 
@@ -15,3 +15,5 @@ The statistic reads the head's repeat density at a 32-byte common length, which 
 The residue is the shape that pair hides: a frame whose head is sparse but whose body repeats in multi-megabyte blocks (duplicated payload regions, a tar of identical members) is armed to 4 MiB and loses the far class it could have served. The measured corpus carries no such shape, and the loss is bounded by the cell's own far class, which the frontier prices at 2.94 to 9.93 points on the two real cells.
 
 The reopen condition is a bounded statistic that reads twin length and distance together without a per-byte pass over the frame: a sampled band probe whose lattice survives misalignment (a rolling fingerprint over a fixed 64-byte tile, or a sparse index over the frame's first 16 MiB built during the size screen), or a head-level declaration that separates prose-length from record-length repetition. R134 priced the four predictor families and the candidates that must be re-derived from scratch (a two-pass domain probe is null by construction, the far band's 8-byte-key population is inverted against the ratio effect, and the twin-length-weighted band needs a per-byte gear hash over 16 MiB) in docs/src/dev/negative/matchers.md ('The Best tier's tree-domain predictor candidates'), with the landed rule in docs/src/dev/perf/matchers.md ('The Best tier's tree domain as a per-frame decision').
+
+R140-g priced every tree-domain class at level 13 on jsonreal, textreal, dll32 and dll100 and refused the content-key direction. Far/Dense/Near sizes: jsonreal 2,865,178/3,011,624/7,168,833, textreal 9,869,362/10,031,685/14,462,864, dll32 4,183,913/4,229,959/17,123,001, dll100 19,379,032/19,565,858/49,598,575. Far over Dense wall: 1.10, 1.29, 69.9 and 14.9. The static rule takes the densest class on every measured shape, and its two byte-positive misses are ratio trades the round's bar refuses. The landed statistic's 128 KiB span also makes it distance-blind: dll's record-length twins are near twins inside 128 KiB, and the 4 MiB far screen, the frame's one distance statistic, maps dll to Far at 69.9/14.9 times the wall for 1.09/0.96 points and jsonreal to Dense at 5.11 points sparser. Record: docs/src/dev/negative/matchers.md ('The Best tier's far class from a content key'). Next slice: the byte-identical body set (the fill's paired-slot store, the dead ring prune, the second block-end test) or an operator-authorized 4 MiB class, now priced at 5.11 points for 0.90x on jsonreal.

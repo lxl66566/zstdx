@@ -49,12 +49,6 @@ const PREDEF_THRESHOLD: usize = 8;
 /// text's tile period, so its parse runs literal-dense — half the span,
 /// half the seed cost).
 const SEED_SPAN: u64 = crate::common::MAX_BLOCK_SIZE as u64;
-/// Density floor for the strip admission: minimum positions advanced per
-/// insert while the fill frontier is still inside an MT job's strip (see
-/// [`Finder::update_tree`]). Four held the corpus sweep inside a +0.056%
-/// worst cell while cutting dll100 ultra's traced fill span 4.7x; eight
-/// already read dll100 ultra +0.60% size.
-const STRIP_ADMIT_STRIDE: usize = 4;
 
 /// Density floor for the far-window admission, the widened adoption's
 /// span below the strip's own fill bound (see [`Finder::strip_base`]): a
@@ -1149,18 +1143,11 @@ pub(crate) struct Finder<'a, 'b> {
     pub(crate) insert_compares: usize,
     pub(crate) sufficient_len: usize,
     pub(crate) next_update: &'b mut u64,
-    /// Admission ceiling of the strip density floor: while the fill
-    /// frontier sits below this absolute position — an MT job's parse
-    /// start, with the adopted strip below it — the fill advances at
-    /// least [`STRIP_ADMIT_STRIDE`] per insert. Zero on every
-    /// frame-continuous parse, so the stock law runs unchanged.
-    pub(crate) strip_top: u64,
-    /// Admission boundary between the far-window and strip tiers of the
-    /// density floor: positions below this absolute position — the fill
-    /// bound an MT job's strip prefill left in the cursor, with the
-    /// widened adoption's window span below it — advance at least
-    /// [`FAR_ADMIT_STRIDE`] per insert. Zero keeps every admitted position
-    /// on the strip tier.
+    /// Admission boundary of the far-window tier: positions below this
+    /// absolute position — the widened adoption's window span below the
+    /// fill bound an MT job's strip prefill left in the cursor — advance
+    /// at least [`FAR_ADMIT_STRIDE`] per insert. Zero admits nothing at
+    /// the far floor.
     pub(crate) strip_base: u64,
 }
 
@@ -1172,14 +1159,15 @@ impl Finder<'_, '_> {
     }
 
     /// The admission floor at `pos`: the far-window tier below
-    /// [`Self::strip_base`], the strip tier below [`Self::strip_top`],
-    /// no floor above.
+    /// [`Self::strip_base`], no floor above. The strip itself is admitted
+    /// densely: the sparse floor's byte price is the MT schedule's whole
+    /// deficit on the real axis (see dev/perf mt-stream, R140).
     #[inline]
     fn admit_floor(&self, pos: u64) -> usize {
         if pos < self.strip_base {
             FAR_ADMIT_STRIDE
         } else {
-            ((pos < self.strip_top) as usize) * STRIP_ADMIT_STRIDE
+            0
         }
     }
 
@@ -1438,8 +1426,8 @@ impl Finder<'_, '_> {
             })
         };
         while idx < target_idx {
-            // The admission density floor drops the positions between
-            // admitted nodes (see [`Self::admit_floor`]).
+            // The far-window tier drops the positions between admitted
+            // nodes (see [`Self::admit_floor`]).
             let forward = self
                 .insert_bt1::<LONG>(idx)
                 .max(self.admit_floor(self.win_base + idx as u64))
@@ -1731,22 +1719,32 @@ pub(crate) fn run_block<const ULTRA: bool>(
     dict_prefix: bool,
 ) -> bool {
     let block_len = (block_end - block_start) as usize;
-    // btultra2: seed statistics with a throwaway parse before the first real
-    // parse of a fresh state (`ZSTD_initStats_ultra`). At the frame start the
-    // seed is the first block itself. At a multithreaded job boundary the
-    // seed is the strip tail preceding the job, parsed as a self-contained
-    // frame: prices shape the DP's parse and the parse updates the prices, so
-    // a job starting from the baseline tables locks into the near-offset/ll0
-    // basin for its whole run — seeding must reproduce the empty-window
-    // frame start whose parse shape the prices then reinforce (seeding with
-    // the strip reachable recovers none of the boundary loss; see
-    // dev/negative.md).
+    // Seed statistics with a throwaway parse before the first real parse of
+    // a fresh state (`ZSTD_initStats_ultra`, which libzstd gates to btultra2).
+    // At the frame start the seed is the first block itself. At a
+    // multithreaded job boundary the seed is the strip tail preceding the
+    // job, parsed as a self-contained frame: prices shape the DP's parse and
+    // the parse updates the prices, so a job starting from the baseline
+    // tables locks into the near-offset/ll0 basin for its whole run — seeding
+    // must reproduce the empty-window frame start whose parse shape the
+    // prices then reinforce (seeding with the strip reachable recovers none
+    // of the boundary loss; see dev/negative.md). Both weight models pay the
+    // basin: armed at the opt row's job heads it reads 0.44 to 0.64 percent
+    // of frame at jsonreal's stream cells and nothing at textreal (see
+    // dev/perf mt-stream, R140).
     // libzstd gates `ZSTD_initStats_ultra` off whenever a dictionary is
     // loaded (`ms->window.dictLimit == ms->window.lowLimit`): a dictionary
     // frame's first-block prices come from the dictionary's own entropy
     // tables instead (see `OptState::seed_from_dict_tables`), so the seed
     // parse stands down there entirely.
-    if ULTRA && !dict_prefix && state.lit_length_sum == 0 && block_len > PREDEF_THRESHOLD {
+    // The ultra rows seed the frame start too (their stock form); the opt
+    // rows seed only where a strip was adopted, so the frame-continuous
+    // parse keeps its bytes.
+    if (ULTRA || strip_top > 0)
+        && !dict_prefix
+        && state.lit_length_sum == 0
+        && block_len > PREDEF_THRESHOLD
+    {
         let frame_start = block_start == 0;
         let seed_start = if frame_start {
             block_start
@@ -1918,7 +1916,6 @@ pub(crate) fn seed_dict_tree(
         insert_compares: 1usize << knobs.insert_log,
         sufficient_len: knobs.sufficient_len as usize,
         next_update,
-        strip_top: 0,
         strip_base: 0,
     };
     let fill_target = win.len().saturating_sub(OPT_NUM);
@@ -1984,18 +1981,17 @@ fn run_once<const ULTRA: bool>(
         insert_compares: 1usize << knobs.insert_log,
         sufficient_len: knobs.sufficient_len as usize,
         next_update,
-        strip_top,
         strip_base,
     };
     let mut next_update3 = *finder.next_update;
     // The strip parse's crossing sweep: a job that adopted a strip crosses
-    // it in one fill at the first block's first search (the admission
-    // floor's contract), so run that sweep here, ahead of the loop, on the
-    // long compare form (see [`Finder::update_tree_strip`]). The arm keys
-    // on geometry alone — `strip_top` names a strip this job adopted, and
-    // the cursor sits below the block — so frame-continuous parses (and
-    // every steady block past the crossing) never take it and keep the
-    // stock scalar fill untouched. The window-floor guard keeps the split
+    // it in one fill at the first block's first search (the fill's
+    // contract), so run that sweep here, ahead of the loop, on the long
+    // compare form (see [`Finder::update_tree_strip`]). The arm keys on
+    // geometry alone — `strip_top` names a strip this job adopted, and the
+    // cursor sits below the block — so frame-continuous parses (and every
+    // steady block past the crossing) never take it and keep the stock
+    // scalar fill untouched. The window-floor guard keeps the split
     // byte-exact: the sweep's target is the block's first search position
     // (`block_start`), so the floor is `block_start - max_window`, and a
     // cursor at or above it starts the sweep exactly where the stock first
@@ -2457,7 +2453,6 @@ mod tests {
             insert_compares: 1,
             sufficient_len: 64,
             next_update: &mut next_update,
-            strip_top: 0,
             strip_base: 0,
         };
         let pos = 1 << 22;
@@ -2496,13 +2491,10 @@ mod tests {
         tail[..4 * 1024].copy_from_slice(&base[1024..4 * 1024 + 1024]);
         let table_log = 12u32;
         let bt_log = 13usize;
-        // The strip ends at the block boundary (the arm's own geometry:
-        // `strip_top` is the job's parse start).
         let split = 64 * 1024usize;
-        let strip_top = split as u64;
         let target = 90 * 1024usize;
-        // Two tier shapes: the strip tier alone, and the widened
-        // adoption's far tier below a mid-strip `strip_base`.
+        // Two shapes: dense admission, and the widened adoption's far
+        // tier below a mid-strip `strip_base`.
         let far_base = 32 * 1024u64;
         let mut results = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for (i, (split_sweep, strip_base)) in [
@@ -2536,7 +2528,6 @@ mod tests {
                 insert_compares: 8,
                 sufficient_len: 64,
                 next_update: &mut next_update,
-                strip_top,
                 strip_base,
             };
             if split_sweep {
@@ -2548,10 +2539,10 @@ mod tests {
             results[i].push(next_update as u32);
             results[i].push((next_update >> 32) as u32);
         }
-        // Per tier shape, the split sweep threads the identical tree and
-        // lands the identical cursor as one stock call; the far tier's
-        // sparser admission must move the tree against the strip tier, so
-        // the tier configuration is live and not a dead fixture.
+        // Per shape, the split sweep threads the identical tree and lands
+        // the identical cursor as one stock call; the far tier's sparser
+        // admission must move the tree against dense admission, so the
+        // far tier is live and not a dead fixture.
         assert_eq!(results[0], results[2]);
         assert_eq!(results[1], results[3]);
         assert_ne!(results[0], results[1]);

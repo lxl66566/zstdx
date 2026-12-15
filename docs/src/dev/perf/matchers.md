@@ -376,6 +376,58 @@ That is the row's remaining ledger: 438.0M instructions of which 371.0M is the s
 
 Reproduction. `cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints one census block per file; the attribution build is `CARGO_TARGET_DIR=/tmp/target-dbg RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench` under `valgrind --tool=callgrind`, and `callgrind_annotate --inclusive=no --threshold=100 --show=Ir,Bc,Bcm` gives the per-symbol rows. The C side is `gcc -O2 -g -fPIC` over `zstd/lib/{common,compress,decompress,dictBuilder}/*.c` plus `common/xxhash.c` with `-DXXH_NAMESPACE=ZSTD_` (the `zstd-sys` copy ships no Makefile), behind a `ZSTD_compressCCtx` one-shot with a fresh context per iteration; `perf stat -e cycles,instructions,branch-misses,L1-dcache-load-misses,dTLB-load-misses,stalled-cycles-frontend` over five iterations of the same binary pair gives the wall table.
 
+### The Fastest row's cell-scale cycle profile (R139)
+
+R139 asked whether the Fastest row's prose wall has a removable cost. The answer is no: the wall sits in the row's byte-bearing parse shape, split between the per-position scan body and the interior covered fill, with the sequence writer and literal encoder already at or below libzstd's per-sequence volume. This profile prices that split on the two prose payloads and on the two shapes whose Fastest cell wins.
+
+Method. The release binary (`codegen-units = 1`, bench-profile debug info) runs one `prof enc 1 1` encode per 32 MiB file under `valgrind --tool=callgrind --callgrind-out-file`, and `callgrind_annotate --inclusive=no --threshold=100` gives instruction self costs split by inlined source region. Cycle shares are `perf record -F 999` over the same loop and `perf report` per symbol. Event volumes are the `scan_census` build. Cycles and instructions are shares of one whole encode, and the host carried co-tenants, which moves absolutes but not shares.
+
+Instruction shares per encode (Ir, percent):
+
+| Region | text | textreal | random | zeros |
+|---|---:|---:|---:|---:|
+| encode total, M Ir | 1,325.3 | 1,592.2 | 61.7 | 12.8 |
+| encode total, Ir/byte | 39.50 | 47.45 | 1.84 | 0.38 |
+| match finder (scan body + covered fill) | 74.67 | 71.14 | 0 | 0 |
+| of which covered fill | 15.35 | 10.86 | 0 | 0 |
+| sequence writer (`encode_sequences` + `choose_tables_fast` + FSE build) | 19.98 | 16.84 | 0 | 0 |
+| sequence pack (inside the scan body) | 2.97 | 2.77 | 0 | 0 |
+| literal encoder (histogram + Huffman build and four-stream writer) | 4.18 | 7.29 | 0 | 0 |
+| block split | 0 | 0 | 0 | 0 |
+| incompressibility gate | 0 | 0 | 19.91 | 0 |
+| far-screen twin probe | 0 | 3.65 | 23.39 | 0 |
+| raw-block output copy | 0 | 0 | 54.58 | 0 |
+| uniform (RLE) scan | 0 | 0 | 0 | 90.50 |
+
+Cycle shares per encode (`perf report`, percent):
+
+| Region | text | textreal | random |
+|---|---:|---:|---:|
+| match finder | 73.77 | 66.18 | 0 |
+| of which scan body | 59.47 | 56.13 | 0 |
+| of which covered fill | 14.30 | 10.05 | 0 |
+| sequence writer | 13.10 | 12.32 | 0 |
+| literal encoder | 3.8 | 7.8 | 0 |
+| far-screen twin probe | 0 | 2.45 | 3.90 |
+| incompressibility gate | 0 | 0 | 5.20 |
+| raw-block output copy | 0 | 0 | 11.79 |
+| kernel page allocation, faults and copies | ~3 | ~6 | ~41 |
+
+The two share tables agree on the ordering: the match finder owns about three quarters of the prose wall, the sequence writer one eighth, the literal encoder under one tenth, and the Fastest row runs no block split. The gap between instruction and cycle shares is the sequence writer's high-IPC ALU stream and the fill's store-and-branch structure; `encode_sequences` is 17.5 percent of text's instructions and 11.0 percent of its cycles, while the fill is 15.4 and 14.3 percent. The winning cells have no match finder wall at all: random pays the raw-output copy, the far-screen twin probe and the incompressibility gate over 1.84 Ir/byte, and zeros pays one uniform scan at 0.38 Ir/byte. Their Fastest cells read x0.941 and x0.207 against libzstd, so the row's wall is a property of the parse-bearing shapes, not of the level's frame machinery.
+
+Event volumes from the census (per encode):
+
+| Cell | pairs | positions | sequences | mean LL | mean ML | covered inserts/seq | covered bytes/seq |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| text | 3,818,820 | 7,637,640 | 2,417,961 | 1.91 | 11.97 | 7.75 | 11.97 |
+| textreal | 5,187,110 | 10,374,220 | 2,434,333 | 4.22 | 9.57 | 5.22 | 9.57 |
+
+Both prose cells emit about 2.42M sequences, so the whole instruction difference is per-event price: 548 Ir per sequence on text and 654 on textreal, against random's 1.84 Ir per input byte and zeros' 0.38.
+
+Pricing the gap. R133's per-symbol ledger on the same textreal payload still holds at this tree's 1,592.2M total: the spine excluding extends is 842M against libzstd's 471M, the extends 148.5M against 204.0M, the covered fill 172.9M against no counterpart, and emit, pack and entropy 417.8M against 470.6M. Per probed position the spine pays 2.60 to 2.75 times libzstd's body on 0.65 times its probe count, while extends and the emit tail are at or ahead of libzstd per unit. That is the whole attribution: the Fastest row's wall is the spine's per-position body volume, plus a dense interior fill libzstd's fast path does not perform. Both terms produce bytes. The fill indexes 11.97 and 9.57 covered bytes per sequence at 10.9 to 13.6 Ir per insert, which is the load, mask, multiply, shift and store floor the recorded lane-widening, `DenseFlat` unroll, dual-anchor and AVX-512 variants already failed to beat, and any cheaper insert count moves the ratio. The spine's body is the recorded register-famine floor: five resolve hostings, batched probing, the 6th-byte guard and the eval-order forms all re-rolled the saturated allocation and lost, and the remaining excess spreads over the pair pipeline, the resolve and the fold rather than one block. The sequence writer and literal encoder are already below libzstd's per-sequence volume, 0.73 to 0.77 on the emit tail, so there is no third bucket to move.
+
+Verdict: refuse. No change reaches 3 percent of the cell's wall at neutral or denser bytes. The negative record holds the per-lever prices in [the matcher negative results](../negative/matchers.md#level-1-real-shape-candidates-at-cell-scale-r133) and the R139 refusal that re-derived them.
+
 ## Fast
 
 ### Tier choice and skeleton
@@ -1755,7 +1807,6 @@ The split by exit is the shape of the walk: 99.1 percent of descents end at the 
 Of the two counts a step pays, the extension is small and concentrated: the bound alone decides a third of the steps, and the whole descent extends 215.3M bytes over 54.24M steps on textreal. The argmax is not the longest visited candidate in 9.24 percent of the textreal descents that carry a candidate (4.57 percent on jsonreal), because the ladder prices length against the offset's class.
 
 The refusal that reads these numbers is in [negative/matchers.md](../negative/matchers.md#common-prefix-bounded-subtree-pruning-in-the-dubt-descent-r137).
-||||||| 64007fef
 
 ### The Best tier's head-table and tree-domain frontier at the cell's scale (R137)
 

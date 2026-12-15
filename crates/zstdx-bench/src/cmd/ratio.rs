@@ -17,6 +17,11 @@
 //! A summary with geo-means is printed last so `tail` sees the verdict;
 //! Δ% is scale-free (`zstdx_ratio / zstd_ratio - 1`, positive = denser
 //! than libzstd), which keeps the zeros shape from dominating.
+//!
+//! `--ladder` appends the numeric rows 16, 18 and 20 to 22 beside the six
+//! tier rows, so a landing on one of those levels moves a size cell. The
+//! recorded tier geo-mean stays the six-row sweep and the appended rows
+//! report their own geo-means, so a default run keeps every number.
 
 use std::{
     io::Read as _,
@@ -92,12 +97,69 @@ pub struct Args {
     /// Skip the libzstd reference side (sizes only, no Δ column)
     #[arg(long)]
     pub no_ref: bool,
+    /// Append the off-tier numeric rows 16, 18 and 20-22 to the six tier
+    /// rows on an unfiltered level set. Their geo-means are reported
+    /// separately, so this flag never moves the recorded 120-cell tier
+    /// geo-mean
+    #[arg(long)]
+    pub ladder: bool,
+}
+
+/// Rows `--ladder` appends: the numeric levels the tier pairing never
+/// reaches. Levels 16 and 18 sit inside the opt band, 20 to 22 in the ultra
+/// band, so a landing on them moves no tier cell.
+const OFF_TIER_ROWS: [(i32, &str); 5] = [
+    (16, "l16"),
+    (18, "l18"),
+    (20, "l20"),
+    (21, "l21"),
+    (22, "l22"),
+];
+
+/// One size row: a ladder tier or an off-tier numeric level. `tier` marks
+/// the six-row sweep the summary geo-mean covers; the off-tier rows carry
+/// `None` so they stay out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowLevel {
+    tag: &'static str,
+    tier: Option<LevelName>,
+    level: Level,
+    z: i32,
+}
+
+/// The selected size rows: the filtered tier ladder, plus every off-tier
+/// row under `--ladder`. `--level` names tiers only, so an explicit
+/// selection keeps the off-tier rows out.
+fn axis(args: &Args) -> Vec<RowLevel> {
+    let mut rows: Vec<RowLevel> = LADDER
+        .iter()
+        .copied()
+        .filter(|l| want(&args.level, l))
+        .map(|l| {
+            let (level, z) = l.pair();
+            RowLevel {
+                tag: l.tag(),
+                tier: Some(l),
+                level,
+                z,
+            }
+        })
+        .collect();
+    if args.ladder && args.level.is_empty() {
+        rows.extend(OFF_TIER_ROWS.iter().map(|&(n, tag)| RowLevel {
+            tag,
+            tier: None,
+            level: Level::from_zstd(n),
+            z: n,
+        }));
+    }
+    rows
 }
 
 struct Cell {
     shape: Shape,
     raw: Arc<Vec<u8>>,
-    level: LevelName,
+    level: RowLevel,
     mode: RatioMode,
 }
 
@@ -113,7 +175,7 @@ impl Row {
         format!(
             "{}.{}.{}",
             self.cell.shape.raw_name(),
-            self.cell.level.tag(),
+            self.cell.level.tag,
             self.cell.mode.tag()
         )
     }
@@ -246,15 +308,20 @@ fn print_rows(rows: &[Row]) {
     }
 }
 
+/// Geo-mean Δ of the rows one predicate selects.
+fn group(rows: &[Row], pred: impl Fn(&Row) -> bool) -> Vec<f64> {
+    rows.iter()
+        .filter(|r| pred(r))
+        .filter_map(Row::delta)
+        .collect()
+}
+
 fn print_summary(rows: &[Row], args: &Args, t0: Instant) {
+    let tier_row = |r: &Row| r.cell.level.tier.is_some();
     println!("\n== summary ==");
     let mut by_mode: Vec<(String, Vec<f64>)> = Vec::new();
     for mode in MODES {
-        let deltas: Vec<f64> = rows
-            .iter()
-            .filter(|r| r.cell.mode == mode)
-            .filter_map(Row::delta)
-            .collect();
+        let deltas: Vec<f64> = group(rows, |r| r.cell.mode == mode && tier_row(r));
         if deltas.is_empty() {
             continue;
         }
@@ -263,11 +330,9 @@ fn print_summary(rows: &[Row], args: &Args, t0: Instant) {
             mode.tag()
         );
         for level in LADDER {
-            let deltas: Vec<f64> = rows
-                .iter()
-                .filter(|r| r.cell.mode == mode && r.cell.level == level)
-                .filter_map(Row::delta)
-                .collect();
+            let deltas: Vec<f64> = group(rows, |r| {
+                r.cell.mode == mode && r.cell.level.tier == Some(level)
+            });
             if deltas.is_empty() {
                 continue;
             }
@@ -283,7 +348,7 @@ fn print_summary(rows: &[Row], args: &Args, t0: Instant) {
             (
                 s.raw_name().to_owned(),
                 rows.iter()
-                    .filter(|r| r.cell.shape == *s)
+                    .filter(|r| r.cell.shape == *s && tier_row(r))
                     .filter_map(Row::delta)
                     .collect(),
             )
@@ -291,10 +356,11 @@ fn print_summary(rows: &[Row], args: &Args, t0: Instant) {
         .collect();
     summary_group("per shape (geo-mean Δ% over cells)", &by_shape);
 
-    let all: Vec<f64> = rows.iter().filter_map(Row::delta).collect();
+    let all: Vec<f64> = group(rows, tier_row);
     if !all.is_empty() {
         let mut ranked: Vec<(String, f64)> = rows
             .iter()
+            .filter(|r| tier_row(r))
             .filter_map(|r| r.delta().map(|d| (r.label(), d)))
             .collect();
         ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
@@ -314,6 +380,20 @@ fn print_summary(rows: &[Row], args: &Args, t0: Instant) {
             args.mt_workers,
         );
     }
+    if args.ladder {
+        // the appended rows report apart from the tier sweep, so a ladder
+        // run adds lines without moving the six-row numbers above
+        let off: Vec<f64> = group(rows, |r| !tier_row(r));
+        let mut groups: Vec<(String, Vec<f64>)> = OFF_TIER_ROWS
+            .iter()
+            .map(|&(_, tag)| (tag.to_owned(), group(rows, |r| r.cell.level.tag == tag)))
+            .collect();
+        groups.push((format!("off-tier {} cells", off.len()), off.clone()));
+        let mut extended = all.clone();
+        extended.extend_from_slice(&off);
+        groups.push((format!("extended {} cells", extended.len()), extended));
+        summary_group("off-tier rows (geo-mean Δ% over cells)", &groups);
+    }
     println!(
         "sizes are deterministic: diff two runs (or two builds) to spot regressions{}",
         if args.no_ref {
@@ -331,11 +411,7 @@ pub fn run(args: &Args) {
         .copied()
         .map(|s| (s, Arc::new(load_raw(s))))
         .collect();
-    let levels: Vec<LevelName> = LADDER
-        .iter()
-        .copied()
-        .filter(|l| want(&args.level, l))
-        .collect();
+    let levels = axis(args);
     let modes: Vec<RatioMode> = MODES
         .iter()
         .copied()
@@ -373,6 +449,9 @@ pub fn run(args: &Args) {
             "zstd crate"
         },
     );
+    if args.ladder {
+        println!("# ladder rows 16/18/20-22 appended; the tier geo-mean stays the six-row sweep");
+    }
     let lengths = shapes
         .iter()
         .map(|(shape, raw)| format!("{} {}", shape.raw_name(), raw.len()))
@@ -393,7 +472,7 @@ pub fn run(args: &Args) {
             cells
                 .into_par_iter()
                 .map(|cell| {
-                    let (level, z) = cell.level.pair();
+                    let (level, z) = (cell.level.level, cell.level.z);
                     let ours = zstdx_encode(&cell.raw, level, cell.mode, args.mt_workers);
                     assert_roundtrip(
                         &ours,
@@ -401,7 +480,7 @@ pub fn run(args: &Args) {
                         &format!(
                             "{}.{}.{}",
                             cell.shape.raw_name(),
-                            cell.level.tag(),
+                            cell.level.tag,
                             cell.mode.tag()
                         ),
                     );
@@ -414,7 +493,7 @@ pub fn run(args: &Args) {
                     eprintln!(
                         "[{n}/{total}] {}.{}.{} ours {} ref {}",
                         cell.shape.raw_name(),
-                        cell.level.tag(),
+                        cell.level.tag,
                         cell.mode.tag(),
                         ours.len(),
                         theirs.unwrap_or(0),
@@ -438,8 +517,31 @@ pub fn run(args: &Args) {
 mod tests {
     use std::sync::Arc;
 
-    use super::{Cell, RatioMode, Row, geomean_pct};
+    use zstdx::Level;
+
+    use super::{Args, Cell, RatioMode, Row, RowLevel, axis, geomean_pct};
     use crate::corpus::{LevelName, Shape};
+
+    fn row_level() -> RowLevel {
+        RowLevel {
+            tag: "fastest",
+            tier: Some(LevelName::Fastest),
+            level: Level::Fastest,
+            z: 1,
+        }
+    }
+
+    fn args(ladder: bool, level: Vec<LevelName>) -> Args {
+        Args {
+            shape: Vec::new(),
+            level,
+            mode: Vec::new(),
+            mt_workers: 4,
+            parallel: 16,
+            no_ref: false,
+            ladder,
+        }
+    }
 
     /// A row from sizes alone: the verdict math only reads the lengths.
     fn row(raw_len: u64, ours: u64, theirs: Option<u64>) -> Row {
@@ -447,13 +549,39 @@ mod tests {
             cell: Cell {
                 shape: Shape::Json,
                 raw: Arc::new(Vec::new()),
-                level: LevelName::Fastest,
+                level: row_level(),
                 mode: RatioMode::BulkSt,
             },
             raw_len,
             ours,
             theirs,
         }
+    }
+
+    /// `--ladder` appends the numeric rows the tier pairing never reaches,
+    /// and only on the full tier set: `--level` names tiers alone, so a
+    /// filtered run keeps its cell set and its geo-mean meaning.
+    #[test]
+    fn ladder_appends_the_off_tier_rows_on_the_full_tier_set() {
+        let tiers = axis(&args(false, Vec::new()));
+        assert_eq!(tiers.len(), 6);
+        assert!(tiers.iter().all(|r| r.tier.is_some()));
+
+        let extended = axis(&args(true, Vec::new()));
+        assert_eq!(extended.len(), 11);
+        let off: Vec<&RowLevel> = extended.iter().filter(|r| r.tier.is_none()).collect();
+        assert_eq!(off.iter().map(|r| r.tag).collect::<Vec<_>>(), [
+            "l16", "l18", "l20", "l21", "l22"
+        ]);
+        assert_eq!(off.iter().map(|r| r.level.as_i32()).collect::<Vec<_>>(), [
+            16, 18, 20, 21, 22
+        ]);
+        // the reference side pairs at the same numeric level
+        assert!(off.iter().all(|r| r.z == r.level.as_i32()));
+
+        let filtered = axis(&args(true, vec![LevelName::Fastest]));
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered.iter().all(|r| r.tier.is_some()));
     }
 
     /// The delta scale the summary verdict reports: `ours_ratio /

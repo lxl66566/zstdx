@@ -27,6 +27,7 @@
 - [FFI streaming gap against libzstd](dev/bench/ffi-stream-gap.md)
 - [R115 probe record: LDM insert staging](dev/bench/probe-r115.md)
 - [Shape taxonomy validation for the encode-side ramp](dev/bench/shapes.md)
+- [R139 encode targets](dev/bench/r139-targets.md)
 
 ## Upstream Comparison
 

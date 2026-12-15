@@ -3320,3 +3320,199 @@ fn bt_domain_class_reads_the_real_heads() {
         assert_eq!(bt_domain_class(head), want, "{name}");
     }
 }
+
+/// The Best tier's per-block two-row selector, refused by its own oracle
+/// (see `docs/src/dev/negative/matchers.md`).
+///
+/// Both rows run on one block grid, the Best row's fixed 128 KiB cap, each
+/// with its own frame-continuous table state: the deep row is the level's
+/// stock btlazy2 row, the cheap row the balanced tier's chain row 9. The
+/// oracle reads, per block, the cheaper emission and the cheaper wall, so
+/// it bounds every selector. What refuses the form is that the deep row's
+/// byte win is not block-local: it is denser on 99 to 100 percent of the
+/// blocks of both real shapes, so holding the shipped bytes within the
+/// 0.3 percent bar escalates 88 to 91 percent of them. Their deep walls
+/// then carry 92 to 94 percent of the deep pass, and the cheap pass's own
+/// cost lands on top, so the selection spends more wall than the deep row
+/// alone.
+///
+/// The corpus is gitignored and the test is a no-op without it.
+#[cfg(feature = "std")]
+#[test]
+fn best_tier_two_row_selector_is_refused_by_its_oracle() {
+    use super::{LevelParams, Strategy};
+    use crate::encoding::{
+        checksum::SliceChecksum,
+        compress_fastest,
+        frame_compressor::{CompressState, new_slice_state, reset_slice_state},
+    };
+    /// Bytes a selector may spend against the shipped frame, in percent.
+    const BYTE_BAR: f64 = 0.003;
+    /// The wall bar the form had to clear.
+    const WALL_BAR: f64 = 0.9;
+    let _mem = heavy_mem(HeavyMem::Mid);
+    std::println!(
+        "{:<9} {:>5} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} {:>8} {:>6} {:>7} {:>7}",
+        "shape",
+        "blks",
+        "cheap_B",
+        "deep_B",
+        "oracle_B",
+        "cheap_ms",
+        "deep_ms",
+        "oracle_ms",
+        "select_ms",
+        "esc%",
+        "deepw%",
+        "cost"
+    );
+    for name in [
+        "textreal", "text", "jsonreal", "json", "skewed", "random", "zeros",
+    ] {
+        let path = alloc::format!("../../bench/corpus/{name}.raw");
+        let Ok(raw) = std::fs::read(path) else {
+            continue;
+        };
+        let level = crate::Level::from_zstd(13);
+        let shape = crate::InputShape {
+            len: Some(raw.len() as u64),
+            window_log: None,
+        };
+        let mut deep = new_slice_state();
+        reset_slice_state(&mut deep, level, shape, ReachChoice::Keep, LdmArming::Frame);
+        let mut cheap = new_slice_state();
+        reset_slice_state(
+            &mut cheap,
+            crate::Level::from_zstd(9),
+            shape,
+            ReachChoice::Keep,
+            LdmArming::Frame,
+        );
+        let tag = |p: &LevelParams| match p.strategy {
+            Strategy::Fast => alloc::string::String::from("fast"),
+            Strategy::Dfast(l) => alloc::format!("dfast({l})"),
+            Strategy::Chain(l) => alloc::format!("chain({l})"),
+            Strategy::Row(l) => alloc::format!("row({l})"),
+            Strategy::BtLazy(k) => alloc::format!("btlazy(bt{},h{})", k.bt_log, k.hash3_log),
+            Strategy::Opt(k) => alloc::format!("opt(bt{},h{})", k.bt_log, k.hash3_log),
+        };
+        assert_eq!(tag(&deep.matcher.params), "btlazy(bt23,h0)", "{name}");
+        assert_eq!(tag(&cheap.matcher.params), "chain(20)", "{name}");
+        let mut deep_out = Vec::new();
+        let mut cheap_out = Vec::new();
+        let mut deep_hasher = SliceChecksum::new(raw.len(), false);
+        let mut cheap_hasher = SliceChecksum::new(raw.len(), false);
+        // (cheap bytes, deep bytes, cheap us, deep us) per block.
+        let mut rows: Vec<(u32, u32, f64, f64)> = Vec::new();
+        let cap = deep.matcher.block_size();
+        let window = deep.matcher.window_size() as usize;
+        let mut cursor = 0usize;
+        while cursor < raw.len() {
+            let block_end = (cursor + cap).min(raw.len());
+            let last = block_end == raw.len();
+            let hist = cursor.saturating_sub(window);
+            let run = |state: &mut CompressState<MatchGeneratorDriver>,
+                       out: &mut Vec<u8>,
+                       hasher: &mut SliceChecksum| {
+                state
+                    .matcher
+                    .adopt_window(&raw[hist..block_end], hist as u64);
+                state.matcher.set_block(cursor as u64, block_end as u64);
+                let before = out.len();
+                let t = std::time::Instant::now();
+                compress_fastest(state, last, out, hasher);
+                (out.len() - before, t.elapsed().as_secs_f64() * 1e6)
+            };
+            let (cheap_size, cheap_us) = run(&mut cheap, &mut cheap_out, &mut cheap_hasher);
+            let (deep_size, deep_us) = run(&mut deep, &mut deep_out, &mut deep_hasher);
+            rows.push((cheap_size as u32, deep_size as u32, cheap_us, deep_us));
+            cursor = block_end;
+        }
+        let cheap_b: f64 = rows.iter().map(|r| r.0 as f64).sum();
+        let deep_b: f64 = rows.iter().map(|r| r.1 as f64).sum();
+        let oracle_b: f64 = rows.iter().map(|r| r.0.min(r.1) as f64).sum();
+        let cheap_ms: f64 = rows.iter().map(|r| r.2).sum::<f64>() / 1e3;
+        let deep_ms: f64 = rows.iter().map(|r| r.3).sum::<f64>() / 1e3;
+        let oracle_ms: f64 = rows.iter().map(|r| r.2.min(r.3)).sum::<f64>() / 1e3;
+        // The blocks carrying the largest cheap-to-deep loss, until the
+        // selection holds the shipped bytes inside the bar.
+        let loss = |i: usize| rows[i].0 as f64 - rows[i].1 as f64;
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|a, b| loss(*b).total_cmp(&loss(*a)));
+        let need = cheap_b - (1.0 + BYTE_BAR) * deep_b;
+        let mut gained = 0.0;
+        let mut picked = 0;
+        while picked < order.len() && gained < need {
+            gained += loss(order[picked]);
+            picked += 1;
+        }
+        let mut escalated = alloc::vec![false; rows.len()];
+        for &i in &order[..picked] {
+            escalated[i] = true;
+        }
+        // Cost: the cheap pass on every block, the deep pass on the picks.
+        let select_ms: f64 = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                if escalated[i] {
+                    r.2 + r.3
+                } else {
+                    r.2
+                }
+            })
+            .sum::<f64>()
+            / 1e3;
+        let picked_deep: f64 = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| escalated[*i])
+            .map(|(_, r)| r.3)
+            .sum::<f64>()
+            / 1e3;
+        std::println!(
+            "{:<9} {:>5} {:>10.0} {:>10.0} {:>10.0} {:>8.1} {:>8.1} {:>8.1} {:>8.1} {:>5.1}% \
+             {:>6.1}% {:>7.2}",
+            name,
+            rows.len(),
+            cheap_b,
+            deep_b,
+            oracle_b,
+            cheap_ms,
+            deep_ms,
+            oracle_ms,
+            select_ms,
+            100.0 * picked as f64 / rows.len() as f64,
+            100.0 * picked_deep / deep_ms,
+            select_ms / deep_ms,
+        );
+        match name {
+            // The two real shapes hold 51 percent of the grid's wall
+            // deficit: the deep row is denser on every block, so the
+            // bar needs almost all of them, and those blocks are the
+            // deep pass itself.
+            "textreal" | "jsonreal" => {
+                assert!(deep_b < cheap_b, "{name}: the deep row is sparser");
+                let denser = rows.iter().filter(|r| r.1 < r.0).count();
+                assert!(
+                    denser * 100 >= rows.len() * 95,
+                    "{name}: the deep row's win is not block-local ({denser}/{})",
+                    rows.len()
+                );
+                assert!(
+                    100.0 * picked as f64 / rows.len() as f64 > 50.0,
+                    "{name}: escalation share {picked} is affordable"
+                );
+                assert!(
+                    picked_deep / deep_ms + cheap_ms / deep_ms > WALL_BAR,
+                    "{name}: selection could clear the wall bar ({:.2})",
+                    picked_deep / deep_ms + cheap_ms / deep_ms
+                );
+            },
+            // The classes the deep row cannot improve: identical bytes, and
+            // the cheap pass is a wall tax on top of the deep parse.
+            "random" | "zeros" => assert_eq!(cheap_b, deep_b, "{name}"),
+            _ => {},
+        }
+    }
+}

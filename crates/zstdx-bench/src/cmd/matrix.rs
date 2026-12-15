@@ -23,6 +23,9 @@
 //!   both sides at the same number — extremely heavy, a release-gate pass, never daily iteration.
 //! - `enc-mt` interleaves both sides at equal worker counts with fresh contexts per call (the zstd
 //!   crate has no per-call pool API; a warm reused context is reported once as a reference line).
+//!   The default cells are the curated json/text/skewed x fastest/fast/balanced grid; `--mt-grid`
+//!   replaces them with the selected shapes (plus raw `--file` payloads) over the `enc-st` level
+//!   axis, so every tier and the real axes get a bulk-MT A/B.
 //! - `enc-stream` compares the streaming encoders: single-threaded zstdx vs zstd interleaved over
 //!   the selected pull sizes (`--pull`, default 64 KiB; the six ladder tiers, or every numeric
 //!   level under `--full-ladder`), then multithreaded (`--mt-workers`, default 8) zstdx vs zstd
@@ -120,7 +123,8 @@ pub struct Args {
     pub mt_workers: u32,
     /// enc-st and the enc-stream ST section over every numeric level 1-22,
     /// both sides at the same number; extremely heavy (release-gate only,
-    /// never for daily iteration)
+    /// never for daily iteration). Also sets the `--mt-grid` enc-mt grid to
+    /// the numeric axis
     #[arg(long)]
     pub full_ladder: bool,
     /// Skip the enc-stream MT section: its cells and their bulk-mt ceiling
@@ -168,6 +172,12 @@ pub struct Args {
     /// Per-side measurement budget in milliseconds
     #[arg(long)]
     pub budget_ms: Option<f64>,
+    /// Replace the enc-mt fixed part's curated json/text/skewed x
+    /// fastest/fast/balanced cells with every selected shape (default: the
+    /// five corpus shapes) plus raw `--file` payloads, over the enc-st
+    /// level axis. The default nine-cell coverage stays unchanged
+    #[arg(long)]
+    pub mt_grid: bool,
     /// Maximum cells running at once in the enc-st and enc-stream ST
     /// sections, bounded by a built-in memory budget over the payload
     /// size; 0 = one per logical core, 1 = serial. The default 2 held
@@ -256,8 +266,9 @@ fn validate_levels(args: &Args) {
     }
 }
 
-/// `--file` payloads only run in the dec-st (`.zst*`), enc-st and
-/// enc-stream (raw) sections; catch mismatches before any measurement starts.
+/// `--file` payloads only run in the dec-st (`.zst*`), enc-st, enc-stream
+/// and enc-feed (raw) sections; enc-mt takes raw payloads under `--mt-grid`.
+/// Catch mismatches before any measurement starts.
 fn validate_files(args: &Args) {
     if args.file.is_empty() {
         return;
@@ -265,10 +276,6 @@ fn validate_files(args: &Args) {
     for p in &args.file {
         assert!(p.is_file(), "--file {}: not a file", p.display());
         let dec_section = matches!(args.mode, MatrixMode::All | MatrixMode::DecSt);
-        let raw_section = matches!(
-            args.mode,
-            MatrixMode::All | MatrixMode::EncSt | MatrixMode::EncStream | MatrixMode::EncFeed
-        );
         if is_zst_payload(p) {
             assert!(
                 dec_section,
@@ -277,12 +284,21 @@ fn validate_files(args: &Args) {
             );
         } else {
             assert!(
-                raw_section,
-                "--file {}: raw payloads run in --mode enc-st/enc-stream/enc-feed",
+                raw_file_section(args.mode, args.mt_grid),
+                "--file {}: raw payloads run in --mode enc-st/enc-stream/enc-feed, or enc-mt with \
+                 --mt-grid",
                 p.display()
             );
         }
     }
+}
+
+/// Whether a raw `--file` payload has a section to join.
+const fn raw_file_section(mode: MatrixMode, mt_grid: bool) -> bool {
+    matches!(
+        mode,
+        MatrixMode::All | MatrixMode::EncSt | MatrixMode::EncStream | MatrixMode::EncFeed
+    ) || (mt_grid && matches!(mode, MatrixMode::All | MatrixMode::EncMt))
 }
 
 // ---------- decode, single-thread, bulk vs streaming ----------
@@ -643,8 +659,68 @@ fn zstd_mt_comp(raw: &[u8], z: i32, workers: u32) -> Vec<u8> {
     c.compress(raw).unwrap()
 }
 
+/// One bulk-MT A/B cell at a fixed worker count, tagged `<stem>.<tag>.mt<n>`:
+/// the deterministic size line, then the interleaved report.
+fn enc_mt_cell(
+    ab: &Ab,
+    raw: &[u8],
+    stem: &str,
+    tag: &str,
+    level: Level,
+    z: i32,
+    mt: u32,
+) -> Vec<String> {
+    let bytes = raw.len() as u64;
+    let a = compress_with_ok(raw, &EncoderOptions::new(level).checksum(false).workers(mt));
+    let b = zstd_mt_comp(raw, z, mt);
+    assert_roundtrip(&a, raw, tag);
+    assert_roundtrip(&b, raw, tag);
+    vec![
+        format!(
+            "sizes {stem}.{tag}.mt{mt} ruz {:>9} (r {:7.2})   zstd-mt {:>9} (r {:7.2})",
+            a.len(),
+            raw.len() as f64 / a.len() as f64,
+            b.len(),
+            raw.len() as f64 / b.len() as f64,
+        ),
+        ab.measure(
+            || {
+                black_box(compress_with_ok(
+                    raw,
+                    &EncoderOptions::new(level).checksum(false).workers(mt),
+                ));
+            },
+            || {
+                black_box(zstd_mt_comp(raw, z, mt));
+            },
+        )
+        .line(&pad(&format!("{stem}.{tag}.mt{mt}")), bytes),
+    ]
+}
+
+/// The `--mt-grid` payload set: every selected shape plus raw `--file`
+/// entries, the same payloads the enc-st section walks.
+fn enc_mt_payloads(args: &Args) -> Vec<(String, Arc<Vec<u8>>)> {
+    let mut payloads: Vec<(String, Arc<Vec<u8>>)> = shapes_selected(args)
+        .into_iter()
+        .map(|s| (s.raw_name().to_owned(), Arc::new(load_raw(s))))
+        .collect();
+    for path in args.file.iter().filter(|p| !is_zst_payload(p)) {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap()
+            .to_owned();
+        payloads.push((stem, Arc::new(fs::read(path).unwrap())));
+    }
+    payloads
+}
+
 fn t4_enc_mt(ab: &Ab, args: &Args) {
     println!("== T4 encode MT bulk, checksums off (interleaved A/B at equal worker counts) ==");
+    if args.mt_grid {
+        println!("-- full grid over the enc-st level axis (--mt-grid) --");
+    }
     let sweep: Vec<u32> = [2u32, 4, 8, 16, 32]
         .into_iter()
         .filter(|w| want(&args.workers, w))
@@ -699,41 +775,29 @@ fn t4_enc_mt(ab: &Ab, args: &Args) {
         }
     }
 
-    // fixed worker count across shapes and levels
-    for shape in [Shape::Json, Shape::Text, Shape::Skewed] {
-        if !want(&args.shape, &shape) {
-            continue;
+    if args.mt_grid {
+        // every selected payload over the enc-st level axis at one worker count
+        let axis = enc_axis(args);
+        assert!(!axis.is_empty(), "--level selected no grid row");
+        for (stem, raw) in &enc_mt_payloads(args) {
+            for (tag, level, z) in &axis {
+                for line in enc_mt_cell(ab, raw, stem, tag, *level, *z, mt) {
+                    println!("{line}");
+                }
+            }
         }
-        let raw = load_raw(shape);
-        let bytes = raw.len() as u64;
-        for (label, level, z) in ladder_axis(args, &LADDER[..3]) {
-            let a = compress_with_ok(
-                &raw,
-                &EncoderOptions::new(level).checksum(false).workers(mt),
-            );
-            let b = zstd_mt_comp(&raw, z, mt);
-            assert_roundtrip(&a, &raw, &label);
-            assert_roundtrip(&b, &raw, &label);
-            println!(
-                "sizes {}.{label}.mt{mt} ruz {:>9} (r {:7.2})   zstd-mt {:>9} (r {:7.2})",
-                shape.raw_name(),
-                a.len(),
-                raw.len() as f64 / a.len() as f64,
-                b.len(),
-                raw.len() as f64 / b.len() as f64,
-            );
-            ab.measure(
-                || {
-                    black_box(compress_with_ok(
-                        &raw,
-                        &EncoderOptions::new(level).checksum(false).workers(mt),
-                    ));
-                },
-                || {
-                    black_box(zstd_mt_comp(&raw, z, mt));
-                },
-            )
-            .print(&pad(&format!("{}.{label}.mt{mt}", shape.raw_name())), bytes);
+    } else {
+        // fixed worker count across the curated shape and tier subset
+        for shape in [Shape::Json, Shape::Text, Shape::Skewed] {
+            if !want(&args.shape, &shape) {
+                continue;
+            }
+            let raw = load_raw(shape);
+            for (label, level, z) in ladder_axis(args, &LADDER[..3]) {
+                for line in enc_mt_cell(ab, &raw, shape.raw_name(), &label, level, z, mt) {
+                    println!("{line}");
+                }
+            }
         }
     }
 
@@ -1248,5 +1312,26 @@ pub fn run(args: &Args) {
             println!();
             t6_enc_feed(&ab, args);
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MatrixMode, raw_file_section};
+
+    /// A raw `--file` payload needs a section that reads it: the encode
+    /// sections, plus enc-mt under `--mt-grid`. The default enc-mt cells
+    /// carry no payload set, so a raw file there would silently not run.
+    #[test]
+    fn raw_files_need_a_section_that_reads_them() {
+        assert!(raw_file_section(MatrixMode::All, false));
+        assert!(raw_file_section(MatrixMode::EncSt, false));
+        assert!(raw_file_section(MatrixMode::EncStream, false));
+        assert!(raw_file_section(MatrixMode::EncFeed, false));
+        assert!(raw_file_section(MatrixMode::EncMt, true));
+        assert!(raw_file_section(MatrixMode::All, true));
+        assert!(!raw_file_section(MatrixMode::EncMt, false));
+        assert!(!raw_file_section(MatrixMode::DecSt, false));
+        assert!(!raw_file_section(MatrixMode::DecMt, false));
     }
 }

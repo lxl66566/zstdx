@@ -637,3 +637,108 @@ The wall does not follow. In-process timing over the same 32 MiB frames prices t
 The reason is the prefix itself: every adopter's table must end at its own start, so the k-th job cannot match before the fill covered its start, and at w8 the last adopters wait the whole union. Sharing the union once is still the cheap side of that trade, since the per-job form that reaches the same bytes (a 16 MiB strip per job with no pump fill, one solo reading of 2,835,730 B at 364 MiB/s on jsonreal w4) pays three times the fill work on the workers. Removing the publish clone needs a live shared table, whose content then keys on where the pump stood when the worker read it, which no byte-stable form allows. A landed form needs the prefix fill off the adopters' critical path: a threaded fill the adopters read as it advances, or a far band that a job's stock strip does not have to wait for.
 
 The form is committed on branch `r138-g-form` (`5b405ec2`) and stays unmerged. Gates: the four suites at 630 debug, 625 release, 336 no-default-features and 630 paranoid, `dump --stream --all-levels --parallel 1` moving exactly the two frames of 392, the 120-cell ratio sweep at the unchanged +4.03 percent geo-mean, and `mtcheck` ALL OK over corpus and big.
+
+### The Growing grid's job-work shape at dll100 ultra (R138)
+
+Item 17's named residue is the deep rows' open stream cell, `dll100.ultra.stream-mt`, the one tier whose open frames ride the Growing grid. Measured on `bench/big/dll100.raw` (104,857,600 B) through `matrix --mode enc-stream --parallel 1 --budget-ms 500`, checksums off, the cell has no wall distance left to libzstd: it reads 28 MiB/s against 17 at w8 and 20 against 17 at w4, with 2.5 percent fewer bytes. The distance is to its own fixed-grid twin, and it splits into a wall term and a much larger byte term.
+
+| dll100, ultra (l19) | w4 | w8 |
+|---|---:|---:|
+| open stream-mt wall, MiB/s | 20 | 28 |
+| fixed-grid twin (bulk-mt ceiling), MiB/s | 22 | 30 |
+| libzstd -19 multithreaded, MiB/s | 17 | 17 |
+| open stream-mt frame, B | 19,349,968 | 19,371,298 |
+| fixed-grid twin frame (bulk-mt, checksums off), B | 16,679,839 | 16,704,483 |
+| libzstd -19 frame, B | 19,875,808 | 19,875,808 |
+
+The fastest row carries no grid residue at all, which is the same run's other half. Its open cell rides the Capture lattice (`JobGrid::Capture`, bands of three equal jobs doubling from 4 MiB to the 16 MiB cap, 10 jobs over the 100 MiB) and beats the fixed grid on every axis: 1024 MiB/s against the pledged fixed grid's 1004 at w8, 30.7e9 against 34.4e9 instructions, and 24,088,252 B against 24,105,955 B. Its distance to the bulk-mt8 ceiling of 1101 MiB/s is the read pump's feed copy, which the owned and NT-reader entries already carry, so the fastest grid question is closed.
+
+The two grids' job shapes at the same average job size are the whole difference:
+
+| | w4 | w8 |
+|---|---|---|
+| Growing grid jobs | 4 x 8 MiB + 4 x 16 MiB + 4 x 1 MiB = 12 | 8 x 8 MiB + 8 x 4.5 MiB = 16 |
+| fixed grid jobs (`job_size_for`) | 8 x 12.5 MiB | 13 x 8 MiB |
+| strip fills, Growing | 11 x 8 MiB = 88 MiB | 15 x 8 MiB = 120 MiB |
+| strip fills, fixed | 7 x 45 MiB = 315 MiB | 12 x 45 MiB = 544 MiB |
+
+The Growing grid's per-job fixed cost is duplicated by its job count, and the finish tail is where the duplication is worst. At w4 the pending epoch is re-sliced into four 1 MiB jobs, and each of them fills the full 8 MiB strip, so 32 MiB of tree fill serves 4 MiB of input: 36 percent of the cell's fill volume for 4 percent of its bytes. The same core on the fixed grid cuts eight 12.5 MiB jobs and pays no such tail.
+
+The wall and the work both follow the job count, not the parse's rate. `perf stat` over three runs per arm of `prof enc-stream-read 19 1 bench/big/dll100.raw <workers>` reads 128.1 to 129.1e9 instructions for the Growing grid against 123.3 to 123.6e9 for the fixed grid at w8 (+4.3 percent), and 122.9 to 123.4e9 against 115.7 to 115.9e9 at w4 (+6.4 percent), while the frames' output volumes run the other way, 19.37 MB against 16.70 MB. `perf record` on the open arm splits the cell at w8 into `get_all_matches` 40.3 percent, `update_tree_strip` 19.4, `count_from` 12.6, `price_set_avx2` 9.2, `run_once` 8.2 and `update_tree` 2.8, and at w4 into 42.3, 16.0, 13.5, 9.7, 8.3 and 2.9. The publish and delivery sides are not terms: the post span reads 0.11 ms, the 100 MiB feed reads about 14 ms of the 3.57 s w8 cell, and the in-order assembly never crosses the 0.7 percent sample floor. So the w4 wall distance of 9.1 percent is the finish tail's fill, and the w8 distance of 6.7 percent is mostly the extra parse work of 16 jobs against 13.
+
+Neither end is landable. The job bounds are a pure function of the absolute stream offsets, so every form of the tail floor moves every open frame's bytes, and the one content-blind form (flooring the tail slice at the epoch size) is already refused at R135, where text gains 14 to 30 percent and json loses 18 to 27 and the arming decision reads identically on both classes. The per-job fill cannot be shared on this row: `build_spf` admits only a grid with nothing posted yet plus `spf_strip_fill`'s whole-window chain rows, and the opt rows fill an opt binary tree, which that machinery does not serve. The capture lattice the fastest row uses would arm no far class here either, since its bands are keyed on the staging span and not on a declared length.
+
+The byte term is the larger one and it is the same blocker. An open frame declares no length, so the mid-size capture and the length-keyed bulk rows cannot arm, and the frame lands 13.7 percent above the fixed twin. The 2.5 percent lead over libzstd is what is left of the deep row's density once that arming is gone.
+
+Reopen with either a length-free key that arms the capture class on an open frame, which would close the byte gap and the parse's missing event volume together, or a finish-tail slice keyed on content that separates the gaining class from json's. Both are grid changes and need the byte contract stated with them. No code changed in this lane.
+### The unpledged Growing grid's per-job strip (R139)
+
+The stream-MT cells that lose to libzstd at eight workers lose to the job schedule, and the schedule is not the one the R139 target page names. The unpledged Growing grid cuts one job per worker: `build_bounds` slices the unposted tail into `tail.div_ceil(burst_jobs)` bytes, so `random.balanced` reads four 8 MiB jobs at w4 and eight 4 MiB jobs at w8, and `textreal.opt` the same shape. The `ZSTDX_TRACE_TIMELINE` schedule lines print each job's `strip_lo` and span, and the span is the frame constant `strip_span()`, 16 MiB at row 9 and 8 MiB at rows 17 and 19, at both worker counts. The R139 page's "4 jobs x 8 MiB at both counts" is `mt_job_size_for`'s bulk grid, which the analysis tools model; the stream does not run it.
+
+Two costs follow. The job count doubles with the pool width while the strip per job stays fixed, so the summed strip work doubles: `random.balanced` 48 to 112 MiB and `textreal.opt` 24 to 56 MiB from w4 to w8. The byte cost of the same doubling is the four extra job boundaries: `jsonreal.opt` 2,803,166 B at the four-job bulk grid against 2,841,222 at the eight-job stream grid, `textreal.opt` 9,500,247 against 9,601,091 and `textreal.ultra` 9,226,091 against 9,319,545. The sizes are the grid's, not the row's: the same cells single-threaded sit at -0.04 to +0.73 percent.
+
+The fills are band-bounded, so most of that fixed span is dead view. The chain and row families fill from `chain_strip_floor`, the last `chain_reach` of the strip, and the opt rows fill `opt_tree_strip`, one ring at row 17 (4 MiB) and the whole reach at row 19 (8 MiB). The positions above the band stay in the view: the seed scan, the gate probe and the job's window floor all read the whole span.
+
+A per-job span of `min(frame strip, max(job body, job_strip_band))` was implemented and reverted unlanded. Its byte cost is measured, deterministically, through `ratio --mode stream-mt --mt-workers 4,8 --no-ref` on a same-binary env latch: with no band floor the moved set is `json.best` +27 B and `json.opt` +40 at mt4, `json.ultra` -4,311 and `text.ultra` +15 at mt8, every other cell identical, and the band floor removes the `json.ultra`/`text.ultra` arm because those rows' band is their whole frame strip. The wall reads 69.4 and 54.2 ms to 43.5 and 35.8 on `random.balanced` w8 and flat at w4 (31.1/32.0 against 33.7/28.6), which is the inversion this form targets.
+
+It is not landed because the box could not price the deep rows: another lane held the machine at a load average near 10 through the whole window, and the five-second cells repeat with a spread wider than the effect (`textreal.opt` w8 four arms at 4.44, 5.01, 5.66 and 8.54 s; its 64 MiB twin at 8.70 s against the 32 MiB w4 cell's 4.52). A form whose headline cells read inside a 90 percent spread against a 20 percent bar has no verdict, and landing it would ship an unmeasured schedule change. The dump differential was not run either.
+
+Reopen on an idle box with the same latch, the dump gate at `--workers 4` and `--mt-workers 8`, and the 120-cell ratio sweep as the byte gate. The code is not committed; the measured attribution is this entry and todo `mt-stream-job-strip-width`.
+
+### The reach-band build's parallel partition (R138)
+
+The reach-band shared build runs whole on the posting thread. In-binary tracing over 32 MiB frames reads it at 21.0 to 24.1 ms per frame, and the adopters' summed wait at 51.9 to 131.5 ms per frame, so the first wave parks 16 ms at w4 and w8 while the build runs. Partitioning the union span by position onto the first wave's participants, each filling its own slice before its table-independent ingest and the last depositor merging and publishing, is byte-identical across the whole 392-frame stream grid.
+
+It costs wall on the cells that pay the build. Manager A/B on `text.balanced.mt8` (three alternating pairs, disjoint ranges) reads 610 and 616 MiB/s on the base against 573 and 571 on the partitioned form, a 7 percent regression, and the serial form's own attribution reads the build's share at 40.9 percent on text at w4. The partition replaces the posting thread's serial fill with one fill per participant, so the fill's own work rises by the merge and by the census each slice keeps, and on cells whose wall is long enough for the first wave to absorb the wait it lands on the critical path.
+
+The form is committed on branch `r138-k` (`9839e2ba`) and stays unmerged. Reopen with the merge off the critical path, or with the slice census shared between participants instead of summed after the fill.
+
+### The dll stream-MT cells' schedule (R140)
+
+The R139 target list ranks the dll cells by absolute seconds, so this round decomposed them before pricing a lever. Every dll stream-MT cell reads exactly its own bulk-mt ceiling, and the gap to zstdmt is the parse's instruction volume at equal aggregate instruction throughput. No schedule term survives; the residue is the btlazy insert compare on twin-dense content.
+
+The window is the `bench/gen_big.sh` payload at `dll100.raw` md5 `153849be1a1a8863bd59683835330fd9`, one heavy process at a time under `/tmp/myflock.lock`, `matrix --mode enc-stream --parallel 1 --budget-ms 400` at both worker counts, checksums off. The payload is regenerated per worktree and its content tracks the current `/run/current-system` generation, so these numbers are within-window comparable only.
+
+| cell | zstdx MiB/s | zstdmt MiB/s | x | our bulk-mt ceiling |
+|---|---:|---:|---:|---:|
+| dll100.best.stream-mt8 | 33 | 81 | 2.47 | 33 |
+| dll100.best.stream-mt4 | 34 | 62 | 1.83 | 34 |
+| dll32.best.stream-mt8 | 11 | 62 | 5.83 | 11 |
+| dll32.best.stream-mt4 | 11 | 62 | 5.75 | 11 |
+| dll100.fastest.stream-mt8 | 1009 | 1866 | 1.84 | 1126 |
+| dll100.fastest.stream-mt4 | 915 | 1330 | 1.44 | 1077 |
+| dll32.fastest.stream-mt8 | 1048 | 1597 | 1.52 | 1391 |
+| dll32.fastest.stream-mt4 | 1041 | 1216 | 1.15 | 1066 |
+
+In absolute seconds the best row carries the ranking: `dll100.best.stream-mt8` runs 3030 ms against zstdmt's 1235, `dll100.best.stream-mt4` 2941 against 1613, and `dll32.best.stream-mt8` 2909 against 516. The fastest row reproduces the R139 grid (x1.84 here against the recorded 1.85), which is the control that the build and the box are sound.
+
+**Where the wall goes.** `jobdecomp --level best --workers 8` on dll100, `job_trace` build: bulk-mt wall 3.29 to 3.95 s over seven jobs of the pinned 16 MiB btlazy lattice, `job_sum` 13.3 to 18.1 s, `parse+emit` 98.6 percent. Every stream-side span is zero or noise: the pump 21 to 54 ms (0.6 to 1.5 percent, the source read nearly all of it), `finish`, `settle`, the donation wait, `post` and `drain` 0.00 ms, the write loop's chunk, recycle, grow and quiesce spans 0.00 ms with no lap at 100 MB, the per-job fixed cost 21 to 27 ms of 1672 to 2584 ms (0.9 to 1.4 percent), and both the shared-prefix build and the reach-band build 0.00 ms with zero strip fills. The open cell's frame reads 19,686,622 B against the pledged twin's 19,686,626, the four header bytes, so the deep band's re-grid runs the bulk lattice and nothing stream-side remains to arm or to trim.
+
+**The makespan is one job.** The timeline's per-job spans at w8 read 3.23, 1.31, 1.10, 2.52, 2.08, 1.38 and 1.24 s; job zero over `[0, 16 MiB)` holds 25 percent of the summed work and sets the wall, and all seven claim within 13 us of the frame start. The same sums read a perfectly balanced eight-way split of the identical job work at 1.61 s, 66 MiB/s against zstdmt's 81, so the lattice arm had to find a grid that balances the head without buying per-job work, and it did not. The worker count does not reach the wall: the open cell reads 30, 33 and 33 MiB/s at w2, w4 and w8, and its 7.92 s of task-clock inside a 3.0 s wall leaves 2.6 cores busy on average. The machine is not the cap either: eight independent single-threaded processes over the same payload reach 88 MiB/s aggregate against 18 solo, so the unused capacity is the job set's shape.
+
+**The work is the gap.** The frame costs 42.70e9 instructions, 407 per input byte, against zstdmt's 17.50e9 and 171, a 2.44x, at 14.2e9 against 13.7e9 instructions per second aggregate. The throughput is already libzstd's, so the wall gap is the volume alone. The volume's location is measurable on payload prefixes, ours (`prof enc 13`) against `zstd -13 --long=26 -T1` in one window: the first 32 MiB costs 23.51e9 against 3.39e9 (6.9x) and the remaining 68 MiB 16.44e9 against 13.82e9 (1.19x). libzstd's whole-payload reading is flat across payload generations, 81 against the recorded 82 MiB/s on the same cell, while ours moves 33 against the recorded 53, so the excess is one content class: the twin-dense head of an ELF concatenation, where the insert-side `count_from` verifies multi-KiB twin bodies one candidate at a time, 17.3 GB of the 19.0 GB compared-byte total on the recorded histogram.
+
+**The job lattice does not buy it.** A same-binary `ZSTDX_BTLAZY_JOB_SIZE` latch on the pinned lattice, open cell at both worker counts, bytes from the emitted frame:
+
+| btlazy job size | w8 MiB/s | w4 MiB/s | frame B |
+|---|---:|---:|---:|
+| 16 MiB (stock) | 33 | 34 | 19,686,622 |
+| 8 MiB | 34 | 34 | 19,682,530 |
+| 4 MiB | 14 | 14 | 19,658,059 |
+
+Eight MiB splits the head job and moves nothing: the doubled job count's per-job work cancels the balance it buys, the offset `capture_grid`'s comment records. Four MiB collapses 2.4x: below about three times the row's reach the per-job LDM refill erodes the far class and the tree carries it alone, the cliff `capture_grid`'s comment records. The frame bytes move down with the finer lattice, so both arms are byte-priced as well as wall-measured and the direction is refused on the wall.
+
+**Refusal and re-aim.** The stream schedule owns nothing here: the job grid geometry is measured at three widths, the finish tail, the pool handoff, the writer's flush cadence, the wrap and the feed copy are zero or under two percent, and the capture is already engaged. The 2.4x is the btlazy parse's instruction volume on twin-dense content, which is the matcher's ledger rather than this schedule's: todo `best-descent-candidate-signature` and `tree-row-descent-codegen` carry the compare and descent codegen, and the fastest-row cells' 10 to 25 percent distance to their own ceiling is the feed copy the R138 owned and NT-reader entries record. Reopen this cell with a byte-preserving cut in the multi-KiB twin compare volume, and only then price the lattice again.
+
+The `bench/gen_big.sh` payload is the other finding: nothing pins its content, so a cross-round dll comparison needs the md5 recorded with the numbers. This window's payload is 1.6x more expensive for us than the R139 grid's on the best row and identical for libzstd, which is the twin-dense head moving rather than the tree.
+### The opt rows' MT strip density span (R140)
+
+The R91 density floor's byte price was re-read at R140 and it is the whole opt and ultra stream-MT byte deficit, so the floor is gone and the strip is admitted densely. This entry prices the forms that were measured and not taken, and the seed's content dependence.
+
+Three partial forms were built on a same-binary latch (`STRIP_NEAR_TAIL`, one dense tier over the strip's last K MiB with the older strip at the R91 stride, and a uniform stride 2) and read through `emitframe --stream` on the R139 cells. `textreal.ultra` w8, base 9,319,545 B: K=1 9,260,290 (-0.64 percent), K=2 9,220,559 (-1.06), K=4 9,159,027 (-1.72), K=8 (landed) 9,115,421 (-2.19). `jsonreal.ultra` w8, base 2,661,585: K=1 2,652,682 (-0.33), K=2 2,647,496 (-0.53), K=4 2,638,973 (-0.85), K=8 2,633,211 (-1.07). The byte win is linear in the dense span because the deficit's winning sources sit at every depth of the strip (per-depth shares in [mt-stream](../perf/mt-stream.md)), and the fill's insert volume is linear in it too: K=1/2/4 admit 34/44/63 percent of the dense fill's positions and pay about 10/13/19 percent of the cell's wall against the dense form's 30. Row 17's fill band is its 4 MiB ring, so K=4 is the full form there (2,821,037 B against the dense 2,821,033). A uniform stride 2 reads `textreal.ultra` w8 9,205,281 (-1.23), `textreal.opt` w8 9,521,963 (-0.82), `jsonreal.opt` w8 2,829,506 (-0.41) and `jsonreal.ultra` w8 2,645,607 (-0.60).
+
+The landing takes the dense span because the five target cells' bar is the byte axis and only the dense form clears 0.5 percent on all of them. The partial spans stay the cheaper wall points for a round that prices wall first; the exchange rate is fixed at about 0.27 percent of frame per 3.7 percent of wall per MiB of dense tail on `textreal`, so no span is dominated on both axes.
+
+The job-head seed is content-dependent in a way no cheap key separates. Seed-only reads `jsonreal.opt` w8 2,818,324 against 2,841,222 (-0.81 percent) and w4 2,787,616 against 2,803,165 (-0.55), while `textreal.opt` reads 9,596,905 against 9,601,091 (-0.04) and 9,499,490 against 9,500,246 (-0.008). The corpus pays it: at `--workers 4` json.opt moves +807 B (+0.018 percent) and text.opt +162 B (+0.028). It landed because its corpus cost is inside 0.03 percent and its real-axis win is 0.84.
+
+The boundary-state channels do not reopen with this. The deficit is table coverage inside the job body, not the state a job restart drops: R118 priced the entropy-table carry at +4 B on the field shape and R119 priced the repcode carry's realizable window at 0.0003 percent of frame, and the per-band decomposition here shows the loss recovering inside the job as its own dense inserts accumulate, which is a coverage curve rather than a boundary event. What remains after a dense strip and a seeded head is 44,059 B on `jsonreal.opt` w8 and 43,394 on `textreal.opt` w8, concentrated in each job's first 4 MiB band, so the open slice is the job head's own parse rather than a boundary carry.

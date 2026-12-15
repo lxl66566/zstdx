@@ -23,6 +23,8 @@ Beside the `cargo run` subcommands, `cargo bench -p zstdx-bench --bench micro` r
 
 One deterministic pass per cell covers every level, both bulk and streaming, and both single-threaded and multi-threaded. The full corpus gives 120 cells, with both zstdx and libzstd measured per cell and no timing loops. Sizes are deterministic, so `diff` two runs or two builds to spot a regression. A geo-mean summary block is printed last, so `tail -n 40 <log>` shows the verdict; the header's `# corpus:` line carries each shape's raw length and a fingerprint, and a geo-mean quote is only comparable at an equal fingerprint because `text.raw` is rebuilt from the source tree. Every zstdx cell roundtrip-gates through both decoders before it is reported.
 
+`--ladder` appends the off-tier numeric rows 16, 18 and 20-22 to the six tier rows, 220 cells in total. The summary keeps the 120-cell tier geo-mean and its worst/best cells on the six tier rows, then prints the appended rows as their own geo-mean block: one line per off-tier level, the off-tier total and the extended total. The flag therefore never moves a recorded tier number. It costs about 160 s on top of the 60 s tier sweep, because the appended rows are the slow deep tiers. The extended sweep of the 2026-12-12 tree reads in [docs/src/dev/bench/matrix.md](../../docs/src/dev/bench/matrix.md).
+
 The reported percentage is `zstdx_ratio / zstd_ratio - 1`, so a positive value means zstdx is denser than libzstd.
 
 ```bash
@@ -30,22 +32,32 @@ cargo run --release -p zstdx-bench -- ratio                  # full sweep (~min,
 cargo run --release -p zstdx-bench -- ratio --shape json,text --level ultra
 cargo run --release -p zstdx-bench -- ratio --shape json,text,jsonreal,textreal   # + real-world axes
 cargo run --release -p zstdx-bench -- ratio --mode bulk-st,bulk-mt
+cargo run --release -p zstdx-bench -- ratio --ladder         # + rows 16/18/20-22 (~270 s)
 cargo run --release -p zstdx-bench -- ratio --no-ref         # our sizes only
 ```
 
-`--shape`, `--level` and `--mode` filter cells. `--mt-workers` sets the worker count both sides use in the mt modes and defaults to 4. `--parallel` sets how many cells compress concurrently and defaults to 16. Cells only measure sizes, so single-threaded cells still run the single-threaded encoder and the pool merely runs many of them at once. Keep `--parallel` within RAM, because each cell transiently holds a few 32 MiB-scale buffers. Higher parallelism is fine on large machines. Progress goes to stderr as `[n/total] …`, and rows and the summary go to stdout.
+`--shape`, `--level` and `--mode` filter cells, and `--level` names tier rows only. `--mt-workers` sets the worker count both sides use in the mt modes and defaults to 4. `--parallel` sets how many cells compress concurrently and defaults to 16. Cells only measure sizes, so single-threaded cells still run the single-threaded encoder and the pool merely runs many of them at once. Keep `--parallel` within RAM, because each cell transiently holds a few 32 MiB-scale buffers. Higher parallelism is fine on large machines. Progress goes to stderr as `[n/total] …`, and rows and the summary go to stdout.
 
 Run this after every encoder change that may alter output sizes. Use `dump` below when the output must stay byte-identical.
 
 ### `matrix`: wide wall-clock A/B
 
-This is the heavyweight tool. Narrow it with `--mode` and filters instead of running `all` while iterating. Sections are `dec-st` for bulk and streaming decode, `dec-mt` for our parallel decode scaling where libzstd has no MT decode (`--no-verify` reruns the cells with `verify_checksum(false)`, tagged `.noverify`, to price the checksum absorb), `enc-st` for all ladder levels with size and ratio per cell, `enc-mt` for equal worker counts plus a zstd warm-pool reference, and `enc-stream` for streaming encode ST and MT against libzstd plus the bulk-MT ceiling; enc-stream takes `--owned` to drive its MT cells' zstdx side through `read::OwnedEncoder` instead of the Read pump, and `--nt-read` to drive them through `read::NtSource` (the NT-store feed-copy reader), each self-gating frame parity per round. Every timed encode cell is gated on its own last round's frame: the frames are deterministic, so the cell roundtrips that frame through both decoders after the measurement instead of encoding a separate gate pass.
+This is the heavyweight tool. Narrow it with `--mode` and filters instead of running `all` while iterating. Sections are `dec-st` for bulk and streaming decode, `dec-mt` for our parallel decode scaling where libzstd has no MT decode (`--no-verify` reruns the cells with `verify_checksum(false)`, tagged `.noverify`, to price the checksum absorb), `enc-st` for all ladder levels with size and ratio per cell, `enc-mt` for equal worker counts plus a zstd warm-pool reference (`--mt-grid` widens its fixed part to every shape's tier grid), and `enc-stream` for streaming encode ST and MT against libzstd plus the bulk-MT ceiling; enc-stream takes `--owned` to drive its MT cells' zstdx side through `read::OwnedEncoder` instead of the Read pump, and `--nt-read` to drive them through `read::NtSource` (the NT-store feed-copy reader), each self-gating frame parity per round. Every timed encode cell is gated on its own last round's frame: the frames are deterministic, so the cell roundtrips that frame through both decoders after the measurement instead of encoding a separate gate pass.
 
 `enc-feed` reproduces the 7-Zip/FFI caller shape (see `docs/src/dev/bench/ffi-stream-gap.md`): both sides write-fed through a 128 KiB write pump with a srcSizeHint (`ZSTD_c_srcSizeHint` on the reference, `InputShape::with_len` with no pledge on ours), workers 8/16, levels 1/3/9/19. Payloads are the `mixed` corpus cell (json+text+skewed concatenated, or the `--shape` selection) plus raw `--file` entries such as `bench/big/dll100.raw`, each tiled `--repeat` times; a repeat past the 64 MiB full-band window adds no match structure, so `--repeat 4` is the cheap field-scale cell (about 400 MB) where the growing-grid ramp and the reserve behavior show. The section stays serial like the other mt sections.
 
 ```bash
 cargo run --release -p zstdx-bench -- matrix --mode enc-feed --file bench/big/dll100.raw
 cargo run --release -p zstdx-bench -- matrix --mode enc-feed --file bench/big/dll100.raw --repeat 4 --workers 16
+```
+
+`--mt-grid` replaces the `enc-mt` fixed part, which is the nine curated json/text/skewed x fastest/fast/balanced cells, with every selected shape plus raw `--file` payloads over the `enc-st` level axis. An empty `--shape` gives the five corpus shapes, explicit names add the real axes, and `--full-ladder` makes the same grid numeric 1-22. The grid runs at `--mt-workers` only and stays serial. The default cells, their names and their section shape stay unchanged. The nine-payload grid costs 520 s at `--mt-workers 4` and 775 s at 8 with the 100 MB dll payload, and the deep rows carry the cost.
+
+```bash
+cargo run --release -p zstdx-bench -- matrix --mode enc-mt --mt-grid --mt-workers 4
+cargo run --release -p zstdx-bench -- matrix --mode enc-mt --mt-grid \
+    --shape json,text,skewed,random,zeros,jsonreal,textreal \
+    --file bench/big/dll32.raw --file bench/big/dll100.raw
 ```
 
 `--parallel N` bounds the cells running at once in `enc-st` (tier and `--full-ladder` axes) and the `enc-stream` ST section, capped by a built-in memory budget over the payload size. Each cell keeps its interleaved A/B on one thread, but cells share the machine, so a paired cell's x can move.
@@ -61,7 +73,7 @@ cargo run --release -p zstdx-bench -- matrix --mode enc-mt --workers 8 --mt-work
 cargo run --release -p zstdx-bench -- matrix --mode enc-st --full-ladder --shape json --level 1,7,22
 ```
 
-`--full-ladder` swaps the `enc-st` and `enc-stream` ST level axes to every numeric level from 1 to 22, with both sides at the same number. `--level` accepts tier names too, which then select their numeric level. The mt sections and the `enc-stream` MT section keep their tier subsets, and `--no-mt` skips that MT section, so a full-ladder streaming pass measures the ST cells alone. The full 1 to 22 ladder is extremely heavy, so run it once before a release and keep it out of daily iteration. Combine it with `--shape`, `--level` and `--budget-ms` to narrow smoke passes.
+`--full-ladder` swaps the `enc-st` and `enc-stream` ST level axes to every numeric level from 1 to 22, with both sides at the same number. `--level` accepts tier names too, which then select their numeric level. The `enc-mt` default cells, the `enc-stream` MT section and the `enc-feed` ladder keep their tier subsets (`--mt-grid` is the enc-mt exception below), and `--no-mt` skips that MT section, so a full-ladder streaming pass measures the ST cells alone. The full 1 to 22 ladder is extremely heavy, so run it once before a release and keep it out of daily iteration. Combine it with `--shape`, `--level` and `--budget-ms` to narrow smoke passes.
 
 `--pull <size>` takes a comma-separated list of bytes with an optional k or m suffix and defaults to `64k`. It loops the streaming cells over several reader pull sizes. The `dec-st` streaming cells and the `enc-stream` ST cells, all six ladder tiers, report one cell per size. The 64 KiB cell keeps its unsuffixed name and other sizes get suffixes such as `.4k` and `.1m`. The `enc-stream` MT section always runs at 64 KiB.
 

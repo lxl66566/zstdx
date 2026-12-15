@@ -1362,3 +1362,98 @@ The audit held the three early landings against the invariants, re-measured the 
 Eight landings on top of `64007fef`, gated by a single lane on a quiet box. The dump differential runs at 14 rows now, so both grids grew: bulk 42 to 98 frames with 2 moved, stream 168 to 392 with 14 moved. The bulk moved cells are `textreal` l1 and l3, byte-different at equal size, the far screen's own price. The stream moved set is the round's: `jsonreal` and `text` `stream-mt4` l9 dense by 26,560 and 2,560 B with their pledged twins at 119,958 and 2,560, `textreal`'s fast cells +3,987 (stream l1), +11,543 (mt4 l1) and +5,254 (mt4 l3), and `textreal` l9 mt4 dense by 247,136 with its pledged twin at 224,618. The eight rows the base never dumped are covered sizes-only by `matrix --mode enc-st --full-ladder --shape json`: rows 5-8 read -0.62, -0.60, -0.02 and -0.09 percent and rows 10-12 reproduce their recorded deltas. Ratio reads **+4.03 percent** geo-mean on 120 cells at the recorded corpus fingerprint, worst `text.opt.bulk-st` -0.68 and best `text.balanced.stream-mt` +60.05, with 1 of 120 cells moved against the base sweep at the same +4.03. Suites read 626 debug, 621 release, 335 no-default-features and 626 paranoid, all green; `parity --cases 2000 --mt 2,4,8` reads 2029 cases and 0 hard divergences, `mtcheck` ALL OK over corpus and big, `tierdiff` ALL OK over 96 cells, and `corrupt` 64 of 64 rounds clean on three frames.
 
 The gate's one qualified finding is the far screen's own cost. A locked ABBA on the base binary reads `jsonreal.fastest` bulk-st x1.217 to 1.247 (+2.5 percent slower) and `dll32.fastest` x0.635 to 0.652 (+2.7), about two thirds of the 3.1 and 3.9 percent the landing's own table recorded, with `jsonreal.fastest` stream-st +1.2, its mt4 +0.9 inside the spread and mixed `json.fastest.stream-mt8` flat. Both regressed shapes emit byte-identical frames between the two binaries, so they pay the head's density scan without an output gain, and the trade's paying side is textreal's 2.06x. The item is filed as the screen's cost key. The gate also found the round's clippy drift: 8 workspace and 6 no-default warnings from the landings, all unnecessary qualifications, items after statements and no-default-only dead symbols, cleared before this record.
+
+## R138 round map
+
+R138 opened from the R137 gate's own residue rather than a new structural axis: the far screen's scan tax on two fastest cells, the open frame's shared-prefix fill, the pledged stream's reach band, the open grid's residue against its bulk twin, the deep row's job sample, and the explicit `Disable` entry's cap. Every lane priced its cell before landing, and three of the eight priced a refusal instead.
+
+### Lane A: the far screen's walk keys on where its evidence sits
+
+The R137 bar made the accept span the pass's whole tax: dll32 accepted at 3.55 MiB and jsonreal at 0.93 MiB of the 4 MiB sample, i.e. 2.31 and 0.69 ms against 0.92 and 0.05 before the bar moved, and allocation and call placement were unchanged. The trigger grid coarsens to 1 in 256 bytes and the walk covers the sample's 1 MiB opening first, then the rest from both ends inward, so each class stops where its evidence sits. Measured against `64007fef`, `dll32.fastest` reads 2.0 percent under base and `jsonreal.fastest` 0.86 percent over in wall, with textreal's 2.06x kept.
+
+### Lane B: the open frame's shared-prefix fill follows the storage shape
+
+The unpledged stream reused the bulk storage row's prefix fill shape without checking the frame's own geometry. Building the shared prefix from the frame's storage shape (a per-row snapshot, the row and strip grid fills, and the adoption that rebases the view) reads open jsonreal w4 at 2,834,051 B against 3,108,969, 8.84 percent denser and 19,904 B under its bulk-mt4 twin, at 335 against 264, 280 and 279 MiB/s. The stream dump moves one frame of 392.
+
+### Lanes C and F: the far screen's verdict on the twin fill lag
+
+C2 keyed the accept on the twin count's fill position: jsonreal fills the bar at 0.89 MiB and dll32/dll100 at 3.56, so the bar separates them where the count alone cannot (21,045 against 13,865). jsonreal's far capture releases at every screened level, stream-mt8 l1 1390 to 4221 MiB/s for +2.20 percent of bytes, and the dll family keeps its capture. F then merged A's coarser walk with that lag rule, re-deriving the bar and the boundary on the new grid instead of reusing the old numbers: a 512 bar, a 1 MiB near span, jsonreal's 0.52 MiB fill against dll32's 3.86, and cycles 2.3 percent down on `dll32.fastest` and 1.7 on `jsonreal.fastest`.
+
+### Lane D: the pledged stream's reach band, landed and then refused
+
+The pledged cores shared nothing, so the level-9 pledged cells kept a whole reach-band gain: jsonreal 3,014,432 B against 2,853,955 and textreal 10,488,783 against 10,442,320. Filling the jobs' union as the bytes arrive and publishing at each adopting job's start closes the gap past the bulk twin, jsonreal -0.58 percent and textreal -0.31. The per-start prefix fills on the posting thread, which reads 11 to 34 percent of wall on a narrow cell for half a percent of bytes, so the form stays unmerged on `r138-d`. The reopen's cheaper form, dropping the union's phantom entries inside the existing bulk build, keeps the bytes (jsonreal 2,835,507, textreal 10,411,288, both under the twin) and still pays 411 against 496 MiB/s on jsonreal w4: the prefix itself is the constraint, because every adopter's table must end at its own start. Recorded on `r138-g-form`.
+
+### Lane E: the far-dead strip cap follows the frame storage
+
+The open frame's 9,912 B residue on textreal w4 was not the grid but the cap: the far-dead strip capped at the stock chain row's 4 MiB while the level-9 storage verdict had already put the jobs on the row twin's 16 MiB domain, so candidates between 4 and 16 MiB were dropped. `FarClass::Dead` now carries the reach resolved with the class: textreal open w4 10,452,236 to 10,403,985 B, and the 8 MiB tail job reads 7,161 B denser than the bulk twin's grid once the cap follows the verdict.
+
+### Lane J: the explicit Disable entry resolves with the storage
+
+`FarClass::Disabled` is gone. An explicit `Disable` starts `Pending` like every other entry and resolves at the first strip-defining site without either screen, through one site that latches the frame head and maps the storage row to its reach. The Disable class lands on the screened class's bytes to the byte, 10,403,985 at w4 and 10,411,146 at w8, and the pin's 26 MiB fixture became the in-reach leg with a second 17 MiB-lag fixture carrying the far-dead loss at two workers.
+
+### Lanes H, M, N and O: the round's refusals
+
+The deep row already samples each job's window head, so only rows 20-22, whose strips cover the frame, read the frame head; the per-job forms price at 0.13 and 1.91 percent on synthetic mixed frames but the frame-head form they would replace is refused on class grounds. dll100 ultra's 6.7 and 9.1 percent distance to its own fixed-grid twin is the Growing grid's job count, which duplicates the per-job fill and the finish tail, and the bounds are a pure function of the stream offsets. The prose Fastest cells pay 2.6 to 2.75x libzstd's per-position price on 0.65x of its probe count with a covered fill libzstd has no counterpart for; the ledger holds. The unpledged stream grid already follows the workers (8 jobs of 4 MiB at w8 against 4 of 8 at w4), so the R139 page's four-job figure is the bulk grid, and the per-job span is the frame strip at both counts.
+
+### Lane I: the encode target grid
+
+A fresh 234-cell grid against libzstd across six modes and nine shapes, recorded in [bench targets](bench/r139-targets.md): byte geo-mean -8.6 to -10.3 percent by mode, `ratio` +4.03, 44 cells slower than libzstd and 3 more than 2 percent larger.
+
+### Lane K: the reach-band build's parallel partition, refused
+
+The build runs whole on the posting thread, 21.0 to 24.1 ms per 32 MiB frame and 23.5 to 42.8 percent of the cell's wall, with the first wave parked 16 ms. Partitioning the union across the first wave is byte-identical on the whole 392-frame grid and reads 573 against 610 MiB/s on `text.balanced.mt8`, a 7 percent regression, so the form stays unmerged on `r138-k`.
+
+### Gate (2026-12-12, R138)
+
+Five landings on top of `01280dbd`'s predecessor: A on the walk, B on the open prefix fill, C/F on the lag-keyed screen, E and J on the strip cap. The dump differential runs the full 392-frame stream grid at `--parallel 1` against `93c6bd1a`, byte-identical, and the bulk grid was empty at every row in K's own run before its revert. The `ratio` sweep reads +4.03 percent, the same geo-mean as the R137 gate. The suites read 631 debug, 626 release, 336 no-default-features and 631 paranoid, and `mtcheck`, `tierdiff` and `corrupt` are ALL OK.
+
+The gate's qualified finding is the reach-band build. Its serial form is the posting thread's whole fill at 21 to 24 ms per frame, the single largest cost term the round found, and the parallel partition that removes the wait regresses the armed cell by 7 percent. The manager A/B on `text.balanced.mt8` reads 610 and 616 against 573 and 571 MiB/s in three alternating pairs, so the revert landed in the same round and the reopen is `mt-shared-strip-parallel-fill`.
+
+## R139 grid in absolute seconds
+
+The [R139 grid](bench/r139-targets.md) records 234 encode cells on `main` at e390658f, 44 of them slower than libzstd. A ratio prices a different wall on every denominator, so this section ranks those 44 cells by the seconds they cost. The gap is `32 * (x - 1) / zstd_MiB/s` seconds, i.e. the reference's own wall for a 32 MiB payload scaled by our excess over it, so a positive figure is wall zstdx loses per 32 MiB at the cell's recorded rate. The formula divides by a rate, which makes it payload-independent: the 100 MiB dll100 cells are listed per 32 MiB without rescaling, their measured gap over the whole payload is 3.125 times the listed figure, and dll32's 32 MiB cells are at scale directly. The whole-MiB/s denominators bound the reading's error, 42 cells sit at 30 MiB/s or more and carry at most 3.4 percent, and the two textreal.best cells at 15 and 14 MiB/s carry at most 3.4 and 3.6 percent. The values are `docs/src/dev/bench/r139-targets.md`'s `x` and zstd MiB/s columns.
+
+The 44 cells total 2,164.1 ms per 32 MiB. By tier the Best row owns 1,741.1 ms over 11 cells, 80.4 percent, then fastest 197.0 over 16, balanced 165.4 over 8, fast 38.1 over 7 and ultra 22.6 over 2. The opt tier files no slower cell at all. By mode the single-threaded pair owns 1,649.8 ms, bulk-st 915.2 over 14 cells and stream-st 734.6 over 12, and the MT pair 514.3, stream-mt8 303.6 over 7, stream-mt4 194.1 over 5, bulk-mt4 10.7 over 3 and bulk-mt8 5.9 over 3. By shape textreal owns 1,298.3 ms, 60.0 percent, then dll100 531.4, text 151.4, jsonreal 91.9, random 42.2, json 18.9, dll32 16.3 and skewed 13.7. The two textreal.best single-thread cells alone own 1,105.4 ms, 51.1 percent.
+
+R135's [roadmap](#r135-structural-roadmap) summed 9,194.6 ms over 73 deficit cells, of which 5,840.0 sat in the three deep ladder rows that round's DeepEffort landing closed. The remainder of 3,354.6 covered a matrix pass with the numeric ladder and decode. This grid carries neither, so the two totals read as different cell sets rather than as a baseline.
+
+### The wall ranking
+
+| # | cell | x | gap ms/32 MiB | mechanism | ceiling | cheapest measurement |
+|---|---|---:|---:|---|---|---|
+| 1 | textreal.best.bulk-st | 1.291 | 620.8 | the Best row's 8 MiB tree domain at per-step volume, 14,040.6M Ir at IPC parity with the compare at 1,961.9M and 36.2 per descent step | 620.8, R135 priced the descent body at 637 | one level-13 locked A/B on the existing counter vehicle |
+| 2 | textreal.best.stream-st | 1.212 | 484.6 | the same finder under the `Read` pump, at a slower reference denominator of 14 MiB/s | 484.6 | the same A/B at a stream pull |
+| 3 | dll100.best.stream-mt8 | 1.561 | 218.9 | the 100 MiB open stream on the 16 MiB BtLazy job grid, 7 jobs on 8 workers, no per-job split on record | 218.9 until a split prices the components | `jobdecomp` at w8 on this row |
+| 4 | dll100.best.stream-mt4 | 1.304 | 167.7 | the same grid at w4, 386.6 ms for the pair | 167.7 | the same run at w4 |
+| 5 | textreal.balanced.bulk-st | 1.213 | 90.9 | the balanced row's per-event body, priced at or below C's per-search price | closed as floor at R135 | none, a reopen needs a per-event form at C's price |
+| 6 | jsonreal.best.stream-st | 1.109 | 72.7 | the Best stream copy chain, every deletion bounded at stock | no priced lever | none |
+| 7 | dll100.best.bulk-st | 1.076 | 64.0 | the Best row on the 100 MiB payload, 35 MiB/s against the reference's 38 | 64.0 | the level-13 A/B at 100 MiB |
+| 8 | dll100.best.stream-st | 1.064 | 55.4 | the same row under the pump, 119.4 ms for the dll100.best pair | 55.4 | the same run |
+
+Ranks 9 to 12 are textreal.fastest.bulk-st 37.6, random.balanced.stream-mt8 33.7, textreal.fastest.stream-st 31.1 and text.fastest.bulk-st 29.1. Ranks 13 to 16 are text.fastest.stream-st 25.0, text.best.stream-st 24.8, textreal.balanced.stream-st 23.6 and text.best.bulk-st 19.0. Seven of the eight cells above the 50 ms line are the Best row, and six of the top eight are single-threaded. The 14,040.6M instructions, the 36.2 per-step compare and the execution parity are R137's ledger, [negative matchers](negative/matchers.md) `### The Best tier's fused per-candidate pricing (R137)`. The dll100 job shapes are the page's own window column, 12.5 MiB jobs at the fastest row and 16 MiB at the best one.
+
+The absolute order inverts the page's worst-ratio list. That list is led by random.balanced.stream-mt8 at x2.036, worth 33.7 ms, and dll100.fastest.stream-mt8 at x1.852, worth 14.2 ms, because their references run at 984 and 1915 MiB/s. The absolute leader sits at x1.291 against a 15 MiB/s reference. A ratio scales the reference's wall, so a slow reference converts a small excess into large seconds and the deep tiers dominate the second ranking.
+
+### Byte deficits by absolute bytes
+
+The grid's 50 cells that emit more than libzstd total 1,354,745 B per 32 MiB, with every dll100 figure scaled by 32/100. The 175 denser cells net 160,474,214 B over the same cells. By tier the deficit is opt 748,368 B, 55.2 percent, ultra 383,672 B, 28.3 percent, fastest 151,810 B, fast 60,247 B, best 6,430 B and balanced 4,218 B. The opt and ultra tiers therefore own 83.6 percent of the byte deficit, and ultra's two text cells own 22.6 ms of the wall deficit while the opt row files none.
+
+| # | cell | zstdx B | zstd B | extra B | Δ% |
+|---|---|---:|---:|---:|---:|
+| 1 | textreal.opt.stream-mt8 | 9,601,091 | 9,342,973 | 258,118 | +2.76 |
+| 2 | textreal.ultra.stream-mt8 | 9,319,545 | 9,112,395 | 207,150 | +2.27 |
+| 3 | textreal.opt.stream-mt4 | 9,500,246 | 9,342,973 | 157,273 | +1.68 |
+| 4 | textreal.ultra.stream-mt4 | 9,226,090 | 9,112,395 | 113,695 | +1.25 |
+| 5 | jsonreal.opt.stream-mt8 | 2,841,222 | 2,752,562 | 88,660 | +3.22 |
+
+The page's own deficit table ranks Δ%, which puts the 2.8 MB jsonreal frame first at +3.22 percent. Ranked by bytes the 9.6 MB textreal frame leads, and the five cells are the same five. The two textreal rows carry 736,236 B of the 1,354,745 B, 54.3 percent.
+
+The classification keys on the same shape and tier read at more than one mode. A row that pays single-threaded carries the deficit as a ratio choice, and a row that is denser single-threaded and sparser on the stream grid carries it as the schedule. textreal.opt is the mixed case: its bulk-st cell pays 68,613 B at 0.73 percent and the stream grid multiplies that to 157,273 B at w4 and 258,118 B at w8. Every other opt and ultra cell is schedule throughout, textreal.ultra's bulk-st frame is 32 B denser and dll32.opt's is 718,512 B denser at 15.6 percent while its stream-mt8 cell flips to +19,050 B, so the schedule spends 738 KB of that row's single-thread density. jsonreal.fastest reads 29,509 B denser at bulk-st and 49,287 B sparser at stream-st, so its x1.233 bulk cell carries no byte price and its two stream cells carry the deficit. json.fast and skewed.fast pay up to 8,661 B on the MT grids against denser single-thread frames, at or under 0.14 percent. The one row-level ratio choice outside textreal.opt is json.opt, +5,619 B at bulk-st against 8,169 B denser at stream-mt8.
+
+The stream grid's job geometry is the schedule's term, and the R139 page's parameter line for it is stale. [negative mt-stream](negative/mt-stream.md) `### The unpledged Growing grid's per-job strip (R139)` reads the unpledged grid at one job per worker, 4 jobs at w4 and 8 at w8, each filling the frame's whole strip, 8 MiB at rows 17 and 19. The worker count therefore doubles the job count, the boundary count and the summed strip fill. The page's `4 jobs x 8 MiB at both counts` is `mt_job_size_for`'s pledged bulk grid, which the stream cores do not run. Every schedule deficit above keys on the doubled job count, and the w8 half of each pair is the larger one.
+
+### What the ranking re-weights
+
+Each of the eight wall cells maps to an open item or to a recorded floor. textreal.best's pair rides `tree-row-descent-codegen` for the descent step volume and `best-tier-far-domain-residue` for the 8 MiB domain, whose below-knee 4 MiB point is that item's operator decision. dll100.best's MT pair rides `r139-dll-stream-mt-wall`, and this ranking puts that item's cells at ranks 3 and 4 of the whole grid rather than inside a ratio list. dll100.best's single-thread pair has no separate item because the mechanism is the Best row's and `tree-row-descent-codegen` covers it. textreal.balanced.bulk-st is R135's recorded floor, and jsonreal.best.stream-st is R135's recorded copy-chain bound at stock. The prose Fastest pair is `r139-fastest-prose-st-wall`, refused during R139 on the profile in [negative matchers](negative/matchers.md) `### The Fastest prose cell at the byte bar (R139)`. random.balanced.stream-mt8 is `r139-raw-block-stream-wall`. The byte ranking is `r139-opt-ultra-stream-mt-bytes`' territory and needs the schedule correction above, which its body's four-job figure predates. No item is filed from this section: the grid re-weights existing items and names no mechanism that the R135 roadmap or the five R139 items leave open.
+
+Two weights matter to the next dispatch. The wall deficit is single-threaded by 76.2 percent while the byte deficit is stream-MT throughout, so the two axes want different schedules and the same lanes cannot serve both. The Best tier's 1,741.1 ms is 8.8 times the Fastest tier's 197.0, so a round that spends its lanes on the fastest row's ratio cells buys an eighth of the seconds the Best row's cells carry.

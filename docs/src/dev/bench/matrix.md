@@ -387,3 +387,94 @@ Each cell is a per-call encode of the given size with checksums off, and x is ou
 | text-4K l9 | 1.654 | 0.012 | 1.611..1.680 | 9 |
 | text-64K l9 | 2.479 | 0.008 | 2.471..2.530 | 5 |
 | text-1024K l9 | 1.143 | 0.006 | 1.135..1.158 | 11 |
+
+
+## R140 harness coverage (2026-12-12)
+
+This section records the two coverage gaps the R139 target list had to leave open, measured once with the new flags on the tree at `a5510741` plus their landing. The corpus is generated fresh in that worktree, so the fingerprint is `45f1234366c3844d` and the `text` cells read on that corpus rather than the release pass's snapshot. The machine is the same AMD Eng Sample 100-000000870-32_Y with 32 visible threads, AVX-512 and BMI2, rustc 1.102.0-nightly (3839a756d 2026-12-08), release profile, one `target/release/zstdx-bench` at a time under `flock -x /tmp/myflock.lock`. `x` is our time divided by the reference time, `Δ%` is `zstdx_bytes / zstd_bytes - 1`, and the reference is libzstd 1.6.0 through the zstd crate binding 10600 at the same numeric level.
+
+### Off-tier size rows
+
+`ratio --ladder` walks 220 cells, the 120 tier cells plus the off-tier rows 16, 18 and 20-22 across five shapes and four modes. The tier block keeps its recorded form and reads `+4.04%` at this corpus, and the appended block reports apart from it. The flag costs 162 s on top of the 61 s tier sweep. The appended rows carry almost no movement: rows 18 to 22 sit at `+0.22` to `+0.23` percent, and only row 16 moves, at `+3.17` overall and `+5.75` in bulk-mt. Row 16's total comes from the `text` shape, at `+12.78` over its four cells. No appended cell reads sparser than parity: the widest is `text.l16.stream-st` at `-0.00`.
+
+| level | bulk-st | bulk-mt | stream-st | stream-mt | all |
+|---|---:|---:|---:|---:|---:|
+| l16 | +0.81 | +5.75 | +0.45 | +5.81 | +3.17 |
+| l18 | +0.29 | +0.19 | +0.21 | +0.19 | +0.22 |
+| l20 | +0.29 | +0.20 | +0.23 | +0.22 | +0.23 |
+| l21 | +0.28 | +0.20 | +0.22 | +0.21 | +0.23 |
+| l22 | +0.27 | +0.20 | +0.21 | +0.20 | +0.22 |
+| off-tier total | +0.39 | +1.28 | +0.26 | +1.30 | +0.81 |
+
+| shape | bulk-st | bulk-mt | stream-st | stream-mt |
+|---|---:|---:|---:|---:|
+| json | +0.64 | +0.48 | +0.37 | +0.46 |
+| text | +0.03 | +5.01 | +0.03 | +5.00 |
+| skewed | +0.15 | +0.15 | +0.15 | +0.15 |
+| random | +0.00 | +0.00 | +0.00 | +0.00 |
+| zeros | +1.11 | +0.85 | +0.77 | +0.97 |
+
+The `text` row-16 cells are the only class above one percent: `text.l16.bulk-st +0.03`, `text.l16.bulk-mt +27.28`, `text.l16.stream-st +0.03`, `text.l16.stream-mt +27.28`. The bulk-mt pair carries the whole row-16 total. Json row 16 reads `+2.85` bulk-st, `+2.27` bulk-mt, `+1.45` stream-st and `+2.28` stream-mt, and every other shape's row 16 stays inside 1.3. Rows 18 to 22 reproduce the ultra band's near-tie at `+0.20` to `+0.29`.
+
+### Bulk-MT full tier grid
+
+`matrix --mode enc-mt --mt-grid` ran the selected nine payloads, the five corpus shapes plus jsonreal, textreal, `--file bench/big/dll32.raw` and `--file bench/big/dll100.raw`, over all six tiers at one worker count per run. The grid is 54 cells per run and costs 523 s at `--mt-workers 4` and 773 s at 8, where the nine-cell default part takes 14 and 13 s. Byte geo-mean Δ reads `-10.29` at w4 and `-10.27` at w8. Per payload w4/w8: json -6.52/-6.48, text -14.89/-14.86, skewed -2.76/-2.75, random +0.00/+0.00, zeros -2.93/-2.93, jsonreal -3.05/-2.97, textreal +0.23/+0.25, dll32 -32.14/-32.14, dll100 -24.04/-23.98. Per tier w4/w8: fastest -19.72/-19.63, fast -9.56/-9.56, balanced -12.68/-12.68, best -12.28/-12.28, opt -3.01/-2.97, ultra -3.39/-3.38.
+
+| payload | tier | zstd B | zstdx B w4 | Δ% w4 | x w4 | zstdx B w8 | Δ% w8 | x w8 | n w4 | n w8 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| json | fastest | 5,488,123 | 5,243,285 | -4.46 | 1.223 | 5,256,354 | -4.22 | 0.976 | 36 | 58 |
+| json | fast | 6,324,938 | 6,333,599 | +0.14 | 0.619 | 6,331,119 | +0.10 | 0.436 | 15 | 16 |
+| json | balanced | 5,636,753 | 4,662,684 | -17.28 | 0.602 | 4,664,200 | -17.25 | 0.488 | 3 | 4 |
+| json | best | 5,498,843 | 4,635,401 | -15.70 | 0.608 | 4,635,401 | -15.70 | 0.627 | 3 | 3 |
+| json | opt | 4,481,379 | 4,481,531 | +0.00 | 0.322 | 4,481,531 | +0.00 | 0.322 | 2 | 2 |
+| json | ultra | 4,522,546 | 4,524,057 | +0.03 | 0.376 | 4,524,057 | +0.03 | 0.383 | 2 | 2 |
+| text | fastest | 9,559,590 | 9,336,517 | -2.33 | 1.427 | 9,349,360 | -2.20 | 1.218 | 19 | 33 |
+| text | fast | 8,397,822 | 8,385,599 | -0.15 | 0.712 | 8,389,405 | -0.10 | 0.444 | 13 | 13 |
+| text | balanced | 1,052,598 | 654,652 | -37.81 | 1.025 | 654,652 | -37.81 | 1.083 | 11 | 10 |
+| text | best | 1,015,098 | 632,231 | -37.72 | 0.815 | 632,231 | -37.72 | 0.888 | 3 | 3 |
+| text | opt | 582,597 | 586,675 | +0.70 | 0.886 | 586,675 | +0.70 | 0.890 | 3 | 3 |
+| text | ultra | 577,386 | 576,951 | -0.08 | 1.008 | 576,951 | -0.08 | 1.002 | 3 | 3 |
+| skewed | fastest | 16,782,365 | 16,782,609 | +0.00 | 0.824 | 16,783,041 | +0.00 | 0.784 | 50 | 49 |
+| skewed | fast | 17,470,648 | 17,472,897 | +0.01 | 0.877 | 17,479,079 | +0.05 | 0.521 | 10 | 10 |
+| skewed | balanced | 18,258,359 | 16,785,658 | -8.07 | 0.180 | 16,785,658 | -8.07 | 0.158 | 3 | 3 |
+| skewed | best | 18,207,355 | 16,786,739 | -7.80 | 0.037 | 16,786,739 | -7.80 | 0.038 | 3 | 3 |
+| skewed | opt | 16,802,359 | 16,782,236 | -0.12 | 0.001 | 16,782,236 | -0.12 | 0.001 | 3 | 4 |
+| skewed | ultra | 16,807,639 | 16,782,236 | -0.15 | 0.001 | 16,782,236 | -0.15 | 0.001 | 3 | 4 |
+| random | fastest | 33,555,210 | 33,555,210 | +0.00 | 0.954 | 33,555,210 | +0.00 | 0.948 | 31 | 31 |
+| random | fast | 33,555,210 | 33,555,210 | +0.00 | 0.574 | 33,555,210 | +0.00 | 0.638 | 18 | 18 |
+| random | balanced | 33,555,210 | 33,555,210 | +0.00 | 1.675 | 33,555,210 | +0.00 | 1.968 | 11 | 9 |
+| random | best | 33,555,210 | 33,555,210 | +0.00 | 0.091 | 33,555,210 | +0.00 | 0.087 | 3 | 3 |
+| random | opt | 33,555,210 | 33,555,210 | +0.00 | 0.006 | 33,555,210 | +0.00 | 0.003 | 3 | 4 |
+| random | ultra | 33,555,210 | 33,555,210 | +0.00 | 0.004 | 33,555,210 | +0.00 | 0.002 | 2 | 4 |
+| zeros | fastest | 1,148 | 1,034 | -9.93 | 0.199 | 1,034 | -9.93 | 0.246 | 174 | 164 |
+| zeros | fast | 1,064 | 1,034 | -2.82 | 0.127 | 1,034 | -2.82 | 0.157 | 33 | 33 |
+| zeros | balanced | 1,049 | 1,034 | -1.43 | 0.165 | 1,034 | -1.43 | 0.137 | 20 | 20 |
+| zeros | best | 1,050 | 1,034 | -1.52 | 0.024 | 1,034 | -1.52 | 0.024 | 26 | 26 |
+| zeros | opt | 1,042 | 1,034 | -0.77 | 0.046 | 1,034 | -0.77 | 0.044 | 13 | 13 |
+| zeros | ultra | 1,042 | 1,034 | -0.77 | 0.037 | 1,034 | -0.77 | 0.038 | 13 | 12 |
+| jsonreal | fastest | 4,276,813 | 4,245,037 | -0.74 | 1.233 | 4,268,437 | -0.20 | 1.047 | 46 | 76 |
+| jsonreal | fast | 3,711,854 | 3,668,122 | -1.18 | 0.595 | 3,666,075 | -1.23 | 0.413 | 21 | 21 |
+| jsonreal | balanced | 3,163,414 | 2,853,955 | -9.78 | 0.898 | 2,853,955 | -9.78 | 0.709 | 6 | 6 |
+| jsonreal | best | 3,127,130 | 2,865,178 | -8.38 | 1.684 | 2,865,178 | -8.38 | 1.641 | 3 | 3 |
+| jsonreal | opt | 2,752,563 | 2,803,166 | +1.84 | 0.316 | 2,803,166 | +1.84 | 0.307 | 3 | 3 |
+| jsonreal | ultra | 2,630,971 | 2,646,722 | +0.60 | 0.341 | 2,646,722 | +0.60 | 0.335 | 2 | 2 |
+| textreal | fastest | 13,691,621 | 13,567,681 | -0.91 | 1.512 | 13,575,237 | -0.85 | 1.411 | 16 | 25 |
+| textreal | fast | 11,903,905 | 11,901,712 | -0.02 | 0.856 | 11,908,171 | +0.04 | 0.550 | 11 | 11 |
+| textreal | balanced | 10,452,954 | 10,442,320 | -0.10 | 0.903 | 10,442,320 | -0.10 | 0.703 | 3 | 3 |
+| textreal | best | 10,089,034 | 10,039,746 | -0.49 | 1.299 | 10,039,746 | -0.49 | 1.223 | 3 | 3 |
+| textreal | opt | 9,342,974 | 9,500,247 | +1.68 | 0.379 | 9,500,247 | +1.68 | 0.374 | 2 | 2 |
+| textreal | ultra | 9,112,396 | 9,226,091 | +1.25 | 0.416 | 9,226,091 | +1.25 | 0.432 | 2 | 2 |
+| dll32 | fastest | 16,657,127 | 5,503,857 | -66.96 | 1.602 | 5,503,857 | -66.96 | 1.809 | 17 | 21 |
+| dll32 | fast | 7,606,251 | 4,712,703 | -38.04 | 1.212 | 4,712,703 | -38.04 | 1.060 | 13 | 16 |
+| dll32 | balanced | 5,338,680 | 4,337,214 | -18.76 | 1.530 | 4,337,214 | -18.76 | 1.453 | 3 | 4 |
+| dll32 | best | 5,297,349 | 4,307,093 | -18.69 | 5.493 | 4,307,093 | -18.69 | 5.426 | 3 | 3 |
+| dll32 | opt | 4,671,466 | 3,977,372 | -14.86 | 0.442 | 3,977,372 | -14.86 | 0.427 | 3 | 3 |
+| dll32 | ultra | 4,499,686 | 3,815,466 | -15.21 | 0.543 | 3,815,466 | -15.21 | 0.544 | 3 | 3 |
+| dll100 | fastest | 47,774,210 | 24,234,517 | -49.27 | 1.735 | 24,234,517 | -49.27 | 2.578 | 6 | 6 |
+| dll100 | fast | 31,453,297 | 21,396,945 | -31.97 | 1.342 | 21,396,945 | -31.97 | 1.382 | 5 | 6 |
+| dll100 | balanced | 22,844,034 | 19,751,605 | -13.54 | 1.794 | 19,751,605 | -13.54 | 1.693 | 3 | 3 |
+| dll100 | best | 22,616,439 | 19,686,626 | -12.95 | 2.371 | 19,686,626 | -12.95 | 2.388 | 2 | 2 |
+| dll100 | opt | 20,578,624 | 17,754,992 | -13.72 | 0.590 | 17,825,039 | -13.38 | 0.413 | 2 | 2 |
+| dll100 | ultra | 19,718,766 | 16,897,817 | -14.31 | 0.589 | 16,918,468 | -14.20 | 0.433 | 2 | 2 |
+
+The grid puts the worst bulk-MT cells on payloads the default never walked. `dll32.best` reads x5.49 at w4 and 5.43 at w8, `dll100.best` 2.37 and 2.39, `dll32.balanced` 1.53 and 1.45, `dll100.balanced` 1.79 and 1.69, and `jsonreal.best` 1.68 and 1.64. `dll32.best` runs at 11 MiB/s against the reference's 61, and the deep rows keep two or three round pairs, so read them as one-pair readings. The other end holds the byte win, `dll32.fastest` at -66.96 percent of the reference's size and `dll32.fast` at -38.04, at x1.60 and 1.21. The real JSON tier rows keep the bulk-st grid's shape: `jsonreal.fastest` x1.23 at -0.74 percent and `jsonreal.fast` x0.59 at -1.18.

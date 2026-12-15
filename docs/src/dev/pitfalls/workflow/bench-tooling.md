@@ -58,7 +58,13 @@ When an exclusive wait looks stuck, its `flock` line has no child and elapsed ti
 
 `ratio` walks levels 1, 3, 9, 13, 17 and 19, and `matrix`'s tier axes walk the same six, so the numeric-only rows are invisible to both. Row-16 and row-22 knob A/Bs initially looked byte-identical because those grids never compressed those levels, and `dump` then shared the blind spot: its ladder was the same six rows, so the opt rows 16 and 18 and the ultra rows 20 to 22 sat outside every byte-identity gate.
 
-`dump --all-levels` now covers the six tiers plus those five deep rows, 11 rows in all, and `--levels` names any subset. Ratio and size claims about an off-tier row still gate on `matrix --mode enc-st --full-ladder --level <n>`, or on `emitframe` per level. A knob change that reports no cell moved under the standard gates has not been measured.
+`dump --all-levels` now covers 14 rows, the six tiers plus the lazy band 10 to 12 and the deep rows 16, 18 and 20 to 22, and `--levels` names any subset. `ratio --ladder` appends the deep size rows 16, 18 and 20-22 and reports their geo-means apart from the 120-cell tier number, so a size landing on one of them moves a recorded cell. A knob change that reports no cell moved under the standard gates has not been measured.
+
+## A curated cell grid is not a coverage claim
+
+`matrix --mode enc-mt`'s fixed part walked json, text and skewed at fastest, fast and balanced, nine cells in all, plus a fast-row worker sweep on json and text. Every other encode mode's grid carried 54 cells per mode. The R139 target list therefore ranked bulk-MT wall on nine cells while its byte columns came from the 120-cell ratio sweep, and a bulk-MT lever whose only effect sits on random or the opt tiers moved nothing the harness printed.
+
+`--mt-grid` replaces the fixed part with every selected shape plus raw `--file` payloads over the `enc-st` level axis, so the grid carries the seven corpus shapes, the real axes, dll32 and dll100 at every tier. The default nine cells stay as the cheap daily shape and keep their names. Price the flag at one worker count, because the deep rows make the full grid ten times the default's wall.
 
 ## Port fidelity against the reference binary
 

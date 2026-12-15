@@ -198,8 +198,7 @@ pub struct MatchGeneratorDriver {
     next_update: u64,
     /// Strip admission ceiling for the opt rows: an MT job's parse start
     /// (set by `prefill_job_strip`), zero on every frame-continuous
-    /// parse. The fill crossing below it runs at the admission density
-    /// floor (see `opt::Finder`).
+    /// parse. It arms the crossing sweep (see `opt::run_once`).
     opt_strip_top: u64,
     /// Far-window admission boundary for the opt rows: the fill bound an
     /// MT job's strip prefill left in the cursor (set by
@@ -2584,10 +2583,8 @@ impl MatchGeneratorDriver {
             let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
             let bound = base + (data.len() as u64).saturating_sub(tree_back);
             self.next_update = self.next_update.max(bound);
-            // The strip crossing runs at the admission density floor from
-            // the first search on (see `opt::Finder::update_tree`), the
-            // far window below the fill bound at the coarser far floor.
-            // An empty strip (job zero) leaves both at zero.
+            // The far window below the fill bound runs at the coarser far
+            // floor. An empty strip (job zero) leaves both at zero.
             self.opt_strip_base = self.next_update;
             self.opt_strip_top = base + data.len() as u64;
         }
