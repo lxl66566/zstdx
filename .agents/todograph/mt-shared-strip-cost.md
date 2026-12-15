@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-10T15:52:09.49387939Z
+updated_at: 2026-12-13T07:21:36.912092995Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -48,3 +48,15 @@ The cell follows the fill. The drift-controlled same-binary flip (a throwaway `Z
 The build ran the gate replay and the seed scan over the whole 28 MiB union span, and both write state only a searching job reads: the snapshot (`RowSharedStrip`) carries the packed row table and the cycling row heads, while every adopter runs its own stock-span LDM ingest, gate replay (`prefill_row_strip_shared`) and seed scan (`adopt_row_strip_shared`). `fill_window_grid` now takes a `StripFill` scope (`Job` / `DeferredLdm` / `Snapshot`) instead of the LDM-only switch, and the shared build takes `Snapshot`, which fills the tables alone. Byte-neutral by construction and pinned by `row_strip_build_fills_the_snapshot_tables_only`. On text at w8 bulk-mt the `row build` span reads 23.8 to 22.7 ms (medians of four interleaved `jobdecomp` rounds) and the wall 47.7 to 46.2; the locked six-round interleaved enc-mt A/B reads text.balanced.mt8 x1.085 to x1.052 median. Textreal's build reads 26.5 to 24.6 ms. Suites green at 612 debug, 607 release, 331 no-default-features and 612 paranoid, every ladder byte-identical, the ratio sweep unchanged at +4.03.
 
 The residue is unchanged in kind: the fill itself (2.4 to 2.8 ms of hash walk plus 13.7 ms of row inserts) is fixed by the row geometry, and the remaining non-fill terms are the snapshot's 8 MiB clone and the pooled state's per-job geometry thrash (nine 12 MiB plus nine 8 MiB mappings per 32 MiB encode), both recorded in `docs/src/dev/perf/mt-stream.md`. The same record prices and refuses the adoption destination's backing reuse (`HeadTables::clone_from`, neutral-to-negative, reverted) and establishes that the stream cores never arm this build, so the `text.balanced.stream-mt8` gap belongs to item 42's stream-side port.
+
+## The row fill's lookahead prefetch, 2026-12-13 (R141)
+
+The build's fill and the adopters' replay share the row grid fill, whose random row-line stores are the insert-bound term. `row_fill_grid` now hashes a 64-position block, prefetches each position's line (one line, derived from the head byte) and inserts the block in order, byte-identically. `jobdecomp` on text w8 bulk-mt: `row build` 24.0 to 32.6 ms to 19.9 to 21.3, summed `row adopt: replay` 46.4 to 56.7 to 30.5 to 37.7 over seven adopters. The locked six-round position-balanced enc-mt A/B reads text.balanced.mt8 x1.069 to x1.043, mt4 1.022 to 1.018 and mt16 1.048 to 1.046 (mt4/mt16 inside the spread). Bulk 98-frame and stream 392-frame all-levels dumps diff empty.
+
+## Refused forms, 2026-12-13 (R141)
+
+The row-block partition with the merge spread over the participants is refused: the slices' private 8 MiB tables multiply the fill's working set by the participant count (8 slices = 64 MiB against a 32 MiB L3), so an 8-way slice fill reads 7.7 to 12.0 ms per 3.5 MiB slice and the wall lands at 55.3 to 58.4 ms against the serial 54 to 57; two participants converge back from above at 51.8 to 53.6. The survivors-only tail fill reads 33 to 37 ms against 22 to 29, because its two extra whole-span walks and random scratch lookups cost more than the 7.7M skipped stores. Both records and the numbers are in docs/src/dev/negative/mt-stream.md.
+
+## Next slice
+
+The build is still the cell's largest term, and its cost is the fill's own 9.78M random row stores; the remaining candidates are a cheaper row-fill store path (the aggregate-property bound of R133 stands) and the downstream per-adopter clone and LDM ingest, which the pre-wait split already overlaps. The stream cores still never arm this build (item 42).

@@ -5,7 +5,9 @@
 //! next to it (the extension-stripped path, or that path plus `.raw`, so
 //! both `z000033.zst` and `json.zst3` conventions work), the reference is
 //! verified against it. Timing then loops in-place decodes into an
-//! exact-size buffer until the budget is spent.
+//! exact-size buffer until the budget is spent. Each file prints an identity
+//! line from `corpus::payload_identity` before its cells, because the large
+//! payloads are generated outside the tree and move between rounds.
 
 use std::{fs, path::PathBuf};
 
@@ -13,7 +15,7 @@ use zstdx::decoding::{FrameDecoder, errors::FrameDecoderError};
 
 use crate::{
     common::{apply_budget, black_box, measure_solo},
-    corpus::raw_counterpart,
+    corpus::{payload_identity, raw_counterpart},
 };
 
 #[derive(clap::Args)]
@@ -57,6 +59,7 @@ pub fn run(args: &Args) {
     fr.set_verify_checksum(!args.no_verify);
     for path in &args.files {
         let compressed = fs::read(path).unwrap();
+        println!("{}", payload_identity(path, &compressed));
         let reference = decode_to_vec(&mut fr, &compressed);
 
         if let Some(raw_path) = raw_counterpart(path) {

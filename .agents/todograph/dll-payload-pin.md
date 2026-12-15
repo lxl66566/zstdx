@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [bench, measurement]
 created_at: 2026-12-12T16:40:33.463881401Z
-updated_at: 2026-12-12T16:40:33.463881401Z
+updated_at: 2026-12-13T08:07:54.260354136Z
 ---
 Item: the dll payload's content.
 
@@ -17,3 +17,19 @@ State: measured in R140. On one payload (dll100.raw md5 `153849be1a1a8863bd59683
 Next slice: print a payload hash beside the dll cells' sizes the way the corpus fingerprint rides the ratio header, so a cross-round dll quote carries its payload. Pinning the payload itself is the other form and needs a size decision.
 
 Evidence: docs/src/dev/negative/mt-stream.md (R140 entry), docs/src/dev/bench/r139-targets.md.
+## Landed: the payload fingerprint line
+
+`matrix` and `files` print one `# payload: <name> <bytes>, fingerprint <hex>` line per payload file under their header, the same FNV-1a fold as `ratio`'s corpus line (`corpus::Fingerprint`). The fold covers the file as stored, so a dll decode cell's quote carries the frame it read and an encode cell's the raw file. `files` carries the `files-dll` MT-decode scaling row, which is a dll quote outside `--file`. The line is a comment header, so every numeric column stays put.
+
+`bench/gen_big.sh` also rebuilds a `.zst` variant older than the raw: rewriting the raw bumps its mtime, and a stale variant paired a decode cell with another generation's frames.
+
+Evidence: `matrix --mode dec-st --file bench/big/dll100.zst3` heads with `# payload: dll100.zst3 32860974, fingerprint 060a13686c0491b7`, `--file bench/big/dll100.raw` with `# payload: dll100.raw 104857600, fingerprint 5ef484e5138aa800`, `files --threads 2 bench/big/dll100.zst3` with the former. Recorded in docs/src/dev/bench/methodology.md and the bench Readme.
+
+## Remaining: pinning the payload itself
+
+The payload concatenates 74 ELF files, the first 73 whole (98,547,657 B) plus a prefix of the 74th to the 100 MiB cap. Two pinned forms are priced:
+
+- Check in the payload: 229,316,902 B for dll100.raw and its four `.zst` variants, 33,554,432 B for dll32.raw, about 250 MiB of tracked bytes. Reproduces bit-exactly on any host.
+- Track a manifest of the 74 `/nix/store` paths with their sha256, about 7 KB. The concatenation is then bit-exact on any Nix host whose binary cache serves that closure, and the non-NixOS `find` root caveat stands as today. It pins the recipe rather than the bytes a host carries, so the script owes a loud manifest-version error.
+
+Neither form is measured work; both wait on the operator's size decision. The fingerprint line is what makes either checkable, and it already turns the R140 drift into a recorded fact: the recorded R139 dll100.zst3 was 19,554,291 B against 32,860,974 B here.

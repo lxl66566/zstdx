@@ -239,6 +239,49 @@ pub fn load_raw(shape: Shape) -> Vec<u8> {
     fs::read(corpus_dir().join(format!("{}.raw", shape.raw_name()))).unwrap()
 }
 
+// ---------- input fingerprints ----------
+
+/// FNV-1a fold over byte runs, in order. `bench/corpus` and `bench/big` are
+/// built outside the tree, so a bench quote is comparable across rounds only
+/// at an equal fingerprint.
+pub struct Fingerprint(u64);
+
+impl Fingerprint {
+    pub const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    pub fn extend(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    pub const fn value(self) -> u64 {
+        self.0
+    }
+}
+
+/// One payload file's identity line, printed in the header of every section
+/// that measures it: `# payload: <file name> <bytes>, fingerprint <hex>`.
+/// `bench/gen_big.sh` concatenates the live system's ELF binaries in `find`
+/// order, so the dll payloads move with the system generation and a dll cell
+/// is comparable across rounds only at an equal line. Same shape as `ratio`'s
+/// corpus line, and the fold covers the file as stored.
+pub fn payload_identity(path: &Path, bytes: &[u8]) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let mut fp = Fingerprint::new();
+    fp.extend(bytes);
+    format!(
+        "# payload: {name} {}, fingerprint {:016x}",
+        bytes.len(),
+        fp.value()
+    )
+}
+
 // ---------- correctness gates (run before anything is timed) ----------
 
 pub fn gate_ruz_dec(compressed: &[u8], raw: &[u8], label: &str) {
@@ -300,6 +343,24 @@ pub fn assert_roundtrip(comp: &[u8], raw: &[u8], label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The identity line is what a cross-round payload quote is read at, and
+    /// its fold is the corpus line's: FNV-1a.
+    #[test]
+    fn payload_identity_line_pins_the_payload() {
+        assert_eq!(
+            payload_identity(Path::new("bench/big/dll100.raw"), b"abc"),
+            "# payload: dll100.raw 3, fingerprint e71fa2190541574b"
+        );
+        assert_eq!(
+            payload_identity(Path::new("bench/big/dll100.zst3"), b"abd"),
+            "# payload: dll100.zst3 3, fingerprint e71fa71905415fca"
+        );
+        assert_eq!(
+            payload_identity(Path::new("x"), b""),
+            "# payload: x 0, fingerprint cbf29ce484222325"
+        );
+    }
 
     /// The dump row set is the contract: a row dropped here is a level no
     /// byte-identity gate compresses.

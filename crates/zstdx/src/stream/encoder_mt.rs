@@ -6057,6 +6057,29 @@ mod tests {
         }
     }
 
+    /// The derivation behind the release's alignment, read from the host
+    /// kernel: a failed query leaves 0, which rounds every span away and
+    /// turns the release into a no-op no byte gate sees. The classes the
+    /// rounding handles are 4, 16 and 64 KiB pages.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_size_resolves_to_a_usable_alignment() {
+        let page = page_size();
+        assert!(
+            page.is_power_of_two(),
+            "page size {page} is not a power of two"
+        );
+        assert!(
+            page >= 4096,
+            "page size {page} is below the 4 KiB class the release rounds to"
+        );
+        assert_eq!(
+            rounded_span(0, 4 * page, page),
+            Some((0, 4 * page)),
+            "the derived size does not round a whole span"
+        );
+    }
+
     /// One write_all far above the buffer cap must not size the reserve to
     /// the slice: growth stays the BUF_CAP_MAX ladder plus one bounded
     /// step, and the stream still round-trips — the write loop refills

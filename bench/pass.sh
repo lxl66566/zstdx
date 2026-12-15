@@ -23,8 +23,8 @@
 # bench/gen_multiframe.sh.
 #
 # The output directory defaults under bench/scratch/, which is gitignored;
-# pass --out to place it elsewhere. Logs that back a README figure are
-# copied into bench/data/, which is tracked.
+# pass --out to place it elsewhere. A release pass copies the logs that back
+# a README figure into bench/data/, which is tracked.
 #
 # The `micro` section runs the tourbillon suite (crates/zstdx-bench,
 # bench micro). It records by default: the pair table, the verdict counts

@@ -4,7 +4,9 @@
 //! This is the heavyweight tool; narrow it with `--shape`, `--level`,
 //! `--workers` and `--mode` instead of running `all` while iterating.
 //! `--file` appends payload files outside the corpus to the dec-st
-//! (`.zst*` inputs) and enc-st (raw inputs) sections.
+//! (`.zst*` inputs) and enc-st (raw inputs) sections. Every `--file` payload
+//! prints an identity line in the header, because those files are generated
+//! outside the tree.
 //! `--budget-ms` sets the per-side budget (see `common`); every cell is
 //! correctness-gated (roundtrip against the raw file) before anything is
 //! timed.
@@ -54,7 +56,7 @@ use crate::{
     corpus::{
         LADDER, LevelName, LevelSel, Shape, assert_roundtrip, corpus_dir, gate_ruz_dec,
         gate_ruz_enc, gate_ruz_mt_dec, gate_zstd_dec, gate_zstd_enc, load, load_raw,
-        raw_counterpart, resolve_shapes, want_number, want_tier,
+        payload_identity, raw_counterpart, resolve_shapes, want_number, want_tier,
     },
     pool::{DEFAULT_TIMING_WIDTH, run_cells},
 };
@@ -1291,6 +1293,10 @@ pub fn run(args: &Args) {
         std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         args.parallel,
     );
+    // a payload generated outside the tree heads the run with its identity
+    for path in &args.file {
+        println!("{}", payload_identity(path, &fs::read(path).unwrap()));
+    }
     let ab = Ab::default();
     match args.mode {
         MatrixMode::DecSt => t1_dec_st(&ab, args),

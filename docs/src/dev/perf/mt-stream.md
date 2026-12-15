@@ -903,3 +903,50 @@ The locked six-round position-balanced `matrix --mode enc-mt --shape text --para
 Bytes: the bulk `--all-levels` dump (98 frames) and the stream `--all-levels` dump (392 frames) both diff empty against main, the level-9 bulk grid diffing empty at `--workers` 3, 4, 8 and 16. Every frame is identical, so the 120-cell ratio sweep is unchanged by construction. Suites: 635 debug, 336 no-default-features and 635 paranoid; `mtcheck` over the corpus reads ALL OK.
 
 The build's parallel partition and a survivors-only fill are refused with their mechanisms and numbers in [negative MT](../negative/mt-stream.md#the-reach-band-builds-row-block-partition-r141).
+
+## The opt rows' MT strip fill ledger (R141)
+
+R140 priced the dense strip's wall premium as the fill's own descent volume and left todograph `r140-mt-strip-fill-descent-volume` to cut it, so this round re-derived that volume at the two cells' own scale. Vehicle: the `scan_census` counter build for the events, and `perf stat`/`perf record -e cycles:u` with source-line `perf annotate` for the volume, both on `--profile bench` builds over the full 32 MiB payloads at the cells' own options (`prof enc-stream-read <level> 1 <file> 8 owned`, checksums off). One pass per cell.
+
+The cell's whole volume and its split by symbol: `textreal.ultra` w8 runs 116.19G instructions in 179.6 to 193.0G cycles, `jsonreal.opt` w8 40.64G in 23.3 to 25.6G, so the two IPC read 0.60 to 0.65 and 1.59 to 1.74. The strip crossing `update_tree_strip` carries 41.95 percent of the instructions and 52.73 percent of the cycles on `textreal.ultra` against 22.50 and 20.36 for `get_all_matches` and 16.68 and 14.73 for the search's `count_from`, which puts the fill alone at 48.7G instructions over the cell. `jsonreal.opt` splits 38.90 percent of the cycles into the strip crossing, 31.48 into the in-job block fills (`update_tree`), 10.66 into the parse, 9.32 into the search and 8.19 into its out-of-line `count_from`.
+
+Events, which are the pinned set any further form must report:
+
+<!-- prettier-ignore -->
+| event, w8 | textreal.ultra (19) | jsonreal.opt (17) |
+|---|---:|---:|
+| inserted positions | 54,638,200 | 42,503,260 |
+| of which the strip crossing (`LONG` compares) | 54,472,142 | 22,998,874 |
+| of which block fills | 166,058 | 19,504,386 |
+| descent steps (compare calls) | 633,888,973 | 307,577,899 |
+| steps per insert | 11.60 | 7.24 |
+| insert compare budget | 64 | 16 |
+| steps that improved `best_len` | 47,212,358 (7.4%) | 66,778,612 (21.7%) |
+| walks ending at admission | 54,636,219 | 38,821,026 |
+| walks ending on the ring floor | 60 | 1,731,232 |
+| walks ending on the compare budget | 1,921 | 1,932,046 |
+| walks ending on the `OPT_NUM` count cap | 0 | 18,956 |
+| inserts whose cap is `OPT_NUM` rather than the block end | 54,632,228 | 41,898,260 |
+| mean compare | 7.02 B | 29.97 B |
+| steps at or past 64 B (the `LONG` kernel switch) | 1,981,153 (0.31%) | 23,122,096 (7.5%) |
+| steps at or past 1 KiB | 31 | 49,842 (3.23G of the 9.22G compared bytes) |
+
+The budget is not the term on either cell: `textreal.ultra`'s 64 compares end 1,921 walks and its walks end at admission 99.99 percent of the time, while `jsonreal.opt`'s 16 end 4.5 percent of its walks and its ring floor ends 4.1. What differs is the compare's length, 7.02 B against 29.97, which is why the two cells' per-step prices differ 4.9x.
+
+Per-site cycles inside the strip crossing, as shares of the symbol's own cycles:
+
+<!-- prettier-ignore -->
+| site, w8 | textreal.ultra | jsonreal.opt |
+|---|---:|---:|
+| candidate's first word (the prime's consuming compare) | 31.17% | 17.06% |
+| the count's remaining body (run loop, kernel, result assembly) | 3.81% | 17.20% |
+| ring link load plus `resolve` (both ordering arms) | 36.33% | 13.24% |
+| ordering byte compare | 4.80% | 9.00% |
+| link stores (`pack(ca)` and the bound update) | 8.57% | 10.27% |
+| compare cap arithmetic (`start + 8 <= room`, `entry == EMPTY`, `idx + ml >= count_limit`) | 5.39% | 11.06% |
+| acceptance test (`ml > best_len`) and the window index | 4.52% | 7.63% |
+| residual (loop vertex, hash dispatch, head resolve, trailing EMPTY stores) | 5.41% | 14.54% |
+
+Per step the fill reads two lines that cannot share one: the candidate's ring link pair (36.3 percent of the symbol, one L2 or L3 line per step) and the compare's first window word (31.2 percent), i.e. 68 percent of the fill's cycles sit on two serialized loads. `textreal.ultra`'s fill prices at 151 cycles per step against `jsonreal.opt`'s 31, which is the ring's width and the strip's 8 MiB job scale against 32 MiB minus the job scale.
+
+The two load lines are what every cheaper-descent candidate has to reach, and the forms measured against them are in [negative](../negative/mt-stream.md#the-opt-rows-mt-strip-fill-descent-forms-r141).

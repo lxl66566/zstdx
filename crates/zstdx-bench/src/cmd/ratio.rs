@@ -37,7 +37,7 @@ use zstdx::{EncoderOptions, Level, stream::read::Encoder as RuzStreamEncoder};
 
 use crate::{
     common::want,
-    corpus::{LADDER, LevelName, Shape, assert_roundtrip, load_raw, resolve_shapes},
+    corpus::{Fingerprint, LADDER, LevelName, Shape, assert_roundtrip, load_raw, resolve_shapes},
 };
 
 /// Encode paths whose output sizes are compared. `Uncompressed` is not a
@@ -236,17 +236,16 @@ fn zstd_encode(raw: &[u8], z: i32, mode: RatioMode, mt: u32) -> Vec<u8> {
     }
 }
 
-/// FNV-1a over the loaded shapes' raw bytes. `text.raw` is rebuilt from the
-/// source tree, so a geo-mean is comparable only at equal fingerprints; the
-/// sweep prints this one in its header with the shape lengths.
+/// The loaded shapes' raw bytes, folded in sweep order. `text.raw` is rebuilt
+/// from the source tree, so a geo-mean is comparable only at equal
+/// fingerprints; the sweep prints this one in its header with the shape
+/// lengths.
 fn corpus_fingerprint(shapes: &[(Shape, Arc<Vec<u8>>)]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut fp = Fingerprint::new();
     for (_, raw) in shapes {
-        for &b in raw.iter() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
-        }
+        fp.extend(raw);
     }
-    h
+    fp.value()
 }
 
 fn fmt_ratio(r: f64) -> String {
