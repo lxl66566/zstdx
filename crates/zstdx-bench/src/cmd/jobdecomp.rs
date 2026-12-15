@@ -210,6 +210,14 @@ mod trace {
             ms(s.spf_build_ns),
         );
         println!(
+            "  caller builds: chain pub {:>7.2} ms  feed gen {:>7.2} ms  fast prefix {:>7.2} ms  \
+             bal head {:>7.3} ms",
+            ms(s.chain_pub_ns),
+            ms(s.feed_gen_ns),
+            ms(s.fast_prefix_ns),
+            ms(s.bal_head_ns),
+        );
+        println!(
             "  row build  {:>8.2} ms (caller-side; the reach-band shared strip — not in the job \
              sums above)",
             ms(s.row_build_ns),
@@ -343,6 +351,10 @@ mod trace {
             ldm_fill_ns,
             ldm_insert_ns,
             spf_build_ns,
+            chain_pub_ns,
+            feed_gen_ns,
+            fast_prefix_ns,
+            bal_head_ns,
             row_build_ns,
             row_clone_ns,
             row_ldm_ns,
@@ -382,6 +394,10 @@ mod trace {
         acc.pump_calls += pump_calls;
         acc.job_ns += job_ns;
         acc.spf_build_ns += spf_build_ns;
+        acc.chain_pub_ns += chain_pub_ns;
+        acc.feed_gen_ns += feed_gen_ns;
+        acc.fast_prefix_ns += fast_prefix_ns;
+        acc.bal_head_ns += bal_head_ns;
         acc.row_build_ns += row_build_ns;
         acc.row_clone_ns += row_clone_ns;
         acc.row_ldm_ns += row_ldm_ns;

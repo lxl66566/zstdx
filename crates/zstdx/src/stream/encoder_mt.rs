@@ -448,6 +448,13 @@ fn spf_build_engaged() -> bool {
     })
 }
 
+/// Whether the open fast capture's prefix walk engages (see
+/// `MtEncoderCore::fast_prefix_snapshot`). The walk's serial fill prices
+/// faster per byte than the nested per-job prefix fills it deletes, so it
+/// stands down; the wall A/B and the reopening condition are in
+/// `docs/src/dev/negative/mt-stream.md`.
+const FAST_PREFIX_ENGAGED: bool = false;
+
 /// The finish tail's shared prefix fill (see `MtEncoderCore::build_spf`):
 /// the serial build's LDM snapshots, published at LDM batch-freeze
 /// boundaries as the fill crosses each prefix job's start. One state fills
@@ -1688,6 +1695,8 @@ impl MtEncoderCore {
         if !matches!(self.bal_store, FrameBalStore::Pending) {
             return self.bal_store.head();
         }
+        #[cfg(feature = "job_trace")]
+        let trace_head = std::time::Instant::now();
         // The head sample sits at the buffer's start until the first wrap;
         // the first job preparation always precedes it (it precedes the
         // first post, which needs a job's worth of staged bytes).
@@ -1725,6 +1734,8 @@ impl MtEncoderCore {
             BalancedStore::Chain => FrameBalStore::Chain,
             _ => FrameBalStore::Row(Arc::from(head.to_vec().into_boxed_slice())),
         };
+        #[cfg(feature = "job_trace")]
+        crate::encoding::job_trace::add_bal_head(trace_head);
         self.bal_store.head()
     }
 
@@ -2945,7 +2956,7 @@ impl MtEncoderCore {
         // so each fills the whole frame prefix and the nested fills share
         // one continuous walk (see [`LdmPrefixWalk`]). The pledged lattice
         // keeps its plan's own publishes.
-        if self.pledged.is_none() {
+        if self.pledged.is_none() && FAST_PREFIX_ENGAGED {
             self.fast_prefix = Some(self.build_fast_prefix());
         }
         // The header re-serializes with the far window before any byte of
@@ -3224,7 +3235,7 @@ impl MtEncoderCore {
         };
         feed.advance(input, upto.min(*pos));
         #[cfg(feature = "job_trace")]
-        crate::encoding::job_trace::add_spf_build(trace_feed);
+        crate::encoding::job_trace::add_feed_gen(trace_feed);
     }
 
     /// Advance the windowed chain's publisher over the buffered bytes
@@ -3319,7 +3330,7 @@ impl MtEncoderCore {
             chain.parked = None;
         }
         #[cfg(feature = "job_trace")]
-        crate::encoding::job_trace::add_spf_build(trace_chain);
+        crate::encoding::job_trace::add_chain_pub(trace_chain);
     }
 
     /// The windowed chain's share for the job starting at `start` (the
@@ -3393,6 +3404,8 @@ impl MtEncoderCore {
     /// (see [`LdmPrefixWalk`]): advance the fill over the newly buffered
     /// `[upto, start)` and snapshot it. `None` without a walk.
     fn fast_prefix_snapshot(&mut self, start: u64) -> Option<Arc<LdmPrefixSnapshot>> {
+        #[cfg(feature = "job_trace")]
+        let trace_walk = std::time::Instant::now();
         // Disjoint field borrows: the walk mutates while the input reads.
         let Self {
             fast_prefix,
@@ -3417,7 +3430,10 @@ impl MtEncoderCore {
                 .ldm_fill_prefix(data, *buf_base, walk.upto, start);
             walk.upto = start;
         }
-        Some(Arc::new(walk.state.matcher.ldm_snapshot(start)))
+        let snap = Arc::new(walk.state.matcher.ldm_snapshot(start));
+        #[cfg(feature = "job_trace")]
+        crate::encoding::job_trace::add_fast_prefix(trace_walk);
+        Some(snap)
     }
 
     /// The far-class screens over the live buffer: the head engagement
@@ -5752,6 +5768,25 @@ mod tests {
         let mut decoder = FrameDecoder::new();
         let n = decoder.decode_all(&frame, &mut out).unwrap();
         assert_eq!((n, &out[..n]), (data.len(), &data[..]));
+    }
+
+    /// The open fast capture's prefix walk stands down (see
+    /// [`FAST_PREFIX_ENGAGED`]): an armed capture must hold no walk, so
+    /// every above-median job cold-fills its own whole-prefix strip.
+    /// Failing here after re-enabling the walk means `LdmPrefixWalk`'s
+    /// purity contract (the banked prefix equals the cold fill of the same
+    /// span) has to be restored with it.
+    #[test]
+    fn fast_open_capture_prefix_walk_stands_down() {
+        let data = dllish(far_screen::SCREEN_SPAN);
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Fast).workers(4));
+        core.write(&data).unwrap();
+        assert!(
+            matches!(core.fast_capture, FastCapture::Engaged { .. }),
+            "the fixture must arm the open capture"
+        );
+        assert!(core.fast_prefix.is_none());
+        drop(core);
     }
 
     /// The pledged-size contract on the mt core itself: a write pushing the

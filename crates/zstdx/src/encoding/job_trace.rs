@@ -75,6 +75,19 @@ pub struct Snapshot {
     /// The builder's strip grid segments, chain or row storage (a
     /// sub-span of `spf_build_ns`).
     pub spf_chain_ns: u64,
+    /// The windowed capture band's publisher (`advance_ldm_chain`: the
+    /// freeze probe, the insert run and the snapshot clone). Caller-side.
+    pub chain_pub_ns: u64,
+    /// The serial LDM feed's chunk generation (`SerialLdmFeed::advance`).
+    /// Caller-side.
+    pub feed_gen_ns: u64,
+    /// The fast open capture's prefix walk (`fast_prefix_snapshot`'s fill
+    /// plus its snapshot clone). Caller-side.
+    pub fast_prefix_ns: u64,
+    /// The balanced-store verdict's head sample pass
+    /// (`plain_job_balanced_store` over the frame head, once per frame).
+    /// Caller-side.
+    pub bal_head_ns: u64,
     /// The caller-side reach-band shared row-strip build
     /// (`fill_row_strip_shared_build` plus its snapshot clone). NOT a
     /// sub-span of `prefill_ns` — it runs on the posting thread, the
@@ -211,6 +224,10 @@ counters! {
     ldm_fill_ns,
     ldm_insert_ns,
     spf_build_ns,
+    chain_pub_ns,
+    feed_gen_ns,
+    fast_prefix_ns,
+    bal_head_ns,
     row_build_ns,
     row_clone_ns,
     row_ldm_ns,
@@ -372,11 +389,38 @@ pub fn add_ldm_insert(started: Instant) {
 
 /// Record one caller-side shared-prefix-fill build span (the stream core's
 /// `build_spf` fill loop plus its snapshot clone, the bulk path's
-/// `build_prefix_snapshot`, the serial LDM feed's whole generation pass —
-/// see [`Snapshot::spf_build_ns`]).
+/// `build_prefix_snapshot` — see [`Snapshot::spf_build_ns`]).
 #[inline]
 pub fn add_spf_build(started: Instant) {
     add_ns(&C.spf_build_ns, started.elapsed());
+}
+
+/// Record one windowed-capture publisher span (see
+/// [`Snapshot::chain_pub_ns`]).
+#[inline]
+pub fn add_chain_pub(started: Instant) {
+    add_ns(&C.chain_pub_ns, started.elapsed());
+}
+
+/// Record one serial-feed generation span (see
+/// [`Snapshot::feed_gen_ns`]).
+#[inline]
+pub fn add_feed_gen(started: Instant) {
+    add_ns(&C.feed_gen_ns, started.elapsed());
+}
+
+/// Record one fast prefix walk span (see
+/// [`Snapshot::fast_prefix_ns`]).
+#[inline]
+pub fn add_fast_prefix(started: Instant) {
+    add_ns(&C.fast_prefix_ns, started.elapsed());
+}
+
+/// Record one balanced-store head sample span (see
+/// [`Snapshot::bal_head_ns`]).
+#[inline]
+pub fn add_bal_head(started: Instant) {
+    add_ns(&C.bal_head_ns, started.elapsed());
 }
 
 /// Record one caller-side reach-band shared row-strip build span

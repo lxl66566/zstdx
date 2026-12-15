@@ -2015,4 +2015,48 @@ The chain, whole-cell counters divided by R137's descent-step census:
 
 **Verdict.** Landed. The pair read is the prefetch's enabler and the prefetch is the wall: 2.3 to 2.7 percent on `textreal.best`, flat on `jsonreal.best`, +6.6 percent of `textreal`'s instructions on a tier whose instruction side is closed. Both ladders diff empty, `cargo fmt`, the workspace nextest suite, the `--no-default-features` suite and the paranoid profile are green, and `cargo check -p zstdx --target s390x-unknown-linux-gnu` covers the big-endian arm: the slots are native `u32`s, so the pair's halves swap there before use and the read is not a little-endian load.
 
-The open forms: the hint costs two `ring_base` computations because both children are prefetched before the outcome is known, and a form that prefetches only the compare's selected child after the compare would halve that at the cost of the lead time. A placement two steps ahead, or a host with a narrower A/B so the `jsonreal` reading resolves the 0.3 percent it now cannot, reopen the same cell.
+The open forms: the hint costs two `ring_base` computations because both children are prefetched before the outcome is known, and the selected-child form, one address computation issued inside the ordering arm, is measured and refused at 1.027 of `textreal.best`'s wall and 1.019 of `jsonreal.best`'s for a 4.6 and 2.4 percent instruction cut, because the lead time is what the hint sells ([negative/matchers.md](../negative/matchers.md#the-best-tiers-descent-hint-price-r143)). A placement two steps ahead, or a host with a narrower A/B so the `jsonreal` reading resolves the 0.3 percent it now cannot, reopen the same cell.
+
+### The DUBT descents' loop layout and frontend delivery (R143)
+
+The prefix tier's LCP prune is refused by its own census, so the descent's remaining lever is codegen: the tier's instruction counts sit near the floor and the recorded line-straddle case moved 9.7 percent of cycles at +0.06 percent instructions. This lane read the descents as a layout target: the loop spans against the 64-byte line grid, the op-cache and frontend delivery, and the wall of a form that changes only the span.
+
+Loops, from the release binary's own disassembly (`objdump -d` on `--release`, one `--profile release` build with `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` for the source map, byte offsets and spans verified equal in the shipped build). The shipped `find_best_inner` instantiation is `<DubtFinder<5, true>>`, 65.1 percent of `textreal`'s cycles at level 13, and `<5, true, false>` another 25.7.
+
+<!-- prettier-ignore -->
+| loop | shipped span | bytes | 64-byte lines | head phase | static insns |
+|---|---|---:|---:|---:|---:|
+| `find_best` descent (`while nb > 0`) | 0x3f5910 to 0x3f5d47 | 1079 | 18 | 16 | 283 |
+| `insert_dubt1` descent, batch-sort copy A | 0x3f5430 to 0x3f5653 | 547 | 10 | 48 | 109 |
+| `insert_dubt1` descent, batch-sort copy B | 0x3f55d4 to 0x3f5809 | 565 | 10 | 20 | 111 |
+
+Both walks start at an arbitrary line phase and each spans 10 to 18 lines, because the inlined compare alone is 640 of the read walk's bytes. The line-straddle class does not apply: the recorded tax is a 27 to 30-byte loop split across one boundary, and a 547-byte body cannot be moved inside one line at any phase.
+
+Frontend delivery, three `perf stat` passes of `prof enc 13 1 bench/corpus/textreal.raw` pinned to one core. The group multiplexed at 62.5 percent, so the readings are ratios.
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | pass 1 | pass 2 | pass 3 |
+|---|---:|---:|---:|
+| instructions | 14.061G | 13.988G | 14.031G |
+| cycles | 26.562G | 25.900G | 28.016G |
+| op-cache dispatches | 26.663G | 27.977G | 28.952G |
+| decoder dispatches | 0.244G | 0.646G | 0.538G |
+| op-cache accesses | 5.371G | 5.918G | 6.177G |
+| op-cache misses | 49.5M | 108.7M | 97.8M |
+| `de_no_dispatch_per_slot.no_ops_from_frontend` | 24.02G | 19.71G | 20.54G |
+
+The op cache delivers 99.3 to 99.5 percent of the dispatched ops and misses 0.9 to 1.8 percent of its accesses, so the frontend has nothing to recover. The dispatch slots sit empty from the frontend for 0.76 to 0.86 of every cycle, which is the load-latency regime R140 lane I measured at 27.8 cycles per compare, not a delivery regime. The loop's span is therefore unused as a cycle lever at this scale.
+
+The priced form. The descent's compare was outlined behind a `#[inline(never)]` leaf called from both descent sites, the largest span change available without touching the compare's shape: the read walk falls to 429 bytes and 8 lines, the fill walk's copies fall by the same 640-byte block. The layout half of the claim holds and the wall does not.
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | base | outlined compare |
+|---|---:|---:|
+| `find_best` descent span | 1079 B, 18 lines | 429 B, 8 lines |
+| instructions | 14.03G | 18.05G |
+| op-cache dispatches | 27.86G | 36.21G |
+| op-cache misses | 85.3M | 44.6M |
+| op-cache miss rate | 1.2% | 0.65% |
+| textreal.best wall, locked 6-round A/B | 2.912 s | 3.092 s (ratio 0.9325) |
+
+The outlined leaf buys half the loop's line count and, with it, the highest op-cache hit rate this lane measured, and it costs 29 percent more instructions: 145.5M count calls each pay the leaf's argument setup and its reload of the spilled frame, and the six-round position-balanced A/B reads the base binary 7.2 percent faster on `textreal.best`. Instruction count and op-cache rate both move, the wall moves the other way, which is the R140 law again: an instruction that the next step's load address does not depend on is worth zero cycles. The form is a patch at `r143-treecode-out/r143-treecode-count-leaf.patch` and its refusal is in [negative](../negative/matchers.md#the-descents-loop-layout-r143).
