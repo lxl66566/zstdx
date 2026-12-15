@@ -830,6 +830,23 @@ A compile-time grid asserting that each ladder row's effort parameters are monot
 
 The cheap-row-first escalation's ceiling is real and large: `skewed.l16` and `skewed.l18` carry 7.315 s and 14.366 s against the cheap row's 0.016 s, which is 5,440 ms of the pass's 9,194.6 ms summed encode gap. It is refused as a mechanism. The escalation it asks for decides on the cheap row's emission whether the deep row gains at least 0.5 percent, and that quantity can only be read by running the deep row, so there is no observable to escalate on and the form is exactly as expensive as running both parses. The cheap pass's own statistics do not substitute: R79 measured every live search statistic at 0.01-0.41 correlation with the per-block profitable budget and a six-feature model at out-of-sample R2 of 0.001-0.146. The implementable residue is the reopen condition's own collapse clause, a static content verdict, which landed as `DeepEffort`.
 
+### The deep-row verdict's job sample (R138)
+
+R135 resolved the deep rows' effort class at each state's first matching entry over that state's own window head, and the window head is the job's strip head only while the job window stays below the frame length. The rows 20-22 carry a 16 to 64 MiB strip, and rows 16-19 widen each job's window to the frame prefix when the opt LDM feed arms (`ldm_head_parses`: 128 sampled distinct bytes plus one strided 8-gram collision). On the non-feed rows the in-driver resolve therefore already samples the strip head per job. This lane priced the two forms the round's question named: the caller-pinned frame head, and an explicit strip-head sample at the job prefill site (the rows 5-8 `consider_row_attempts` site), which applies the class before the prefill instead of at the first matching entry.
+
+Four 32 MiB fixtures were emitted through `emitframe` at level 16 with checksum on, `--workers 1` for the frame-head (ST) form and `--workers 4,8` for the job forms (the two worker counts share the 4 MiB capture grid, so their frames are identical). `narrowjson` is 8 KiB of the 16-symbol skewed class followed by `json.raw`'s body; `jsonnarrow` is 8 KiB of json followed by skewed's body; `dllskew` is 128 KiB of `dll32.raw` followed by skewed's body, the constructed feed-armed class; `dlljson` is 128 KiB of dll followed by json.
+
+| fixture | w1 (frame head) | w4 current | w4 prefill-site sample |
+|---|---:|---:|---:|
+| narrowjson | 4,711,557 | 4,623,040 | 4,628,967 |
+| jsonnarrow | 16,811,340 | 16,789,340 | 16,792,307 |
+| dllskew | 16,784,310 | 16,784,620 | 16,764,301 |
+| dlljson | 4,616,121 | 4,604,011 | 4,604,011 |
+
+The pinned frame head is refused by the first row: the per-job resolve is 1.91 percent denser at the ST twin on a narrow 8 KiB prefix followed by json, and the MT job split explains 0.26 percent of it in the same direction (`dlljson` 4,616,121 to 4,604,011), so the per-job sample keeps a lead of at least 1.6 percent. The pin is the only form that makes the two grids agree, and the agreement it buys costs that lead on exactly the mixed frame the question exists for. The prefill-site sample is refused by the third row and by the corpus: it reads 16,764,301 against the frame-head current's 16,784,620, 0.12 percent under the 0.3 percent bar, and it costs the classes the in-driver resolve already samples: corpus `skewed.l16` mt4 reads 16,785,662 against 16,782,298 (+3,364 B sparser; `--workers 4` equals 8), `narrowjson` +5,927 B and `jsonnarrow` +2,967 B against the current resolve. The mechanism is the prefill itself: the early class change resizes the tables before the strip fill, where the in-driver resolve re-applies after the Opt fill, so the chain row scans a differently filled table. The sample's own price is not the blocker: `sampled_distinct` over the 8 KiB span is 1,638 strided byte reads (stride 5) and its bitmap, a few microseconds per job. The wall on the feed-armed class does move with the row swap, 3.8 s to 1.15 s at w4 (3.3x), so a bar that priced wall would take the form; the byte-identity half of the gate refuses it because the form also moves an already-per-job corpus cell.
+
+Reopen condition: a shape whose narrow body loses at least 0.3 percent to the level's own row under a feed-armed frame head (skewed measures 0.17 to 0.19 percent across rows 16-22, so the class needs a new shape), or a strip-head sample form that leaves the non-feed cells' prefill timing and bytes intact.
+
 ## LDM integration
 
 ### Distance-keyed extension memoization

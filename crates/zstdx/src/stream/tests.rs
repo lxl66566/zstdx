@@ -3288,9 +3288,13 @@ fn open_balanced_armed_frame_leaves_no_residue_on_the_pooled_core() {
 /// first encode's below-floor slots, and the origin advance must kill
 /// them there exactly as it does within one frame. The fixture keeps the
 /// far class alive (a wide-alphabet head that parses, unit twins at a
-/// 5 MiB lag — beyond the 4 MiB chain reach, so only the strip-riding
-/// LDM can serve them): the far-dead frame must lose those twins and
-/// land larger, which pins that the floor left the LDM ingestion whole.
+/// 5 MiB lag, beyond the chain row's 4 MiB reach and inside the row
+/// twin's 16 MiB): the far-dead frame's cap follows the storage its jobs
+/// parse, so it keeps those twins and lands within a small delta of the
+/// alive frame. A second fixture places its twins past the row reach (a
+/// 17 MiB lag, inside the whole-window strip) and the dead frame must
+/// lose them. Together the two legs pin that the floor left the LDM
+/// ingestion whole and that the cap still stations the storage's reach.
 #[cfg(all(test, feature = "std"))]
 #[test]
 fn far_alive_strip_floor_pool_sequence_roundtrips() {
@@ -3304,40 +3308,52 @@ fn far_alive_strip_floor_pool_sequence_roundtrips() {
         state
     };
     let mut random = |len: usize| (0..len).map(|_| (rand() & 0xff) as u8).collect::<Vec<_>>();
-    // Head: four mutated copies of a wide-alphabet random span (the
-    // 256 KiB-lag repeats make the head parse, keeping the far class
-    // alive), then five mutated copies of a 5 MiB unit (the beyond-reach
-    // twin class). One mutated byte per 4 KiB keeps every twin real for
-    // the LDM split pass while no copy is byte-exact.
-    let head = random(256 * 1024);
-    let unit = random(5 * mib);
-    let mut data = Vec::with_capacity(4 * head.len() + 5 * unit.len());
-    for (src, copies) in [(&head, 4u32), (&unit, 5u32)] {
-        for copy in 0..copies {
-            for (i, &b) in src.iter().enumerate() {
-                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+    // A wide-alphabet random span tiled once per phase entry: the bytes
+    // at each phase's 4 KiB offsets carry the XOR, so copies whose phases
+    // agree stay real twins for the far-repeat screen's strided samples
+    // while no two copies are byte-exact.
+    let tiled = |unit: &[u8], phases: &[usize]| {
+        let mut out = Vec::with_capacity(phases.len() * unit.len());
+        for &phase in phases {
+            for (i, &b) in unit.iter().enumerate() {
+                out.push(if i % 4096 == phase % 4096 {
                     b ^ 0x5a
                 } else {
                     b
                 });
             }
         }
-    }
-    let hint = crate::InputShape {
-        len: Some(data.len() as u64),
-        window_log: None,
+        out
     };
-    let encode = |ldm: crate::LdmMode| {
+    // Head: four mutated copies of a 256 KiB span (a wide alphabet the
+    // storage verdict and the head screen read), then five mutated copies
+    // of a 5 MiB unit (the beyond-chain-reach twin class); its first and
+    // last copies share a mutation phase, so the far-repeat screen's
+    // strided samples read their 20 MiB lag and keep the class alive.
+    let head = tiled(&random(256 * 1024), &[0, 1024, 2048, 3072]);
+    let inside = [
+        head.clone(),
+        tiled(&random(5 * mib), &[0, 1024, 2048, 3072, 0]),
+    ]
+    .concat();
+    // The same head, then two copies of a 17 MiB unit sharing a phase:
+    // past the row twin's 16 MiB reach and inside the whole-window strip.
+    let beyond = [head, tiled(&random(17 * mib), &[0, 0])].concat();
+    let encode = |data: &[u8], ldm: crate::LdmMode, workers: u32| {
+        let shape = crate::InputShape {
+            len: Some(data.len() as u64),
+            window_log: None,
+        };
         let mut sink = Vec::new();
         let mut enc = write::Encoder::with_options(
             &mut sink,
             EncoderOptions::new(Level::from_zstd(9))
-                .workers(16)
-                .with_input_shape(hint)
+                .workers(workers)
+                .with_input_shape(shape)
                 .long_distance_matching(ldm),
         )
         .unwrap();
-        write_in_chunks(&data, 128 * 1024, &mut enc);
+        write_in_chunks(data, 128 * 1024, &mut enc);
         enc.finish().unwrap();
         sink
     };
@@ -3345,26 +3361,41 @@ fn far_alive_strip_floor_pool_sequence_roundtrips() {
     // the tail job's strip spans ~14 MiB — well past the 4 MiB reach the
     // floor rests on, and the finish tail's shared-prefix build runs the
     // floored continuation fills on the same frame.
-    let alive = encode(crate::LdmMode::Auto);
-    let pooled = encode(crate::LdmMode::Auto);
+    let alive = encode(&inside, crate::LdmMode::Auto, 16);
+    let pooled = encode(&inside, crate::LdmMode::Auto, 16);
     assert_eq!(
         alive, pooled,
         "the pooled second encode must repeat the bytes"
     );
-    assert_eq!(bulk::decompress(&alive, data.len()).unwrap(), data);
+    assert_eq!(bulk::decompress(&alive, inside.len()).unwrap(), inside);
     #[cfg(feature = "std")]
     {
         let mut decoded = Vec::new();
         zstd::stream::copy_decode(alive.as_slice(), &mut decoded).unwrap();
-        assert_eq!(decoded, data, "libzstd must decode the floored-strip frame");
+        assert_eq!(
+            decoded, inside,
+            "libzstd must decode the floored-strip frame"
+        );
     }
-    let dead = encode(crate::LdmMode::Disable);
-    assert_eq!(bulk::decompress(&dead, data.len()).unwrap(), data);
+    let dead = encode(&inside, crate::LdmMode::Disable, 16);
+    assert_eq!(bulk::decompress(&dead, inside.len()).unwrap(), inside);
     assert!(
-        dead.len() > alive.len() + data.len() / 16,
-        "the far-dead frame must lose the beyond-reach twins: {} vs {}",
+        dead.len() <= alive.len() + inside.len() / 1024,
+        "the far-dead frame must keep the in-reach twins: {} vs {}",
         dead.len(),
         alive.len()
+    );
+    // Job zero spans the whole beyond frame at two workers, so the
+    // far-repeat screen reads both copies and keeps the class alive.
+    let alive_far = encode(&beyond, crate::LdmMode::Auto, 2);
+    let dead_far = encode(&beyond, crate::LdmMode::Disable, 2);
+    assert_eq!(bulk::decompress(&alive_far, beyond.len()).unwrap(), beyond);
+    assert_eq!(bulk::decompress(&dead_far, beyond.len()).unwrap(), beyond);
+    assert!(
+        dead_far.len() > alive_far.len() + beyond.len() / 16,
+        "the far-dead frame must lose the past-reach twins: {} vs {}",
+        dead_far.len(),
+        alive_far.len()
     );
 }
 

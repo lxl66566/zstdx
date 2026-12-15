@@ -1,12 +1,13 @@
 ---
 id: mt-disable-strip-cap
-description: "The explicit Disable stream entry keeps the chain strip cap on row-storage heads"
-status: open
+description: The explicit Disable stream entry keeps the chain strip cap on row-storage heads
+status: done
 priority: 2
 type: task
 tags: [encode, mt, stream, ldm]
 created_at: 2026-12-12T00:00:00Z
-updated_at: 2026-12-12T00:00:00Z
+updated_at: 2026-12-11T16:37:34.06092711Z
+done_at: 2026-12-11T16:37:34.06092711Z
 ---
 R138-E made the far-dead strip cap follow the frame storage's search domain (`BALANCED_ROW_REACH`, 16 MiB, when the level-9 storage verdict took the row twin) for the screen-resolved dead class, which took textreal's open w4 cell from 10,452,232 to 10,403,985 B against its bulk twin's 10,442,324. `LdmMode::Disable` starts the frame dead without running the screens (`FarClass::Disabled`) and still caps at `strip_for_choice`, the stock 4 MiB chain domain, while its jobs parse the same row twin: a Disable frame on a text-class head drops emittable candidates behind 4 MiB exactly as the screened class did.
 

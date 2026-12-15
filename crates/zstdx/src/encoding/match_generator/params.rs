@@ -493,10 +493,11 @@ pub(crate) enum LdmArming {
     #[cfg(feature = "std")]
     JobPrefix,
     /// A streaming job on a far-dead frame (both far-class screens
-    /// rejected it, see `encoder_mt`'s `FarClass`): every job's strip
-    /// caps at the row's chain reach, so no beyond-reach history exists
-    /// to source a far candidate — LDM never arms. Constructed by the
-    /// std-gated stream mt path only.
+    /// rejected it, or the explicit `Disable` started the frame
+    /// far-dead; see `encoder_mt`'s `FarClass`): every job's strip caps
+    /// at the frame storage's search domain, so no beyond-reach history
+    /// exists to source a far candidate — LDM never arms. Constructed by
+    /// the std-gated stream mt path only.
     #[cfg(feature = "std")]
     FarDead,
     /// The reach probe's parses: the keep parse's span sits below the

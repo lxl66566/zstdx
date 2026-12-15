@@ -98,14 +98,14 @@
 //! staging, the dictionary mid-size engagement, the finish tail's shared
 //! prefix fill and the far-class screens (the frame starts far-dead: the
 //! strip's only beyond-reach reader is LDM, off in every job, so the
-//! reach cap is free and the screens never run) — with every job parsing
-//! `params.ldm = false`. `Enable` keeps the window half (the 27 raise
-//! rides the shape from the options) and forces the far source on per
-//! job; the fast-row screen capture stands down under it exactly as the
-//! bulk dispatch's does, while the chain rows' mid-size capture keeps
-//! its own stock bars and the far-class screens keep running (their
-//! verdicts are content-pure). Sanctioned divergences from the bulk
-//! modes: an open-ended stream has no length to band-check, so `Enable`
+//! reach cap follows the frame storage's search domain and the screens
+//! never run) — with every job parsing `params.ldm = false`. `Enable`
+//! keeps the window half (the 27 raise rides the shape from the options)
+//! and forces the far source on per job; the fast-row screen capture
+//! stands down under it exactly as the bulk dispatch's does, while the
+//! chain rows' mid-size capture keeps its own stock bars and the
+//! far-class screens keep running (their verdicts are content-pure). Sanctioned divergences from
+//! the bulk modes: an open-ended stream has no length to band-check, so `Enable`
 //! declares the unclamped raised window before any content exists (the
 //! ST unpledged entry's own shape), and the unpledged stream keeps its
 //! pre-existing divergence on the full-window band (the pledged frames
@@ -231,20 +231,17 @@ enum FarClass {
     /// The frame shows a paying far class (or the row screens no cap at
     /// all): strips keep the whole window.
     Alive,
-    /// Both screens rejected the far class: strips cap at `strip_reach`,
-    /// the frame storage's search domain, and job LDM disarms for the
-    /// frame.
+    /// The frame runs no strip-riding far class: both screens rejected
+    /// it, or an explicit `Disable` started the frame far-dead without
+    /// running them. Strips cap at `strip_reach`, the frame storage's
+    /// search domain, and job LDM disarms for the frame.
     Dead { strip_reach: usize },
-    /// An explicit `Disable` starts the frame far-dead without running
-    /// the screens: strips keep the stock chain cap and no job parses
-    /// LDM.
-    Disabled,
 }
 
 impl FarClass {
     /// Whether the frame runs no strip-riding far class.
     fn dead(&self) -> bool {
-        matches!(self, Self::Dead { .. } | Self::Disabled)
+        matches!(self, Self::Dead { .. })
     }
 }
 
@@ -1922,15 +1919,7 @@ impl MtEncoderCore {
             // verdict class the cap is byte-exact by the FarClass
             // argument (the LDM candidates never won there), so the dict
             // stream keeps matching the bulk dict frame's reach strips.
-            // An explicit Disable starts the frame far-dead: the strip's
-            // only beyond-reach reader is LDM, off in every job under the
-            // mode, so the cap is free (byte-exact by the FarClass
-            // argument) and the screens themselves never run.
-            far_class: if ldm_mode == crate::LdmMode::Disable {
-                FarClass::Disabled
-            } else {
-                FarClass::Pending
-            },
+            far_class: FarClass::Pending,
             deep_ldm: DeepLdm::Pending,
             opt_feed: OptFeed::Pending,
             feed: None,
@@ -2921,37 +2910,58 @@ impl MtEncoderCore {
     /// for strips until the span shows the class dominating it. A wrapped
     /// buffer (frame head gone) or a short-of-span resolve keeps the
     /// stock strip.
+    ///
+    /// An explicit `Disable` starts the frame far-dead without running
+    /// either screen: no job parses LDM under the mode, so the strip's
+    /// beyond-reach history has no reader by decree. Its cap follows the
+    /// frame storage exactly as the screened class's does.
     fn resolve_far_class(&mut self) {
         if !matches!(self.far_class, FarClass::Pending) {
             return;
         }
         self.far_class = FarClass::Alive;
-        if self.job_ldm != LdmArming::Job
-            || self.choice == ReachChoice::Shrink
-            || !MatchGeneratorDriver::spf_strip_fill(self.level, self.shape)
-            || self.buf_base != 0
+        let disabled = self.ldm_mode == crate::LdmMode::Disable;
+        if !disabled
+            && (self.job_ldm != LdmArming::Job
+                || self.choice == ReachChoice::Shrink
+                || !MatchGeneratorDriver::spf_strip_fill(self.level, self.shape)
+                || self.buf_base != 0)
         {
             return;
         }
         // The frame storage's verdict resolves with the class: the dead
         // class caps the strips at that verdict's search domain (see
         // `strip_span`), and no strip may be borrowed before it.
-        self.frame_bal_head();
-        if self.far_screens_dead(self.choice) {
-            let strip_reach = match self.bal_store {
-                FrameBalStore::Row(_) => BALANCED_ROW_REACH,
-                FrameBalStore::Pending | FrameBalStore::Chain => {
-                    MatchGeneratorDriver::strip_for_choice(
-                        self.level,
-                        self.shape,
-                        self.choice,
-                        self.bt_domain.unwrap_or(BtDomain::Far),
-                    ) as usize
-                },
-            };
+        let strip_reach = if self.buf_base == 0 {
+            self.dead_strip_reach()
+        } else {
+            self.chain_strip_reach()
+        };
+        if disabled || self.far_screens_dead(self.choice) {
             self.far_class = FarClass::Dead { strip_reach };
             self.job_ldm = LdmArming::FarDead;
         }
+    }
+
+    /// The search domain of the frame storage a job parses, read from the
+    /// same verdict [`Self::frame_bal_head`] hands it.
+    fn dead_strip_reach(&mut self) -> usize {
+        self.frame_bal_head();
+        match self.bal_store {
+            FrameBalStore::Row(_) => BALANCED_ROW_REACH,
+            FrameBalStore::Pending | FrameBalStore::Chain => self.chain_strip_reach(),
+        }
+    }
+
+    /// The chain row's search domain at the frame's own class: the reach
+    /// a frame whose storage verdict is unreadable keeps.
+    fn chain_strip_reach(&self) -> usize {
+        MatchGeneratorDriver::strip_for_choice(
+            self.level,
+            self.shape,
+            self.choice,
+            self.bt_domain.unwrap_or(BtDomain::Far),
+        ) as usize
     }
 
     /// Whether the frame is an unpledged deep-band subject (see
@@ -3287,14 +3297,6 @@ impl MtEncoderCore {
     fn strip_span(&self) -> usize {
         match self.far_class {
             FarClass::Dead { strip_reach } => self.overlap.min(strip_reach),
-            // The mode's own dead entry never ran the screens; its cap is
-            // the stock chain domain of the choice the probe resolved.
-            FarClass::Disabled => self.overlap.min(MatchGeneratorDriver::strip_for_choice(
-                self.level,
-                self.shape,
-                self.choice,
-                self.bt_domain.unwrap_or(BtDomain::Far),
-            ) as usize),
             FarClass::Pending | FarClass::Alive => self.overlap,
         }
     }
@@ -4986,7 +4988,9 @@ mod tests {
     /// not the chain row's: the level-9 storage verdict's row twin reads
     /// 16 MiB, so a dead frame whose jobs parse that twin keeps its reach
     /// (the stock 4 MiB chain domain would drop emittable candidates),
-    /// while a narrow-alphabet frame keeps the chain and its cap.
+    /// while a narrow-alphabet frame keeps the chain and its cap. The
+    /// explicit `Disable` entry starts the frame far-dead without the
+    /// screens and reads the same reach.
     #[test]
     fn far_dead_strip_caps_at_the_frame_storage_reach() {
         let _mem = heavy_mem(HeavyMem::Mid);
@@ -5003,8 +5007,12 @@ mod tests {
                 })
                 .collect()
         };
-        let dead = |data: &[u8]| {
-            let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        let dead = |data: &[u8], mode: crate::LdmMode| {
+            let mut core = MtEncoderCore::new(
+                &EncoderOptions::new(Level::Balanced)
+                    .workers(4)
+                    .long_distance_matching(mode),
+            );
             core.write(data).unwrap();
             let row = core.frame_bal_head().is_some();
             core.resolve_far_class();
@@ -5013,10 +5021,93 @@ mod tests {
         };
         // 64 symbols: the RowHead band, below the head screen's 128-symbol
         // bar (so the class dies).
-        assert_eq!(dead(&alphabet(64)), (true, BALANCED_ROW_REACH));
+        assert_eq!(
+            dead(&alphabet(64), crate::LdmMode::Auto),
+            (true, BALANCED_ROW_REACH)
+        );
         // 40 symbols: the storage verdict keeps the chain, whose search
         // domain is the stock 4 MiB reach.
-        assert_eq!(dead(&alphabet(40)), (false, 4 * mib));
+        assert_eq!(dead(&alphabet(40), crate::LdmMode::Auto), (false, 4 * mib));
+        assert_eq!(
+            dead(&alphabet(64), crate::LdmMode::Disable),
+            (true, BALANCED_ROW_REACH)
+        );
+        assert_eq!(
+            dead(&alphabet(40), crate::LdmMode::Disable),
+            (false, 4 * mib)
+        );
+    }
+
+    /// The explicit `Disable` entry's cap follows the frame storage in the
+    /// bytes, not only in the reach: a text-class (RowHead) head's jobs
+    /// parse the row twin, so the chain row's 4 MiB cap drops the 5 MiB
+    /// twins the row's 16 MiB search domain serves. The storage-reach
+    /// frame is the denser one and both decode.
+    #[test]
+    fn disabled_strip_cap_follows_the_frame_storage_reach() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mib = 1024 * 1024;
+        // A 70-symbol alphabet reads the text band (48-96 distinct bytes)
+        // in the 8 KiB storage sample.
+        let mut state = 0x5d5d_9e37_79b9_7f4au64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut bytes = |len: usize| (0..len).map(|_| (rand() % 70) as u8).collect::<Vec<_>>();
+        let head = bytes(256 * 1024);
+        // Five mutated copies of a 5 MiB unit: past the 4 MiB chain reach
+        // and inside the row twin's 16 MiB.
+        let unit = bytes(5 * mib);
+        let mut data = Vec::with_capacity(4 * head.len() + 5 * unit.len());
+        for (src, copies) in [(&head, 4u32), (&unit, 5u32)] {
+            for copy in 0..copies {
+                for (i, &b) in src.iter().enumerate() {
+                    let mutated = i % 4096 == (copy as usize * 1024) % 4096;
+                    data.push(if mutated {
+                        b ^ 0x5a
+                    } else {
+                        b
+                    });
+                }
+            }
+        }
+        let hint = InputShape {
+            len: Some(data.len() as u64),
+            window_log: None,
+        };
+        let encode = |reach: Option<usize>| {
+            let mut core = MtEncoderCore::new(
+                &EncoderOptions::new(Level::from_zstd(9))
+                    .workers(16)
+                    .with_input_shape(hint)
+                    .long_distance_matching(crate::LdmMode::Disable),
+            );
+            if let Some(reach) = reach {
+                // The chain row's stock cap the dead entry used to keep.
+                core.far_class = FarClass::Dead { strip_reach: reach };
+                core.job_ldm = LdmArming::FarDead;
+            }
+            core.write(&data).unwrap();
+            assert!(
+                core.frame_bal_head().is_some(),
+                "the fixture must take the row twin"
+            );
+            core.finish().unwrap();
+            undelivered(&core)
+        };
+        let storage = encode(None);
+        let chain = encode(Some(4 * mib));
+        assert_eq!(crate::bulk::decompress(&storage, data.len()).unwrap(), data);
+        assert_eq!(crate::bulk::decompress(&chain, data.len()).unwrap(), data);
+        assert!(
+            storage.len() + data.len() / 16 < chain.len(),
+            "the storage reach keeps the twins the chain cap drops: {} vs {}",
+            storage.len(),
+            chain.len()
+        );
     }
 
     /// The pledged chain-row capture's engagement predicate at its
