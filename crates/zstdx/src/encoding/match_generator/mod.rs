@@ -105,13 +105,15 @@ enum StripFill {
     Snapshot,
 }
 
-/// The postponed table half of a job strip prefill: a job whose blocks all
-/// gate never touches the search tables, so the per-job clear and the grid
-/// inserts the prefill would run are discarded work there. The first
-/// table-touching block runs [`MatchGeneratorDriver::flush_deferred_strip`].
-/// `data` is borrowed under the job view's own lifetime contract (the
-/// caller's buffer outlives the job, exactly like [`ExtWindow`]), so the
-/// fill here reads the strip span without waiting on a re-adopted window.
+/// The postponed table half and seed scan of a job strip prefill: a job
+/// whose blocks all gate never touches the search tables and never reads a
+/// job-start seed, so the per-job clear, the grid inserts and the strip-wide
+/// backward seed scan the prefill would run are discarded work there. The
+/// first table-touching block runs
+/// [`MatchGeneratorDriver::flush_deferred_strip`]. `data` is borrowed under
+/// the job view's own lifetime contract (the caller's buffer outlives the
+/// job, exactly like [`ExtWindow`]), so the fill here reads the strip span
+/// without waiting on a re-adopted window.
 #[derive(Clone, Copy)]
 struct DeferredStrip {
     data: *const u8,
@@ -479,8 +481,8 @@ pub struct MatchGeneratorDriver {
     /// frame-continuous parses only (a job-restart parse measurably used
     /// the lagged region's candidates).
     strip_parse: bool,
-    /// A job strip prefill whose table half waits for the job's first
-    /// table-touching block (see [`DeferredStrip`]): set by
+    /// A job strip prefill whose table half and seed scan wait for the
+    /// job's first table-touching block (see [`DeferredStrip`]): set by
     /// [`Self::prefill_job_strip`], consumed by [`Self::flush_deferred_strip`].
     deferred_strip: Option<DeferredStrip>,
     /// Dictionary frame on a chain or dfast row ([`Self::load_dictionary`]):
@@ -2613,7 +2615,7 @@ impl MatchGeneratorDriver {
     /// dll100-gated, see dev/negative).
     #[cfg(feature = "std")]
     pub(crate) fn prefill_job_strip(&mut self, data: &[u8], base: u64) {
-        self.defer_strip_table_fill(data, base);
+        self.defer_job_strip_prefill(data, base);
         self.prefill_window(data, base);
         if matches!(self.params.strategy, Strategy::Opt(_)) {
             let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
@@ -2626,14 +2628,15 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// Arm the table half of the prefill [`Self::prefill_job_strip`] runs
-    /// for the job's first table-touching block instead (see
-    /// [`DeferredStrip`]). The chain rows keep the eager fill: their grid is
-    /// reach-tailed ([`Self::chain_strip_floor`]) and their per-job epoch
-    /// advance rides it. The row family's grid spans the whole strip, and an
-    /// incompressibility-gated job reads none of it.
+    /// Arm the table half and the seed scan of the prefill
+    /// [`Self::prefill_job_strip`] runs for the job's first table-touching
+    /// block instead (see [`DeferredStrip`]). The chain rows keep the eager
+    /// fill: their grid is reach-tailed ([`Self::chain_strip_floor`]) and
+    /// their per-job epoch advance rides it. The row family's grid and seed
+    /// scan span the whole strip, and an incompressibility-gated job reads
+    /// neither.
     #[cfg(feature = "std")]
-    fn defer_strip_table_fill(&mut self, data: &[u8], base: u64) {
+    fn defer_job_strip_prefill(&mut self, data: &[u8], base: u64) {
         self.deferred_strip = match self.params.strategy {
             Strategy::Row(_) => Some(DeferredStrip {
                 data: data.as_ptr(),
@@ -2645,8 +2648,8 @@ impl MatchGeneratorDriver {
     }
 
     /// Run a deferred strip's table half (see [`DeferredStrip`]): the
-    /// per-job clear plus the grid inserts over the strip, in the order the
-    /// eager prefill ran them.
+    /// per-job clear, the grid inserts over the strip and the seed scan, in
+    /// the order the eager prefill ran them.
     #[cfg(feature = "std")]
     fn flush_deferred_strip(&mut self) {
         let Some(p) = self.deferred_strip.take() else {
@@ -2661,7 +2664,9 @@ impl MatchGeneratorDriver {
         // contract), and the prefill handed this driver that view's strip.
         let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
         if data.len() >= HASH_READ {
-            self.row_grid_fill(data, p.base, 0, data.len() - HASH_READ);
+            let last = data.len() - HASH_READ;
+            self.row_grid_fill(data, p.base, 0, last);
+            self.acquire_seed(data, last);
         }
     }
 
@@ -3752,7 +3757,8 @@ impl MatchGeneratorDriver {
                 // inserts: a period-long repeat riding the strip survives
                 // in its row only when the bucket stays quiet, so the
                 // strip keeps the seed path (dictionary fills are dense).
-                if grid == FillGrid::Strip && fill != StripFill::Snapshot {
+                // A deferred strip runs its seed scan in the flush.
+                if grid == FillGrid::Strip && fill != StripFill::Snapshot && !deferred {
                     self.acquire_seed(data, last);
                 }
             },

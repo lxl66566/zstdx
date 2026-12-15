@@ -821,3 +821,81 @@ fn pooled_opt_strip_fill_is_per_frame() {
         "the tiled head must resolve the ring"
     );
 }
+
+/// The MT job strip's deferred prefill (`DeferredStrip`) is per-job state on
+/// the pooled matcher: the prefill arms the strip span and the job's first
+/// table-touching block flushes the table half and the seed scan, so a job
+/// whose blocks all gate never flushes and leaves the span pending. A fresh
+/// process sees one frame, so the pooled contract needs an in-process
+/// sequence: at level 9, the ladder's only row storage, an incompressible
+/// payload whose jobs flush nothing alternates with a compressible one that
+/// flushes at its first block, and the sequence crosses the ladder's other
+/// storage classes on one thread. Every frame must equal the frame the same
+/// entry produces as its first frame on a fresh thread.
+#[test]
+#[cfg(feature = "std")]
+fn pooled_job_strip_deferral_is_per_frame() {
+    use crate::tests::mem_gate::{HeavyMem, heavy_mem};
+
+    fn bulk(payload: &[u8], opts: &crate::EncoderOptions) -> Vec<u8> {
+        crate::bulk::compress_with(payload, opts).unwrap()
+    }
+
+    fn stream(payload: &[u8], opts: &crate::EncoderOptions) -> Vec<u8> {
+        let mut enc =
+            crate::stream::write::Encoder::with_options(Vec::new(), opts.clone()).unwrap();
+        crate::io::Write::write_all(&mut enc, payload).unwrap();
+        enc.finish().unwrap()
+    }
+
+    type Entry = fn(&[u8], &crate::EncoderOptions) -> Vec<u8>;
+
+    // Three jobs at the level-9 floor: the later jobs adopt history strips.
+    // 54 MiB solo over the two payloads, their worker states and frames.
+    let _mem = heavy_mem(HeavyMem::Mid);
+
+    let len = 9 * 1024 * 1024 + 3;
+    // Every block of the random payload gates, so its jobs never flush. The
+    // template's jobs flush at their first block, and the run mix reaches
+    // both flush sites (its uniform runs under `skip_matching`).
+    let payloads = [
+        ("gated", shape("random", len)),
+        ("parsed", shape("text", len)),
+        ("mixed", shape("run_mix", len)),
+    ];
+    let cells: [(&str, Entry); 2] = [("bulk-mt", bulk), ("stream-mt", stream)];
+    // 1 and 3 cross the fast and dfast classes on the same pooled state.
+    for level in [1i32, 3, 9] {
+        let level = crate::Level::from_zstd(level);
+        for (name, encode) in cells {
+            let opts = crate::EncoderOptions::new(level).workers(4);
+            // The reference is the entry's first frame on its own thread:
+            // the worker-state pool is process-global, so it is emptied
+            // first, while the thread-local pools (the ST core, the stream
+            // buffers) start empty on a new thread.
+            let reference = |payload: &[u8]| {
+                let payload = payload.to_vec();
+                let opts = opts.clone();
+                std::thread::spawn(move || {
+                    crate::encoding::frame_compressor::clear_state_pool_for_tests();
+                    encode(&payload, &opts)
+                })
+                .join()
+                .unwrap()
+            };
+            let refs: Vec<Vec<u8>> = payloads.iter().map(|(_, p)| reference(p)).collect();
+            for round in 0..2 {
+                for ((kind, payload), want) in payloads.iter().zip(&refs) {
+                    let frame = encode(payload, &opts);
+                    assert!(
+                        &frame == want,
+                        "{name} l{}: {kind} frame at round {round}, {} against {}",
+                        level.as_i32(),
+                        frame.len(),
+                        want.len()
+                    );
+                }
+            }
+        }
+    }
+}

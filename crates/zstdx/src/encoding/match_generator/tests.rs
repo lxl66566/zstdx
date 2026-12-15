@@ -298,6 +298,43 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
     );
 }
 
+/// A job strip's deferred prefill (see [`super::DeferredStrip`]) holds a
+/// borrowed span in place of the job's tables: it is pending state on the
+/// pooled matcher, and a job whose blocks all gate never flushes it, so the
+/// frame's `reset` must drop it. A span that survives the frame would let
+/// the next frame's first flush read bytes whose owner is gone.
+#[cfg(feature = "std")]
+#[test]
+fn deferred_job_strip_dies_with_the_frame() {
+    // A wide alphabet resolves the storage verdict's row class (see
+    // `balanced_store`'s 96-symbol bar).
+    let mut s = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let data: Vec<u8> = (0..4 << 20).map(|_| (rand() >> 24) as u8).collect();
+    let mut d = MatchGeneratorDriver::new_direct();
+    d.reset(crate::Level::Balanced);
+    d.consider_balanced_store(&data[..8192], crate::Level::Balanced);
+    assert!(
+        matches!(d.params.strategy, super::Strategy::Row(_)),
+        "the fixture must resolve the row class"
+    );
+    d.prefill_job_strip(&data, 0);
+    assert!(
+        d.deferred_strip.is_some(),
+        "a row job strip arms the deferred prefill"
+    );
+    d.reset(crate::Level::Balanced);
+    assert!(
+        d.deferred_strip.is_none(),
+        "a pending strip must not cross a frame boundary"
+    );
+}
+
 /// The armed ramp's depth guarantee holds on the prefix-LDM path: a
 /// long-distance candidate whose source sits inside the band below the job
 /// start must drop at its split (its wholesale emission would be a shallow
