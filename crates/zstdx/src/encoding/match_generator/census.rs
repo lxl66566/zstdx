@@ -106,6 +106,18 @@ pub enum Ev {
     /// Packed-entry stores through `row_insert_fill` (covered fill, LDM
     /// catch-up and rep continuation).
     RowFill,
+    /// Row-family scan loop iterations (one per `start_matching_row` body
+    /// entry; the denominator of the speculation fractions).
+    RowSteps,
+    /// Loop iterations whose speculated `pos + 1` position the lazy walk
+    /// below searched first.
+    RowSpecLazy,
+    /// Loop iterations that missed the store gate and stepped one position,
+    /// so the speculated `pos + 1` position is the next scan position.
+    RowSpecStep1,
+    /// Loop iterations that missed the store gate and stepped further, so no
+    /// row was faulted for the next scan position.
+    RowSpecStepN,
     /// DUBT searches entered.
     DubtSearches,
     /// DUBT batch-sort descents (one per unsorted-chain candidate).
@@ -292,6 +304,18 @@ pub fn report() {
         row_fill,
         row_ins.saturating_sub(row_fill) as f64 / row_searches as f64,
         row_fill as f64 / row_ins.saturating_sub(row_fill).max(1) as f64,
+    );
+    let row_steps = get(Ev::RowSteps).max(1);
+    let spec_lazy = get(Ev::RowSpecLazy);
+    let spec_step1 = get(Ev::RowSpecStep1);
+    let spec_stepn = get(Ev::RowSpecStepN);
+    std::println!(
+        "census spec: steps={} used={:.3} lazy={:.3} step1={:.3} gone={:.3}",
+        get(Ev::RowSteps),
+        (spec_lazy + spec_step1) as f64 / row_steps as f64,
+        spec_lazy as f64 / row_steps as f64,
+        spec_step1 as f64 / row_steps as f64,
+        spec_stepn as f64 / row_steps as f64,
     );
     let dubt_searches = get(Ev::DubtSearches).max(1);
     let site_mean = |site: CmpSite| -> (f64, f64) {

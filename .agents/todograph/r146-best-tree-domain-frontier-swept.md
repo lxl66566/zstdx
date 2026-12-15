@@ -6,7 +6,7 @@ priority: 2
 type: decision
 tags: [encode, matchers, tree-rows, ratio, decision]
 created_at: 2026-12-14T11:04:33.464902825Z
-updated_at: 2026-12-14T12:19:01.953067783Z
+updated_at: 2026-12-14T14:51:14.219164268Z
 ---
 ## Current state
 
@@ -36,3 +36,12 @@ The lane's window closed with the machine lock held by another lane, so the 120-
 Full 120-cell `ratio` (six tiers x five core shapes x four modes, one pass per arm, `--parallel 6 --mt-workers 2`): geo-mean Delta% **+4.04 percent shipped against -4.08 percent at uniform arm 21** (worst cell text.best.stream-st -90.97), so the uniform point gives up 8.1 points of corpus lead. The shipped +4.04 is the source-tree corpus class and matches the R133-reconciled +4.02.
 
 Prose patch own sizes, shipped and patch in one session: textreal.best.bulk-st 10,031,681 -> 10,235,903 (+2.04 percent), textreal.best.stream-st byte-identical (unresolved class), text 620,501/620,504, json 4,635,395, jsonreal 2,865,174/2,865,177 all byte-identical, dll100 19,565,854 both arms and dll32 4,229,955 both arms. Eight-cell Best geo-mean +6.57 -> +6.30 percent. Owed by the landing round: the prose patch's bulk-mt and stream-mt walls, the controls' wall multiples and the full-ladder dumps.
+## Ladder-wide curve: the arm does not move the curve right (2026-12-14, curve lane)
+
+Base `2c8c6d69` (the 2 MiB far-sort cap is in it). Shipped and prose-`Dense`-21 binaries built once each (`zstdx-targets/r146-cv/zstdx-bench-shipped`, `zstdx-bench-prose`; patch `zstdx-targets/r146-m/r146-prose-dense-21.patch`), two position-balanced rounds, each arm's `matrix` + `ratio` batch in one exclusive hold. Record: `docs/src/dev/perf/matchers.md` 'The ladder-wide ratio-speed curve under the prose key (R146)'.
+
+Seven levels (1, 3, 6, 9, 13, 17, 19) x five payloads (textreal, text, jsonreal, json, dll100): every cell except `textreal.l13` is byte-identical between the arms and its wall delta is the binary-placement lottery (up to 20 percent on the level-9/19 cells). `textreal.l13` moves 10,066,586 to 10,235,903 B (+1.68 percent, D% +0.10 to -1.56) for 13 to 16 MiB/s, x1.137 to 0.999 (wall multiple 0.88, rounds 0.951/0.805). The recorded 0.72x does not reproduce because the cap already recovered most of the row's wall: shipped `textreal.best` reads x1.137 here against the pre-cap record's x1.276 to x1.385.
+
+At fixed ratio the shipped ladder is 1.8x faster than the arm's point (3.28:1 interpolates to 28 MiB/s between l9 3.23:1 at 61 MiB/s and l13 3.33:1 at 13 MiB/s); at fixed speed 16 MiB/s the ladder reads 3.32:1, 1.2 percent denser than the arm. The knee after the cap sits on the l9 to l13 step on every payload (0.0 to 3.5 points for 1.9x to 4.8x, negative on jsonreal) and the arm moves the endpoint only; the 48-cell `ratio` geo-mean reads +2.62 percent shipped against +2.58 percent at the arm.
+
+Status: the operator prices the row-level exchange (+1.68 points of frame for 13 to 16 MiB/s on `textreal` alone) against the ladder-level reading above. Nothing landed.

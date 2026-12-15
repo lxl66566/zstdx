@@ -716,6 +716,8 @@ impl MatchGeneratorDriver {
         macro_rules! scan_row {
             ($restart:lifetime, $gated:literal, $ldm:expr) => {
             let idx = (pos - win_base) as usize;
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowSteps, 1);
             let h = row_hash_at(win, idx, hash_log, ROW_LOG, width);
             // Pipelining of the next position's rows (the chain loop's
             // pre1): the tag and hash rows of the position the lazy walk
@@ -842,6 +844,15 @@ impl MatchGeneratorDriver {
                 // shapes).
                 miss_count += 1;
                 let step = 1 + (miss_count >> 2).min(255) as u64;
+                #[cfg(feature = "scan_census")]
+                census::add(
+                    if step == 1 {
+                        census::Ev::RowSpecStep1
+                    } else {
+                        census::Ev::RowSpecStepN
+                    },
+                    1,
+                );
                 pos += step;
                 continue $restart;
             }
@@ -857,6 +868,8 @@ impl MatchGeneratorDriver {
                 price_of((best_pos - win_base) as usize, best_cand)
             };
             if lazy_depth > 0 && best_len < 64 {
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::RowSpecLazy, 1);
                 let mut best_v =
                     lit_value(win, (best_pos - win_base) as usize, best_len, lit_lens);
                 'lazy: loop {
