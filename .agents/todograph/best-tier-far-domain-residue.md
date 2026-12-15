@@ -1,12 +1,12 @@
 ---
 id: best-tier-far-domain-residue
-description: The Best tier's far class sits at the 8 MiB knee; the residual axes are the far head table and the byte-identical body set
+description: The Best tier's far class sits at the 8 MiB knee; the far head table is priced and refused, leaving the body set and the operator's 4 MiB point
 status: open
 priority: 2
 type: task
 tags: [encode, matchers, tree-rows]
 created_at: 2026-12-10T09:24:17.001885801Z
-updated_at: 2026-12-10T09:24:17.001885801Z
+updated_at: 2026-12-11T06:01:26.854525245Z
 ---
 R135 lane B took rows 13-15's far repeat class from the stock 16 MiB geometry to the measured 8 MiB knee (docs/src/dev/perf/matchers.md, 'The Best tier's far-repeat tree domain at the 8 MiB knee'). jsonreal.best gains 13.7 percent of wall for +4.22 percent size and reaches x1.007 against libzstd at level 13; rows 14-15 read 13.1 and 15.9 percent for +4.28 and +4.33. The class's remaining axes, each with its recorded price in docs/src/dev/negative/matchers.md ('The Best tier's tree-domain candidates after the class rule'):
 
@@ -14,4 +14,4 @@ R135 lane B took rows 13-15's far repeat class from the stock 16 MiB geometry to
 - The far class's head table: 2^22 buckets, 16 MiB, four buckets per 8 MiB-domain position. A smaller head log moves which positions collide, so it is a second ratio trade with no measured frontier.
 - The byte-identical body set, all under the 3 percent cell bar: the fill's paired-slot store (about 1 percent), the find_best descent's dead ring prune (0.37 percent plus branches), its second block-end test (0.7 percent), the full-to-rep0 probe diet (up to 1.3 percent, moves bytes).
 
-Reopen the lane-class work when a tree form serves the same candidate set from a smaller footprint at byte identity, or when a far-class frontier point below the knee is authorized.
+Reopen the lane-class work when a tree form serves the same candidate set from a smaller footprint at byte identity, or when a far-class frontier point below the knee is authorized.R137 lane D measured the far class's head table and refused it. At 32 MiB level 13 the head bucket log H20..H24 crossed with the 4, 8 and 16 MiB domain logs: every size delta on the head axis is 0.001 to 0.012 percent (H24 buys 170/406/192 B on jsonreal/textreal/dll100, H20 costs 333/945/806), and the wall moves against the density sign on two of the three payloads (H24 is 0.4/10.4/0.5 percent slower, H20 3.6/7.9/8.9, H21 1.1/4.9/2.7, and H23 is the only equal-wall point at 0.999 on textreal while reading 5.2 and 1.9 percent slower on jsonreal and dll100). No cell clears the 2 percent bar at unchanged-or-better size. The axis sits at a flat residency optimum: the 16 MiB table already oversubscribes L3 beside the 64 MiB ring, so fewer buckets trade misses for a longer bucket chain and more buckets trade compares for resident footprint. The domain axis at H22 reproduces R134's frontier (0.870/1.000/1.165 on jsonreal, 1.000, 1.368, 1.549 on textreal), which is the session's calibration. The item's residual axes are now the byte-identical body set and the operator-level 4 MiB flip; the head table reopens only as a fewer-bytes bucket form at H22's collision count. Record: docs/src/dev/perf/matchers.md ('The Best tier's head-table and tree-domain frontier at the cell's scale'), docs/src/dev/negative/matchers.md ('The Best tier's head-table axis at the cell's scale').

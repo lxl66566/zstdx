@@ -43,6 +43,16 @@ A baseline worktree carries its own untracked `Cargo.lock`, and drift between it
 A follow-up command in the same shell bucket blocks until the locked bench finishes, and the queued command's client has long timed out, so its output is lost while the command still executes. A queued `rm` once deleted a finished matrix run's only output copy.
 
 Launch long locked benches detached with `nohup flock ... &`, poll from a separate session, and never queue cleanup commands into a bucket that might be blocked.
+
+## A long shared lock starves the exclusive benches
+
+
+`flock` can grant a new shared request while an exclusive lock waits, so a busy shared set starves the exclusive waiter. A measured lane that held `-s` through a 24-cell `prof enc` loop blocked two sibling lanes' `-x` matrices for minutes on the same box, and the co-tenants' test runs kept refilling the shared set, so the wait did not end when the loop did.
+
+Builds and tests take `-s` one command at a time. Every timed or CPU-bound measurement takes `-x`, including `prof enc`, `jobdecomp` and `small`, and a sweep splits into short windows that re-acquire between batches instead of one long holder. Prebuild outside the lock window.
+
+When an exclusive wait looks stuck, its `flock` line has no child and elapsed time keeps growing. List the actual holders with `ls -l /proc/<pid>/fd` over every process, then kill the offending holder by pid. Only your own lanes' holders are yours to kill; a co-tenant's test run is not.
+
 ## Tier-only gates hide off-tier rows
 
 

@@ -647,7 +647,12 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
     // and text x0.52->0.48 but costs size on every column (+0.4-0.6%
     // json, +0.5-0.8% text, +0.1-0.15% dll32, +0.2-0.3% dll100);
     // rowLog 5 on 11/12 and L12 at H22 both lose size and collapse the
-    // rungs onto their neighbors. The chain's link chase is latency-bound
+    // rungs onto their neighbors. The head tables sit one step under
+    // libzstd's H (21/21/22 against 22/22/23): the row's candidate
+    // collection is the tier's wall and its retention loss costs at most
+    // 0.14 percent of size on text and dll32, against 8.7 to 19 percent
+    // of wall on every column (see docs/src/dev/perf/matchers.md).
+    // The chain's link chase is latency-bound
     // (~66 cyc/step over a 4-6 MiB two-table working set); a row keeps its
     // 1<<rowLog
     // newest same-bucket candidates inside rowLog 5-6's 2-4 cache lines,
@@ -675,9 +680,9 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
         chain(21, 20, 1 << 26, 8, 2),
         1 << 22,
     ))),
-    row(22, 5, 1 << 22, 32, 2),
+    row(21, 5, 1 << 22, 32, 2),
+    row(21, 6, 1 << 22, 64, 2),
     row(22, 6, 1 << 22, 64, 2),
-    row(23, 6, 1 << 22, 64, 2),
     // 13: the Best tier: btlazy2 — the DUBT tree (O(1) fill, search-time
     // batch sort) under lazy2 selection, libzstd's L13-15 rows (S4/5/6,
     // searchLength 5, TL 32). Two deviations from the libzstd rows, both
@@ -1930,13 +1935,15 @@ const fn prove_ladder_geometry() -> usize {
 // The verdict axes are thirty cells (the btlazy domain verdict's dense
 // class tripled them; BtDomain cannot change row-strategy geometry — the
 // Near and Dense substitutions only touch Strategy::BtLazy rows — so the
-// count tripled exactly, 3 x 840). The walk is 30 x 53 x 23 cells: one
+// count tripled exactly, 3 x 1280, from 3 x 840 before rows 10-12 moved
+// their head table one log down and added same-row-count pairs at
+// different head spans). The walk is 30 x 53 x 23 cells: one
 // representative per source-length class times the windows that class can
 // clamp, so every cell with distinct geometry is walked once. The undeduped
 // 30 x 361 x 23 grid is what overran the const evaluator's
 // long_running_const_eval budget.
 const LADDER_ROW_COLLISIONS: usize = prove_ladder_geometry();
 const _: () = assert!(
-    LADDER_ROW_COLLISIONS == 2520,
+    LADDER_ROW_COLLISIONS == 3840,
     "row-geometry collision count moved: re-verify resize_tables' rows-kept lockstep branch"
 );

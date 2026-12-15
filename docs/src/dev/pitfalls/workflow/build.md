@@ -56,3 +56,11 @@ Clippy itself drifted a third way on 2026-10-24: a newer toolchain fired `manual
 This host's `/tmp` is tmpfs, so every dump directory, base-tree copy and bench binary under it is resident memory. The R135 gate ran beside three lanes: the dump pairs, the ratio sweep and the SIGKILLed test binaries took the 13 GB box past its ceiling and systemd-oomd killed the processes, which reads as a gate failure with no failing assertion (`test result: FAILED` plus `signal: 9, SIGKILL` in the suite log).
 
 Run the round gate with no lane building or measuring, and keep the footprint one dump pair: dump the base side, dump the new side, `diff -r`, then `rm -rf` both with literal paths before the next pair. `dump --stream --all-levels` alone is 1.4 to 1.7 GB per side. Three lanes were also each building a release, a debug and a paranoid profile in separate target directories at the same time, which is the other half of the ceiling; two concurrent lanes is the useful limit on this box, and each one should build with `CARGO_BUILD_JOBS` bounded and run its suites at `-j 1`.
+
+## kache's held floor makes its size cap unenforceable
+
+kache restores artifacts into `target/` by reflink, restricted hardlink or copy, and counts every blob that a live `target/` links as held. Eviction can only reclaim private bytes, so removing merged worktrees is the release path for held bytes. On this box the sum of the lane targets' held bytes alone passed the configured `local_max_size` (150 GiB), and the daemon then logged "periodic GC: size pass not due" at INFO for twelve days while the volume filled. `kache stats` states the split directly, and `kache doctor` reports nothing about a cap it cannot enforce.
+
+`kache clean -y --cache` clears the index only. Physical blob deletion rides the daemon's next GC pass, so a stopped daemon leaves the bytes in place; restart it and let the reconciliation pass run before expecting `du` to fall.
+
+Parallel lanes multiply all three terms: each worktree's release, debug and paranoid targets are held, each dump pair under the tmpfs `/tmp` is resident memory, and a six-lane burst re-holds the whole schedule. Two lanes is the useful concurrency limit here.

@@ -82,6 +82,65 @@ The idea was to port C's blind repeat of live FSE tables below 1000 sequences to
 
 The idea was exact fresh-table pricing in the dictionary-seeded FSE selection, building the normalized table and costing the histogram through its real probabilities instead of the entropy bound plus description term. No decision flips on the fixture's fast rows on 2026-09-18. On these small histograms the bound understates the fresh bitstream by a near-constant margin, so bound against exact moves both contenders together. The landed compare is decision-equal at a fraction of the cost.
 
+### Frame-level table plan
+
+The idea was a frame-level entropy plan: choose the block table modes across a frame's blocks behind a short lookahead instead of taking each block's local greed, so one description is paid and carried while the content holds. libzstd picks every block's sequence and literal tables from that block's own histogram, and this encoder ports the same shape, so the pattern is a hole in both.
+
+The census counts what the descriptions cost. Per-block records of the emitted mode and the description bits actually written, one single-threaded 32 MiB encode per cell, levels 9, 13 and 19 of json, text, jsonreal and textreal, checksums off, on 2026-12-11. A fresh sequence table writes its NCount stream, a repeat table writes nothing, and a fresh literal table writes its weight description. The counters lived behind a temporary feature that is out of the tree, so no encoder path changed.
+
+<!-- prettier-ignore -->
+| cell | frame B | blocks | sequences | seq desc B | literal desc B | total desc B | share | seq share | literal share |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| json.l9 | 4,661,008 | 273 | 1,369,223 | 1,434 | 4,104 | 5,538 | 0.119% | 0.031% | 0.088% |
+| json.l13 | 4,635,395 | 257 | 1,137,349 | 4,090 | 4,369 | 8,459 | 0.182% | 0.088% | 0.094% |
+| json.l19 | 4,519,442 | 318 | 1,119,899 | 6,167 | 1,752 | 7,919 | 0.175% | 0.136% | 0.039% |
+| text.l9 | 642,448 | 256 | 196,216 | 1,015 | 1,364 | 2,379 | 0.370% | 0.158% | 0.212% |
+| text.l13 | 620,501 | 256 | 184,076 | 1,032 | 1,341 | 2,373 | 0.382% | 0.166% | 0.216% |
+| text.l19 | 566,477 | 261 | 198,636 | 1,167 | 1,246 | 2,413 | 0.426% | 0.206% | 0.220% |
+| jsonreal.l9 | 2,829,985 | 256 | 664,390 | 13,448 | 17,869 | 31,317 | 1.107% | 0.475% | 0.631% |
+| jsonreal.l13 | 2,865,174 | 256 | 665,028 | 12,665 | 18,043 | 30,708 | 1.072% | 0.442% | 0.630% |
+| jsonreal.l19 | 2,631,253 | 290 | 723,983 | 15,792 | 14,715 | 30,507 | 1.159% | 0.600% | 0.559% |
+| textreal.l9 | 10,388,175 | 256 | 3,000,860 | 13,022 | 21,104 | 34,126 | 0.329% | 0.125% | 0.203% |
+| textreal.l13 | 10,031,681 | 256 | 2,777,761 | 12,535 | 21,299 | 33,834 | 0.337% | 0.125% | 0.212% |
+| textreal.l19 | 9,111,221 | 273 | 2,960,084 | 14,257 | 19,297 | 33,554 | 0.368% | 0.156% | 0.212% |
+
+The emitted modes, as predefined/fresh/repeat counts over the frame's blocks. The RLE mode never fired, and the literal column counts fresh tables, treeless blocks and blocks whose literals went raw or RLE (`LIT` records exist only past the entropy gate).
+
+<!-- prettier-ignore -->
+| cell | LL | ML | OF | literals fresh/treeless/other |
+|---|---|---|---|---:|
+| json.l9 | 1/39/233 | 1/13/259 | 1/32/240 | 220/52/0 |
+| json.l13 | 1/3/253 | 1/89/167 | 1/77/179 | 196/60/0 |
+| json.l19 | 1/36/281 | 1/147/170 | 1/25/292 | 174/143/0 |
+| text.l9 | 233/23/0 | 233/11/12 | 233/22/1 | 21/2/233 |
+| text.l13 | 233/23/0 | 233/12/11 | 233/21/2 | 21/2/233 |
+| text.l19 | 233/27/1 | 233/16/12 | 233/25/3 | 26/2/233 |
+| jsonreal.l9 | 0/144/112 | 0/174/82 | 0/209/47 | 256/0/0 |
+| jsonreal.l13 | 0/141/115 | 0/156/100 | 0/206/50 | 256/0/0 |
+| jsonreal.l19 | 0/239/51 | 0/204/86 | 0/237/53 | 289/1/0 |
+| textreal.l9 | 0/256/0 | 0/171/85 | 0/252/4 | 256/0/0 |
+| textreal.l13 | 0/255/1 | 0/151/105 | 0/253/3 | 256/0/0 |
+| textreal.l19 | 0/272/1 | 0/231/42 | 0/265/8 | 273/0/0 |
+
+The whole description budget is 0.12% to 0.18% of a json frame, 0.33% to 0.43% on the text and textreal axes and 1.07% to 1.16% on jsonreal. Its geo-mean over the twelve cells is 0.391%, and that is the plan's ceiling under the impossible assumption that table streams cost nothing: a plan that carries a table over blocks pays at least the block's own table stream cost and pays more wherever the carried table fits the block's histogram worse. The literal side shows the mechanism that caps it. A Huffman code is per symbol, so a table can only carry over a block whose symbols it already codes, and the level-13 cells reject the previous table on 191 of 256 json blocks, 254 of 256 jsonreal and 255 of 256 textreal. A plan that would make the previous literal table cover again has to build it over the frame's union alphabet.
+
+Every override was then measured end to end on the same cells, each one forcing one decision for the whole frame against the landed one:
+
+- Forcing the previous sequence table wherever it covers reads json l9 +1.285%, json l13 +0.059%, text l13 +0.965%, jsonreal l13 +0.560% and textreal l13 +0.271% larger.
+- Forcing a fresh sequence table reads +0.014% to +0.249% larger on every measured cell, json l9 +0.249%, json l13 +0.194%, json l19 +0.200%, text +0.026% to +0.033%, jsonreal +0.091% to +0.113%, textreal l9 +0.014%.
+- Forcing the predefined sequence table wherever it covers reads json l9 +21.71%, json l13 +18.53%, text l13 +16.07%, jsonreal l13 +9.83% and textreal l13 +16.30% larger.
+- Forcing a fresh literal table reads json l9 +0.009% and json l13 +0.017% larger, text l13 -0.006% smaller, and byte-equal on both real axes.
+- Building every literal table over the frame's union alphabet, which restores the previous table's coverage, reads json l9 -0.024% and json l13 -0.030% smaller, json l19 +1.082% larger, text -0.001% to +0.041% larger, jsonreal +0.162% to +0.246% larger and textreal +0.006% to +0.025% larger.
+- Pricing the fresh sequence table by its measured cost instead of the entropy bound reads +0.004% to +0.110% larger on all twelve cells.
+
+The last override is also the plan's own term made visible: the fresh sequence decisions cost 3 to 79 B more than repeating on their own block by measured cost on json, jsonreal and textreal, so moving every decision to its measured-cheaper side gains at the block and loses the frame, because the following blocks then compare against a stale table. The inter-block term the plan would exploit reads negative on every measured cell, and the two ways to change it, carrying longer or rebuilding sooner, are the two sequence overrides above, both larger.
+
+The plan's remaining form needs block k+1's histogram before block k's tables are written. The encoder stages one block at a time, so that form buffers a second block of sequences and literals per frame in flight, about 1 MiB at 128 KiB blocks, and forks the staging of the slice, stream and MT paths. The ceiling for that change is 0.39% geo-mean before a single stream bit of its own cost, so it stays out.
+
+A min-cost symbol-to-state assignment for the FSE table construction, the second candidate, is size-neutral by construction. An entry's width is its normalized probability's `deltaNbBits`, a per-symbol constant, and the spread only decides which states carry a symbol. No assignment moves one bit of the stream, so the cost dimension of that candidate is decode-side layout alone.
+
+Recorded as todo `r137-frame-entropy-plan-known-cost`: the one open slice is measured-cost repeat pricing inside a bounded tie band, where the extra table build is paid only on blocks whose decision can flip.
+
 ### Unconditional lazy+ selection on multi-block frames
 
 The idea was to port libzstd's unconditional lazy+ exact three-way sequence selection to multi-block no-dict frames at levels 6 and above everywhere, as C runs it. The experiment ran on 2026-09-23. On the 32 MiB corpus, json read l9 +4423, l13 +3179, l17 +2108 and l19 +6037 B, skewed read l13 +33, l17 -9823 and l19 -6926 B in a mixed result, and text l19 +2 B. On 1 MiB json, l9 and l19 read +68/+94 B. This encoder's parses fit repeated tables worse than libzstd's own, the no-dict twin of the dictionary-side finding. The heuristic's rebuild bias is ratio-safe on multi-block frames, and the exact arm stays gated to single-block frames of at most 128 KiB, where only the predefined or fresh choice diverges.

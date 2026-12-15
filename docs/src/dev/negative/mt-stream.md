@@ -305,7 +305,48 @@ Measured same-binary env-switched, three to four position-rotating rounds per ce
 
 The trade is content-dependent and content-blind. Text's parse is crossing-dominated, so amortizing one crossing over an 8 MiB body wins 14 to 30 percent and lands denser; json's is parse-dominated (the crossing is 29 percent of its job at w8 against 78 on text.ultra), so the worker-filling slice's parallelism is worth more than the amortization and the same change loses 18 to 25 percent. `dll100` is flat because the epoch job size governs its 100 MB tail slice already. The two deterministic verdicts this tree computes before the grid is built do not separate the winning cells from the losing ones: `json.best` and `text.best` both read `ldm` 0.00 ms with zero strip fills, and `json.ultra` and `text.ultra` both read seven strip fills with `ldm` 0.00, so the far-machinery arming is identical on both sides. The change also moves frame bytes at w8 and w16: the open MT stream cells' grid keys on the worker count by design, and the standard `dump --stream` gate at `--workers 4` cannot see it because every w4 cell already slices at the epoch job size (text.ultra w4 reads 566,502 B on both arms).
 
-Reopening needs a tail policy keyed on a statistic cheaper than the publisher's own verdict, such as the job's own fill-to-parse ratio measured on the first wave, and a size bar that prices the moved w8/w16 cells. The landing form would be `build_bounds`'s growing tail rule, the same site the stock worker-filling slice lives at.
+The reopen asked for a tail policy keyed on a statistic cheaper than the publisher's own verdict, such as the job's own fill-to-parse ratio measured on the first wave, at `build_bounds`'s growing tail rule. The entry below prices that reopen on every corpus shape and closes it: no pre-first-post head statistic carries the sign, and the 32 MiB cells have no first wave to adapt on.
+
+### The deep rows' tail slice content key
+
+Recorded 2026-12-13 (R137), closing the R135 reopen condition `r135-deep-row-tail-slice-key`. The epoch-size finish-tail slice is the bulk grid and its sign is content-dependent, so the reopen asked for a pre-first-post key on a cheaper statistic. This round priced the key against every shape the corpus holds and found none.
+
+Same-binary env-switched arm (epoch-size slice in place of the worker-filling one), position-rotating rounds, medians, `prof enc-stream-read <level> <iters> <file> <workers>` at 32 MiB unless noted, five iterations for the balanced cells and three for the slow deep ones:
+
+| cell | stock slice | epoch-size slice | wall | bytes |
+|---|---|---:|---:|---:|
+| text.ultra w8 | 566,531 B at 45 MiB/s | 566,499 at 51 | +14% | -32 |
+| text.ultra w16 | 571,045 at 38 | 566,499 at 49 | +30% | -4,546 |
+| text.best w16 | 623,059 at 100 | 620,725 at 120 | +19% | -2,334 |
+| skewed.ultra w8 | 16,782,290 at 2,080 | 16,782,232 at 2,518 | +21% | -58 |
+| zeros.ultra w8 | 1,030 at 4,171 | 1,030 at 5,438 | +30% | 0 |
+| random.ultra w8 | 33,555,206 at 1,851 | 33,555,206 at 2,259 | +22% | 0 |
+| json.best w8 | 4,635,764 at 374 | 4,635,766 at 267 | -28% | +2 |
+| json.ultra w8 | 4,526,397 at 11 | 4,524,877 at 9 | -18% | -1,520 |
+| textreal.ultra w8 | 9,319,545 at 10 | 9,226,087 at 8 | -20% | -93,458 |
+| jsonreal.ultra w8 | 2,661,585 at 25 | 2,646,718 at 19 | -24% | -14,867 |
+| dll100.best w8 (100 MB) | 19,554,291 at 52 | 19,554,291 at 51 | flat | 0 |
+| dll100.ultra w8 (100 MB) | 19,371,298 at 29 | 19,352,234 at 27 | -5% | -19,064 |
+
+The walls reproduce the R135 readings inside this box's spread and its byte columns match exactly. The gain class is `text`, `zeros`, `skewed` and `random`, the loss class is `textreal`, `json` and `jsonreal`, and `dll100` is flat. `textreal` refutes the prose-versus-record split the Best row's head statistic suggests: it is prose, it samples the wide alphabet, and it loses 20 percent at 93,458 B denser frames. Even `random` gains 22 percent with no matches and no redundancy at all.
+
+The candidate keys, all sampled from the frame head before any post:
+
+| shape | alphabet 8 KiB | alphabet 128 KiB | head class (128 KiB) | 4 MiB far screen | byte entropy 128 KiB | head ratio at l19 | arm |
+|---|---:|---:|---|---|---:|---:|---|
+| text | 67 | 99 | Dense | Sparse | 4.76 | 13.45% | +14 to +30% |
+| textreal | 69 | 129 | Dense | FarRepeats | 4.93 | 28.93% | -20% |
+| json | 38 | 39 | Near | Sparse | 4.64 | 13.61% | -18 to -28% |
+| jsonreal | 58 | 83 | Far | FarRepeats | 5.13 | 10.24% | -24% |
+| skewed | 16 | 16 | Near | Sparse | 4.00 | | +21% |
+| zeros | 1 | 1 | Near | Sparse | 0.00 | | +30% |
+| random | 250 | 256 | Dense | Sparse | 8.00 | | +22% |
+
+No column separates the arm's sign. The head class reads Dense on both `text` and `textreal` (the landed head-twin share runs 0.83 to 0.88 percent against 0.34, both under the far bar). The alphabet carries `json` (38) and it carries `textreal` (69) with `text` (67). The 4 MiB far screen rejects `text` and `json` alike and arms the losing `textreal` and `jsonreal`. Byte entropy at 128 KiB reads 4.23 on `dll100`, 4.64 on `json`, 4.76 on `text`, 4.93 on `textreal` and 5.13 on `jsonreal`. The head's own l19 ratio reads 13.45 percent for `text` against 13.61 for `json`, so even the head's compressibility misses the class, because the whole-stream ratios are 1.7 and 13.8 percent and only the tiled tail exposes the difference. `far_repeat_dominant` at 1, 2 and 4 MiB reaches reads false on every shape: its 4 KiB sample stride never aligns with `text`'s 2,932,084-byte tiling period, so the one cheap scan that prices far matches cannot see them.
+
+The item's second form, a slice that adapts to the job's fill-to-parse ratio after the first wave, has no wave to read on these cells. The deep rows' epoch job size is 8 MiB (opt and ultra) and 4 MiB (btlazy), so a 32 MiB open stream lands whole inside epoch zero at w8 and w16, `post_due` releases nothing before the stream end, and the tail slice is the entire grid. The first fill-to-parse evidence would come from the first tail job's own completion, which is a byte-deterministic statistic (its output ratio, 1.7 percent on `text` against 13.8 on `json`) available only after a mid-tail barrier.
+
+The split the arm actually follows is parse cost per byte against the per-job strip fill. The gain class holds the shapes that parse trivially (`zeros`, `skewed`) or find their matches at multi-megabyte distances (`text`'s 2,932,084-byte period, `random`'s empty parse over a pure tree walk), where one crossing per epoch-sized body is the whole cost. The loss class holds the shapes with many short near-local matches, where the parse per byte is what the worker-filling slice's parallelism serves. No microsecond-cost head byte statistic carries that split, so nothing landed.
 
 ## Open capture lattice
 
@@ -487,6 +528,16 @@ Segment-granular recycling — a ring or a segmented buffer where a wrapped segm
 The open stream's copy-on-swap landed on 2026-11-30 (see [mt-stream](../perf/mt-stream.md)): it is what the two priced forms above could not be, a wrap with no wait at all, bounded at two live generations by retiring the old one behind its pending readers. Two further forms were priced and dropped in the same round. An unbound retired set — swapping without waiting for the previous generation, three live generations on the dll400 l9 w16 write cell — measured 1446-1517 ms mean wall against the bounded form's 1390-1410, and it lets a pump that outruns its workers hold one generation per lap of un-drained input (a 3.5 GB field stream at a 2-3 GB/s pump would park gigabytes), so the bound stayed. Warming the spare's pages at stream start with a zero fill was dropped for the same reason: the 256 MiB write cost 13-17 ms per stream and pushed `huge_single_write_bounds_reserve` past the co-tenant memory budget, while the buffer pool already carries a faulted extent across streams and hands it to the swap through `take_pooled_buf`'s warm-marker length convention. The remaining priced residue is the copy's rate: it runs under the workers' memory load at 2-3 GB/s against the 15 GB/s the same bytes reach at quiescence, which is a property of the sharing, not of the copy form.
 
 Cadence geometry is byte-pinned. The publish cadence is the bulk plan's own (`windowed_plan_constants`, 28 MiB on this geometry) and the adoption is byte-invariant only in the snapshot boundary while the snapshot covers the job's window base, so the stream's publish list must stay the list the bulk adopters pick from; a sparser cadence saves snapshot clones without touching the barrier, and a denser one does not move the walk, which is the rate the posts follow. The burst admission is the pinned capture grid itself (16 MiB here, the bulk byte-identity contract), so the two-wave 16+9 schedule is not a policy the stream owns.
+
+### The wrap copy's rate under load: the NT-store kernel and the aliased ring
+
+R137 measured the copy-on-swap's live-tail copy against the worker load and priced two forms that would delete it. The landed form stands.
+
+The rate is the sharing. `jobdecomp --hint bench/big/dll400.raw --level balanced --workers 16 --iters 5` reads 46 to 84 ms of `wloop recycle` per stream, 192 MiB of laps in two calls. A temporary trace line per lap pairs each span with the in-flight count: the first lap copies 128 MiB in 51 to 64 ms at 16 jobs in flight, the second 64 MiB in 6 to 10 ms at 2 to 8, so the two laps of one stream differ by the workers' demand alone. The same copy alone on this box runs 12.7 to 13.0 ms per 192 MiB (14.8 to 15.1 GB/s), 34.1 ms under eight streaming threads (5.6) and 53.0 ms under sixteen (3.6). The lap's volume is the `movable_lo` floor, one `strip_span` (64 MiB on the deep band's whole-window strip) plus the buffered part of the unposted Growing epoch, so a smaller copy is a strip or epoch change and therefore a byte change.
+
+The read pump's NT-store kernel (`common::nt_copy`, the `NtSource` form) at the swap is byte-identical by construction and slower. The interleaved `matrix --mode enc-feed --file bench/big/dll400.raw --repeat 1 --workers 16 --level balanced` reads 274, 253 and 238 MiB/s for the stock build against 238, 232 and 247 for the NT build, -6 percent on three of three pairs, and the per-lap spans read flat to worse (51 to 72 ms against 24 to 67 for the first lap, both builds inside the pool-state spread). The kernel deletes the destination's read-for-ownership and forces its writeback into the span, so the saved half is not the bound.
+
+The aliased ring deletes the copy without the mirrored ring's second write. Two mappings of one allocation at a half-ring offset make every window of at most half the ring contiguous, so a lap becomes base arithmetic and the readers' bytes stay put; the input is written once and both mappings see it. It is refused unbuilt: it replaces the pooled `Vec` accumulate buffer (chunk copies, growth, the poison walls, the pool's carried extent) with an `mmap` double mapping, Linux-only, at twice the address space per stream. The copy it deletes is 46 to 84 ms of a 1431 to 1726 ms wall on the measured cell, and the same six iterations' feed-to-wall gap spreads 240 to 350 ms, so this host does not resolve the copy's wall share under the round's 2 percent bar.
 
 ### The X2 fill hoist's corpus-stream placement tax
 

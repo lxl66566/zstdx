@@ -11,7 +11,7 @@ The table lists the shipped rows. A tier is a named level band, and the numeric 
 | Uncompressed | 0 | raw blocks | none |
 | Fastest | 1 | fast: hash5 single-probe table | window 768 KiB, table 2^15 u32 with dense blocks scanning the low 2^13 half, `ml >= 6` threshold, miss step `(miss>>2).min(255)`, rep0 pre-probe and rep1 chain |
 | Fast | 3-5 | dfast: hash8 2^17 plus hash5 2^16 dual-table single probe | window 2 MiB (W21), four-anchor backfill after matches, stateless anchor miss step |
-| Lazy band | 5-12 | tagged row matcher with the chain scan's selection semantics, libzstd's `ZSTD_RowFindBestMatch` storage | 5-8: H19/H19/H20/H20, `BOUNDED(4,searchLog,6)` rowLog 4, attempts `1<<min(S,rowLog)` at 8/8/15/15, greedy/lazy/lazy/lazy2. 10-12: H22/H22/H23, rowLog 5/6/6, attempts 31/63/63, lazy2. `RowAttempts::{Stock,Light}` in `params.rs` halves the budget to 2/3/5/8 and 12/32/32 on a narrow-alphabet head verdict |
+| Lazy band | 5-12 | tagged row matcher with the chain scan's selection semantics, libzstd's `ZSTD_RowFindBestMatch` storage | 5-8: H19/H19/H20/H20, `BOUNDED(4,searchLog,6)` rowLog 4, attempts `1<<min(S,rowLog)` at 8/8/15/15, greedy/lazy/lazy/lazy2. 10-12: H22/H22/H23 one log down at H21/H21/H22 (R137), rowLog 5/6/6, attempts 31/63/63, lazy2. `RowAttempts::{Stock,Light}` in `params.rs` halves the budget to 2/3/5/8 and 12/32/32 on a narrow-alphabet head verdict |
 | Balanced | 6-9 | hash chain plus lazy, with LDM at windows of 64 MiB and above and frame-continuous inputs of 32 MiB and above | window W26, chain reach W22, H21, C20, depth 8, lazy2, u32 tables |
 | Best | 13-15 | btlazy2: lazy2 selection over the DUBT tree in `dubt.rs`, with LDM at frame-continuous inputs of 32 MiB and above | window W26, tree domain W22, H22-23, S4/5/6 search matching C's L13-15 rows, mls 5, literal-aware lazy margins |
 | Opt | 16-17 | btopt full port, with LDM at frame-continuous inputs of 32 MiB and above | window W26, tree domain W22-W23, far-class floor lifted to the window, H22, C22 (C -17's own ring) |
@@ -471,6 +471,32 @@ The attempts diet, landed on 2026-10-01, halves the row band's budget on narrow 
 Results on 32 MiB interleaved against zstd at the same numeric level: json reads x1.44, 1.53, 1.64 and 1.47 at l5-8 and 1.61, 1.63 and 1.58 at l10-12 before the diet, and 1.29, 1.26, 1.27 and 1.23 plus 1.25, 1.19 and 1.25 after. Sizes grow +2.7%, +4.1%, +4.1% and +0.9% and +0.9%, +0.4% and +0.4% against leads of -4.8%, -13.1%, -13.5% and -16.4% and -16.0%, -16.2% and -16.1% against zstd. Ratios read 5.86, 6.63, 6.75, 7.16, 7.18, 7.25 and 7.25 against zstd's 5.57, 5.76, 5.84, 5.99, 6.03, 6.08 and 6.08, so every row is double-digit denser except l5 at 5.2%. Small json payloads lose 8% to 27% speed at parity or better against zstd at 64K and 1M, with 1M l7 -11% bytes, and the 4K band adds 10 bytes or less inside the pre-existing small-payload trade class of the accepted l1-l3 band, with speed flat there.
 
 Every other corpus is byte-identical. Text, skewed, random, zeros, dll32 and dll100 are md5-equal to the stock build at every retuned row, and skewed's parse is attempts-insensitive because its rows sit at 2.00 whatever the budget, so the narrow verdict costs it nothing. Text's ladder x reproduces the base build in the clean-window guard matrix at l5, l7, l10 and l12 with 0.63, 0.52, 0.49 and 0.37 against the base's 0.61, 0.53, 0.49 and 0.37, and one interfered window read both sides down 2x to 3x with ±0.1 spreads and was discarded. The earlier snapshot's "rows 10-12 lose to row 9" flag is attribution rather than a parameter inversion, because the rows are strictly denser than row 9 on json at 7.24, 7.28 and 7.28 against 7.20. The 4x to 8x search volume from 31-63 attempts against the chain row's depth-8 walk over an LDM-fed W26 window is what bought that +0.5% to +1.1% density, and the diet converts the excess into speed while l7 and l8 still parse slower than l9 by design. Gates were a 120-cell tier sweep and full-ladder corpus dump byte-identical outside json, json single-thread, MT and stream frames at l5, l7, l10 and l12 roundtripping through the libzstd CLI, green debug, release and no-default-features tests, and a clean corruption smoke. The budget stays a per-frame constant by measurement: R79's per-block oracle bound found a real 3-15% iso-size time headroom spread over json, dll32 and dll100 rows, while every live search statistic correlates at 0.01-0.41 with the per-block profitable budget, so a feedback ladder has no signal to follow. The record is in the [matcher negative results](../negative/matchers.md).
+
+### The head table one step under libzstd (R137)
+
+Rows 10-12 carried libzstd's own head-table logs (H22/H22/H23) over 16, 16 and 32 MiB of entries, and the row's candidate collection is what the tier's wall pays: 31/63/63 attempts, each one a row mask scan and a verify over the collected tags. One head-log step down keeps the row width and the attempts, so the candidate set loses only what the doubled per-row churn evicts, while the table the scan walks moves into a smaller cache class.
+
+The sweep ran as a same-binary interleaved A/B against the stock row through a throwaway `ZSTDX_ROW_HASH` override in `params.rs` that was deleted with the landing. 32 MiB payloads, `--parallel 1`, three rounds a side, x is our time over libzstd's at the same numeric level in the same run, and speed is the pair's `stock_x / knob_x - 1`:
+
+<!-- prettier-ignore -->
+| cell | stock H | knob H | stock x | knob x | speed | size delta |
+|---|---|---:|---:|---:|---:|---:|
+| json.l10 | 22 | 21 | 1.200 | 1.013 | +18.5% | -0.005% |
+| json.l11 | 22 | 21 | 1.085 | 0.978 | +10.9% | -0.018% |
+| json.l12 | 23 | 22 | 1.158 | 0.938 | +23.5% | -0.010% |
+| text.l10 | 22 | 21 | 1.078 | 0.981 | +9.9% | +0.129% |
+| text.l11 | 22 | 21 | 1.057 | 0.958 | +10.3% | +0.140% |
+| text.l12 | 23 | 22 | 0.884 | 0.807 | +9.5% | +0.049% |
+| dll32.l10 | 22 | 21 | 1.184 | 1.032 | +14.7% | +0.116% |
+| dll32.l11 | 22 | 21 | 1.108 | 1.032 | +7.4% | +0.113% |
+| dll32.l12 | 23 | 22 | 1.133 | 0.831 | +36.3% | +0.025% |
+| skewed.l10-l12 | 22/22/23 | 21/21/22 | | | | byte-identical |
+
+The landing is rows 10-12 one head log under libzstd: `row(21, 5, 1 << 22, 32, 2)`, `row(21, 6, 1 << 22, 64, 2)` and `row(22, 6, 1 << 22, 64, 2)`. The deeper points measure larger on json and pay text's size: H20 at row 11 moves json's x 1.117 to 0.926 at -0.027% size and H19 at row 12 moves it 1.105 to 0.718 at -0.180%, while text pays +0.48% and +0.53% there, past the tier's bar. Json and text re-read on the landed binary at json.l10 1.046, json.l11 1.054, json.l12 1.032, text.l10 1.011, text.l11 0.977 and text.l12 0.824; dll32's l12 row is the landed reading against the A/B session's stock x.
+
+The table geometry moved the compile-time pin: `LADDER_ROW_COLLISIONS` reads 3840 (3 x 1280) from 2520 (3 x 840), because the new head logs put more row-level pairs on the same row count at different head spans. That is exactly the `resize_tables` rows-kept `rehead` branch the pin guards, and the branch moves the split and the row-head bytes together in both directions.
+
+Gates: the 120-cell `ratio` sweep reads geo-mean +4.03% against the recorded +4.02% with the six sweep tiers outside the edit, the skewed rows 10-12 are byte-identical, the rows 10-12 matrix cells read on json, text, skewed and dll32, and the debug, release, no-default-features and paranoid suites pass.
 
 ## Chain rows
 
@@ -1604,3 +1630,74 @@ Walls, position-alternating interleaved A/B of the two `--profile bench` builds 
 The cell converts at 0.34G cycles for the 0.874G removed instructions, one cycle per 2.6 — the same conversion the R133 compare cut measured, so the admission test was issuing under the count loop's slack and none of it was the bound. `text.best` is the one cell that reads slower, 1.4 percent on its 176 ms prof loop, whose own recorded per-round spread is 0.854 to 1.207; it is byte-identical, so the reading is the timer's resolution on a 30 ms matrix cell.
 
 Gates: bulk `dump --all-levels` 42 of 42, bulk `--workers 4` 42 of 42, `dump --stream --all-levels` 168 of 168 and the 120-cell `ratio` sweep byte table identical to the base build; the same bulk and stream ladders under `--profile paranoid` identical with every wall on. Suites at `-j 1`: 612 debug, 607 release, 331 no-default-features, 612 paranoid.
+
+### The Best tier's ladder pricing (R137)
+
+The R136 residue named the lazy ladder's fused per-candidate pricing as the Best rows' next lever, so this round priced it at the cell's scale before building anything. Whole-program callgrind on the full 32 MiB `textreal.raw` and `jsonreal.raw` at level 13, with a throwaway counter build on the same pass, reads the two cells at 14,040.6M and 5,529.4M instructions with the DUBT finder at 83.4 and 82.7 percent of them, and pins the events at 10,133,445 searches, 54,239,488 descent steps, 17,263,888 strictly improving candidates, 91,290,110 batch-sort steps and 23,411,306 fill positions on textreal.
+
+The pricing itself is 12.7 instructions per improving candidate: `lazy_price`'s `off > 3` row 115.0M and `scale_value`'s `s * len / 4` row 104.6M, 219.6M or 1.56 percent of the cell (jsonreal 13.5 per candidate, 41.7M, 0.75 percent). The booking around it that no table removes is 150.5M (the off-base row 51.8M, the argmax compare 34.6M, the candidate store 64.1M), and the driver's own pricing is another 351.7M (the literal scale's four gathers 205.2M, the store gate 79.7M, its argmax combine 66.8M), so everything the ladder prices with is 721.8M, 5.14 percent. The same events put the descent's volume on the compare (1,961.9M, 36.2 instructions per step), the two common-prefix bounds (918.5M), the ordering byte compares (636.5M), the ring-slot resolve (287.9M) and the two loop lines (533.8M).
+
+No form of the pricing cleared the round's bar, so nothing landed; the ceiling arithmetic, the per-candidate booking rows and the reopen condition are in [negative/matchers.md](../negative/matchers.md#the-best-tiers-fused-per-candidate-pricing-r137).
+
+### The DUBT descent's step census (R137)
+
+The descent's step volume is what the R137 ladder pricing left as the Best rows' reopen condition, so this lane pinned where a descent's steps sit rather than what they cost. Vehicle: one relaxed atomic add per event from a throwaway stat block in `dubt.rs`, deleted with the round, read on the same `--profile bench` build and the same single `prof enc 13 1` pass per shape over the full 32 MiB `bench/corpus/{textreal,jsonreal}.raw`. The instrument reproduces the R137 pinned events exactly where they overlap: 54,239,488 descent steps on textreal and 9,693,119 on jsonreal, so every share below divides the same denominators. Descents are counted at the sorted walk; the 13,420 textreal and 53,461 jsonreal `find_best` calls absent from the first row return on the rep path's early insert exit and never enter the walk.
+
+<!-- prettier-ignore -->
+| per descent, 32 MiB level 13 | textreal | jsonreal |
+|---|---:|---:|
+| descents reaching the sorted walk | 10,120,025 | 2,581,515 |
+| descent steps | 54,239,488 | 9,693,119 |
+| mean steps per descent | 5.360 | 3.755 |
+| steps after the descent's last argmax update | 20,666,315 (38.10%) | 4,316,698 (44.53%) |
+| steps whose count extended zero bytes past the carried bound | 17,885,546 (32.98%) | 3,125,840 (32.25%) |
+| compared extension bytes | 215,306,617 | 122,491,902 |
+| mean extension per step | 3.97 B | 12.64 B |
+| steps where the carried bound sits below the incumbent and the count then passes it | 14,684,497 | 2,742,213 |
+| descents carrying at least one such step | 8,861,939 | 1,856,846 |
+| descents whose argmax candidate is shorter than the longest visited length | 819,695 | 85,950 |
+| descents with no literal-offset candidate | 1,244,987 | 699,004 |
+| exits: budget / admission / `OPT_NUM` or block end | 89,563 / 10,030,230 / 232 | 21,509 / 2,558,668 / 1,338 |
+
+The step-count histogram, in descents per count, where the last bucket is the 16-compare budget:
+
+<!-- prettier-ignore -->
+| steps | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal | 1,069,070 | 791,164 | 803,624 | 870,027 | 948,293 | 989,941 | 962,920 | 874,333 | 745,541 | 603,348 | 464,485 | 339,674 | 238,118 | 160,438 | 103,865 | 65,621 | 89,563 |
+| jsonreal | 595,075 | 367,867 | 262,404 | 219,973 | 204,802 | 193,204 | 171,780 | 150,836 | 113,472 | 88,903 | 63,171 | 45,422 | 33,077 | 22,912 | 16,034 | 11,074 | 21,509 |
+
+The split by exit is the shape of the walk: 99.1 percent of descents end at the admission, i.e. at the tree leaf or the window floor, and 0.885 percent at the 16-compare budget, whose bucket count equals that exit count by construction. The `cidx <= prune_idx` ring prune never fires on either shape, which is R135's arithmetic read as an event. The walk is therefore the insertion path: its length is the tree's depth at that position, and the mean 5.360 is that depth. The 38.10 percent of steps after the last argmax update are the same insertion path's tail.
+
+Of the two counts a step pays, the extension is small and concentrated: the bound alone decides a third of the steps, and the whole descent extends 215.3M bytes over 54.24M steps on textreal. The argmax is not the longest visited candidate in 9.24 percent of the textreal descents that carry a candidate (4.57 percent on jsonreal), because the ladder prices length against the offset's class.
+
+The refusal that reads these numbers is in [negative/matchers.md](../negative/matchers.md#common-prefix-bounded-subtree-pruning-in-the-dubt-descent-r137).
+||||||| 64007fef
+
+### The Best tier's head-table and tree-domain frontier at the cell's scale (R137)
+
+R135 took the far repeat class's tree domain to 8 MiB and left the class's head table unpriced: 2^22 buckets of u32, 16 MiB, keyed on the same 5-byte tree hash as the ring. A smaller head log collides more positions into one bucket and loses chain links, a larger one cuts collisions at 16 MiB per log. This lane measured the two-dimensional frontier, head bucket log crossed with tree domain log, the Best tier's row 13 at 32 MiB, bulk single-thread, and took no point.
+
+Method: a throwaway `ZSTDX_BT_HASH_LOG`/`ZSTDX_BT_DOMAIN_LOG` probe overrode the btlazy rows' geometry after the frame class resolved, so one build covered every cell. Sizes come from one in-process sweep per payload. Wall is two locked sessions of `prof enc 13 1 <payload>` with one process per geometry, geometry order rotated per repetition inside each session, median of 6-10 readings per cell across the two sessions. The same-process spread is 2-5 percent on jsonreal and dll100 and up to 10 percent on textreal, so the sub-2-percent rows below sit inside the noise floor either way.
+
+Bytes against each payload's own stock geometry (delta, positive is sparser). The head log runs H20 to H24 at the class's domain; the table's own footprint runs 4, 8, 16, 32 and 64 MiB.
+
+<!-- prettier-ignore -->
+| payload, level 13 bulk ST | class | stock bytes | H20 | H21 | H22 | H23 | H24 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| jsonreal | Far, 8 MiB domain | 2,865,174 | +333 | +50 | 0 | -80 | -170 |
+| textreal | Dense, 4 MiB domain | 10,031,681 | +945 | +296 | 0 | -364 | -406 |
+| dll100 | Dense, 4 MiB domain | 19,565,854 | +806 | +350 | 0 | -164 | -192 |
+
+Wall medians at the class's own domain, seconds per 32 MiB (textreal 32 MiB, dll100 100 MiB) with the ratio to the stock row. jsonreal reads `Far` and its stock is H22 at the 8 MiB domain; textreal and dll100 read `Dense` and their stock is H22 at the 4 MiB domain.
+
+<!-- prettier-ignore -->
+| cell | H20 | H21 | H22 | H23 | H24 |
+|---|---:|---:|---:|---:|---:|
+| jsonreal.best | 0.740 (1.036) | 0.722 (1.011) | 0.714 (1.000) | 0.751 (1.052) | 0.717 (1.004) |
+| textreal.best | 3.311 (1.079) | 3.219 (1.049) | 3.070 (1.000) | 3.066 (0.999) | 3.388 (1.104) |
+| dll100.best | 3.689 (1.089) | 3.482 (1.027) | 3.389 (1.000) | 3.452 (1.019) | 3.407 (1.005) |
+
+The domain axis at H22 reproduces R134 and R135's frontier, which is the session's own calibration: jsonreal's 4, 8 and 16 MiB points run 0.870, 1.000 and 1.165 of the 8 MiB wall for +146,446, 0 and -115,909 B, and textreal's 4, 8 and 16 MiB points run 1.000, 1.368 and 1.549 for 0, -162,323 and -284,869 B. dll100 keys its domain to the compare-volume class, so its grid carries the head axis alone.
+
+No cell clears the 2 percent bar at unchanged-or-better size. The size side of the whole head axis spans 0.001 to 0.012 percent: H23 and H24 are the uniformly denser logs and buy 80, 364, 164 B and 170, 406, 192 B, H20 costs 333, 945 and 806 B, and the wall side moves against those signs on two of the three payloads. The refusal record and the reopen condition are in [negative](../negative/matchers.md#the-best-tiers-head-table-axis-at-the-cells-scale-r137).
