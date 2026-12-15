@@ -950,3 +950,56 @@ Per-site cycles inside the strip crossing, as shares of the symbol's own cycles:
 Per step the fill reads two lines that cannot share one: the candidate's ring link pair (36.3 percent of the symbol, one L2 or L3 line per step) and the compare's first window word (31.2 percent), i.e. 68 percent of the fill's cycles sit on two serialized loads. `textreal.ultra`'s fill prices at 151 cycles per step against `jsonreal.opt`'s 31, which is the ring's width and the strip's 8 MiB job scale against 32 MiB minus the job scale.
 
 The two load lines are what every cheaper-descent candidate has to reach, and the forms measured against them are in [negative](../negative/mt-stream.md#the-opt-rows-mt-strip-fill-descent-forms-r141).
+
+## The field cell after the strip cuts (R141)
+
+Recorded 2026-12-13. The FFI write-feed cells re-measured on the R141 tree: `matrix --mode enc-feed --file bench/big/dll400.raw --level 1,3,9,19 --workers 8,16 --parallel 1`, the 7-Zip caller shape (a srcSizeHint, no pledge, 128 KiB continue writes), default 500 ms budget, the harness's three (two for the l19 cells) rounds per cell on the shared host. `bench/big/dll400.raw` is four tiles of `dll100.raw`, so `--file bench/big/dll100.raw --repeat 4` runs the identical 400 MiB payload and reads the same frame bytes and the same walls.
+
+| cell | ours MiB/s | libzstd MiB/s | x | ours B / libzstd B |
+|---|---:|---:|---:|---|
+| dll400 l1 w8 | 1121 | 3065 | 2.734 | 195,773,696 / 191,764,300 |
+| dll400 l1 w16 | 1831 | 2495 | 1.394 | 195,911,725 / 191,764,297 |
+| dll400 l3 w8 | 1141 | 2005 | 1.758 | 120,236,764 / 131,149,883 |
+| dll400 l3 w16 | 2159 | 2149 | 1.002 | 120,330,316 / 131,149,883 |
+| dll400 l9 w8 | 232 | 434 | 1.830 | 72,541,987 / 94,212,818 |
+| dll400 l9 w16 | 272 | 513 | 1.891 | 72,737,377 / 94,212,818 |
+| dll400 l19 w8 | 27 | 27 | 1.006 | 74,893,516 / 79,500,794 |
+| dll400 l19 w16 | 36 | 43 | 1.192 | 76,602,926 / 79,500,794 |
+
+The l9 row is the cell: 272 MiB/s at w16 against the 513 the reference reads on this box, the class the field report's 250-against-479 line recorded. The frame bytes are the R141 tree's, the same bytes the bulk and stream ladders carry.
+
+`jobdecomp bench/big/dll400.raw --level balanced --workers 16 --modes stream-mt --hint` on this cell (two iterations) reads a mean wall of 1371 to 1433 ms over 48 jobs and an 18.4 to 18.7 s job sum. The write loop holds 1014 to 1154 ms of the wall: 151 to 168 ms of chunk copies over 400.0 MiB, 55 to 63 ms of the two live-tail copies (192.0 MiB in two calls) and 789 to 935 ms of one `await_retirements` wait. The finish span reads 228 to 325 ms, and the wall's last completion lands at its end. The per-job fixed cost reads 92 to 102 ms of a 385 ms mean job, split into the LDM ingest 12.8 to 15.2 percent, the grid fill 7.2 to 7.6, the gate replay 1.9 to 2.1 and the seed scan 1.8 to 2.0.
+
+The timeline (`ZSTDX_TRACE_TIMELINE`) places the pieces. The grid cuts 32 jobs of 12 MiB and a 16 MiB tail re-sliced into 16 jobs of 1 MiB. The first wave's 16 jobs post at +52 ms, when the first 192 MiB epoch is buffered, and the second wave's at +243 ms; the 16 tail jobs post at +1185 ms and finish at 1298 to 1390. The first wave completes over 244 to 789 ms, the second over 846 to 1178, and one 12 MiB job of the second wave lands at 1433, the wall.
+
+At w8 the same cell reads a 1631.6 ms wall over 24 jobs of 24 MiB, a 1390 ms write span (95 ms of chunks, 30 ms of the copies, 1264 ms of the one wait) and a 205 ms finish, and its timeline keeps the same shape: the 8 tail jobs post at +1307 ms and finish at 1451 to 1496, while the wall's last completion is a 24 MiB job at 1560.
+
+The wait is the second swap. At 384 MiB the buffer is full with its copy source at 320 MiB and 192 MiB of dead prefix; the retired set still holds the first generation, whose readers are the first wave's 16 jobs, so `await_retirements` waits for that wave before the swap. The first swap, at 256 MiB with an empty retired set, does not wait. The wait is pacing rather than a wall term: it ends when the wave ends, it delays only the tail, and the tail finishes 43 ms before the wall's own straggler. Removing it reads parity on the field cell (see [negative MT](../negative/mt-stream.md#the-open-field-cells-caller-terms-after-the-strip-cuts-r141)).
+
+Item 43's pledged cell, measured on the same tree: `prof enc-stream 9 5 bench/big/dll400.raw 16 pledged` reads 312 MiB/s at w16 and 241 at w8 at 72,766,197 B, and `jobdecomp bench/big/dll400.raw --level balanced --workers 16 --modes stream-mt --pledge` reads a 1249.8 ms wall over 25 jobs with a 14.27 s job sum, a 283.7 ms caller-side `spf build` and an 872.8 ms finish span. The publisher walk is therefore at the bulk build's own rate, and the finish span is the last wave's drain.
+## The deep band's open body step (R141)
+
+Recorded 2026-12-13 (R141). R140's head ramp removed job zero from the open deep band's makespan and left the pinned body step: `dll100.best`'s 100 MB open stream cuts nine jobs at eight workers and at four, and the wall is one body job. `jobdecomp` with `ZSTDX_TRACE_TIMELINE` on `bench/big/dll100.raw` at level 13 (md5 `153849be1a1a8863bd59683835330fd9`, the open stream through the Read pump) reads these per-job walls, claimed to done, microseconds:
+
+| span, MiB | [0,4) | [4,8) | [8,16) | [16,32) | [32,48) | [48,64) | [64,80) | [80,96) | [96,100) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| w8, ms | 435 | 113 | 905 | 568 | 740 | 1803 | 1256 | 2053 | 575 |
+| w4, ms | 489 | 140 | 1275 | 692 | 1005 | 3408 | 2208 | 2762 | 948 |
+
+At eight workers the wall is 2062 ms against a 8447 ms sum: the `[80,96)` job alone sets it, every worker but one finishes between 1.3 and 1.9 s early, and the tail job rides on the first worker that frees. At four workers the makespan is the chain `[48,64)` behind `[0,4)`, 3897 ms against a 12928 ms sum. The spread is content: `[16,32)` parses at 28 MiB/s and `[80,96)` at 7.8.
+
+The per-byte job cost falls with the span over this class. A uniform 8 MiB body split was measured and refused: twelve body jobs read 31 MiB/s at eight workers and 25 at four against the pinned step's 52 and 43, because the extra boundaries index the per-job strip and seed again, and the `[40,48)` band alone costs 3.25 s as a job (see [negative](../negative/mt-stream.md)). The landed form moves the other way and widens the body step, anchored at the pinned size so the head ramp's ends and the smaller dll class stay put: `deep_body_step` is 17/16 of the pinned job size, and a start past the pinned size ends on `size + ceil((start - size) / step) * step`.
+
+Same-binary env A/B on `prof enc-stream-read 13 2 bench/big/dll100.raw <workers>` (MiB/s, the step read at the same binary), one anchored step per run:
+
+| body step, MiB | 8 MiB | 16 (stock) | 17 (landed) | 18 | 20 | 24 | 28 | 32 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| w8 | 31 | 52 | 71 | 34 | 65 | 25 | 35 | 45 |
+| w4 | 25 | 43 | 66 | | | | | |
+| bytes at w8 | 19,557,439 | 19,553,349 | 19,574,663 | 19,593,844 | 19,575,540 | 19,562,211 | 19,563,593 | 19,541,171 |
+
+The curve is spiky at the cell's content discontinuities, not flat: the boundaries 17, 20 and 32 MiB land inside the cheap spans and 18 and 24 MiB split the expensive ones. The 17/16 step puts the 100 MB frame on eight jobs, one per worker at eight workers, so the makespan job drops with the per-byte cost. The anchored form is what keeps the 32 MiB class: `dll32.raw`'s `[16,32)` job ends at 33 MiB, clamps to the stream end exactly as the pinned step's does, and the frame reads 4,229,163 B against 4,229,166.
+
+The locked interleaved A/B (six position-alternating rounds a side, one encode per round, medians) reads `dll100.best.stream-mt8` 51 to 70.5 MiB/s and `stream-mt4` 43 to 66, +38 and +53 percent, at +21,314 B on the open stream frame (+0.109 percent). The same protocol on the second window reads `dll32.best.stream-mt8` 48.5 to 48.5 and `stream-mt4` 50 to 49, flat inside the cell spread.
+
+Gates: the stream dump at `--all-levels` (392 frames) and the bulk dump at `--all-levels` (98 frames) diff empty against the base build, the 120-cell ratio sweep reads +4.03 percent geo-mean with the recorded worst `text.opt.stream-mt` -0.71 and best `text.balanced.stream-mt` +60.05, `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files, and the suites read 882 workspace tests, 338 no-default-features and 652 paranoid. Only the open deep band reads the new step: the pledged stream and the bulk planner keep `JobGrid::Fixed`, so their frames and the corpus ladder are untouched, and the pin `deep_grid_anchors_its_body_step_at_the_pinned_size` holds the lattice.

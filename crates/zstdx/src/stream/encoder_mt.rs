@@ -200,27 +200,41 @@ enum JobGrid {
     /// band at the lattice a pledged twin within 2x of L would pin.
     Capture,
     /// An engaged open-length deep-row band (see
-    /// [`MtEncoderCore::resolve_deep_ldm`]): the pinned bulk job size with a
-    /// doubling head ([`deep_head_end`]). The deep rows' head band parses
-    /// several times the body's cost per byte, so the pinned lattice's first
-    /// job alone sets the dll cells' makespan (dll100 best open stream: 2.99
-    /// of 3.03 s at eight workers). The ramp cuts that band at the row's
-    /// search domain and twice it, then steps at the pinned size. Offset-
-    /// keyed like `Fixed`, so the armed bytes stay worker- and length-
-    /// independent.
+    /// [`MtEncoderCore::resolve_deep_ldm`]): a doubling head up to the
+    /// pinned bulk job size, then [`deep_body_step`]. The deep rows' head
+    /// band parses several times the body's cost per byte, so the pinned
+    /// lattice's first job alone sets the dll cells' makespan (dll100 best
+    /// open stream: 2.99 of 3.03 s at eight workers). The head is cut at
+    /// the row's search domain and twice it. Offset-keyed like `Fixed`, so
+    /// the armed bytes stay worker- and length-independent.
     Deep(usize),
+}
+
+/// Body step of the deep band's open lattice, as a fraction of the pinned
+/// job size. The per-byte job cost falls with the span, and the pinned
+/// lattice leaves a worker idle on the 100 MB class: 17/16 puts
+/// `dll100.raw` on eight jobs, one per worker at eight workers, and reads
+/// 37 percent above the pinned step there (see dev/perf/mt-stream.md for
+/// the sweep and its byte ledger).
+fn deep_body_step(size: u64) -> u64 {
+    size + size / 16
 }
 
 /// The deep band's open lattice: job ends double from a quarter of the
 /// pinned job size, which is the row's search domain, to the pinned size,
-/// then step at the pinned size. A start left of a boundary by a flush ends
-/// on it, the same way `Fixed` ends a shifted start on the next step.
+/// then step at [`deep_body_step`]. A start left of a boundary by a flush
+/// ends on it, the same way `Fixed` ends a shifted start on the next step.
 fn deep_head_end(start: u64, size: u64) -> u64 {
     let reach = size / 4;
-    match start {
-        s if s < reach => reach,
-        s if s < reach * 2 => reach * 2,
-        s => (s / size + 1) * size,
+    if start < reach {
+        reach
+    } else if start < reach * 2 {
+        reach * 2
+    } else if start < size {
+        size
+    } else {
+        let step = deep_body_step(size);
+        size + ((start - size) / step + 1) * step
     }
 }
 
@@ -5395,6 +5409,31 @@ mod tests {
             pledged.job_end(0),
             pledged.job_end(32 * 1024 * 1024) - 32 * 1024 * 1024
         );
+    }
+
+    /// The deep band's open lattice is a pure function of the offset: a
+    /// doubling head to the pinned size, then the widened body step. At
+    /// the stock 16 MiB pin a 100 MB frame cuts eight jobs (four head
+    /// bytes, one per worker at eight workers) and a 32 MiB frame the
+    /// pinned four, so the smaller dll class keeps its schedule.
+    #[test]
+    fn deep_grid_anchors_its_body_step_at_the_pinned_size() {
+        let mib = 1024 * 1024u64;
+        let size = 16 * mib;
+        let mut ends = Vec::new();
+        let mut o = 0u64;
+        while o < 100 * mib {
+            o = deep_head_end(o, size).min(100 * mib);
+            ends.push(o / mib);
+        }
+        assert_eq!(ends, [4, 8, 16, 33, 50, 67, 84, 100]);
+        let mut ends = Vec::new();
+        let mut o = 0u64;
+        while o < 32 * mib {
+            o = deep_head_end(o, size).min(32 * mib);
+            ends.push(o / mib);
+        }
+        assert_eq!(ends, [4, 8, 16, 32]);
     }
 
     /// The Growing grid's job size stops doubling at the buffer-scale cap
