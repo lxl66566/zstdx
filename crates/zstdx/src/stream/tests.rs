@@ -2794,6 +2794,54 @@ mod mt {
         let st = encode_write(&data, 64 * 1024, Level::Uncompressed, 0, false, None);
         assert_eq!(mt, st);
     }
+
+    /// The stream-MT cores resolve the plain-lattice balanced store verdict
+    /// per frame (see `MtEncoderCore::frame_bal_head`): a textreal l9 frame
+    /// parses the row twin wholesale, so its bytes are the bulk dispatch's
+    /// own storage and cannot depend on the write cadence. The pin reads the
+    /// same frame at three chunkings; an open stream takes the verdict from
+    /// the span it streams before its head gate clears, which is stable
+    /// across them.
+    #[cfg(all(test, feature = "std"))]
+    #[test]
+    fn stream_mt_storage_verdict_is_cadence_free() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let Ok(data) = std::fs::read("../../bench/corpus/textreal.raw") else {
+            std::println!("skipping: textreal.raw not present (bench corpus)");
+            return;
+        };
+        let level = Level::Balanced;
+        let reference = encode_write(&data, usize::MAX, level, 4, false, None);
+        for chunk in [1024 * 1024, 7 * 1024 * 1024 + 512] {
+            let frame = encode_write(&data, chunk, level, 4, false, None);
+            assert_eq!(frame, reference, "chunk {chunk}");
+        }
+        assert_both_decoders(&reference, &data, "stream mt storage verdict");
+    }
+
+    /// The pledged stream keeps the bulk dispatch's storage on the class the
+    /// substitution arms: a text l9 frame reads the same bytes through the
+    /// stream-MT core as through the bulk-MT one (the record's pledged-equals-
+    /// bulk contract), and the row twin reproduces the tiled text's chain
+    /// parse there. The open stream diverges by its own grown strip.
+    #[cfg(all(test, feature = "std"))]
+    #[test]
+    fn pledged_stream_mt_keeps_the_bulk_storage() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let Ok(data) = std::fs::read("../../bench/corpus/text.raw") else {
+            std::println!("skipping: text.raw not present (bench corpus)");
+            return;
+        };
+        let level = Level::Balanced;
+        let opts = EncoderOptions::new(level)
+            .workers(4)
+            .checksum(false)
+            .pledged_size(Some(data.len() as u64));
+        let bulk = bulk::compress_with(&data, &opts).unwrap();
+        let stream = encode_write(&data, usize::MAX, level, 4, false, Some(data.len() as u64));
+        assert_eq!(stream, bulk, "the pledged stream left the bulk storage");
+        assert_both_decoders(&stream, &data, "pledged stream mt storage");
+    }
 }
 
 #[cfg(feature = "std")]

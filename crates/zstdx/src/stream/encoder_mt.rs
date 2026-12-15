@@ -146,16 +146,16 @@ use crate::{
         frame_header::FrameHeader,
         ldm::LdmSeq,
         match_generator::{
-            BT_DOMAIN_DENSE_SPAN, BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming,
-            LdmPrefixSnapshot, MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG,
-            StripSnapshot, bt_domain_class, far_repeat_dominant, fast_row_screen_pending,
-            ldm_head_parses,
+            BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain,
+            LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
+            MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG, StripSnapshot,
+            bt_domain_class, far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
             capture_band, capture_job_size, deep_ldm_band, donate_keep_span, fast_capture_schedule,
             head_predicts_keep, job_size_for, job_size_for_level, opt_ldm_feed_band,
-            prepare_job_state, run_job_with, windowed_plan_constants,
+            plain_job_balanced_store, prepare_job_state, run_job_with, windowed_plan_constants,
         },
         reach_probe::{self, ProbeFeedback, ReachChoice},
     },
@@ -258,6 +258,33 @@ enum OptFeed {
     /// A non-class frame, a single-job pledge, a dictionary frame or a
     /// pledge past the buffer cap: the per-job strip model stands.
     Off,
+}
+
+/// The frame's plain-lattice balanced store verdict (see
+/// `mt::plain_job_balanced_store` and
+/// [`MtEncoderCore::frame_bal_head`]): resolved once from the frame head
+/// and final for every job of the frame.
+enum FrameBalStore {
+    /// No job has prepared yet: the verdict resolves at the first one.
+    Pending,
+    /// The stock hash chain: the reset default, and the verdict of every
+    /// frame outside the substitution's class.
+    Chain,
+    /// The row twin: the head sample every job resolves it from (the
+    /// attempts band derives from the same sample, see
+    /// `MatchGeneratorDriver::consider_balanced_store`).
+    Row(Arc<[u8]>),
+}
+
+impl FrameBalStore {
+    /// The head sample a job resolves the verdict from: `None` keeps the
+    /// chain the job reset restored.
+    fn head(&self) -> Option<Arc<[u8]>> {
+        match self {
+            Self::Row(head) => Some(head.clone()),
+            Self::Pending | Self::Chain => None,
+        }
+    }
 }
 
 /// The unpledged deep band's staging span: the smallest byte count whose
@@ -543,6 +570,12 @@ struct Job {
     /// every later job keeps the stock strip model. `None` on every
     /// non-dictionary frame and every job after the first.
     dict: Option<Arc<crate::encoding::dictionary::EncDictionary>>,
+    /// The frame's plain-lattice balanced store verdict (see
+    /// [`MtEncoderCore::frame_bal_head`]): the head sample every job
+    /// resolves the row twin from, `None` while the frame keeps the chain.
+    /// The donation tasks carry `None` (they parse the head span on the
+    /// frame's own storage, see `stage_probe`).
+    bal_head: Option<Arc<[u8]>>,
     /// The donation tasks' owned copy of the frame's first
     /// [`reach_probe::PROBE_SPAN`] bytes, shared between the two: owned,
     /// not borrowed, so neither holds a buffer view — donations do not
@@ -993,6 +1026,9 @@ fn run_claimed_job(
             // one `freeze` pinned inside the initialized extent.
             let src = unsafe { slice::from_raw_parts(frozen.ptr, frozen.end) };
             let spf = spf.lock().unwrap().clone();
+            // The frame's storage verdict: carried only by the stock chain
+            // job (see the `JobSpfStream::None` arm).
+            let bal_head: &[u8] = job.bal_head.as_deref().unwrap_or(&[]);
             #[cfg_attr(not(debug_assertions), allow(unused_mut))]
             let mut bytes = if let Some(dict) = &job.dict {
                 // The frame's dictionary job: job zero (the only carrier —
@@ -1106,10 +1142,13 @@ fn run_claimed_job(
                             _ => JobSpf::None,
                         },
                         job.ldm_mode,
-                        // The stream cores keep the stock chain jobs: the
-                        // balanced row's substitution is bulk-only until
-                        // the stream-side re-grid and staging port lands.
-                        &[],
+                        // The SelfFill arm keeps the stock chain (the
+                        // R120 flip's own branch); the stock job resolves
+                        // the frame's storage verdict.
+                        match cold {
+                            JobSpfStream::Windowed => &[],
+                            _ => bal_head,
+                        },
                         job.bt_domain,
                         job.opt_fill,
                         0,
@@ -1343,6 +1382,11 @@ pub(crate) struct MtEncoderCore {
     /// The opt rows' strip tree-fill bound (see [`OptStripFill`]): resolved
     /// with [`Self::bt_domain`] and handed to every job alike.
     opt_fill: Option<OptStripFill>,
+    /// The frame's balanced-row storage verdict (see [`FrameBalStore`]),
+    /// resolved by the first job preparation from the frame's head bytes
+    /// the buffer holds then and handed to every job, so no job resolves
+    /// the verdict from its strip window.
+    bal_store: FrameBalStore,
     /// The frame's dictionary (see [`Job`]'s `dict`): seeds the frame's
     /// first job and its header's dictID/window; `None` on plain frames.
     dict: Option<Arc<crate::encoding::dictionary::EncDictionary>>,
@@ -1513,6 +1557,56 @@ impl MtEncoderCore {
         debug_assert_eq!(self.buf_base, 0);
         let fill = MatchGeneratorDriver::opt_strip_fill(self.level, self.input());
         *self.opt_fill.insert(fill)
+    }
+
+    /// The frame's balanced-row storage verdict, resolved once from the
+    /// frame head exactly as the bulk dispatch resolves it (see
+    /// `mt::plain_job_balanced_store`): level 9, a Keep reach, no
+    /// dictionary, no capture lattice, past the probe's size bar, and a
+    /// head whose sampled alphabet takes the row twin. The verdict is
+    /// final for the frame, so no job depends on which write, flush or
+    /// worker prepared it first.
+    ///
+    /// The size bar is the declared length, or — on an open-ended stream —
+    /// the span it has streamed before its head gate cleared. A stream
+    /// that flushes short of the bar keeps the stock chain bytes, exactly
+    /// like the ST core's open gate.
+    fn frame_bal_head(&mut self) -> Option<Arc<[u8]>> {
+        if !matches!(self.bal_store, FrameBalStore::Pending) {
+            return self.bal_store.head();
+        }
+        // The head sample sits at the buffer's start until the first wrap;
+        // the first job preparation always precedes it (it precedes the
+        // first post, which needs a job's worth of staged bytes).
+        debug_assert_eq!(self.buf_base, 0);
+        let head = &self.input()[..self.input_len().min(BALANCED_STORE_HEAD_SPAN)];
+        let len = match self.shape.len {
+            Some(n) => Some(n),
+            None if self.pos >= reach_probe::PROBE_MIN_FRAME => Some(self.pos),
+            None => None,
+        };
+        let shape = crate::InputShape {
+            len,
+            window_log: self.shape.window_log,
+        };
+        // The capture lattices own their frames' jobs (see
+        // `plain_job_balanced_store`), so the canonical engagement
+        // predicate reads the same head the bulk planner screens.
+        let capture =
+            chain_capture_band(self.level, self.shape, self.input(), self.ldm_mode).is_some();
+        let store = plain_job_balanced_store(
+            self.level,
+            shape,
+            self.choice,
+            capture,
+            self.dict.is_some(),
+            head,
+        );
+        self.bal_store = match store {
+            BalancedStore::Chain => FrameBalStore::Chain,
+            _ => FrameBalStore::Row(Arc::from(head.to_vec().into_boxed_slice())),
+        };
+        self.bal_store.head()
     }
 
     /// Re-derive the domain-keyed schedule at the class's resolution
@@ -1791,6 +1885,7 @@ impl MtEncoderCore {
             choice: ReachChoice::Keep,
             bt_domain: None,
             opt_fill: None,
+            bal_store: FrameBalStore::Pending,
             dict,
             header_dict_id,
 
@@ -2389,6 +2484,7 @@ impl MtEncoderCore {
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
             opt_fill: OptStripFill::Ring,
+            bal_head: None,
             dict: None,
             shape: self.shape,
             ldm_mode: self.ldm_mode,
@@ -2404,6 +2500,7 @@ impl MtEncoderCore {
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
             opt_fill: OptStripFill::Ring,
+            bal_head: None,
             dict: None,
             shape: self.shape,
             ldm_mode: self.ldm_mode,
@@ -4027,6 +4124,13 @@ impl MtEncoderCore {
         // (the head scan reads the buffer immutably).
         let bt_domain = self.frame_bt_domain();
         let opt_fill = self.frame_opt_fill();
+        // The stock job carries the frame's storage verdict; the SelfFill
+        // and feed schedules keep the chain (the posted arm's split).
+        let bal_head = if matches!(spf, JobSpf::None) {
+            self.frame_bal_head()
+        } else {
+            None
+        };
         let bytes = run_job_with(
             &mut state,
             &self.input()[src_lo..src_hi],
@@ -4039,9 +4143,7 @@ impl MtEncoderCore {
             self.job_ldm,
             spf,
             self.ldm_mode,
-            // Stock chain jobs on the stream cores (see the posted-job
-            // arm above).
-            &[],
+            bal_head.as_deref().unwrap_or(&[]),
             bt_domain,
             opt_fill,
             strip_lo,
@@ -4153,6 +4255,7 @@ impl MtEncoderCore {
             choice: self.choice,
             bt_domain: self.frame_bt_domain(),
             opt_fill: self.frame_opt_fill(),
+            bal_head: self.frame_bal_head(),
             shape: self.shape,
             ldm_mode: self.ldm_mode,
             dict: (start == 0).then(|| self.dict.clone()).flatten(),
@@ -4723,6 +4826,42 @@ mod tests {
         decoding::FrameDecoder,
         tests::mem_gate::{HeavyMem, heavy_mem},
     };
+
+    /// The frame-level balanced store verdict (see `frame_bal_head`)
+    /// gates like the bulk planner's plain-lattice verdict (see
+    /// `mt::plain_job_balanced_store`): level 9 past the probe's size bar
+    /// takes the text-class alphabet's row twin, and the narrow alphabet,
+    /// the short frame and every other row keep the chain.
+    #[test]
+    fn frame_bal_head_gates_the_plain_lattice_classes() {
+        // A `syms`-wide LCG alphabet: the verdict's 8 KiB sample reads the
+        // full width.
+        fn alphabet(len: usize, syms: u8) -> Vec<u8> {
+            let mut state = 0x9e37_79b9_7f4a_7c15u64;
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    ((state >> 33) as u8) % syms
+                })
+                .collect()
+        }
+        let mib = 1024 * 1024;
+        let gated = |level: Level, syms: u8, len: usize| {
+            let mut core = MtEncoderCore::new(&EncoderOptions::new(level).workers(4));
+            let data = alphabet(len, syms);
+            core.write(&data).unwrap();
+            core.frame_bal_head().is_some()
+        };
+        // The RowHead band (text) past the bar arms; the wide dll band and
+        // the narrow json/skewed bands keep the chain.
+        assert!(gated(Level::Balanced, 64, 8 * mib + 4096));
+        assert!(gated(Level::Balanced, 200, 8 * mib + 4096));
+        assert!(!gated(Level::Balanced, 16, 8 * mib + 4096));
+        assert!(!gated(Level::Balanced, 40, 8 * mib + 4096));
+        // The bar and the row.
+        assert!(!gated(Level::Balanced, 64, 8 * mib - 1));
+        assert!(!gated(Level::Fast, 64, 8 * mib + 4096));
+    }
 
     /// The pledged chain-row capture's engagement predicate at its
     /// boundaries. The same decision arms the donation (see
@@ -5536,6 +5675,7 @@ mod tests {
                 },
                 dict: None,
                 ldm_mode: crate::LdmMode::Auto,
+                bal_head: None,
                 head: None,
                 kind: JobKind::Encode {
                     src: FrozenSrc {
@@ -5709,6 +5849,7 @@ mod tests {
             },
             dict: None,
             ldm_mode: crate::LdmMode::Auto,
+            bal_head: None,
             head: None,
             kind: JobKind::Encode {
                 // The job never runs; the view only needs a stable address
@@ -5759,6 +5900,7 @@ mod tests {
                 },
                 dict: None,
                 ldm_mode: crate::LdmMode::Auto,
+                bal_head: None,
                 head: None,
                 kind: JobKind::Encode {
                     // The job never runs; the view only needs a stable
@@ -5853,6 +5995,7 @@ mod tests {
             },
             dict: None,
             ldm_mode: crate::LdmMode::Auto,
+            bal_head: None,
             head: None,
             kind: JobKind::Encode {
                 src: FrozenSrc::freeze(&core.buf, 0, 0),

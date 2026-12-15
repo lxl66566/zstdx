@@ -258,6 +258,8 @@ Recorded 2026-12-10 (R136). Each adopter's table clone was `HeadTables`' *derive
 
 Recorded 2026-12-10 (R136). `text.balanced.stream-mt8` is the round's largest recorded encoding deficit after the ladder rows, but the reach-band shared build is a bulk-path form only: `shared_row_strip_arms` and its publish live in `mt::compress_slice_mt`, the stream cores post through `JobSpfStream`, and `run_claimed_job` hands every job `&[]` for the head sample with the note that the balanced row's substitution is bulk-only. Measured on the current tree: `jobdecomp bench/corpus/text.raw --level balanced --modes stream-mt` reads the `row build` counter at 0.00 ms for the open and the pledged drive alike, against 17 to 24 ms in the bulk twin, and the unarmed stream jobs cold-fill their whole prefix strip per job in the prefill split (`grid_fill` 36.7 percent of job time at w8). No form of this item's build can move that cell; its lever is the stream-side re-grid and staging port (todograph item 42), which changes stream bytes by design and is therefore not byte-neutral from this tree.
 
+R137 landed that port's plain-lattice half (2026-12-11). The stream cores resolve the bulk dispatch's per-frame storage verdict, and the reach-band shared build stays bulk-only because its 24-bit packed entry table has no snapshot machinery on the stream core. So the port's ceiling is the plain half: the pledged stream-mt frames move to jsonreal 3,014,432 B and textreal 10,488,783 at w4, text 642,473 which is the bulk frame, and the open cells to textreal 10,452,232 and jsonreal 3,108,969. The reach-band residue this leaves is the same-grid gap to the bulk frames, 160,477 B on jsonreal and 46,463 B on textreal at w4, recorded in [perf MT](../perf/mt-stream.md).
+
 ### The capture grid's partial wave as a wall lever
 
 Recorded 2026-12-07 (R131). The field shape's makespan is a two-wave schedule: the pledged capture grid pins 16 MiB jobs, so dll400 at w16 runs 25 jobs as 16 + 9 and the makespan pays for a partially filled second wave. The structural candidate was a job grid whose count fills the waves, and the capture grid's ceiling makes it reachable from the input length alone: a count rounded up to a whole number of wave widths keeps the grid worker-independent (the w4 == w8 == w16 byte contract) while a 400 MiB source moves from 25 jobs of 16 MiB to 32 of 12.5 MiB, two full waves at w16.
@@ -335,7 +337,7 @@ The reopen asked for a tail policy keyed on a statistic cheaper than the publish
 
 ### The deep rows' tail slice content key
 
-Recorded 2026-12-13 (R137), closing the R135 reopen condition `r135-deep-row-tail-slice-key`. The epoch-size finish-tail slice is the bulk grid and its sign is content-dependent, so the reopen asked for a pre-first-post key on a cheaper statistic. This round priced the key against every shape the corpus holds and found none.
+Recorded 2026-12-11 (R137), closing the R135 reopen condition `r135-deep-row-tail-slice-key`. The epoch-size finish-tail slice is the bulk grid and its sign is content-dependent, so the reopen asked for a pre-first-post key on a cheaper statistic. This round priced the key against every shape the corpus holds and found none.
 
 Same-binary env-switched arm (epoch-size slice in place of the worker-filling one), position-rotating rounds, medians, `prof enc-stream-read <level> <iters> <file> <workers>` at 32 MiB unless noted, five iterations for the balanced cells and three for the slow deep ones:
 
@@ -361,14 +363,14 @@ The candidate keys, all sampled from the frame head before any post:
 | shape | alphabet 8 KiB | alphabet 128 KiB | head class (128 KiB) | 4 MiB far screen | byte entropy 128 KiB | head ratio at l19 | arm |
 |---|---:|---:|---|---|---:|---:|---|
 | text | 67 | 99 | Dense | Sparse | 4.76 | 13.45% | +14 to +30% |
-| textreal | 69 | 129 | Dense | FarRepeats | 4.93 | 28.93% | -20% |
+| textreal | 69 | 129 | Dense | Sparse | 4.93 | 28.93% | -20% |
 | json | 38 | 39 | Near | Sparse | 4.64 | 13.61% | -18 to -28% |
 | jsonreal | 58 | 83 | Far | FarRepeats | 5.13 | 10.24% | -24% |
 | skewed | 16 | 16 | Near | Sparse | 4.00 | | +21% |
 | zeros | 1 | 1 | Near | Sparse | 0.00 | | +30% |
 | random | 250 | 256 | Dense | Sparse | 8.00 | | +22% |
 
-No column separates the arm's sign. The head class reads Dense on both `text` and `textreal` (the landed head-twin share runs 0.83 to 0.88 percent against 0.34, both under the far bar). The alphabet carries `json` (38) and it carries `textreal` (69) with `text` (67). The 4 MiB far screen rejects `text` and `json` alike and arms the losing `textreal` and `jsonreal`. Byte entropy at 128 KiB reads 4.23 on `dll100`, 4.64 on `json`, 4.76 on `text`, 4.93 on `textreal` and 5.13 on `jsonreal`. The head's own l19 ratio reads 13.45 percent for `text` against 13.61 for `json`, so even the head's compressibility misses the class, because the whole-stream ratios are 1.7 and 13.8 percent and only the tiled tail exposes the difference. `far_repeat_dominant` at 1, 2 and 4 MiB reaches reads false on every shape: its 4 KiB sample stride never aligns with `text`'s 2,932,084-byte tiling period, so the one cheap scan that prices far matches cannot see them.
+No column separates the arm's sign. The head class reads Dense on both `text` and `textreal` (the landed head-twin share runs 0.83 to 0.88 percent against 0.34, both under the far bar). The alphabet carries `json` (38) and it carries `textreal` (69) with `text` (67). The 4 MiB far screen rejects `text`, `json` and `textreal` alike and arms the losing `jsonreal` alone, because the census' far-screen column reads the pre-landing 256 bar on which textreal's 879 twins cleared it. Byte entropy at 128 KiB reads 4.23 on `dll100`, 4.64 on `json`, 4.76 on `text`, 4.93 on `textreal` and 5.13 on `jsonreal`. The head's own l19 ratio reads 13.45 percent for `text` against 13.61 for `json`, so even the head's compressibility misses the class, because the whole-stream ratios are 1.7 and 13.8 percent and only the tiled tail exposes the difference. `far_repeat_dominant` at 1, 2 and 4 MiB reaches reads false on every shape: its 4 KiB sample stride never aligns with `text`'s 2,932,084-byte tiling period, so the one cheap scan that prices far matches cannot see them.
 
 The item's second form, a slice that adapts to the job's fill-to-parse ratio after the first wave, has no wave to read on these cells. The deep rows' epoch job size is 8 MiB (opt and ultra) and 4 MiB (btlazy), so a 32 MiB open stream lands whole inside epoch zero at w8 and w16, `post_due` releases nothing before the stream end, and the tail slice is the entire grid. The first fill-to-parse evidence would come from the first tail job's own completion, which is a byte-deterministic statistic (its output ratio, 1.7 percent on `text` against 13.8 on `json`) available only after a mid-tail barrier.
 
@@ -376,7 +378,7 @@ The split the arm actually follows is parse cost per byte against the per-job st
 
 ### The deep rows' tail slice adaptive form
 
-Recorded 2026-12-13 (R137). The item's last form decides the finish tail's slice from the stream's own realized evidence instead of a head statistic: once an epoch has assembled, its output-to-input ratio or its jobs' fill-to-parse share names the class. This round built that form as a same-binary env-switched arm and priced it on every shape. Nothing landed: the evidence needs a mid-tail barrier, and the barrier costs the crossing the epoch slice exists to save.
+Recorded 2026-12-11 (R137). The item's last form decides the finish tail's slice from the stream's own realized evidence instead of a head statistic: once an epoch has assembled, its output-to-input ratio or its jobs' fill-to-parse share names the class. This round built that form as a same-binary env-switched arm and priced it on every shape. Nothing landed: the evidence needs a mid-tail barrier, and the barrier costs the crossing the epoch slice exists to save.
 
 Epoch geometry first. The deep rows' Growing epochs hold `burst_jobs` jobs of the row's 8 MiB job size and tile from offset zero, so epoch zero ends at 64 MiB at w8 and 128 MiB at w16. A 32 MiB open stream therefore assembles no job before the stream end: the posting trace holds one call for the whole frame, `[0, 32 MiB)` with `job_start` 0, and the finish tail is the entire grid, exactly as the entry above records. Only `dll100` at w8 crosses an epoch boundary mid-stream (64 MiB), and both slices read flat there. The realized evidence available before the tail grid on the 32 MiB cells is the probe's head parse, priced above.
 

@@ -373,7 +373,14 @@ pub fn compress_slice_mt(
     // a row frame passes the head sample so every job resolves the twin
     // on its own driver; stock frames pass an empty sample, which keeps
     // the chain the reset already restored.
-    let bal_store = plain_job_balanced_store(level, shape, choice, capture, dict.is_some(), head);
+    let bal_store = plain_job_balanced_store(
+        level,
+        shape,
+        choice,
+        capture.is_some(),
+        dict.is_some(),
+        head,
+    );
     let bal_head: &[u8] = match bal_store {
         BalancedStore::Chain => &[],
         _ => &head[..head.len().min(BALANCED_STORE_HEAD_SPAN)],
@@ -954,7 +961,10 @@ pub(crate) fn head_predicts_keep(head: &[u8]) -> bool {
 /// (dll-shaped heads) keep the stock chain jobs: their lattices own the
 /// bytes through the shared prefix fill, whose snapshot machinery has no
 /// row-store twins. Dictionary frames keep the chain like the ST
-/// dictionary entry, which never resolves a verdict.
+/// dictionary entry, which never resolves a verdict. The pledged and
+/// open stream cores resolve the same verdict per frame (see
+/// `MtEncoderCore::frame_bal_store`), so a stream job parses the storage
+/// the bulk dispatch chose for its frame.
 /// The reach-band shared strip's arming class (see `compress_slice_mt`):
 /// the storage substitution armed a plain-lattice frame — no shared
 /// prefix fill, no deep rows, no opt feed, no dictionary, no donation (a
@@ -980,18 +990,18 @@ fn shared_row_strip_arms(
         && n_jobs > 2
 }
 
-fn plain_job_balanced_store(
+pub(crate) fn plain_job_balanced_store(
     level: Level,
     shape: crate::InputShape,
     choice: reach_probe::ReachChoice,
-    capture: Option<usize>,
+    capture: bool,
     dict: bool,
     head: &[u8],
 ) -> BalancedStore {
     if level.as_i32() == 9
         && choice == reach_probe::ReachChoice::Keep
         && !dict
-        && capture.is_none()
+        && !capture
         && shape.len.is_some_and(|n| n >= reach_probe::PROBE_MIN_FRAME)
     {
         let span = head.len().min(BALANCED_STORE_HEAD_SPAN);
@@ -2788,7 +2798,7 @@ mod tests {
                 Level::Balanced,
                 over_bar,
                 ReachChoice::Keep,
-                None,
+                false,
                 false,
                 &wide,
             ),
@@ -2799,7 +2809,7 @@ mod tests {
                 Level::Balanced,
                 under_bar,
                 ReachChoice::Keep,
-                None,
+                false,
                 false,
                 &wide,
             ),
@@ -2825,14 +2835,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                plain_job_balanced_store(
-                    level,
-                    over_bar,
-                    choice,
-                    capture.then_some(4 * 1024 * 1024),
-                    dict,
-                    head,
-                ),
+                plain_job_balanced_store(level, over_bar, choice, capture, dict, head),
                 BalancedStore::Chain,
                 "level {level:?} capture {capture} dict {dict} choice {choice:?}",
             );

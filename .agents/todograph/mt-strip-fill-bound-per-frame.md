@@ -33,7 +33,7 @@ The fill bound is keyed per frame on the frame head's content-aligned twin densi
 
 `MatchGeneratorDriver::opt_strip_fill` resolves the verdict once per frame before any job posts (the bulk planner holds the whole source; the stream core's first job preparation holds the frame head, the keyed row's first job being one ring wide on both grids), and the verdict rides the job into `opt_tree_strip`. Only row 16 runs the scan; rows 17+ and the ultra rows have coinciding bounds and read the ring without one.
 
-Moved set at row 16 against the R135 ring build: json 4,585,833 -> 4,585,379 at w4 and 4,587,011 -> 4,588,309 at w8/w16, textreal 9,640,647 -> 9,674,074 (+0.35 percent). Text keeps 576,716 and jsonreal, dll100, skewed, random and zeros are byte-identical. The paired `emitframe` A/B reads json w4 1,449 to 1,249 ms, w8 985 to 869 and w16 969 to 878, textreal x0.83/x0.81/x0.83 for its +33,427 B, and text x0.97/x1.02/x0.99. Both dumps and the 120-cell sweep are byte-identical, since the ladder's first opt row is 17.
+Moved set at row 16 against the R135 ring build: json 4,585,833 -> 4,585,379 at w4 and 4,587,011 -> 4,588,309 at w8/w16, textreal 9,640,647 -> 9,674,074 (+0.35 percent). Text keeps 576,716 and jsonreal, dll100, skewed, random and zeros are byte-identical. The paired `emitframe` A/B reads json w4 1,449 to 1,249 ms, w8 985 to 869 and w16 969 to 878, textreal x0.83/x0.81/x0.83 for its +33,427 B, and text x0.97/x1.02/x0.99. The gates: the single-threaded bulk dump and the 120-cell tier sweep are byte-identical at every row (the strip fill is an MT job read, and row 16 sits outside the tier row set), and the stream dump moves on json's and textreal's row-16 mt cells alone.
 
 ## Reopen condition
 

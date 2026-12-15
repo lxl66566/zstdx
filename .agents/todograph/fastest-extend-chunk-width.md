@@ -1,17 +1,20 @@
 ---
 id: fastest-extend-chunk-width
-description: "The Fastest row's forward extend: a 16-byte first chunk costs 2 uops per call, which the 7.67-byte textreal extend cannot fund"
-status: open
+description: "The Fastest row's forward extend: the accept-bar word is a free first chunk, +0.5 to +1.2 percent and refused under the bar"
+status: done
 priority: 3
 type: task
 tags: [perf, encode, matcher, fastest]
 created_at: 2026-12-10T09:32:35.517287125Z
-updated_at: 2026-12-10T09:32:35.517287125Z
+updated_at: 2026-12-11T08:46:31.378076415Z
+done_at: 2026-12-11T08:46:18.342062108Z
 ---
 Item: the Fastest row's forward extend chunk width.
 
-State: open, reopen condition. The R135 accept-bar fold removed the row's accept branches; what the same attribution leaves on the extend side is the asm compare's loop exit.
+State: closed, refused under the round's 2 percent bar with its ceiling measured. The reopen condition the R135 record named, a chunked compare whose short-run path costs the 8-byte case nothing, exists: the accept-bar fold already computes the extend's first 8-byte chunk. It reads +0.5 to +1.2 percent on the prose cell at identical bytes, inside the row's A/A width, so it is recorded rather than landed. Record: `docs/src/dev/negative/matchers.md`, "The Fastest row's emit tail and forward extend (R137)".
 
-Numbers: 1.877M textreal and 1.154M jsonreal mispredicts over 4.02M and 1.00M extend calls, one 8-byte step per iteration. A 16-byte first chunk (baseline SSE2: two `movdqu`, `pcmpeqb`, `pmovmskb`, one compare) replaces the first test's `p(ml >= 8)` entropy (about 45 percent textreal, 78 jsonreal) with `p(ml >= 16)` and answers any run below 16 bytes exactly in that one branch, falling back to the 8-byte asm loop for longer runs.
+Mechanism: `x = read8(win, cand) ^ read8(win, pos)` is what admits a candidate at both hash probes, so `first_diff_byte(x)` answers every run below 8 bytes without entering the asm compare, and a zero word continues as `8 + extend_match(win, pos + 8, cand + 8)`. Byte-identical: the bulk `dump --all-levels` ladder over 77 cells diffs empty. Callgrind reads textreal 1,613.7M -> 1,572.8M instructions (-2.53 percent) at flat mispredicts, 142.6M -> 137.7M branches. Two locked A/B sessions read textreal.fastest 293 -> 296.5 MiB/s (+1.2 percent, x 1.545 -> 1.525) and 291.5 -> 293 (+0.5 percent, x 1.5475 -> 1.539), jsonreal +0.4 and -0.3, the synthetic pair +0.7 and flat. Eleven of twelve paired rounds agree in direction, so the mechanism is real and the magnitude is a percent: 2.5 percent of instructions is worth about a percent of wall here.
 
-Price: the ceiling is single-digit on jsonreal (match lengths 24 to 34) and 1 to 2 percent on textreal (extend calls average 7.67 bytes), because the wider chunk costs 2 extra uops per call on 4.02M calls that the short-match cell cannot fund. A form that keeps the 8-byte case free, e.g. a chunked compare whose short-run path is the existing word compare, is the reopen condition.
+The chain-walk twin, `rep1_chain`'s `read4` head test lifted to a word, is refused by its own measurement: -1.4 percent textreal and -1.7 jsonreal, because it adds a block-end word guard and the word's liveness to a six-instruction loop body.
+
+Reopen: a session on a quiet host that can resolve a sub-percent effect, or a form that also shrinks the emit path's shared tail.

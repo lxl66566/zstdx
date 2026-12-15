@@ -55,6 +55,8 @@ Clippy itself drifted a third way on 2026-10-24: a newer toolchain fired `manual
 
 This host's `/tmp` is tmpfs, so every dump directory, base-tree copy and bench binary under it is resident memory. The R135 gate ran beside three lanes: the dump pairs, the ratio sweep and the SIGKILLed test binaries took the 13 GB box past its ceiling and systemd-oomd killed the processes, which reads as a gate failure with no failing assertion (`test result: FAILED` plus `signal: 9, SIGKILL` in the suite log).
 
+Three lanes on a 13 GB box OOM-killed one runner on 2026-12-11 while a dump grid grew three 1.2 GB directories in the tmpfs `/tmp` and two cargo builds ran unbounded. Cap each lane's cargo at `-j 4`, pass `dump --parallel 1` or `2`, delete a dump directory with its literal path as soon as its diff is recorded, and keep two lanes as the concurrency limit.
+
 Run the round gate with no lane building or measuring, and keep the footprint one dump pair: dump the base side, dump the new side, `diff -r`, then `rm -rf` both with literal paths before the next pair. `dump --stream --all-levels` alone is 1.4 to 1.7 GB per side. Three lanes were also each building a release, a debug and a paranoid profile in separate target directories at the same time, which is the other half of the ceiling; two concurrent lanes is the useful limit on this box, and each one should build with `CARGO_BUILD_JOBS` bounded and run its suites at `-j 1`.
 
 ## kache's held floor makes its size cap unenforceable

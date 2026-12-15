@@ -128,10 +128,13 @@ pub const LADDER: [LevelName; 6] = [
 /// pairing never reaches. Levels 16 and 18 sit inside the opt band, 20 to 22
 /// in the ultra band, so a landing on them moves no tier row and no other
 /// byte-identity gate compresses them.
-pub const DUMP_ROWS: [Level; 11] = [
+pub const DUMP_ROWS: [Level; 14] = [
     Level::Fastest,
     Level::Fast,
     Level::Balanced,
+    Level::from_zstd(10),
+    Level::from_zstd(11),
+    Level::from_zstd(12),
     Level::Best,
     Level::from_zstd(16),
     Level::Opt,
@@ -303,7 +306,7 @@ mod tests {
     #[test]
     fn dump_rows_cover_the_ladder_and_the_deep_rows() {
         let rows: Vec<i32> = DUMP_ROWS.iter().map(|l| l.as_i32()).collect();
-        assert_eq!(rows, [1, 3, 9, 13, 16, 17, 18, 19, 20, 21, 22]);
+        assert_eq!(rows, [1, 3, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22]);
         assert!(rows.is_sorted(), "dump rows stay ascending");
         assert!(
             LADDER.iter().all(|t| DUMP_ROWS.contains(&t.pair().0)),
