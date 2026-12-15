@@ -717,3 +717,106 @@ fn pooled_ladder_sweep() {
         }
     }
 }
+
+/// The opt rows' MT strip tree-fill bound (`OptStripFill`) is per-frame
+/// state on the pooled matcher, resolved from the frame head before any job
+/// posts (see `MatchGeneratorDriver::opt_strip_fill`). A fresh process sees
+/// one verdict, so the pooled contract needs an in-process sequence: at
+/// level 16, the only row whose two bounds differ, a twinless head and a
+/// tiled one alternate through the bulk MT path, the MT stream core and the
+/// ST stream core, and every frame must equal the frame the same entry
+/// produces as its first frame on a fresh thread.
+///
+/// The tiled frame carries the bytes. The twinless head's half reach leaves
+/// the frame's first 2 MiB unindexed (the tiled head's ring indexes them),
+/// which moves the tiled frame by 84 B on the bulk cell once a verdict
+/// carried over from the twinless head reaches it. The sequence therefore
+/// opens with the twinless frame. The twinless frame's own bytes are
+/// bound-neutral at this scale; a real corpus frame pays the ring's 454 B on
+/// json, which no in-tree fixture reproduces.
+#[test]
+#[cfg(feature = "std")]
+fn pooled_opt_strip_fill_is_per_frame() {
+    use crate::{
+        encoding::match_generator::OptStripFill,
+        tests::mem_gate::{HeavyMem, heavy_mem},
+    };
+
+    // 209 MiB solo: the level-16 opt tables plus the 5 MiB fixtures, on the
+    // worker state pool's fresh allocations.
+    let _mem = heavy_mem(HeavyMem::Mid);
+
+    fn bulk(payload: &[u8], opts: &crate::EncoderOptions) -> Vec<u8> {
+        crate::bulk::compress_with(payload, opts).unwrap()
+    }
+
+    fn stream(payload: &[u8], opts: &crate::EncoderOptions) -> Vec<u8> {
+        let mut enc =
+            crate::stream::write::Encoder::with_options(Vec::new(), opts.clone()).unwrap();
+        crate::io::Write::write_all(&mut enc, payload).unwrap();
+        enc.finish().unwrap()
+    }
+
+    let level = crate::Level::from_zstd(16);
+    // Two jobs at the row's 4 MiB job floor: the second job's history strip
+    // is the span both bounds disagree on.
+    let len = 5 * 1024 * 1024 + 3;
+    // The period-72 template opens without a duplicate 64-byte window.
+    let twinless = shape("text", len);
+    // Long uniform runs repeat whole 64-byte windows.
+    let tiled = shape("run_mix", len);
+    type Entry = fn(&[u8], &crate::EncoderOptions) -> Vec<u8>;
+    let cells: [(&str, Entry, u32); 3] = [
+        ("bulk-mt", bulk, 2),
+        ("stream-mt", stream, 2),
+        ("stream-st", stream, 1),
+    ];
+    for (name, encode, workers) in cells {
+        let opts = crate::EncoderOptions::new(level).workers(workers);
+        // The reference is the entry's first frame on its own thread: the
+        // worker-state pool is process-global, so it is emptied first, while
+        // the thread-local pools (the ST core, the stream buffers) start
+        // empty on a new thread.
+        let reference = |payload: &[u8]| {
+            let payload = payload.to_vec();
+            let opts = opts.clone();
+            std::thread::spawn(move || {
+                crate::encoding::frame_compressor::clear_state_pool_for_tests();
+                encode(&payload, &opts)
+            })
+            .join()
+            .unwrap()
+        };
+        let (twinless_ref, tiled_ref) = (reference(&twinless), reference(&tiled));
+        for round in 0..2 {
+            let frame = encode(&twinless, &opts);
+            assert!(
+                frame == twinless_ref,
+                "{name}: twinless frame at round {round}, {} against {}",
+                frame.len(),
+                twinless_ref.len()
+            );
+            let frame = encode(&tiled, &opts);
+            assert!(
+                frame == tiled_ref,
+                "{name}: tiled frame at round {round}, {} against {}",
+                frame.len(),
+                tiled_ref.len()
+            );
+        }
+    }
+    // The fixtures' verdicts, read after the sequence so a hoisted verdict
+    // fails the frames above first.
+    let verdict =
+        |payload: &[u8]| crate::encoding::MatchGeneratorDriver::opt_strip_fill(level, payload);
+    assert_eq!(
+        verdict(&twinless),
+        OptStripFill::HalfReach,
+        "the twinless head must resolve the half reach"
+    );
+    assert_eq!(
+        verdict(&tiled),
+        OptStripFill::Ring,
+        "the tiled head must resolve the ring"
+    );
+}
