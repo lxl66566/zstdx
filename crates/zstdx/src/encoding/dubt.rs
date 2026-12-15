@@ -108,6 +108,27 @@ const UNSORTED: u32 = 1;
 /// every one of those sites with it.
 const POS_BIAS: u64 = 0;
 
+/// Cap on the batch sort's candidate age, in bytes: [`DubtFinder::insert_dubt1`]'s
+/// descent spans `min(curr_idx, max_window)`, which on the wide classes is the
+/// tree's own ring reach, so the descent orders the multi-megabyte twins the
+/// ring admits — 154 KB of compare per candidate on `dll100` stream-mt8, where
+/// the census's (1, 8 MiB] bucket carries 8.55x the single-threaded compare
+/// volume at 1.2 percent more calls. Held at 2 MiB, the descent stops one ring
+/// doubling inside the 4 MiB domain and drops the half of that bucket past
+/// 2 MiB.
+///
+/// Measured (R146, one binary with the arm env-flipped, position-alternating
+/// rounds, `AbReport::print`'s zstdx-over-libzstd x, so x > 1 is our deficit;
+/// 2 MiB against the row's own span): `dll100.best` bulk-st 1.098 to 1.039,
+/// bulk-mt8 1.530 to 1.084, bulk-mt16 1.498 to 1.074, levels 14 and 15 to 0.945
+/// and 0.935 of their wall; `textreal.best` bulk 1.281 to 1.106 and stream
+/// 1.192 to 1.048, levels 14 and 15 to 0.831 and 0.805; `jsonreal.best` 1.000 to
+/// 0.931. Size costs +0.058 percent on `dll100` bulk and +0.060 on both MT
+/// cells, +0.35 on `textreal` (the prose tree orders differently), +0.38 on
+/// `jsonreal` and +0.03 on `text`. `json.best` and `text.best` stay inside two
+/// percent of their wall on both sides.
+const SORT_AGE_CAP: usize = 2 << 20;
+
 /// A window position in its stored u32 form — the type of every value the
 /// hash heads and tree ring hold. The stored form is the absolute position's
 /// low 32 bits, so the ring slot and the window index both resolve from it
@@ -345,7 +366,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
     /// `cidx <= unsort_idx`, so the descent never carries a distance.
     fn insert_dubt1(&mut self, curr_idx: usize, mut nb: usize, unsort_idx: usize) {
         // `floor < cand < curr` is `d < span_d` with the floor's span.
-        let span_d = curr_idx.min(self.max_window as usize);
+        let span_d = curr_idx.min(self.max_window as usize).min(SORT_AGE_CAP);
         let win_low = self.win_base as u32;
         let curr_low = win_low.wrapping_add(curr_idx as u32);
         let admit = Admit::new(curr_low, span_d as u32);

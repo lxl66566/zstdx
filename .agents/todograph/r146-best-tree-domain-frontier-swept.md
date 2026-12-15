@@ -6,7 +6,7 @@ priority: 2
 type: decision
 tags: [encode, matchers, tree-rows, ratio, decision]
 created_at: 2026-12-14T11:04:33.464902825Z
-updated_at: 2026-12-14T11:04:33.464902825Z
+updated_at: 2026-12-14T12:19:01.953067783Z
 ---
 ## Current state
 
@@ -23,3 +23,16 @@ The operator prices the four live points against the shipped mix and either acce
 ## Reopen condition
 
 An operator bar on this table lands one of the five arms; a bounded statistic that separates `text` from `textreal` reopens the lane work, since the 2 MiB point is refused only by that key.
+
+## R146-arm21 lane: repeat-proven, prose key built (2026-12-14)
+
+Two independent position-alternating sessions reproduced the trade and the veto. Session 1 (4 rounds, 8 x values per cell per arm): `textreal` wall multiple at the forced 2 MiB `Dense` point 0.673/0.683 (l13 bulk/stream), 0.621/0.613 (l14), 0.604/0.599 (l15), shipped x medians 1.385/1.343, 1.516/1.470, 1.020/1.018 against arm 0.932/0.917, 0.942/0.901, 0.616/0.609. Session 2: 0.700/0.756, 0.684/0.678, 0.658/0.649. `text` reads 7.16x to 8.52x (session 1) and 8.27x to 9.43x (session 2) the shipped wall at +1,001 to +1,006 percent size, so the mission premise 'the prose cells alone' is wrong and a uniform arm 21 is vetoed.
+
+The prose key is the existing 4 MiB `far_screen::far_twin_density`: `textreal` false at every span 128 KiB..4 MiB, `text` false up to 1 MiB then true at 2 MiB and 4 MiB, `jsonreal` true at >=1 MiB (already Far), `dll100`/`dll32` true at 4 MiB (already the compare-volume Dense), `json`/`random` false. The 128 KiB `head_twins` bar cannot do it (0.29 against 0.49 percent, 1.67x). Patch `zstdx-targets/r146-m/r146-prose-dense-21.patch` with binary `zstdx-bench-prose` adds `BtDomain::Prose` and `bt_domain_class_wide` and resolves it at the bulk slice entry, the bulk-mt dispatch plus its three analysis twins, and the stream-mt job grid; the single-threaded stream resolve sees only the first 128 KiB block and keeps Dense, so the 0.683x/0.756x stream-st number does not land without a 25-40 line head staging gate in `stream/encoder_core.rs` (operator decision: do not carry it in this lane).
+
+The lane's window closed with the machine lock held by another lane, so the 120-cell `ratio` geo-mean and the four control walls are owed by the landing round; the control classes cannot move by construction. Record: `docs/src/dev/perf/matchers.md` 'The Best tier's prose key, repeat-proven (R146)'.
+## Corpus-wide price and the patch's own sizes (2026-12-14, same lane)
+
+Full 120-cell `ratio` (six tiers x five core shapes x four modes, one pass per arm, `--parallel 6 --mt-workers 2`): geo-mean Delta% **+4.04 percent shipped against -4.08 percent at uniform arm 21** (worst cell text.best.stream-st -90.97), so the uniform point gives up 8.1 points of corpus lead. The shipped +4.04 is the source-tree corpus class and matches the R133-reconciled +4.02.
+
+Prose patch own sizes, shipped and patch in one session: textreal.best.bulk-st 10,031,681 -> 10,235,903 (+2.04 percent), textreal.best.stream-st byte-identical (unresolved class), text 620,501/620,504, json 4,635,395, jsonreal 2,865,174/2,865,177 all byte-identical, dll100 19,565,854 both arms and dll32 4,229,955 both arms. Eight-cell Best geo-mean +6.57 -> +6.30 percent. Owed by the landing round: the prose patch's bulk-mt and stream-mt walls, the controls' wall multiples and the full-ladder dumps.

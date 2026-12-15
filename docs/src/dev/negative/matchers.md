@@ -1695,6 +1695,16 @@ The R146 census ranks `textreal.l13` first at bulk x1.285 and stream x1.192, 1.2
 
 Verdict: refused, no code lands. The cell is the Dense class's step count times its ring latency, both terms are the per-frame class verdict, and the only lever that moves either is the operator's domain frontier (the 4 MiB ring below Dense 1.55x its wall for 2.94 points sparser; `Far` 1.29x for 1.62; `Near` +44 percent of size). Reopen on a byte-identical form that removes a descent step without moving the class, or on an operator-authorized frontier point for the prose payload; a body instruction cut or a probe-diet form has the flat readings above against it.
 
+### The level-9 prose cell is the row search (R146)
+
+The [R146 census](../perf/matchers.md#the-r146-encode-speed-census) ranks `textreal.l9` bulk third at 0.120 s on x1.229 and 61 MiB/s, against `text.l9` x0.880 at 869 MiB/s. The [decomposition](../perf/matchers.md#the-level-9-row-on-prose-is-the-row-search-with-both-level-9-extras-dormant-r146) puts 96.4 percent of the bulk wall and 86.8 percent of the stream wall in `start_matching_codes`, both named level-9 extras dormant: the storage verdict resolves both heads to the balanced row twin `row(r4)` with the cold head compiled out and the LDM parked by its 128-symbol alphabet gate, so no chain scan, DUBT head or bucket fill runs on either cell. Inside the row the search closure owns 34.07 percent of an 8 MiB encode's instructions and the phase-1 candidate collection 18.8, against 2.1 for the per-probe insert and about 4 for the emit-and-fill closure together. The term is therefore the row-search body, which the row-scan lane owns and which the level-6 refusal already leaves open.
+
+**The form priced and refused.** Direct `row_search::<ROW_LOG, RAMPED>` calls at the two sites instead of the in-loop `search` closure, byte-identical by construction. The patch is `zstdx-targets/r146-z/textreal9-rowclosuredirect.patch`. Six alternating passes a side at `--parallel 1` and `--budget-ms 600` read textreal.l9 bulk x1.242 against 1.230, text.l9 bulk 0.883 against 0.885, jsonreal.l9 bulk 1.014 against 1.008, dll100.l9 bulk 0.980 against 0.967, textreal.l9 stream 1.110 against 1.120, text.l9 stream 1.134 against 1.147 and dll100.l9 mt8 1.686 against 1.687, so the closure was already folded and the two stream cells lean 1 percent the wrong way. Refused; no code lands.
+
+What the counts also close: the emit-and-fill closure is a 4 percent term and its fill volume is equal across the two payloads (about 30.1M against 33.4M covered match bytes), so it cannot carry a 14x wall difference; the level-9 LDM is not a cost on prose because the first block parks it before `ldm_generate`; and the cold head cannot be priced again without the class switch `BALANCED_ROW_HEAD_COLD_START`, which the class reading priced at 19.1 percent of a textreal encode for 0.080 percent of size.
+
+Reopen on a byte-identical form inside the row search that removes a phase-1 step or a phase-2 verify per collected candidate, priced against textreal.l9 and text.l9 with textreal.l6 and textreal.l13 as controls; the ownership handoff is the row-scan lane's, and this cell's 15.1x sequence volume means any per-search cut lands here 15x in absolute terms while the synthetic `text` cell stays at parity.
+
 ### The Best tier's compare volume sits in the batch sort (R146)
 
 Recorded 2026-12-14 (R146). The [compare-volume census](../perf/matchers.md#the-best-tiers-compare-volume-census-r146) reconciles the recorded `cmp_calls`/`cmp_bytes` of both named cells: the batch sort carries 95.4 percent of `dll100.best`'s single-threaded compare volume and 98.5 percent of its stream-mt8 volume, and MT's 8.08x volume ratio is the sort's mean compare lengthening 3.10x (134.16 to 416.45 B) at identical searches, descent steps and sort counts. The descent, the one site whose compares involve the search position, reads 4.38 B per call single-threaded and 4.39 in the job grid. This pass prices the three forms the census names; nothing lands.
@@ -1721,3 +1731,108 @@ Recorded 2026-12-14 (R146). The [prefix census](../perf/matchers.md#the-batch-so
 
 **Verdict: refused, no code lands.** The prefix form is the existing compare re-spelled at a less useful phase, and a stored key is the R140/R141 signature family at a wider width. **Reopen condition:** a key that costs no ring bytes beyond the existing 8 bytes per position, or an operator-authorized ring trade with a measured frontier point.
 
+
+### One prefix key for the row, the sort and the search (R146)
+
+Recorded 2026-12-14 (R146). The [three-consumer census](../perf/matchers.md#the-window-prefixs-three-consumers-r146) asked whether the first bytes the row's tag filter, the sort's inherited-prefix compare and the search's own hash and beat check each re-read could be one per-position prefix key. This pass priced that key and refused it; nothing lands. **The `x` values on this page are `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.**
+
+**(a) The shared key does not exist in the tier.** The only per-position storage is the DUBT ring's 8 B of links and the row's 4 B entry, and neither holds window bytes. The row's tag is 8 bits of the same 5-byte hash that selected the row, so it is the prefix relationship in hash space and answers equality only, which is the row's filter and not a spare copy: the sort needs lexicographic order, and a hash prefix cannot give it. The scan position's own first word is not cached anywhere and does not need to be — the hash read, the phase-2 beat check and the extend all read the line the scan currently sits on.
+
+**(b) The row cannot read a byte key at any width the tier can pay.** Its candidates are not position-addressable: 4-byte entries in a 16-slot row selected by 19 hash bits. Inside the entry a byte key does not fit, because an 8-byte entry is the two-line row the [level-6 record](#the-level-6-row-bands-4-byte-entry-is-at-its-floor-r146) established as the packing's whole property, and outside the entry it is a second table read at a random 4 MiB distance where the row today reads the window line it needs anyway.
+
+**(c) The sort's key is the refused form, and the measured reuse distance says why.** Co-located with the ring pair the key doubles the 8-byte entry: the Dense ring `bt_log 22` is 32 MiB over 4M positions, so it becomes 64 MiB per finder, 512 MiB across eight workers against 256 MiB, with the 4 MiB reach span doubling its line count, and a table of its own costs the same bytes plus a demand line per compare. The fill writes 12 B per position, so the key is +67 percent of the fill's store volume. The read age of a value written at the candidate's fill and read at its compare is the compare's candidate age: 3.6 percent within 16 B, 5.1 within 64, 8.7 within 256, 10.5 within 1 KiB, 22.9 within 16 KiB, 40.2 within 1 MiB and 9.0 within 8 MiB on `dll100` L13, so half the key's reads are past L1d and 9 percent past L2, at exactly the coldness of the window line the key would replace. The benefit is bounded at the calls resolving inside the key, 88.4 percent of `dll100`'s sort calls but 4.7 percent of its bytes, which is [the prefix-key refusal](#the-batch-sorts-prefix-key-r146) reached a second time from the consumer side.
+
+**(d) The MT term a key was proposed to reach is not in the band a key can answer.** The [far-bucket census](../perf/matchers.md#the-job-trees-far-compare-bucket-r146) bins the sort's compares by candidate age: every bucket at or under 1 MiB is worker-invariant between the frame-continuous and the job-grid arms (7.46 against 7.54 GB, 1.011x), and the whole 3.10x mean lengthening is the 1 to 8 MiB bucket, 2.79 against 23.85 GB at 1.2 percent more calls, 8.55x the bytes. The pairs are input addresses in both arms — no adopted strip enters the compare, and the sampled tail tuples reproduce byte for byte at the frame head — so the difference is the job tree's order admitting the far twin, not a second read of the same bytes.
+
+**Verdict: refused, no code lands.** A cross-consumer prefix key has no bytes to share, the row's geometry cannot carry it, and the sort's copy is cold exactly where its original is; the MT term it was aimed at lives 1 to 8 MiB behind the search position, where no fixed width reaches. **Reopen condition:** the prefix-key record's own, a key that costs no ring bytes beyond the existing 8 per position; or an operator-authorized entry width with a measured frontier point. The far-bucket term's own reopening is an order or admission-span form priced byte-identically, filed as `best-tier-far-sort-bucket`.
+
+
+### The level-6 row band's 4-byte entry is at its floor (R146)
+
+Recorded 2026-12-14 (R146). The [level-6 probe split](../perf/matchers.md#the-level-6-row-probes-split-r146) reopened on a 24-bit entry form whose distance check is one compare without widening the row off its single cache line. This pass established the line budget, censused what the filter spends per search, and built the form the condition names; nothing lands, and the form is refused on instructions before a byte or wall run. That record's `x` values are `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.
+
+**The line budget fixes the entry at 4 bytes in the named cells.** The lazy band's level-6 row is `row(rowLog 4, H19, W21)`, so a row is 16 slots: 16 x 4 = 64 B, one line, which is the packing's whole property (`row_prefetch` prefetches one line below `ROW_LOG` 5 and two to four above). An 8-byte entry is 128 B, two lines, and buying the line back at `ROW_LOG` 3 halves the row to 8 slots, which changes the candidate set and therefore the bytes. Rows 10-12 already span two and four lines.
+
+**The entry carries three things and phase 1 needs all three.** Eight tag bits (the SSE lane compare in `row_match_mask`), 24 position bits (the `abs + 1` biased wrap) and the all-zero code. The tag selects the mask bits, the position resolves the distance and the candidate index, and the zero code is the sentinel: never-written slots plus the one position per 16 MiB whose biased low bits are zero (`row_entry`'s doc). 2^24 positions plus one zero state in 2^24 codes sacrifices exactly one position (the R133 link-pair argument), and byte identity pins the sacrificed one at `abs ≡ 2^24 - 1`.
+
+**What phase 1 spends per search.** Throwaway `AtomicU64` counters in `row_search_cap`, one `prof enc 6 2` pass per cell on the 32 MiB payloads (the counters add instructions; the ratios are exact counts):
+
+<!-- prettier-ignore -->
+| cell | consumed bits / search | collected / search | tag popcount / search | dist-0 hits |
+|---|---:|---:|---:|---:|
+| textreal | 4.90 | 4.87 | 7.39 | 0 |
+| text | 6.09 | 5.93 | 10.05 | 382 |
+| json | 2.00 | 2.00 | 8.33 | 0 |
+
+The tag's eight bits and the row's fifteen are 23 bits of the same 5-byte hash, so a tag match is a 5-byte prefix match rather than a uniform 16/256 draw, and prose's repeated substrings put 7.4 to 10.1 of the 16 slots in the mask on every search: the 8-attempt budget binds only on masks above 8, and phase 1 runs 5 to 6 iterations per prose search against json's 2. The dist-0 class the `d - 1` wrap exists for fires 382 times on text and zero on textreal and json, so that check stays.
+
+**Per collected bit the loop is 25 instructions and five are the packing's.** From `start_matching_row::<4,false,false>` (`loop-base.txt` beside the binaries in `zstdx-targets/r146-n/`): `tzcnt`, mask clear (`dec`, `and`), slot resolve (`lea`, `and`), entry load, sentinel `test`/`je`, distance `sub`/`and`, reach `lea`/`cmp`/`jae`, candidate `mov`/`sub`, window base reload, `prefetcht0`, buffer store, `inc`, and the loop guards (`test`, `je`, `dec`, `jne`). The packing's own are the sentinel pair, the distance `and`, the reach `lea` and the candidate `sub`; the reference's one-compare prefilter replaces the last three plus the sentinel pair with a load and a compare against a hoisted limit.
+
+**The form the reopen names, built and priced.** A tag-carrying biased position, `pos32_t = (pos32 & POS24_MASK) | (hash & 0xFF00_0000)`, cancels the tag in the subtraction's high byte, so `pos32_t - entry` is the distance for every tag-matched entry with no `and`. It is exact: with `p24 ≥ e24` the difference is the masked distance, with `p24 < e24` it is `2^32 - x` and the same unsigned compare rejects it, and the zero code keeps its own test. The loop drops to 24 instructions per collected bit (`loop-f1.txt`) and the search setup gains four (`add`, `and`, `mov`, `and`, `or` against the base's one `lea`). Against the census that is 4.90 and 6.09 consumed bits per prose search, so -0.9 and -2.1 instructions per search there, and json's 2.00 turns the same form into +2.0: a cell regression for under one percent of two others, refused before the byte gate. The patch is `r146-row-taggedp.patch` beside its binary `zstdx-bench-f1` in `zstdx-targets/r146-n/`; it was built and its loop read, and it was not dump-gated or wall-timed because the instruction arithmetic already refuses it as a per-ladder form.
+
+**The sentinel test is irreducible inside the single word, and it is where the gap lives.** One unsigned compare accepts one code band, and a fixed zero code resolves to `p24` under any bias, so a sentinel-free one-compare form accepts never-written slots and the sacrificed insert for the `reach`-wide band of searches that follow each 16 MiB boundary. The sacrificed insert is byte-load-bearing from both sides: it is a real insert that today is invisible to every search, and near a wrap it sits within reach of searches whose 5-byte prefix matches it. The fold the R131 record refused for the same wrap reason is the same object. Removing the test requires the zero state outside the position word, which is libzstd's split row (a position row plus a tag stripe, two lines per search) and the arms R131 measured at +2.66 percent on jsonreal.l9 and +3.94 on l5 json.
+
+**Verdict: refused, no code lands.** The 20-instruction phase 1 is the 4-byte packing's own price: the distance costs `sub` and `and` because the tag shares the word, the reach costs `lea` and `cmp` because 24 bits wrap and dist 0 exists, the candidate costs a `sub` because the entry holds an absolute bias, and the sentinel costs a compare because 2^24 positions plus a zero state do not fit 24 bits. Every one of those is required to keep the candidate set, and with it the bytes. **Reopen condition:** a byte-identical row capacity change (8 slots per line) authorized as a ratio trade, or a search that reads a second line more cheaply than the mask arithmetic it deletes, which no R131 or R132 form measured.
+
+### The level-9 prose row's insertion skip (R146)
+
+The [per-search measurement](../perf/matchers.md#the-level-9-prose-rows-per-search-arithmetic-r146-l9ladder) reads the level-9 prose cell's deficit as per-search arithmetic at a search volume the reference matches (2,824,001 against 2,860,541 searches on an 8 MiB `textreal` prefix, +15.2 percent whole-program Ir per search) rather than as anything the parse harvests. That leaves the tier's own selection as the one byte-moving lever the counts name: at a dense prose parse most searches emit nothing, so a position whose search failed still occupies a row slot and is later verified as a candidate that cannot extend past the incumbent. **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.**
+
+**The form and its price.** The scan's insert is skipped when the position's incumbent best is below the tier's minimum match (`best_len < min_match`, the store gate's own first clause), behind the throwaway latch `ZSTDX_L9_SKIP_FAIL_INS` so one binary measures both arms (`zstdx-targets/r146-ll/l9-skipinsert-and-census.patch`). Bytes from `ratio --level balanced --no-ref`, wall from four alternating pairs of `matrix --full-ladder --level 9 --parallel 1 --budget-ms 200` per arm with fresh processes and position-alternating order:
+
+<!-- prettier-ignore -->
+| cell | shipped | skip | frame delta | wall |
+|---|---:|---:|---:|---:|
+| textreal.l9 bulk | x1.211 | x1.214 | +1.080% | flat |
+| textreal.l9 stream | x1.056 | x1.050 | +1.080% | flat |
+| text.l9 bulk | x0.866 | x0.864 | +2.583% | flat |
+| text.l9 stream | x0.962 | x0.958 | +2.583% | flat |
+| jsonreal.l9 bulk | x0.993 | x0.970 | +26.35% | -2.4% |
+| dll100.l9 bulk | x0.956 | x0.907 | +3.20% | -5.1% |
+
+The two prose cells are the ones the census ranks first and third, and the skip does nothing there: their stores are dominated by emissions that pass the gate, so the skipped inserts are the minority and the candidate set they remove was not on the wall's path. The wall it does buy lands on `dll100` and `jsonreal`, the two cells this tier already leads, and the single-digit wall costs 3.2 and 26.4 points of size. `json` is untouched because its head resolves `BalancedStore::Chain` and no row scan runs at all.
+
+**Verdict: refused, no code lands.** A skip that moves bytes needs the operator's call, and this one moves them in the wrong place: it prices single-digit wall on the cells the tier wins for double-digit size and reads flat on the cells the lane was opened for. The measured patch and its binaries stay at `zstdx-targets/r146-ll/`. **Reopen condition:** the operator authorizes a ratio trade for a specific class, in which case `dll100`'s -5.1 percent for +3.2 points is the priced point; or a form that skips a *verify* rather than an insert, which the census bounds at 10.05 verifies per search of which 86.4 percent fail the beat check, priced byte-identically.
+
+### The level-9 row's offset price is at its floor (R146 priceof)
+
+The [level-9 per-search arithmetic](../perf/matchers.md#the-level-9-prose-rows-per-search-arithmetic-r146-l9ladder) names two terms with no counterpart on the reference side: `price_of` at 24.4 Ir per search and the offset-pays store gate at 5.5, 30 per search or 4.2 percent of the parse body. This lane asked what that price computes, whether its result is reused, what the hoists the record names are worth, and what the cheapest exact spelling costs. **The `x` on this page is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.**
+
+Corpus, as this lane read it: `textreal.raw` 33,554,432 B fingerprint `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,545,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
+**What it computes.** `price_of(idx, cand)` is `ilog2(idx - cand + 1)`, i.e. libzstd's `ZSTD_highbit32(offBase)` with `offBase = offset + 1`: the offset code's exponent in bits. The lazy walk subtracts it from `lit_value`, the displaced literals' estimated bits at the block encoder's fed-back code lengths clamped to 6 bits per byte, so a near-but-far-offset candidate loses to a slightly shorter near one. It is the walk's gain model and therefore byte-bearing, not bookkeeping.
+
+**How often it runs.** A transient `scan_census` counter (patch `zstdx-targets/r146-pf/census-instrument.patch`, probe binary `bin-census`) over the same 8 MiB `textreal` prefix through `prof enc 9 1` reads 753,633 store-gate passes, 742,532 init-site prices (98.5 percent of them; the rest are rep incumbents, priced 0), 1,773,023 lazy attempts (2.35 per position), 1,643,695 attempt-site prices whose row search cleared `min_match` (2.18 per position) and 242,386 of those (14.7 percent) inside the price-free bar below. That is 3.17 prices per position, 2.39M in total and 0.85 per row search, and no (position, candidate) pair is priced twice: each attempt searches a new position and the incumbent's price is carried in `best_price` across attempts.
+
+**None of the three hoists the record names is available.** Hoisting cannot help, because the price is a function of the search position and the candidate position and both move per attempt; the one reusable copy, the incumbent's, is already carried. Folding it into the compare cannot help, because that compare already is its only consumer (`6 * len - price > best_v - best_price + search_m`), and the row search's phase-1 distance *is* `idx - cand`, so a search that returned the distance would save the one subtract and not the log. Writing it into the row entry at insert time cannot help, because an entry holds its own position and the offset exists only once a search picks the position.
+
+**The three exact spellings, measured.** Callgrind whole-program Ir over `prof enc 9 1` on the 8 MiB `textreal` prefix, release build, fresh process per arm (binaries `zstdx-targets/r146-pf/bin-{pf0,gate0,nz,lz,defer}`, built by `variant.sh` beside them):
+
+<!-- prettier-ignore -->
+| arm | whole-program Ir | delta |
+|---|---:|---:|
+| base `ee0da7bf` | 2,065,918,751 | — |
+| `price_of` prices 0 (bytes change) | 2,048,061,306 | -17,857,445 (-0.864%) |
+| offset-pays gate always accepts (bytes change) | 2,060,350,887 | -5,567,864 (-0.270%) |
+| `price_of` via `NonZeroU32::ilog2`, exact | 2,073,229,756 | +7,311,005 (+0.354%) |
+| `price_of` via `31 - leading_zeros`, exact | 2,094,632,720 | +28,713,969 (+1.390%) |
+| `price_of` deferred behind a price-free bar, exact | 2,078,292,960 | +12,374,209 (+0.599%) |
+
+The two ablations bound what any exact form can buy at 1.13 percent of the encode, and all three exact forms lose, because the row loop's placement owns more of the total than the log's two instructions do. The patches are `priceof-nonzero-ilog2.patch`, `priceof-leading-zeros.patch` and `priceof-defer-log.patch` in `zstdx-targets/r146-pf/`. The deferral's loss follows from its own census: the bar `6 * len > best_v - best_price + search_m` is necessary (the price is nonnegative) but rejects only 14.7 percent of the attempt prices, so it adds a compare to all 2.35 attempts per position to remove 0.32 logs per position.
+
+**Where the record's 24.4 comes from.** A `--profile bench` build (debug info, `codegen-units = 1`, thin LTO) attributes 71.4M Ir, 3.44 percent of the same encode, to `price.rs`, which is 25.3 Ir per row search: the record's `price_of` row is that whole file share, not the offset log. Its per-line split:
+
+<!-- prettier-ignore -->
+| price.rs term | Ir/search | note |
+|---|---:|---|
+| the `ilog2` expression | 3.4 | caller-line `sub`/`inc`/`mov` sit outside it; the ablation prices the whole at 6.3 |
+| the offset-pays gate body | 3.7 | its own removal prices 2.0, the ablation changing the selection |
+| `lit_value` | 4.2 | ablation is unusable: pricing 0 flips every walk decision and reads +9.5 percent |
+| inlined-block moves (`price.rs:0`) | 2.7 | prologue and register moves of the inlined sites |
+| file total | 25.3 | = the record's `price_of` row |
+
+So the group the record sizes at 30 Ir per search (4.2 percent of the parse body) is 6.3 plus 3.7, or 10.1 Ir per search, 1.4 percent of the encode, and its removal ceiling is 1.13 percent. The remaining 73 percent of the record's `price_of` row is the literal-value model and inlined-site moves, which the walk needs to make the same decisions.
+
+**Second target, the tag mask, is the packing's own price and is already priced elsewhere.** Our mask runs `movdqu`, `psrld`, `pcmpeqd`, `movmskps` plus the accumulator `shl`/`or` per four entries and pays four chunks at `ROW_LOG` 4, where the reference's contiguous tag stripe pays one load, one `pcmpeq_epi8` and one `movemask_epi8` over 16 tag bytes. The 23.4 is the packed entry (the tag shares the position word, so one compare yields one bit per four bytes instead of one per byte) buying the single cache line per search and store; the byte-parallel stripe that recovers it is measured in the [level-6 row record](#the-level-6-row-bands-4-byte-entry-is-at-its-floor-r146) at +2.66 percent on `jsonreal.l9` and +3.94 on `l5` json. Spellings inside the packed layout do not pay: a byte-granular `pcmpeq_epi8` yields four useful bits per 16 lanes and needs a three-op gather on top, and `packs_epi32` plus `pcmpeq_epi16` halves the compare count per eight entries but adds the same gather for the pair bits, i.e. under 20 percent of a term the packing owns.
+
+**Verdict: refused, no code lands.** The group is at its floor: its two named terms are 10.1 Ir per search rather than 30, every exact re-spelling measures inside the row loop's placement band (+0.35 to +1.39 percent), and the whole removable term is 1.13 percent of the encode. **Reopen condition:** a byte-identical form that removes one of the 3.17 prices per position rather than its zero branch, which needs a selection model that prices fewer candidates; or a row-loop placement that survives the 0.86 percent ceiling, which the lane's own arms show the loop does not offer.
