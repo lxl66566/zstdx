@@ -460,6 +460,8 @@ pub(crate) fn encode_staged_block<M: Matcher>(
     if seqs.is_empty() {
         writer.write_bits(0u8, 8);
     } else {
+        #[cfg(feature = "scan_census")]
+        let section_start = writer.index();
         encode_seqnum(seqs.len(), &mut writer);
 
         // Choose the tables with libzstd's fast-strategy heuristics: RLE
@@ -471,6 +473,9 @@ pub(crate) fn encode_staged_block<M: Matcher>(
         // selection, table description, bitstream encoder) reads the streams.
         let (ll_mode, ml_mode, of_mode) =
             choose_tables_fast(seqs, default_tables, previous_tables, dict_entropy, fse);
+        #[cfg(feature = "scan_census")]
+        let oracle_bits =
+            table_oracle::run(seqs, default_tables, previous_tables, dict_entropy, fse);
 
         writer.write_bits(encode_fse_table_modes(&ll_mode, &ml_mode, &of_mode), 8);
 
@@ -485,6 +490,15 @@ pub(crate) fn encode_staged_block<M: Matcher>(
             ll_mode.as_ref(),
             ml_mode.as_ref(),
             of_mode.as_ref(),
+        );
+        // The oracle's shipped-mode measurement is the production section's
+        // own bit count: a mismatch means the candidate pricing is not the
+        // real encoder and the census reading would be an estimate.
+        #[cfg(feature = "scan_census")]
+        assert_eq!(
+            (writer.index() - section_start) as u64,
+            oracle_bits,
+            "the table oracle must measure the production sequence section"
         );
 
         for (slot, mode) in [
@@ -637,6 +651,171 @@ fn choose_tables_fast<'a>(
             fse_scratch,
         ),
     )
+}
+
+/// Per-block oracle for [`choose_tables_fast`] (`scan_census`): the exact bits
+/// the heuristic's mode set writes against the exact bits of each channel's
+/// cheapest legal alternative, one channel at a time. Each channel carries its
+/// own description and transition bits, so one swap per measurement covers the
+/// candidate space the format offers: predefined, RLE, repeat and a fresh
+/// normalized table. The repeat candidate is priced against the previous table
+/// the shipped frame installed, so the reading is the local block gap, not a
+/// frame-level counterfactual.
+#[cfg(feature = "scan_census")]
+mod table_oracle {
+    use alloc::vec::Vec;
+
+    use super::{
+        DictEntropy, FseTableMode, choose_tables_fast, encode_fse_table_modes, encode_seqnum,
+        encode_sequences, encode_table, fse_bit_cost_bits,
+    };
+    use crate::{
+        bit_io::BitWriter,
+        encoding::{SeqWord, match_generator::census, seq_codes::SEQ_CODE_SPACE},
+        fse::fse_encoder::{
+            FSETable, FseBuildScratch, build_normalized_table, flat_table, rle_table,
+        },
+    };
+
+    /// Print one block's table-choice gap into the census counters and return
+    /// the shipped mode set's section bits.
+    pub(super) fn run(
+        seqs: &[SeqWord],
+        default_tables: (&FSETable, &FSETable, &FSETable),
+        previous_tables: (Option<&FSETable>, Option<&FSETable>, Option<&FSETable>),
+        dict_entropy: DictEntropy,
+        fse: &mut FseBuildScratch,
+    ) -> u64 {
+        // Channels in wire order: ll, of, ml.
+        let defaults = [default_tables.0, default_tables.2, default_tables.1];
+        let previous = [previous_tables.0, previous_tables.2, previous_tables.1];
+        let max_logs = [9u8, 8u8, 9u8];
+        let mut hist = [[0u32; SEQ_CODE_SPACE]; 3];
+        for word in seqs {
+            let packed = word.codes;
+            hist[0][(packed & 0xff) as usize] += 1;
+            hist[1][((packed >> 16) & 0xff) as usize] += 1;
+            hist[2][((packed >> 8) & 0xff) as usize] += 1;
+        }
+        let first = seqs[0].codes;
+        let last = seqs[seqs.len() - 1].codes;
+        let firsts = [first as u8, (first >> 16) as u8, (first >> 8) as u8];
+        let lasts = [last as u8, (last >> 16) as u8, (last >> 8) as u8];
+        let (ll_mode, ml_mode, of_mode) =
+            choose_tables_fast(seqs, default_tables, previous_tables, dict_entropy, fse);
+        let shipped = [ll_mode, of_mode, ml_mode];
+        let mut buf = Vec::with_capacity(seqs.len() * 12 + 64);
+        let base = section_bits(seqs, &shipped, &mut buf);
+        let mut saved = 0u64;
+        for ch in 0..3 {
+            let (max_symbol, most_frequent) = max_and_mode(&hist[ch]);
+            let default_covers = max_symbol <= defaults[ch].max_symbol() as usize;
+            let mut ch_best = base;
+            if default_covers {
+                ch_best = ch_best.min(candidate_bits(
+                    seqs,
+                    &shipped,
+                    ch,
+                    FseTableMode::Predefined(defaults[ch]),
+                    &mut buf,
+                ));
+            }
+            if most_frequent as usize == seqs.len() {
+                ch_best = ch_best.min(candidate_bits(
+                    seqs,
+                    &shipped,
+                    ch,
+                    FseTableMode::Rle {
+                        code: firsts[ch],
+                        table: rle_table(firsts[ch], fse),
+                    },
+                    &mut buf,
+                ));
+            }
+            if let Some(prev) = previous[ch]
+                && fse_bit_cost_bits(prev, &hist[ch], max_symbol).is_some()
+            {
+                ch_best = ch_best.min(candidate_bits(
+                    seqs,
+                    &shipped,
+                    ch,
+                    FseTableMode::Repeat(prev),
+                    &mut buf,
+                ));
+            }
+            let mut counts = hist[ch];
+            let fresh = build_normalized_table(
+                &mut counts,
+                seqs.len(),
+                max_symbol,
+                max_logs[ch],
+                lasts[ch],
+                fse,
+            )
+            .map(FseTableMode::Encoded)
+            .unwrap_or_else(|| {
+                if default_covers {
+                    FseTableMode::Predefined(defaults[ch])
+                } else {
+                    FseTableMode::Encoded(flat_table(&hist[ch], max_symbol, fse))
+                }
+            });
+            ch_best = ch_best.min(candidate_bits(seqs, &shipped, ch, fresh, &mut buf));
+            saved += base - ch_best;
+        }
+        census::add(census::Ev::TabBlocks, 1);
+        census::add(census::Ev::TabBaseBits, base);
+        census::add(census::Ev::TabBestBits, base - saved);
+        base
+    }
+
+    /// Highest live symbol and its count.
+    fn max_and_mode(counts: &[u32; SEQ_CODE_SPACE]) -> (usize, u32) {
+        let mut max_symbol = 0usize;
+        let mut most_frequent = 0u32;
+        for (i, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                max_symbol = i;
+                most_frequent = most_frequent.max(c);
+            }
+        }
+        (max_symbol, most_frequent)
+    }
+
+    /// Bits of the whole sequences section (count byte, mode byte, table
+    /// descriptions, transition and add bits, final states) with `ch` replaced
+    /// by `cand`.
+    fn candidate_bits(
+        seqs: &[SeqWord],
+        shipped: &[FseTableMode<'_>; 3],
+        ch: usize,
+        cand: FseTableMode<'_>,
+        buf: &mut Vec<u8>,
+    ) -> u64 {
+        let mut modes = shipped.clone();
+        modes[ch] = cand;
+        section_bits(seqs, &modes, buf)
+    }
+
+    fn section_bits(seqs: &[SeqWord], modes: &[FseTableMode<'_>; 3], buf: &mut Vec<u8>) -> u64 {
+        buf.clear();
+        let mut writer = BitWriter::from(buf);
+        encode_seqnum(seqs.len(), &mut writer);
+        let (ll, of, ml) = (&modes[0], &modes[1], &modes[2]);
+        writer.write_bits(encode_fse_table_modes(ll, ml, of), 8);
+        encode_table(ll, &mut writer);
+        encode_table(of, &mut writer);
+        encode_table(ml, &mut writer);
+        encode_sequences(
+            seqs.len(),
+            seqs,
+            &mut writer,
+            ll.as_ref(),
+            ml.as_ref(),
+            of.as_ref(),
+        );
+        writer.index() as u64
+    }
 }
 
 /// Which selection semantics one table's mode decision runs (resolved from
@@ -1852,6 +2031,33 @@ fn compress_literals(
     let encoded_len = (writer.index() - index_before) / 8;
     writer.change_bits(size_index, encoded_len as u64, size_bits);
     let total_len = (writer.index() - reset_idx) / 8;
+
+    // The stock layout keeps four streams from 256 literals up, where both
+    // 10-bit size fields still fit the one-stream form. That form is legal
+    // here and drops the 6-byte jump table plus three stream tails; price it
+    // on the sections that took the four-stream form.
+    #[cfg(feature = "scan_census")]
+    if !single_stream && literals.len() < 1024 && total_len < literals.len() {
+        let mut alt_buf = Vec::new();
+        let mut alt = BitWriter::from(&mut alt_buf);
+        let alt_start = alt.index();
+        huff0_encoder::HuffmanEncoder::new(encoder_table, &mut alt).encode_stream_only(literals);
+        let one_body = (alt.index() - alt_start) / 8;
+        let four_body = encoded_len
+            - if new_table {
+                desc_len
+            } else {
+                0
+            };
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitBandSections,
+            1,
+        );
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitBandSavedBits,
+            8 * four_body.saturating_sub(one_body) as u64,
+        );
+    }
 
     // If encoded len is bigger than the raw literals we are better off just writing the raw
     // literals here

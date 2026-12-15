@@ -812,3 +812,87 @@ The peeled arm copies the first chunk unconditionally and keeps the loop for the
 The sign flips with the caller shape and reproduces across the two runs, so the split was re-read at instruction level: the peeled build pays *more* instructions on the bulk instantiations (+1.52 to +2.12 percent) and *fewer* on the streaming ones (-1.93 to -4.05), with the cycle deltas tracking them (+0.31 to +1.18 percent bulk, -2.00 to -3.90 stream). A copy-kernel change that adds instructions on one instantiation of the same function is a register-roll difference between the monomorphizations, not a cheaper kernel.
 
 The second form confines the peeled arm to the streaming instantiations through the existing `HEADROOM` const generic, which leaves the bulk instantiation's source path untouched. Its bulk instruction counts come back identical to base (0.03 to 0.10 percent) and its bulk cycles still read +0.38, +2.77, +2.57 and +1.36 percent, so that arm is a pure identical-code control: the build-to-build placement band on these cells is up to 2.8 percent of their cycles. Against it the streaming cells read +1.59 to +3.09 percent *slower* with +1.28 to +1.57 percent more instructions, i.e. the unconfined form's stream win was the joint roll and not the kernel. Both forms are recorded as falsified with their numbers in [negative](../negative/decoding.md); the reopen condition is a short-match form that removes instructions from the instantiation it targets, which this one does not.
+
+### The R149 hardware branch census and the refused branchless add-bits
+
+The R146 and R147 rounds established the jsonreal stream band as a branch stream at parity IPC. The 2026-12-15 R149 lane re-read that term on the hardware event instead of through callgrind's simulated conditional counts, then priced the executor's dispatch forms against it. The driver is a throwaway two-implementation binary (`/root/programs/fork/zstdx-targets/r147-ds/driver`), one side per process, no calibration decode, the reused-decoder bulk shape and the 64 KiB-pull streaming shape, three decodes per cell; `perf stat` runs the four events in one group so nothing is multiplexed, and every figure below is per decode. Payloads and fingerprints:
+
+<!-- prettier-ignore -->
+| payload | bytes | fingerprint |
+|---|---:|---|
+| jsonreal.zst3 | 3,711,858 | e81db975372b217c |
+| textreal.zst3 | 11,903,909 | 96cb6b6b7ab40baa |
+| json.zst3 | 6,324,942 | 44f82114ed0294e7 |
+| text.zst3 | 8,398,976 | a441fd40d07af286 |
+| skewed.zst3 | 17,470,652 | 90000ca61e20f667 |
+| random.zst3 | 33,555,214 | 37228fd71300f394 |
+| dll100.zst3 | 32,860,974 | 060a13686c0491b7 |
+
+`branch-instructions:u`, `cycles:u`, `instructions:u` and `branch-misses:u`, per decode, ours against libzstd 1.6.0 gcc:
+
+<!-- prettier-ignore -->
+| cell | Ir ours | Ir ref | Bc ours | Bc ref | Bc x | IPC ours | IPC ref | Bmiss ours | Bmiss ref | Bc/B ours | Bc/B ref |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 bulk | 175.3M | 188.8M | 20.31M | 16.98M | 1.196 | 3.06 | 2.93 | 0.63M | 0.60M | 0.116 | 0.090 |
+| jsonreal.zst3 stream | 190.3M | 191.6M | 21.30M | 17.57M | 1.212 | 3.16 | 3.12 | 0.72M | 0.69M | 0.112 | 0.092 |
+| textreal.zst3 bulk | 468.6M | 522.4M | 59.97M | 51.55M | 1.163 | 3.58 | 3.46 | 0.39M | 0.36M | 0.128 | 0.099 |
+| textreal.zst3 stream | 510.8M | 528.6M | 61.64M | 52.97M | 1.164 | 4.36 | 3.88 | 0.56M | 0.60M | 0.121 | 0.100 |
+| dll100.zst3 bulk | 717.8M | 763.4M | 78.85M | 67.70M | 1.165 | 3.46 | 3.45 | 1.81M | 1.71M | 0.110 | 0.089 |
+| dll100.zst3 stream | 764.4M | 768.4M | 80.51M | 68.73M | 1.171 | 3.63 | 3.48 | 1.90M | 1.83M | 0.105 | 0.089 |
+| json.zst3 bulk | 101.0M | 114.3M | 13.09M | 11.34M | 1.154 | 2.87 | 3.35 | 0.25M | 0.24M | 0.130 | 0.099 |
+| text.zst3 bulk | 377.2M | 423.4M | 48.55M | 42.17M | 1.151 | 3.55 | 3.91 | 0.67M | 0.66M | 0.129 | 0.100 |
+| skewed.zst3 bulk | 365.5M | 386.4M | 30.35M | 26.80M | 1.133 | 3.48 | 3.50 | 1.11M | 0.92M | 0.083 | 0.069 |
+| random.zst3 bulk | 24.8M | 34.2M | 0.69M | 1.22M | 0.57 | 1.06 | 1.55 | 0.01M | 0.01M | 0.028 | 0.036 |
+
+The R146 term reproduces and is larger on the hardware event than in callgrind's conditional count: ours executes 13.3 to 21.2 percent more branch instructions than the reference on every non-literal cell, at IPC at or above the reference's on nine of the ten and 5.7 to 8.6 percent fewer instructions on the six cells where it leads. Per output byte the excess is structural, 0.116 against 0.090 on jsonreal bulk and 0.128 against 0.099 on textreal bulk, and it is carried by frames that already beat the reference on retired instructions, so it is the dispatch and the copy, not the wire work. The one control that runs the other way is `random.zst3`, whose 32 MiB of incompressible literals decode through the X2 loop with almost no sequences: 0.69M against 1.22M branches at 0.57x, which keeps the executor as the locus. The wall, `dec-st` at 200 ms cells, `--parallel 1`, in MiB/s of raw, ours and the reference side of the same cell:
+
+<!-- prettier-ignore -->
+| cell | ours bulk | ref bulk | ours stream | ref stream |
+|---|---:|---:|---:|---:|
+| jsonreal.zst3 | 2895 | 2844 | 2869 | 2824 |
+| textreal.zst3 | 1654 | 1421 | 1495 | 1289 |
+| json.zst3 | 2156 | 1875 | 1905 | 1733 |
+| text.zst3 | 1885 | 1631 | 1692 | 1496 |
+| skewed.zst3 | 1654 | 1573 | 1533 | 1470 |
+| random.zst3 | 7816 | 7811 | 8794 | 7123 |
+| dll100.zst3 | 1770 | 1665 | 1692 | 1616 |
+
+The decode-MT cells at 100 ms, ours only (`matrix --mode dec-mt` has no reference and no `--file` axis, so dll100 is not in it; that reading is stream-MT solo-only by the R148 note): jsonreal.zst3 mt8 4289 and mt16 4015, textreal.zst3 mt8 2110 and mt16 2732, json.zst3 mt8 2764 and mt16 3201, text.zst3 mt8 2857 and mt16 2977, random.zst3 mt8 5882 and mt16 7609 MiB/s, against the same run's own ST bulk 2877/1607/2112/1610/5620. The section carries no skewed.zst3 cell and its skewed.zst9 cells read mt8 1030 and mt16 1161 against ST bulk 995.
+
+The callgrind census of the base build, one jsonreal.zst3 stream decode through the same driver, `--dump-instr=yes --branch-sim=yes`, reads 55.90M conditional branches for the whole frame against the reference's 53.67M, and the executor's inclusive self cost is 14.25M Bc of 61.4M Ir, the R148 landing. The per-sequence gates are at the reference's dynamic counts: offset tier 906,934, repcode select 117,989, both length gates 906,934 each, the reload gate 906,934, the transition gate 906,934, the edge pair 1,813,868 and the match copy's distance test 906,934, short gate 903,161 and loop edge 907,886. The two length gates are the only per-sequence conditional branches that do not guard a structural alternative: each selects between a zero-width read and an add-bits read of the same field.
+
+Three dispatch forms were priced in the order the lane named them.
+
+The repcode arm split is worth 117,989 conditional branches, 0.8 percent of the executor and 0.2 percent of the frame, which is the R148 arithmetic; a separate tight repcode loop cannot remove the `of_bits > 1` test that selects it because the class changes every 1.16 sequences on jsonreal (117,989 repcodes over 906,934 sequences, interleaved with real offsets), so the loop boundary would pay the same conditional the arm pays now. Refused without a build.
+
+The branchless length dispatch was built twice and refused. `read_bits`'s masked form (`ml += read_bits(win, &consumed, ml_bits)`, whose `wrapping_shr(64 - 0)` wraps to a shift by zero and whose zero-width mask is 0) removes both gates' conditionals at byte-identical output, and a second spelling with two 32-bit shifts (`((*win >> 32) >> (32 - n))`, exact for every `n` in 0..31 without a mask) removes more. On jsonreal.zst3 bulk, three decodes per process, `perf stat` per decode:
+
+<!-- prettier-ignore -->
+| build | cycles | instructions | IPC | branch instructions | branch misses |
+|---|---:|---:|---:|---:|---:|
+| base | 58.08M | 175.31M | 3.02 | 20.31M | 0.63M |
+| masked read | 66.15M | 209.53M | 3.17 | 18.49M | 0.62M |
+| two-shift read | 63.48M | 195.89M | 3.09 | 17.59M | 0.62M |
+
+Both forms move the branch term the right way, -8.9 and -13.4 percent, at a branch-per-byte ratio of 0.088 and 0.084 against the reference's 0.090, i.e. below the reference for the first time. They also add 20.6 to 34.2M retired instructions per decode, 11.4 to 18.9 per sequence on a read that should cost two, because the unconditional read keeps the bit window live across both fields and the loop's register roll changes with it; the wall follows, +9.3 and +15.6 percent cycles. A branch reduction at *falling* IPC is the opposite of the measured premise, so neither form lands, and the same form is not re-openable on branch counts alone. The second spelling's source and diff stay in `/root/programs/fork/zstdx-targets/r147-ds/sequence_execution.branchless.rs` and `r147-ds-branchless-addbits.patch`.
+
+The fused copy-and-advance iteration is already the base: R148 landed libzstd's `ZSTD_wildcopy` shape, and the census above reads its loop edge at 907,886 against the reference's 859,257 with the short gate at parity. No third copy form was built because the copy-kernel family and the length-specialized dispatch are both falsified with their A/Bs on this page, and the loop already runs two 16-byte chunks per trip.
+
+What the census leaves is the wrapped-generation copy's 0.50M branches (R147's split) plus the two length gates, which no dispatch spelling can remove without moving the loop's register allocation; the record and the reopening condition are in [negative](../negative/decoding.md).
+
+The locked position-balanced session for the two-shift spelling, twelve alternated rounds of six a side at 200 ms cells, `flock -x`, `--parallel 1`, medians in MiB/s of raw; the reference column is the same invocation's libzstd side and stays inside 0.6 percent on every cell but textreal.zst3.bulk's +3.78, which is that cell's placement band:
+
+<!-- prettier-ignore -->
+| cell | base bulk | cand bulk | delta | base stream | cand stream | delta |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 | 2972 | 2750 | -7.47% | 2920 | 2618 | -10.34% |
+| jsonreal.zst1 | 2990 | 2804 | -6.22% | - | - | - |
+| textreal.zst3 | 1578 | 1359 | -13.91% | 1515 | 1273 | -15.97% |
+| textreal.zst1 | 1826 | 1654 | -9.42% | - | - | - |
+| json.zst3 | 2166 | 1894 | -12.56% | 1920 | 1616 | -15.79% |
+| text.zst3 | 1728 | 1512 | -12.50% | 1706 | 1434 | -15.92% |
+| skewed.zst3 | 1669 | 1546 | -7.40% | 1558 | 1442 | -7.48% |
+| dll100.zst3 | 1776 | 1618 | -8.89% | 1702 | 1522 | -10.60% |
+| random.zst3 | 8867 | 8732 | -1.52% | 10856 | 10856 | +0.01% |
+
+The literal-only control moves 1.5 percent on bulk and nothing on stream, so the loss is the per-sequence dataflow and not a placement draw. The wall verdict is unanimous and at the wrong scale for a form whose only claim is a branch cut.

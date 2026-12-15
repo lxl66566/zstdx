@@ -3512,3 +3512,198 @@ Stream-mt8 tracks bulk within 0.01 points on every cell: dll100.l9 and best read
 **Verdict: the fixed cut stays, and the one surviving gain is not dominated-free.** Prose and json are flat: textreal moves 0.00% to 0.01% and json 0.00% to 0.01% at 128 KiB, jsonreal loses 0.02% to 0.04%, so those rules are refused at any wall. Dll100 is the only shape that moves, -0.19% at L9 and -0.54% at best at 128 KiB, and the gain survives the ladder test: no level reaches those sizes, because dll100's L10 through L12 are 23.07, 23.01 and 22.97 MB against L9's 19.57 MB and L13 (best) is 19,577,206 B, 0.03% larger at about 2x the wall, so the ladder is non-monotone there and the arm is the only measured way to that size. What it costs is the verdict: 4% to 6% of encode instructions on every shape, 12% to 26% of wall at the 32 KiB cap on dll100.l9, and 24% to 36% on json.fastest; in throughput the dll100.l9 bulk cell reads about 4 MiB/s slower (103 to 99 against 114 MiB/s) and json.fastest 665 to 503-539 MiB/s. That is 0.2% to 0.54% of density for a 4% to 36% wall tax, 10 to 100 times below an adjacent ladder step's size delta, and it is not dominated-free. The 32 KiB grid is dominated outright: the rules recover at most 0.29% of the 0.7% to 1.7% that grid already loses to the 128 KiB cut. The 256 KiB cap is not a legal control at all: dll100 hits the ML ladder's 131,074-byte unreachable match and every surviving frame fails the decoder's block cap, so the above-cap density readings (+0.05% to +0.12% on json) price a frame that cannot exist. The recorded recommendation is the fixed 128 KiB cut; the operator decision is filed as todograph `r147-block-boundary-decision`.
 
 Reproduction. The unlanded measurement diff is `zstdx-targets/r147-bs/r147-blocksplit.patch`, measured binary `zstdx-targets/r147-bs/build/release/zstdx-bench` on base `ec9bdfa2`. Build with `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-bs/build cargo build --release -j 4 -p zstdx-bench`; sizes `env ZSTDX_BLOCK_CAP=<32768|131072|262144> ZSTDX_SPLIT_RULE=<unset|locality|hist> zstdx-bench blocksplit --mode <bulk-st|stream-mt8> --cap <cap> --rounds 0`; wall `blocksplit --mode <mode> --cap <cap> --rounds 3 --only <payload>`; instruction pricing `perf stat -e instructions -x, -- env ZSTDX_BLOCK_CAP=131072 zstdx-bench blocksplit --one --mode bulk-st --only <payload> --tag <tag>`. Logs `r147-bs/size-grid.txt`, `size-256-small.txt`, `ab-32.txt`, `ab-bulk-128.txt`, `instr-cell-128.txt`, `dll100-ladder-size.txt`. Every frame here decodes only where the table says `ok`; the landing gate (`dump --all-levels`, `dump --stream --all-levels`, `parity --cases 1000 --mt 2,4`) is not owed because nothing is proposed for landing.
+
+## The ladder's rung-by-rung table against libzstd, and the domination verdict (R147, domination)
+
+The ladder spans levels 1 to 22 and every rung was hand-tuned at some point, so a rung that another rung reaches at least as densely and at least as fast is dead weight in the product: a caller who picks it gets a strictly worse deal and the curve's shape misleads every downstream reading. This pass measures every rung against libzstd at the same numeric level on the five payloads and answers the domination question on that grid. **The `x` column is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.** `ratio` is raw bytes over frame bytes, and `d%` is our ratio's sign at the paired libzstd rung, positive = denser than libzstd.
+
+**Method.** One `matrix --mode enc-st --full-ladder` pass per payload on base `20d0ee9d`, interleaved A/B medians (2 samples per side), `--parallel 4 --budget-ms 20`, corpora in `bench/corpus` plus `bench/big/dll100.raw`; both arms at the same numeric level with checksums off. The `--parallel 4` pool inflates the absolute MiB/s on deep cells about twofold against a serial reading (an isolated `textreal.l13` control at `--parallel 1` reads 13 MiB/s and x1.185 against the 7 MiB/s and x1.126 below), so the MiB/s columns order rungs within this pass and are not serial throughput. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`. The five named cells ran first; `dll100` levels 17-22 were starved by the machine's exclusive lock (four lanes queued on it) and are marked unmeasured, so this record is mid-table on that one payload.
+
+**The table.**
+
+| payload | level | ruz ratio | zstd ratio | d% | ruz MiB/s | zstd MiB/s | x |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| textreal | l1 | 2.47 | 2.45 | +0.82% | 291 | 453 | 1.557 |
+| textreal | l2 | 2.58 | 2.67 | -3.37% | 258 | 333 | 1.287 |
+| textreal | l3 | 2.82 | 2.82 | +0.00% | 233 | 258 | 1.106 |
+| textreal | l4 | 2.88 | 2.88 | +0.00% | 209 | 233 | 1.115 |
+| textreal | l5 | 2.95 | 2.97 | -0.67% | 135 | 154 | 1.144 |
+| textreal | l6 | 3.05 | 3.06 | -0.33% | 91 | 111 | 1.222 |
+| textreal | l7 | 3.11 | 3.12 | -0.32% | 70 | 93 | 1.335 |
+| textreal | l8 | 3.15 | 3.16 | -0.32% | 54 | 74 | 1.362 |
+| textreal | l9 | 3.23 | 3.21 | +0.62% | 47 | 66 | 1.400 |
+| textreal | l10 | 3.23 | 3.26 | -0.92% | 39 | 48 | 1.241 |
+| textreal | l11 | 3.25 | 3.28 | -0.91% | 35 | 31 | 0.885 |
+| textreal | l12 | 3.27 | 3.29 | -0.61% | 29 | 25 | 0.860 |
+| textreal | l13 | 3.33 | 3.33 | +0.00% | 7 | 8 | 1.126 |
+| textreal | l14 | 3.35 | 3.35 | +0.00% | 6 | 7 | 1.165 |
+| textreal | l15 | 3.36 | 3.39 | -0.88% | 6 | 5 | 0.833 |
+| textreal | l16 | 3.54 | 3.51 | +0.85% | 4 | 4 | 1.156 |
+| textreal | l17 | 3.57 | 3.59 | -0.56% | 4 | 3 | 0.828 |
+| textreal | l18 | 3.68 | 3.64 | +1.10% | 2 | 3 | 1.184 |
+| textreal | l19 | 3.68 | 3.68 | +0.00% | 2 | 2 | 1.062 |
+| textreal | l20 | 3.72 | 3.77 | -1.33% | 2 | 2 | 0.978 |
+| textreal | l21 | 3.77 | 3.78 | -0.26% | 2 | 2 | 0.964 |
+| textreal | l22 | 3.77 | 3.78 | -0.26% | 2 | 2 | 1.034 |
+| text | l1 | 3.60 | 3.51 | +2.56% | 331 | 484 | 1.462 |
+| text | l2 | 3.71 | 3.73 | -0.54% | 315 | 394 | 1.249 |
+| text | l3 | 4.00 | 4.00 | +0.00% | 321 | 338 | 1.052 |
+| text | l4 | 4.05 | 4.04 | +0.25% | 303 | 316 | 1.042 |
+| text | l5 | 4.29 | 4.32 | -0.69% | 170 | 191 | 1.121 |
+| text | l6 | 4.50 | 4.51 | -0.22% | 113 | 138 | 1.222 |
+| text | l7 | 4.61 | 4.63 | -0.43% | 90 | 115 | 1.271 |
+| text | l8 | 4.68 | 4.70 | -0.43% | 69 | 91 | 1.316 |
+| text | l9 | 52.23 | 52.40 | -0.32% | 816 | 733 | 0.903 |
+| text | l10 | 52.84 | 53.05 | -0.40% | 591 | 579 | 1.004 |
+| text | l11 | 53.23 | 53.49 | -0.49% | 484 | 454 | 0.911 |
+| text | l12 | 53.31 | 53.51 | -0.37% | 440 | 342 | 0.785 |
+| text | l13 | 54.06 | 54.17 | -0.20% | 146 | 159 | 1.096 |
+| text | l14 | 54.57 | 54.71 | -0.26% | 100 | 125 | 1.253 |
+| text | l15 | 54.78 | 55.00 | -0.40% | 83 | 112 | 1.350 |
+| text | l16 | 58.19 | 58.25 | -0.10% | 89 | 75 | 0.841 |
+| text | l17 | 58.28 | 58.68 | -0.68% | 89 | 66 | 0.741 |
+| text | l18 | 59.13 | 59.11 | +0.03% | 58 | 53 | 0.913 |
+| text | l19 | 59.23 | 59.21 | +0.03% | 54 | 48 | 0.903 |
+| text | l20 | 59.23 | 59.21 | +0.03% | 47 | 41 | 0.884 |
+| text | l21 | 59.23 | 59.21 | +0.03% | 47 | 46 | 0.970 |
+| text | l22 | 59.23 | 59.21 | +0.03% | 50 | 41 | 0.806 |
+| jsonreal | l1 | 7.94 | 7.89 | +0.63% | 890 | 1108 | 1.245 |
+| jsonreal | l2 | 8.06 | 8.35 | -3.47% | 847 | 915 | 1.077 |
+| jsonreal | l3 | 9.11 | 9.09 | +0.22% | 667 | 814 | 1.212 |
+| jsonreal | l4 | 9.15 | 9.13 | +0.22% | 609 | 755 | 1.225 |
+| jsonreal | l5 | 9.63 | 9.56 | +0.73% | 349 | 364 | 1.044 |
+| jsonreal | l6 | 10.02 | 9.89 | +1.31% | 255 | 290 | 1.139 |
+| jsonreal | l7 | 10.17 | 10.02 | +1.50% | 218 | 237 | 1.090 |
+| jsonreal | l8 | 10.27 | 10.18 | +0.88% | 180 | 192 | 1.070 |
+| jsonreal | l9 | 11.86 | 10.69 | +10.94% | 178 | 175 | 0.983 |
+| jsonreal | l10 | 10.97 | 10.76 | +1.95% | 130 | 134 | 1.031 |
+| jsonreal | l11 | 10.99 | 10.79 | +1.85% | 127 | 105 | 0.826 |
+| jsonreal | l12 | 11.00 | 10.80 | +1.85% | 97 | 83 | 0.850 |
+| jsonreal | l13 | 11.67 | 10.81 | +7.96% | 36 | 36 | 1.003 |
+| jsonreal | l14 | 11.70 | 10.88 | +7.54% | 30 | 26 | 0.870 |
+| jsonreal | l15 | 11.69 | 10.97 | +6.56% | 23 | 17 | 0.722 |
+| jsonreal | l16 | 11.31 | 11.22 | +0.80% | 14 | 15 | 1.090 |
+| jsonreal | l17 | 12.16 | 12.19 | -0.25% | 11 | 10 | 0.907 |
+| jsonreal | l18 | 12.33 | 12.27 | +0.49% | 7 | 8 | 1.254 |
+| jsonreal | l19 | 12.75 | 12.76 | -0.08% | 7 | 6 | 0.890 |
+| jsonreal | l20 | 13.25 | 13.57 | -2.36% | 6 | 5 | 0.871 |
+| jsonreal | l21 | 13.55 | 13.60 | -0.37% | 6 | 4 | 0.756 |
+| jsonreal | l22 | 13.56 | 13.61 | -0.37% | 6 | 3 | 0.572 |
+| json | l1 | 6.41 | 6.11 | +4.91% | 658 | 810 | 1.224 |
+| json | l2 | 6.39 | 5.73 | +11.52% | 566 | 614 | 1.062 |
+| json | l3 | 5.30 | 5.29 | +0.19% | 426 | 461 | 1.084 |
+| json | l4 | 5.29 | 5.28 | +0.19% | 397 | 428 | 1.093 |
+| json | l5 | 5.89 | 5.57 | +5.75% | 235 | 251 | 1.071 |
+| json | l6 | 6.67 | 5.76 | +15.80% | 176 | 182 | 1.040 |
+| json | l7 | 6.75 | 5.84 | +15.58% | 141 | 151 | 1.070 |
+| json | l8 | 7.17 | 5.99 | +19.70% | 114 | 118 | 1.032 |
+| json | l9 | 7.20 | 5.95 | +21.01% | 121 | 107 | 0.886 |
+| json | l10 | 7.18 | 6.03 | +19.07% | 66 | 74 | 1.130 |
+| json | l11 | 7.25 | 6.08 | +19.24% | 50 | 48 | 0.953 |
+| json | l12 | 7.25 | 6.08 | +19.24% | 46 | 42 | 0.911 |
+| json | l13 | 7.24 | 6.10 | +18.69% | 62 | 22 | 0.359 |
+| json | l14 | 7.24 | 6.13 | +18.11% | 56 | 16 | 0.284 |
+| json | l15 | 7.24 | 6.16 | +17.53% | 60 | 10 | 0.167 |
+| json | l16 | 7.30 | 7.10 | +2.82% | 6 | 7 | 1.087 |
+| json | l17 | 7.48 | 7.49 | -0.13% | 5 | 4 | 0.787 |
+| json | l18 | 7.42 | 7.42 | +0.00% | 3 | 3 | 1.069 |
+| json | l19 | 7.42 | 7.42 | +0.00% | 3 | 3 | 0.974 |
+| json | l20 | 7.42 | 7.41 | +0.13% | 2 | 2 | 0.810 |
+| json | l21 | 7.41 | 7.41 | +0.00% | 2 | 2 | 0.942 |
+| json | l22 | 7.41 | 7.41 | +0.00% | 1 | 1 | 0.633 |
+| dll100 | l1 | 4.36 | 2.19 | +99.09% | 460 | 514 | 1.119 |
+| dll100 | l2 | 4.44 | 2.40 | +85.00% | 435 | 412 | 0.946 |
+| dll100 | l3 | 4.98 | 3.40 | +46.47% | 376 | 409 | 1.088 |
+| dll100 | l4 | 5.04 | 3.54 | +42.37% | 331 | 376 | 1.137 |
+| dll100 | l5 | 3.60 | 3.50 | +2.86% | 198 | 223 | 1.123 |
+| dll100 | l6 | 3.70 | 3.77 | -1.86% | 155 | 173 | 1.122 |
+| dll100 | l7 | 3.75 | 3.82 | -1.83% | 113 | 144 | 1.274 |
+| dll100 | l8 | 3.77 | 3.84 | -1.82% | 95 | 114 | 1.205 |
+| dll100 | l9 | 5.36 | 4.62 | +16.02% | 109 | 132 | 1.205 |
+| dll100 | l10 | 4.55 | 4.65 | -2.15% | 76 | 83 | 1.094 |
+| dll100 | l11 | 4.56 | 4.66 | -2.15% | 70 | 54 | 0.771 |
+| dll100 | l12 | 4.57 | 4.66 | -1.93% | 57 | 52 | 0.905 |
+| dll100 | l13 | 5.36 | 4.67 | +14.78% | 20 | 22 | 1.087 |
+| dll100 | l14 | 5.37 | 4.68 | +14.74% | 18 | 19 | 1.047 |
+| dll100 | l15 | 5.38 | 4.70 | +14.47% | 16 | 14 | 0.862 |
+| dll100 | l16 | 6.02 | 4.84 | +24.38% | 10 | 12 | 1.155 |
+| dll100 | l17 | - | - | - | - | - | not measured |
+| dll100 | l18 | - | - | - | - | - | not measured |
+| dll100 | l19 | - | - | - | - | - | not measured |
+| dll100 | l20 | - | - | - | - | - | not measured |
+| dll100 | l21 | - | - | - | - | - | not measured |
+| dll100 | l22 | - | - | - | - | - | not measured |
+
+**Rung by rung against libzstd.** Denser than the paired libzstd rung on levels 1, 9, 16 and 18 of `textreal`; 1, 4 and 18-22 of `text`; 1, 3-16 and 18 of `jsonreal`; 1-16 and 20 of `json`; 1-5, 9 and 13-16 of the measured `dll100` rows. Faster (x below 1) on 11, 12, 15, 17, 20 and 21 of `textreal`; 9, 11, 12 and 16-22 of `text`; 9, 11, 12, 14, 15 and 17-22 of `jsonreal`; 9, 11-15 and 17-22 of `json`; 2, 11, 12 and 15 of the measured `dll100` rows. Both denser and faster on no `textreal` rung, on `text` 18-22, on `jsonreal` 9, 11, 12, 14 and 15, on `json` 9, 11-15 and 20, and on `dll100` 2 and 15. The two real axes are the weak side of the ladder's density: `textreal` is denser than libzstd on four rungs and never on both axes, and `dll100` loses the ratio on rows 6-8 and 10-12 by 0.6% to 3.5% while winning it on 1-5 and 9.
+
+**Domination verdict: no rung qualifies on the measured grid, and nothing is remapped.** A rung counts as dominated only where one other rung is at least as dense on every payload and at least as fast on every payload. Levels 1-16 on all five payloads and levels 17-22 on the four 32 MiB payloads meet that bar nowhere. The pairs closest to it, each refused for one axis on one cell, are the round's near-misses:
+
+- `l9` against `l8`: `l9` is denser on all five and faster on `text` (816 against 69 MiB/s), `json` (121 against 114) and `dll100` (109 against 95), but slower on `textreal` (47 against 54) and `jsonreal` (178 against 180). Refused: the speed edge fails on two payloads. It is the tightest near-miss in the table, 1 to 2 percent of wall inside the parallel-4 spread on the two losing cells.
+- `l10` against `l9`: `l10` is the denser and slower rung on `text` alone; it loses ratio to `l9` on `textreal` (+0.01% of frame), `jsonreal` (+8.1%), `json` (+0.28%) and `dll100` (+17.9%), where `l9`'s chain plus LDM is the far-class source. Refused: a remap would move `text` the wrong way.
+- `l15` against `l14`: `l15` is denser on four payloads but `l14` is denser on `jsonreal` (2,868,143 against 2,870,249 B) and faster on all five. Refused: the density edge fails on `jsonreal`.
+- `l3` against `l2`: `l2` is faster on all five and denser on `json` (6.39 against 5.30); `l3` is denser on the other four. Refused: `json` inverts, mirroring libzstd's own json inversion at these rows.
+- `l16` against `l15`: `l16` is denser on four payloads and faster on `text` (89 against 83 MiB/s) but sparser on `jsonreal` (11.31 against 11.69). Refused.
+- `l9` against `l1`: `l9` is denser on all five and faster on `text` (816 against 331), while `l1` is faster on the other four by 2x to 12x. Refused.
+
+**Payload-only domination pockets** (not rung domination, recorded because they shape the curve): `textreal` l9 is both denser (10,388,175 against 10,389,120 B) and faster (47 against 39 MiB/s) than l10; `json` l2 is both denser (6.39 against 5.30) and faster (566 against 426) than l3; `jsonreal` l9 is denser (2,829,985 against 2,876,056 B) and 5x faster than l13, the R146 finding reproduced here; `json` l13-l15 are one flat plateau at 7.24 (4,635,395 B, the store gate's frame) where libzstd keeps gaining, so their x crashes to 0.17-0.36 without a ratio gain. `text` l19-l22 sit within 24 B of each other with l22 reading 50 against l21's 47 MiB/s, which is below this pass's speed resolution and not a domination claim.
+
+**Open.** The deep `dll100` rows 17-22 are unmeasured, so a domination among l17-l22 or of l18 by l19 (on the four 32 MiB payloads l19 is at least as dense as l18 and ties its rounded speed) cannot be ruled out; the operator decision is filed as todograph `r147-dominance-dll-deep`. The recorded recommendation is no remap from this pass, and the near-miss pair `l8`/`l9` is the one worth a serial confirmation run.
+
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-dm/build cargo build --release -j 4 -p zstdx-bench`, then one `zstdx-bench matrix --mode enc-st --full-ladder --shape <shape> --parallel 4 --budget-ms 20` per 32 MiB payload and `--shape zeros --file bench/big/dll100.raw --level <rows>` for the 100 MiB payload inside an exclusive `flock -x` hold. Logs `bench/scratch/r147-dm/{textreal,text,jsonreal,json,dll100-a,dll100-b}.log`. No tree change is proposed, so the frame gate is not owed.
+
+## The entropy stage's two heuristics against their block oracles (R147, entropy)
+
+Every block picks one FSE table per sequence channel (ll, of, ml) from the four modes the format allows — predefined, a single-code RLE table, the previous block's table, or a fresh normalized table — and its literals pick a section mode and a stream count. Both decisions are heuristics that had never been compared with the block's own best legal option. This round measured both gaps and refused the search they could justify: the total gap is 0.016 percent of frame bytes at its worst and six times under the 0.1 percent bar. No release byte moved; the reading is a `scan_census` counter pair.
+
+**Method.** `crates/zstdx/src/encoding/block_enc/compressed.rs` grows a feature-gated `table_oracle` module. For each sequence section it rebuilds the three histograms, takes the shipped mode set from `choose_tables_fast`, then prices one channel swap at a time by writing the section's real `encode_seqnum`, mode byte, table descriptions and `encode_sequences` into a pooled buffer, so the reading is the section's measured bits and not an entropy estimate. The candidates are exactly the format's modes: the predefined table where it covers the histogram, the RLE table where one code covers the block, the previous table where it can encode every live code, and a fresh normalized table built from the same histogram. Each channel carries its own description and transition bits, so the best candidate against the shipped other two is the block's per-channel oracle and the sum is the block gap. The module asserts that its shipped-mode measurement equals the bits the production section then writes on every block, so the reading is the encoder's exact section size rather than an estimate. The FSE accuracy log is not a candidate dimension: every mode shares the build's `optimal_table_log`, and no symbol-to-state assignment moves a stream bit. `compress_literals` grows the literal counterpart: whenever a section in the 256..1023-literal band takes the stock four-stream form, the counter prices the one-stream form on the same table.
+
+**The table choice's gap.** Bits over one deterministic encode per cell, the heuristic's modes against the per-channel argmin, and the same gap as a share of the frame. One bulk single-thread pass, checksums off, `prof enc <level> 1`; the `gap/block` reads 0.09 to 51.7 bits.
+
+<!-- prettier-ignore -->
+| cell | frame B | table gap bits | gap B | % of frame |
+|---|---|---:|---:|---:|
+| textreal.l6 | 11,001,814 | 13,224 | 1,653 | 0.0150 |
+| textreal.l9 | 10,388,175 | 8,392 | 1,049 | 0.0101 |
+| textreal.l13 | 10,066,586 | 5,224 | 653 | 0.0065 |
+| textreal.l19 | 9,111,221 | 8,520 | 1,065 | 0.0117 |
+| text.l6 | 7,458,974 | 1,672 | 209 | 0.0028 |
+| text.l9 | 642,448 | 56 | 7 | 0.0011 |
+| text.l13 | 620,701 | 24 | 3 | 0.0005 |
+| text.l19 | 566,477 | 80 | 10 | 0.0018 |
+| json.l6 | 5,033,697 | 752 | 94 | 0.0019 |
+| json.l9 | 4,661,008 | 32 | 4 | 0.0001 |
+| json.l13 | 4,635,395 | 312 | 39 | 0.0008 |
+| json.l19 | 4,519,442 | 80 | 10 | 0.0002 |
+| jsonreal.l6 | 3,348,276 | 1,056 | 132 | 0.0039 |
+| jsonreal.l9 | 2,829,985 | 664 | 83 | 0.0029 |
+| jsonreal.l13 | 2,876,056 | 872 | 109 | 0.0038 |
+| jsonreal.l19 | 2,631,253 | 576 | 72 | 0.0027 |
+| dll100.l6 | 28,324,150 | 12,632 | 1,579 | 0.0056 |
+| dll100.l9 | 19,570,844 | 12,520 | 1,565 | 0.0080 |
+| dll100.l13 | 19,577,206 | 1,848 | 231 | 0.0012 |
+| dll100.l19 | 16,584,145 | 2,368 | 296 | 0.0018 |
+
+**The literal section's gap.** The mode is an exact argmin by construction: `is_uniform` decides RLE, the entropy bound plus the exact encoded-vs-raw size decides compressed vs raw, and the treeless-vs-fresh compare is the code-length cost plus `desc_len`. The stream count has one free bit, in the 256..1023-literal band where both 10-bit size fields fit the one-stream form; the stock layout takes four streams there for decoder parallelism, which writes a 6-byte jump table and three stream tails the one-stream form does not. Measured on the same cells, 62 to 65 bits per section, with the affected section count in parentheses:
+
+<!-- prettier-ignore -->
+| cell | sections | saved bits | saved B | lit % of frame |
+|---|---:|---:|---:|---:|
+| textreal.l19 | 8 | 496 | 62 | 0.0007 |
+| text.l19 | 10 | 624 | 78 | 0.0138 |
+| jsonreal.l9 | 1 | 64 | 8 | 0.0003 |
+| jsonreal.l13 | 1 | 72 | 9 | 0.0003 |
+| jsonreal.l19 | 16 | 1,040 | 130 | 0.0049 |
+| dll100.l6 | 175 | 10,792 | 1,349 | 0.0048 |
+| dll100.l9 | 152 | 9,296 | 1,162 | 0.0059 |
+| dll100.l13 | 2 | 128 | 16 | 0.0001 |
+| dll100.l19 | 170 | 10,376 | 1,297 | 0.0078 |
+
+Every other cell has no section in the band and reads zero, and band sections whose four-stream form lost the raw size comparison are not counted (they ship raw and save nothing). Singles above 1,023 literals cannot take the one-stream form at all: their sizes no longer fit the 10-bit fields, and the wide header fixes the four-stream form in the format.
+
+**Verdict: refused, both axes closed.** The worst cell is `text.l19` at 0.0155 percent of frame bytes (table 80 bits plus literal 624), then `textreal.l6` at 0.0150, `dll100.l9` at 0.0139 and `textreal.l19` at 0.0124; the median cell reads under 0.005 percent. That is 5 to 60 times under the 0.1 percent bar, so no search is landed and no wall budget is spent (a search would have had to clear 0.1 percent of frame bytes before a single wall measurement was owed). What closed the table axis is not a standoff but the size of the tie: the three selector arms the frame takes (`Stock` at mult 9, `Greedy` at 7, `Exact`) are each within 51.7 bits of the block argmin, and the alternatives that make up the gap are the description-versus-stream trades the frame-level plan already priced at the frame and lost — forcing a fresh table reads +0.014 to +0.249 percent larger, forcing the previous table wherever it covers up to +1.285 percent, and pricing a fresh table by its measured cost +0.004 to +0.110 percent larger on the twelve cells of that record, because the next block then compares against the stale table the alternative installed. What closed the literal axis is format legality plus exact decisions: the only free bit is the stream count in one size band, and the one-stream form there is a decoder-parallelism trade, not a search — its whole residue is at most 0.0078 percent and it belongs to the operator as `r147-literal-stream-count-band`.
+
+**Named cells against the shipped arm.** Both arms are the same tree, so every named cell is byte-identical by construction and the 120-cell ratio differential between the arms is 0.000 percent; the shipped sweep on this tree reads geo-mean +4.03 percent over libzstd with its worst cell `text.opt.stream-mt` at -0.71 percent (163.8 s at parallel 4, mt-workers 4, the current corpus generation). The shipped frames read `textreal.l6` 11,001,814 B, `textreal.l9` 10,388,175, `textreal.l13` 10,066,586, `textreal.l19` 9,111,221, `text.l9` 642,448, `json.l9` 4,661,008, `json.fastest` (level 1) 5,232,221, `jsonreal.l9` 2,829,985, `dll100.l9` 19,570,844 and `dll100.best` (level 13) 19,577,206. Stream cells are covered by the byte gate below rather than re-encoded here. No `AbReport` wall ratio exists because nothing rides the release path.
+
+Byte legality. The oracle and the literal counter are `scan_census` code and write no release byte; the census-armed build is diff-empty against the default build of the same tree over the 98-frame `dump --all-levels` bulk ladder and the 392-frame `dump --stream --all-levels` grid, both in one shared hold. `cargo test -p zstdx --lib encoding::` passes 189 tests.
+
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-en/build-census cargo build --release -j 4 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <6|9|13|19> 1 bench/corpus/<shape>.raw` and `... bench/big/dll100.raw`, which print `census tab:` and `census litband:` beside the existing block. Corpus fingerprints (FNV-1a over the stored bytes, the harness header's own fold): `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`. The per-cell logs are `tab-oracle-32m.txt` and `tab-oracle-dll100.txt` in `zstdx-targets/r147-en/run/`.

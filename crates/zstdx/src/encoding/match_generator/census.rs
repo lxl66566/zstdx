@@ -150,6 +150,18 @@ pub enum Ev {
     OffsetGate,
     /// `pays_for_offset_lit` calls that rejected the match.
     OffsetGateReject,
+    /// Sequence sections whose per-channel table-choice oracle ran.
+    TabBlocks,
+    /// Bits the heuristic's table choice wrote in those sections (all three
+    /// channels, descriptions and the mode byte included).
+    TabBaseBits,
+    /// Bits the per-channel best candidate writes in the same sections.
+    TabBestBits,
+    /// Literal sections in the 256..1024 band that took the four-stream form.
+    LitBandSections,
+    /// Bits the one-stream form saves on those sections (jumptable and
+    /// stream tails).
+    LitBandSavedBits,
     /// Marker past the last counted class: `COUNTS` sizes off its
     /// discriminant, so a new variant must land above it and the array
     /// follows at compile time instead of indexing out of bounds at
@@ -417,6 +429,21 @@ pub fn report() {
         get(Ev::PriceOf),
         get(Ev::OffsetGate),
         get(Ev::OffsetGateReject),
+    );
+    let tab_blocks = get(Ev::TabBlocks).max(1);
+    let (tab_base, tab_best) = (get(Ev::TabBaseBits), get(Ev::TabBestBits));
+    std::println!(
+        "census tab: blocks={} base={} best={} gap={} gap/block={:.2}",
+        get(Ev::TabBlocks),
+        tab_base,
+        tab_best,
+        tab_base.saturating_sub(tab_best),
+        tab_base.saturating_sub(tab_best) as f64 / tab_blocks as f64,
+    );
+    std::println!(
+        "census litband: sections={} saved_bits={}",
+        get(Ev::LitBandSections),
+        get(Ev::LitBandSavedBits),
     );
     for c in &COUNTS {
         c.store(0, Ordering::Relaxed);
