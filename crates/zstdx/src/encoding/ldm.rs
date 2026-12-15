@@ -42,6 +42,10 @@ use super::{
 pub(super) const MIN_MATCH_LENGTH: usize = 64;
 /// Average bytes between split points (C's lazy2-family `hashRateLog`).
 const HASH_RATE_LOG: u32 = 6;
+/// The split trigger mask: the top [`HASH_RATE_LOG`] bits of the 64-byte
+/// gear state, constant because both parameters are.
+const GEAR_STOP_MASK: u64 =
+    ((1u64 << HASH_RATE_LOG) - 1) << (MIN_MATCH_LENGTH as u32 - HASH_RATE_LOG);
 /// Entries per bucket (C's `LDM_BUCKET_SIZE_LOG`).
 const BUCKET_SIZE_LOG: u32 = 4;
 const ENTS_PER_BUCKET: usize = 1 << BUCKET_SIZE_LOG;
@@ -463,23 +467,126 @@ fn gear_run(win: &[u8], mut h: u64, mask: u64) -> (usize, u64, bool) {
 /// Checksum-hit mask over one bucket: bit `i` set when entry `i`'s checksum
 /// equals `checksum`. Pure filter — callers iterate hits in ascending order
 /// so the replacement of a linear scan changes no match selection.
+///
+/// The dispatch decision is the caller's ([`avx512_mask_ok`]), resolved once
+/// per batch rather than once per split.
 #[inline(always)]
-fn checksum_mask(entries: &[u64; ENTS_PER_BUCKET], checksum: u32) -> u16 {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    {
-        use crate::common::simd::{self, SimdTier};
-        // SAFETY: guarded by the feature check; reads exactly the bucket.
-        if simd::allows(SimdTier::Avx512) && std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: the feature was just detected; the callee reads
-            // exactly this 16-entry bucket.
-            return unsafe { checksum_mask_avx512(entries, checksum) };
-        }
-    }
+fn checksum_mask_scalar(entries: &[u64; ENTS_PER_BUCKET], checksum: u32) -> u16 {
     let mut m = 0u16;
     for (i, &e) in entries.iter().enumerate() {
         m |= (((e >> 32) as u32 == checksum) as u16) << i;
     }
     m
+}
+
+/// Whether this CPU takes the AVX-512 bucket-mask and fingerprint kernels
+/// (under the runtime tier clamp). Called once per split batch.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+fn avx512_mask_ok() -> bool {
+    use crate::common::simd::{self, SimdTier};
+    simd::allows(SimdTier::Avx512) && std::is_x86_feature_detected!("avx512f")
+}
+
+/// Whether this CPU takes the AVX-512 8-lane fingerprint (`vpmullq`).
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+fn avx512_fp_ok() -> bool {
+    use crate::common::simd::{self, SimdTier};
+    simd::allows(SimdTier::Avx512)
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512dq")
+        && std::is_x86_feature_detected!("avx2")
+}
+
+/// [`LdmState::split_fp`] over one 64-byte window: the same eight 64-bit
+/// lane multiplies in one `vpmullq`, then the xor fold and avalanche.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512f,avx512dq,avx2,sse4.1")]
+unsafe fn split_fp_avx512(win: &[u8], idx: usize) -> u64 {
+    use core::arch::x86_64::*;
+    // The eight lane multipliers of `split_fp`, broadcast once per call.
+    #[repr(align(64))]
+    struct Muls([u64; 8]);
+    static MULS: Muls = Muls([
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7587_4f13,
+        0x1d8e_4e27_c47d_124f,
+        0xeb44_acca_b455_d165,
+        0xc685_6960_5a92_1e65,
+        0x7394_4f5b_82d3_8245,
+    ]);
+    // SAFETY: `idx + 64 <= win.len()` (the caller's split window) and the
+    // intrinsics only read the 64 window bytes plus `MULS`.
+    unsafe {
+        let v = _mm512_loadu_si512(win.as_ptr().add(idx).cast());
+        let m = _mm512_load_si512(MULS.0.as_ptr().cast());
+        let p = _mm512_mullo_epi64(v, m);
+        let lo = _mm512_castsi512_si256(p);
+        let hi = _mm512_extracti64x4_epi64::<1>(p);
+        let x = _mm256_xor_si256(lo, hi);
+        let x = _mm_xor_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
+        let acc = _mm_cvtsi128_si64(x) as u64 ^ _mm_extract_epi64::<1>(x) as u64;
+        let y = (acc ^ (acc >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        y ^ (y >> 29)
+    }
+}
+
+/// Fingerprint a batch of splits into `(bucket, checksum)` pairs under one
+/// ISA decision. Position-pure, so the whole batch is hashed before the
+/// caller's sequential table probes and inserts.
+fn hash_splits(
+    win: &[u8],
+    win_base: u64,
+    hash_mask: usize,
+    splits: &[u64],
+    out: &mut [(u32, u32)],
+) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if avx512_fp_ok() {
+        // SAFETY: the caller checked the AVX-512/DQ/AVX2 features.
+        unsafe { hash_splits_avx512(win, win_base, hash_mask, splits, out) };
+        return;
+    }
+    for (o, &s) in out.iter_mut().zip(splits) {
+        let fp = LdmState::split_fp(win, (s - win_base) as usize);
+        *o = ((fp as usize & hash_mask) as u32, (fp >> 32) as u32);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512f,avx512dq,avx2,sse4.1")]
+unsafe fn hash_splits_avx512(
+    win: &[u8],
+    win_base: u64,
+    hash_mask: usize,
+    splits: &[u64],
+    out: &mut [(u32, u32)],
+) {
+    for (o, &s) in out.iter_mut().zip(splits) {
+        // SAFETY: the caller checked the target features.
+        let fp = unsafe { split_fp_avx512(win, (s - win_base) as usize) };
+        *o = ((fp as usize & hash_mask) as u32, (fp >> 32) as u32);
+    }
+}
+
+/// Pull a bucket's two cache lines toward L1 before its probe or insert.
+#[inline(always)]
+fn prefetch_bucket(table: *const u64, hash: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the pointer is inside the table allocation and prefetch never
+    // faults; nonzero `hash` values are already masked by the caller's table
+    // geometry.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let p = table.add(hash * ENTS_PER_BUCKET).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T0>(p);
+        _mm_prefetch::<_MM_HINT_T0>(p.add(64));
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (table, hash);
 }
 
 /// AVX-512 `checksum_mask`: two shifted 8-lane compares replace sixteen
@@ -585,7 +692,7 @@ impl LdmState {
             table: HugeBuf::zeroed(buckets * ENTS_PER_BUCKET),
             bucket_offsets: alloc::vec![0u8; buckets],
             rolling: !(u32::MAX as u64),
-            stop_mask: ((1u64 << HASH_RATE_LOG) - 1) << (MIN_MATCH_LENGTH as u32 - HASH_RATE_LOG),
+            stop_mask: GEAR_STOP_MASK,
             hash_mask: (1usize << (hash_log - BUCKET_SIZE_LOG)) - 1,
             window,
             fed: 0,
@@ -761,20 +868,31 @@ impl LdmState {
         self.fed
     }
 
-    #[inline]
-    fn bucket(&self, hash: usize) -> &[u64; ENTS_PER_BUCKET] {
-        self.table[hash * ENTS_PER_BUCKET..(hash + 1) * ENTS_PER_BUCKET]
-            .try_into()
-            .unwrap()
+    /// The bucket's 16 entries for a masked bucket index.
+    #[inline(always)]
+    unsafe fn bucket_masked(&self, hash: usize) -> &[u64; ENTS_PER_BUCKET] {
+        debug_assert!(hash <= self.hash_mask);
+        // SAFETY: `hash <= hash_mask`, and the table holds
+        // `(hash_mask + 1) * ENTS_PER_BUCKET` entries.
+        unsafe {
+            &*(self.table.as_ptr().add(hash * ENTS_PER_BUCKET) as *const [u64; ENTS_PER_BUCKET])
+        }
     }
 
-    /// Round-robin insert (C's `ZSTD_ldm_insertEntry`).
-    #[inline]
-    fn insert(&mut self, hash: usize, pos: u64, checksum: u32) {
-        let slot = hash * ENTS_PER_BUCKET + self.bucket_offsets[hash] as usize;
-        self.table[slot] = (checksum as u64) << 32 | pack_pos(pos) as u64;
-        let next = self.bucket_offsets[hash] as usize + 1;
-        self.bucket_offsets[hash] = (next & (ENTS_PER_BUCKET - 1)) as u8;
+    /// Round-robin insert (C's `ZSTD_ldm_insertEntry`) for a masked bucket
+    /// index.
+    #[inline(always)]
+    unsafe fn insert_masked(&mut self, hash: usize, pos: u64, checksum: u32) {
+        debug_assert!(hash <= self.hash_mask);
+        // SAFETY: `hash <= hash_mask`; both arrays hold one slot per
+        // bucket, and the cursor is masked to `[0, ENTS_PER_BUCKET)`.
+        unsafe {
+            let cur = *self.bucket_offsets.get_unchecked(hash) as usize;
+            *self.table.get_unchecked_mut(hash * ENTS_PER_BUCKET + cur) =
+                (checksum as u64) << 32 | pack_pos(pos) as u64;
+            *self.bucket_offsets.get_unchecked_mut(hash) =
+                ((cur + 1) & (ENTS_PER_BUCKET - 1)) as u8;
+        }
     }
 
     /// Feed the rolling hash over the 64 bytes ending at `pos` without
@@ -863,6 +981,7 @@ impl LdmState {
     }
 
     /// (bucket, checksum) of a split whose window starts at `win[idx]`.
+    #[cfg(test)]
     #[inline(always)]
     fn window_hash(&self, win: &[u8], idx: usize) -> (usize, u32) {
         let fp = Self::split_fp(win, idx);
@@ -912,13 +1031,24 @@ impl LdmState {
         );
         self.ensure_fresh();
         let mut splits = [0u64; BATCH_SIZE];
+        let mut pairs = [(0u32, 0u32); BATCH_SIZE];
         let mut pos = base;
         while pos < end {
             let floor = self.arm.max(win_base);
             let (n, count) = self.gear_feed(win, win_base, pos, end, floor, &mut splits);
-            for &split in splits.iter().take(count) {
-                let (hash, checksum) = self.window_hash(win, (split - win_base) as usize);
-                self.insert(hash, split, checksum);
+            hash_splits(
+                win,
+                win_base,
+                self.hash_mask,
+                &splits[..count],
+                &mut pairs[..count],
+            );
+            for &(hash, _) in &pairs[..count] {
+                prefetch_bucket(self.table.as_ptr(), hash as usize);
+            }
+            for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
+                // SAFETY: `hash` was masked with `self.hash_mask`.
+                unsafe { self.insert_masked(hash as usize, split, checksum) };
             }
             #[cfg(debug_assertions)]
             batch_poison::assert(&splits, count, "ldm fill batch");
@@ -1020,8 +1150,13 @@ impl LdmState {
     fn insert_hits(&mut self, hits: &[SplitHit]) {
         #[cfg(feature = "job_trace")]
         let trace = std::time::Instant::now();
-        for hit in hits {
-            self.insert(hit.hash as usize, hit.split, hit.cks);
+        const LOOKAHEAD: usize = 16;
+        for (i, hit) in hits.iter().enumerate() {
+            if let Some(next) = hits.get(i + LOOKAHEAD) {
+                prefetch_bucket(self.table.as_ptr(), next.hash as usize);
+            }
+            // SAFETY: `scan_lane` masks `hash` with `hash_mask`.
+            unsafe { self.insert_masked(hit.hash as usize, hit.split, hit.cks) };
         }
         #[cfg(feature = "job_trace")]
         super::job_trace::add_ldm_insert(trace);
@@ -1050,13 +1185,24 @@ impl LdmState {
     ) -> Option<u64> {
         self.ensure_fresh();
         let mut splits = [0u64; BATCH_SIZE];
+        let mut pairs = [(0u32, 0u32); BATCH_SIZE];
         let mut pos = base;
         while pos < end {
             let floor = self.arm.max(win_base);
             let (n, count) = self.gear_feed(win, win_base, pos, end, floor, &mut splits);
-            for &split in splits.iter().take(count) {
-                let (hash, checksum) = self.window_hash(win, (split - win_base) as usize);
-                self.insert(hash, split, checksum);
+            hash_splits(
+                win,
+                win_base,
+                self.hash_mask,
+                &splits[..count],
+                &mut pairs[..count],
+            );
+            for &(hash, _) in &pairs[..count] {
+                prefetch_bucket(self.table.as_ptr(), hash as usize);
+            }
+            for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
+                // SAFETY: `hash` was masked with `self.hash_mask`.
+                unsafe { self.insert_masked(hash as usize, split, checksum) };
             }
             #[cfg(debug_assertions)]
             batch_poison::assert(&splits, count, "ldm fill_to_freeze batch");
@@ -1137,9 +1283,22 @@ impl LdmState {
     /// the segment's freeze.
     #[cfg(feature = "std")]
     pub(super) fn insert_splits(&mut self, win: &[u8], win_base: u64, staged: &[u64]) {
-        for &split in staged {
-            let (hash, checksum) = self.window_hash(win, (split - win_base) as usize);
-            self.insert(hash, split, checksum);
+        let mut pairs = [(0u32, 0u32); BATCH_SIZE];
+        for chunk in staged.chunks(BATCH_SIZE) {
+            hash_splits(
+                win,
+                win_base,
+                self.hash_mask,
+                chunk,
+                &mut pairs[..chunk.len()],
+            );
+            for &(hash, _) in &pairs[..chunk.len()] {
+                prefetch_bucket(self.table.as_ptr(), hash as usize);
+            }
+            for (&split, &(hash, checksum)) in chunk.iter().zip(pairs[..chunk.len()].iter()) {
+                // SAFETY: `hash` was masked with `self.hash_mask`.
+                unsafe { self.insert_masked(hash as usize, split, checksum) };
+            }
         }
     }
 
@@ -1175,23 +1334,44 @@ impl LdmState {
             }
         }
         let mut splits = [0u64; BATCH_SIZE];
+        let mut pairs = [(0u32, 0u32); BATCH_SIZE];
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        let avx512_mask = avx512_mask_ok();
         let mut pos = base;
         let mut anchor = base;
         'outer: while pos < end {
             let floor = self.arm.max(win_base);
             let (n, count) = self.gear_feed(win, win_base, pos, end, floor, &mut splits);
             let fed_end = pos + n as u64;
-            for &split in splits.iter().take(count) {
-                let (hash, checksum) = self.window_hash(win, (split - win_base) as usize);
+            hash_splits(
+                win,
+                win_base,
+                self.hash_mask,
+                &splits[..count],
+                &mut pairs[..count],
+            );
+            for &(hash, _) in &pairs[..count] {
+                prefetch_bucket(self.table.as_ptr(), hash as usize);
+            }
+            for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
                 // (offset, forward match end); the longest forward run
                 // wins — the consumer re-prices the offset itself. The
                 // offset is NonZero from its admission to the stored seq.
                 let mut best: Option<(NonZero<u64>, u64)> = None;
                 if split >= anchor {
-                    let entries = self.bucket(hash);
+                    // SAFETY: `hash` was masked with `self.hash_mask`.
+                    let entries = unsafe { self.bucket_masked(hash as usize) };
                     // Ascending hit order keeps the first-longest tie-break
                     // of the entry scan it replaces.
-                    let mut hits = checksum_mask(entries, checksum);
+                    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                    let mut hits = if avx512_mask {
+                        // SAFETY: `avx512_mask` checked `avx512f` above.
+                        unsafe { checksum_mask_avx512(entries, checksum) }
+                    } else {
+                        checksum_mask_scalar(entries, checksum)
+                    };
+                    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+                    let mut hits = checksum_mask_scalar(entries, checksum);
                     while hits != 0 {
                         let i = hits.trailing_zeros() as usize;
                         hits &= hits - 1;
@@ -1228,7 +1408,8 @@ impl LdmState {
                         }
                     }
                 }
-                self.insert(hash, split, checksum);
+                // SAFETY: `hash` was masked with `self.hash_mask`.
+                unsafe { self.insert_masked(hash as usize, split, checksum) };
                 if let Some((dist, match_end)) = best {
                     // The admission compare left the distance in
                     // [1, window] and the row window log clamps at
@@ -1400,13 +1581,16 @@ fn scan_lane(
         );
         #[cfg(debug_assertions)]
         batch_poison::fill(&mut batch, count);
-        for &split in batch.iter().take(count) {
-            let fp = LdmState::split_fp(win, (split - win_base) as usize);
-            hits.push(SplitHit {
-                split,
-                hash: fp as u32 & hash_mask as u32,
-                cks: (fp >> 32) as u32,
-            });
+        let mut pairs = [(0u32, 0u32); BATCH_SIZE];
+        hash_splits(
+            win,
+            win_base,
+            hash_mask,
+            &batch[..count],
+            &mut pairs[..count],
+        );
+        for (&split, &(hash, cks)) in batch[..count].iter().zip(pairs[..count].iter()) {
+            hits.push(SplitHit { split, hash, cks });
         }
         #[cfg(debug_assertions)]
         batch_poison::assert(&batch, count, "ldm scan_lane batch");
