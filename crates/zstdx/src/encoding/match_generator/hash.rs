@@ -163,6 +163,27 @@ pub(in crate::encoding) fn extend_match(win: &[u8], i: usize, j: usize) -> usize
     extend_match_lim(win, i, j, win.len() - i)
 }
 
+/// L1 prefetch hint for the 64-byte line holding `idx` (no-op off x86_64).
+/// `idx` must be a valid window index; the address is only handed to the
+/// prefetch instruction, never dereferenced.
+#[inline(always)]
+pub(super) fn prefetch_line(win: &[u8], idx: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: prefetch is a hint, legal on any addressable pointer.
+        unsafe {
+            core::arch::x86_64::_mm_prefetch(
+                win.as_ptr().add(idx).cast(),
+                core::arch::x86_64::_MM_HINT_T0,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (win, idx);
+    }
+}
+
 /// [`extend_match`] capped at `cap` bytes: byte-identical to
 /// `extend_match(win, i, j).min(cap)`, with the cap folded into the compare
 /// loop so bytes past it are never read. The armed rows' segmenting scans

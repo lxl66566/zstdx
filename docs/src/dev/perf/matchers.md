@@ -586,6 +586,40 @@ Two structural facts fall out of the per-line counts. The candidate L1-miss stre
 **Close.** The distance is not a DRAM miss stream, so the row's memory story on this site is closed: the fold's 10.5 percent cycle share is L2-hit latency and issue pressure that the out-of-order window already covers, which is the fold-hoist loss read from the memory side, and textreal.fastest x1.541 and text.fastest x1.478 keep their deficit in the spine's per-event issue volume. The row's DRAM sits in the repcode extend arm, filed as `r146-fastest-repcode-extend-fill`.
 
 Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-c/dbg RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench`, then `valgrind --tool=cachegrind --cache-sim=yes --branch-sim=no --D1=32768,8,64 --I1=32768,8,64 --LL=<1048576|33554432>,16,64 --cachegrind-out-file=<out> <bin> prof enc 1 1 bench/corpus/<shape>.raw` and `cg_annotate --show=Ir,Dr,D1mr,DLmr <out>`. The counters are `perf stat -e ls_dmnd_fills_from_sys.all,ls_dmnd_fills_from_sys.local_l2,ls_dmnd_fills_from_sys.local_ccx,ls_dmnd_fills_from_sys.dram_io_near,cycles,instructions <bin> prof enc 1 20 bench/corpus/<shape>.raw`. Outputs are `zstdx-targets/r146-c/cg-l2-<shape>.out` and `cg-l3-<shape>.out` with their `.ann.txt` annotations beside the `build`, `dbg` and `census` target directories.
+
+### The level-1 repcode extend's fill (R146)
+
+The candidate-read close left the extend loop's repcode arm as the row's named DRAM home (`r146-fastest-repcode-extend-fill`). This pass measured that arm's address geometry and priced the one form the geometry leaves. The x axis is the one above: `AbReport::print`'s x is zstdx time over libzstd time, so textreal.fastest x1.541 and text.fastest x1.478 are deficits.
+
+**Geometry.** The census's new line, `census rep: gate_dist=… hit_dist=… hit_ml=… hit_le_1k=… hit_le_32k=… hit_le_1m=…`, samples the offset history at the prefilter's window-bound test (every pair) and at a first-position repcode hit, and sums the hit's forward extension. One `prof enc 1 1` pass per shape, 32 MiB, bulk single-thread, level 1:
+
+| Cell | rep hits/pair | hits | mean offset | mean forward ML | ≤1 KiB | ≤32 KiB | ≤1 MiB | prefilter mean offset |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal | 0.010 | 52,571 | 21,938 B | 17.18 B | 31,005 | 15,216 | 6,350 | 32,846 B |
+| jsonreal | 0.037 | 54,091 | 73,522 B | 57.34 B | 11,551 | 25,257 | 17,283 | 59,787 B |
+| json | 0.192 | 467,427 | 521 B | 16.62 B | 438,145 | 28,405 | 877 | 4,111 B |
+| text | 0.013 | 48,866 | 13,834 B | 16.70 B | 30,947 | 13,848 | 4,071 | 32,764 B |
+
+No repcode offset reaches past 1 MiB on any shape, so the candidate's own line is an L2 class address that the watch history holds, not a random far reach. The arm's forward run is 17 bytes on prose against 57 on the record class, which prices how far past the candidate's line the extension walks.
+
+**What the arm touches, and what already holds it.** Each hit extends `win[cand..cand+ml]` against `win[pidx..pidx+ml]` with `cand = pidx - rep[0]`. The candidate's first line is not this arm's to demand: the prefilter's own compare load, `read4(win, pidx - r) ^ read4(win, pidx)`, reads exactly those four bytes one compare earlier, and the recorded base run's annotation puts that load's line at 5,187,110 reads, 124,896 L1 misses and **zero** last-level misses on textreal — the start line never leaves L2, and the extension's first word pair is an L1 hit on both sides. The fold's candidate load is a different address class (26 to 32 KiB behind, the section above), so nothing the fold loaded reaches this arm's start either. What is new on this arm is only the line each match *crosses into*, about 0.27 per side per match on textreal and 0.9 on jsonreal at those mean lengths, once per crossing.
+
+**The extend line's last-level misses are a first-touch stream across all call sites.** The recorded base run attributes 147,561 last-level read misses to the `extend_match` asm line on textreal and 368,560 on jsonreal, 27.4 and 69.5 percent of the two cells' read misses, and the same runs read 539,130 and 530,115 total read misses against the 524,288 lines of a 32 MiB window: the cell's read misses are essentially one compulsory first touch per window line under a model with no prefetcher, and the extend line owns the share of those touches it happens to make first. The repcode arm cannot be that share by volume: it runs 1.3 percent of textreal's extends (52,571 of 4.01M) and 5.5 percent of jsonreal's (54,091 of 992K), and its crossing bound is 0.55 new lines per hit on textreal and 1.8 on jsonreal, i.e. 29K and 97K lines, 20 and 26 percent of the extend line's misses and 5.5 and 18 percent of the two cells' read misses. The hardware split caps the whole term harder: 213K and 98K `dram_io_near` demand fills per encode, 13.6 and 6.3 MB, against the cells' 109 and 35 ms, is 1.3 and 1.8 percent of wall at 10 GB/s, with 97.0 and 93.8 percent of all fills served by the local L2. The repcode arm is a five-digit share of a term worth 1 to 2 percent, so it cannot fund textreal.fastest x1.541 or text.fastest x1.478; those keep the spine's per-event issue volume.
+
+**The priced form, landed.** The geometry leaves exactly one address to start earlier: the line after the candidate's own line, since the arm's own compare load already demanded the first. `prefetch_line` (the `prefetch_l1` hint shape) issues it at the prefilter's hit, before the extend's first word, and the form is byte-identical by the mandated gate. Position-balanced interleaved `matrix --mode enc-st --parallel 1 --budget-ms 200 --shape json,text,jsonreal,textreal --level fastest,fast,balanced`, six rounds a side, the two binaries alternating position per round, medians of zstdx MiB/s —
+
+| Cell | base | continuation prefetch | delta |
+|---|---:|---:|---:|
+| json.fastest | 673.5 | 683.0 | +1.41% |
+| text.fastest | 337.0 | 339.0 | +0.59% |
+| textreal.fastest | 293.5 | 293.5 | +0.00% |
+| jsonreal.fastest | 911.5 | 913.0 | +0.16% |
+| json.fast | 441.5 | 442.0 | +0.11% |
+| text.balanced | 865.0 | 860.5 | -0.52% |
+
+The json.fastest ranges are disjoint, 670-678 against 678-684, which is the crossing class the form consumes: 57-byte rep matches cross the candidate's line on most hits. text.fastest's 17-byte matches cross a quarter as often, so its +0.59 sits inside the cell's 333-342 range overlap, and textreal.fastest reads the same median. The fast and balanced rows run no fast-family scan at all, so the code path is absent there and their moves are the session's drift (jsonreal.fast 721-752 against 723-739, textreal.balanced 60-61 against 53-61, both overlapping). The form is a record-class-only lever, landed at that narrowness.
+
+Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-rf/census cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints the block. The extend line's per-line counts are the recorded base run's `cg_annotate` line for `core::arch::asm!` in `hash.rs`. The form's A/B is the `matrix` command above on the two binaries under the exclusive machine lock, alternating which binary runs first; outputs are `zstdx-targets/r146-rf/ab/r<round>-<arm>.txt` beside the `base`, `cand`, `census` and `dbg` target directories.
 ## Fast
 
 ### Tier choice and skeleton

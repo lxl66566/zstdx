@@ -77,6 +77,9 @@ pub enum Ev {
     CoveredLong,
     /// Block scans entered.
     Blocks,
+    /// Summed forward match length of the repcode probes at the first
+    /// position.
+    RepHitBytes,
     /// Summed window-index distance from the scanning position back to the
     /// admitted first-position hash candidate.
     HashDist0,
@@ -96,6 +99,36 @@ pub enum Ev {
 const N: usize = Ev::Last as usize;
 
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+/// Repcode candidate-distance histogram bounds in window bytes. The buckets
+/// separate the offset classes the prefilter's candidate load can hold: L1d
+/// resident (32 KiB), L2 resident (1 MiB), and past both.
+const REP_DIST_BOUNDS: [u64; 5] = [1 << 10, 1 << 15, 1 << 20, 1 << 23, u64::MAX];
+
+/// Repcode candidate-distance counts, bucketed by [`REP_DIST_BOUNDS`], at the
+/// prefilter (every gated pair) and at a first-position repcode hit.
+static REP_GATE_DIST: [AtomicU64; REP_DIST_BOUNDS.len()] =
+    [const { AtomicU64::new(0) }; REP_DIST_BOUNDS.len()];
+static REP_HIT_DIST: [AtomicU64; REP_DIST_BOUNDS.len()] =
+    [const { AtomicU64::new(0) }; REP_DIST_BOUNDS.len()];
+
+/// Summed repcode candidate distances of the two classes above.
+static REP_GATE_DIST_SUM: AtomicU64 = AtomicU64::new(0);
+static REP_HIT_DIST_SUM: AtomicU64 = AtomicU64::new(0);
+
+/// Record one repcode candidate distance of `dist` window bytes, sampled at
+/// the prefilter or at a first-position repcode hit.
+#[inline]
+pub fn rep_dist(dist: u64, hit: bool) {
+    let bucket = REP_DIST_BOUNDS.partition_point(|&b| b < dist);
+    let (hist, sum) = if hit {
+        (&REP_HIT_DIST, &REP_HIT_DIST_SUM)
+    } else {
+        (&REP_GATE_DIST, &REP_GATE_DIST_SUM)
+    };
+    hist[bucket].fetch_add(1, Ordering::Relaxed);
+    sum.fetch_add(dist, Ordering::Relaxed);
+}
 
 /// Add `n` to counter `ev`.
 #[inline]
@@ -157,7 +190,28 @@ pub fn report() {
         get(Ev::MissPairs) as f64 / pairs as f64,
         get(Ev::StepSum) as f64 / pairs as f64,
     );
+    let dist_mean = |hist: &[AtomicU64; REP_DIST_BOUNDS.len()], sum: &AtomicU64| -> f64 {
+        let n: u64 = hist.iter().map(|c| c.load(Ordering::Relaxed)).sum();
+        sum.load(Ordering::Relaxed) as f64 / n.max(1) as f64
+    };
+    std::println!(
+        "census rep: gate_dist={:.0} hit_dist={:.0} hit_ml={:.2} hit_le_1k={} hit_le_32k={} \
+         hit_le_1m={} hit_le_8m={} hit_gt_8m={}",
+        dist_mean(&REP_GATE_DIST, &REP_GATE_DIST_SUM),
+        dist_mean(&REP_HIT_DIST, &REP_HIT_DIST_SUM),
+        get(Ev::RepHitBytes) as f64 / get(Ev::RepHit0).max(1) as f64,
+        REP_HIT_DIST[0].load(Ordering::Relaxed),
+        REP_HIT_DIST[1].load(Ordering::Relaxed),
+        REP_HIT_DIST[2].load(Ordering::Relaxed),
+        REP_HIT_DIST[3].load(Ordering::Relaxed),
+        REP_HIT_DIST[4].load(Ordering::Relaxed),
+    );
     for c in &COUNTS {
         c.store(0, Ordering::Relaxed);
     }
+    for c in REP_GATE_DIST.iter().chain(REP_HIT_DIST.iter()) {
+        c.store(0, Ordering::Relaxed);
+    }
+    REP_GATE_DIST_SUM.store(0, Ordering::Relaxed);
+    REP_HIT_DIST_SUM.store(0, Ordering::Relaxed);
 }

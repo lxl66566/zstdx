@@ -352,6 +352,8 @@ impl MatchGeneratorDriver {
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::RepGate, 1);
                         let r = rep[0] as usize;
+                        #[cfg(feature = "scan_census")]
+                        census::rep_dist(r as u64, false);
                         let a = read4(win, pidx - r) ^ read4(win, pidx);
                         let b = if pair_len == 2 && idx1 >= r {
                             read4(win, idx1 - r) ^ v1 as u32
@@ -364,7 +366,18 @@ impl MatchGeneratorDriver {
                             if a == 0 {
                                 #[cfg(feature = "scan_census")]
                                 census::add(census::Ev::RepHit0, 1);
+                                #[cfg(feature = "scan_census")]
+                                census::rep_dist(r as u64, true);
                                 let cand = pidx - r;
+                                // The prefilter's compare demanded the
+                                // candidate's own line, so the extension's
+                                // remaining stall surface is the line after
+                                // it: a rep match runs 17 bytes on prose
+                                // against 57 on jsonreal from an offset 22 and
+                                // 74 KiB back (the census's `hit_ml` and
+                                // `hit_dist`). Start that line's fill here
+                                // instead of at the extend's second word.
+                                prefetch_line(win, ((cand | 63) + 1).min(win.len() - 1));
                                 // Gap bound (C's per-gap compressor call
                                 // counts to the gap end): no emission may
                                 // cover bytes past the split — the wholesale
@@ -385,6 +398,8 @@ impl MatchGeneratorDriver {
                                 };
                                 #[cfg(feature = "scan_census")]
                                 census::add(census::Ev::Extend0Bytes, ml as u64);
+                                #[cfg(feature = "scan_census")]
+                                census::add(census::Ev::RepHitBytes, ml as u64);
                                 if ml >= MIN_MATCH
                                     && !ramp_blocks::<RAMPED>(ramp, win_base + pidx as u64, win_base + cand as u64)
                                 {
