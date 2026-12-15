@@ -27,10 +27,11 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     Matcher,
+    block_enc::{BlockSink, JobOut},
     checksum::SliceChecksum,
     compress_fastest, far_screen,
     frame_compressor::{
-        CompressState, JobSpf, compress_job_blocks_inner, new_owned_state, new_slice_state,
+        CompressState, JobSpf, compress_job_blocks_with, new_owned_state, new_slice_state,
         reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
         take_pooled_slice_state, take_slice_state,
     },
@@ -653,7 +654,7 @@ pub fn compress_slice_mt(
     // Each mutex carries its own condvar (see `common::monitor`): one
     // shared condvar over the slots, the feed gate and the prefix-build
     // shares pairs it with N+3 mutexes, which macOS pthread aborts.
-    let slots: Vec<Monitor<Option<Vec<u8>>>> = (0..n_jobs).map(|_| Monitor::new(None)).collect();
+    let slots: Vec<Monitor<Option<JobOut>>> = (0..n_jobs).map(|_| Monitor::new(None)).collect();
     let next_job = AtomicUsize::new(0);
     let poison: Mutex<Option<alloc::boxed::Box<dyn std::any::Any + Send>>> = Mutex::new(None);
 
@@ -744,7 +745,7 @@ pub fn compress_slice_mt(
                             // assembly drains before the panic resumes
                             // below, and wake every waiter class off the
                             // poison.
-                            *slots[id].lock() = Some(Vec::new());
+                            *slots[id].lock() = Some(JobOut::from_inline(Vec::new()));
                             broadcast_poison();
                             break;
                         }
@@ -785,7 +786,7 @@ pub fn compress_slice_mt(
                                         // slot so the ordered assembly drains
                                         // before the panic resumes, and wake
                                         // every waiter class off the poison.
-                                        *slots[id].lock() = Some(Vec::new());
+                                        *slots[id].lock() = Some(JobOut::from_inline(Vec::new()));
                                         broadcast_poison();
                                         break;
                                     }
@@ -796,7 +797,8 @@ pub fn compress_slice_mt(
                                     match wait_ldm_snapshot(w, &poison, start as u64, win_base) {
                                         Some(snap) => JobSpfOwned::Windowed(Some(snap)),
                                         None if poison.lock().unwrap().is_some() => {
-                                            *slots[id].lock() = Some(Vec::new());
+                                            *slots[id].lock() =
+                                                Some(JobOut::from_inline(Vec::new()));
                                             broadcast_poison();
                                             break;
                                         },
@@ -824,7 +826,7 @@ pub fn compress_slice_mt(
                             // Job zero is the frame's only dictionary-seeded
                             // job (see `run_dict_job_zero`); the donation arm
                             // below never runs on a dictionary frame.
-                            return run_dict_job_zero(
+                            return JobOut::from_inline(run_dict_job_zero(
                                 src,
                                 start..end,
                                 end == src.len(),
@@ -833,7 +835,7 @@ pub fn compress_slice_mt(
                                 dict,
                                 job_ldm,
                                 ldm_mode,
-                            );
+                            ));
                         }
                         if id == 0
                             && let Some((mut dstate, prefix)) = donation.lock().unwrap().take()
@@ -841,7 +843,9 @@ pub fn compress_slice_mt(
                             // The donated state already carries job zero's
                             // reset, strip prefill and parsed span — the
                             // continuation emits from where it stopped.
-                            let out = compress_job_blocks_inner(
+                            let floor =
+                                dstate.matcher.block_size().min(super::pre_split::SPLIT_MIN);
+                            let out = compress_job_blocks_with(
                                 &mut dstate,
                                 src,
                                 start..end,
@@ -849,7 +853,7 @@ pub fn compress_slice_mt(
                                 job_overlap,
                                 end == src.len(),
                                 reach_probe::PROBE_SPAN,
-                                prefix,
+                                JobOut::new_out(prefix, src, end - start, floor),
                                 job_overlap,
                                 JobSpf::None,
                                 0,
@@ -885,7 +889,7 @@ pub fn compress_slice_mt(
                             // Release the slot so the ordered assembly below can
                             // run to completion before the panic is resumed,
                             // then wake every waiter class off the poison.
-                            *slots[id].lock() = Some(Vec::new());
+                            *slots[id].lock() = Some(JobOut::from_inline(Vec::new()));
                             broadcast_poison();
                         },
                     }
@@ -1016,13 +1020,13 @@ pub fn compress_slice_mt(
                 // deadlocking this wait. (Lock order slot→poison is
                 // one-sided: workers take them sequentially, never nested.)
                 if poison.lock().unwrap().is_some() {
-                    *guard = Some(Vec::new());
+                    *guard = Some(JobOut::from_inline(Vec::new()));
                     break;
                 }
                 guard = slot.wait(guard);
             }
             let bytes = guard.take().unwrap();
-            output.extend_from_slice(&bytes);
+            bytes.append_to(src, &mut output);
         }
     });
     if let Some(payload) = poison.into_inner().unwrap() {
@@ -2611,6 +2615,46 @@ pub(crate) fn run_job_with(
     opt_fill: OptStripFill,
     origin: u64,
 ) -> Vec<u8> {
+    run_job_sink(
+        state,
+        src,
+        job,
+        overlap,
+        is_last_job,
+        level,
+        shape,
+        choice,
+        ldm,
+        spf,
+        ldm_mode,
+        bal_head,
+        bt_domain,
+        opt_fill,
+        origin,
+        core::marker::PhantomData,
+    )
+}
+
+/// [`run_job_with`] into an arbitrary [`BlockSink`].
+#[allow(clippy::too_many_arguments)]
+fn run_job_sink<S: BlockSink>(
+    state: &mut CompressState<MatchGeneratorDriver>,
+    src: &[u8],
+    job: Range<usize>,
+    overlap: usize,
+    is_last_job: bool,
+    level: Level,
+    shape: crate::InputShape,
+    choice: reach_probe::ReachChoice,
+    ldm: LdmArming,
+    spf: JobSpf<'_>,
+    ldm_mode: crate::LdmMode,
+    bal_head: &[u8],
+    bt_domain: BtDomain,
+    opt_fill: OptStripFill,
+    origin: u64,
+    _sink: core::marker::PhantomData<S>,
+) -> S {
     #[cfg(feature = "job_trace")]
     let trace_reset = std::time::Instant::now();
     prepare_job_state(
@@ -2635,7 +2679,9 @@ pub(crate) fn run_job_with(
         overlap
     };
     let start = job.start;
-    compress_job_blocks_inner(
+    let floor = state.matcher.block_size().min(super::pre_split::SPLIT_MIN);
+    let output = S::new_out(Vec::new(), src, job.len(), floor);
+    compress_job_blocks_with(
         state,
         src,
         job,
@@ -2643,7 +2689,7 @@ pub(crate) fn run_job_with(
         overlap,
         is_last_job,
         start,
-        Vec::new(),
+        output,
         chain_overlap,
         spf,
         origin,
@@ -2668,9 +2714,9 @@ pub(crate) fn run_job(
     bal_head: &[u8],
     bt_domain: BtDomain,
     opt_fill: OptStripFill,
-) -> Vec<u8> {
+) -> JobOut {
     let mut state = take_pooled_slice_state(level, shape, choice, ldm);
-    let output = run_job_with(
+    let output = run_job_sink(
         &mut state,
         src,
         job,
@@ -2686,6 +2732,7 @@ pub(crate) fn run_job(
         bt_domain,
         opt_fill,
         0,
+        core::marker::PhantomData,
     );
     return_pooled_slice_state(state);
     output

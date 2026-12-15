@@ -1,11 +1,9 @@
-use alloc::vec::Vec;
-
 use crate::{
     common::MAX_BLOCK_SIZE,
     encoding::{
         Matcher,
         block_enc::{
-            compress_block,
+            BlockSink, compress_block,
             compressed::{BlockOutcome, PrevTable, SeqCostMode},
             split,
         },
@@ -33,10 +31,10 @@ use crate::{
 ///
 /// The block data itself is the matcher's last committed space.
 #[inline]
-pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
+pub fn compress_fastest<M: Matcher, C: BlockChecksum, S: BlockSink>(
     state: &mut CompressState<M>,
     last_block: bool,
-    output: &mut Vec<u8>,
+    output: &mut S,
     hasher: &mut C,
 ) -> usize {
     let block_size = state.matcher.get_last_space().len() as u32;
@@ -54,8 +52,9 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
         };
         // Write the header, then the block
         let at = output.len();
-        header.serialize(output);
-        output.push(rle_byte);
+        let inline = output.inline();
+        header.serialize(inline);
+        inline.push(rle_byte);
         at
     } else if state.matcher.skip_if_incompressible() {
         // Incompressible gate (opt strategies): the block goes raw without
@@ -67,10 +66,10 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
             block_size,
         };
         let at = output.len();
-        header.serialize(output);
+        header.serialize(output.inline());
         #[cfg(feature = "job_trace")]
         let trace_raw = std::time::Instant::now();
-        hasher.raw_out(output, state.matcher.get_last_space(), hashed);
+        output.push_raw(hasher, state.matcher.get_last_space(), hashed);
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_emit_raw(trace_raw);
         at
@@ -95,7 +94,8 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
         // `output`; the header is patched in place once the compressed size
         // is known, saving the per-block staging copy of the whole content.
         let start = output.len();
-        output.extend_from_slice(&[0u8; 3]);
+        output.begin_compress();
+        output.inline().extend_from_slice(&[0u8; 3]);
         // The exact seq-selection arm rides the R27 stock-row verdict: on
         // the narrow-alphabet classes the arm buys ±1 B for ~5% wall (json
         // l9 1K/4K), so a frame whose verdict kept the level's stock row
@@ -119,7 +119,7 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
             match split::compress_split_block(
                 &mut state.matcher,
                 last_block,
-                output,
+                output.inline(),
                 old_huff.as_ref(),
                 (
                     &state.fse_tables.ll_default,
@@ -148,7 +148,7 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
                     ),
                     (&old_tables[0], &old_tables[1], &old_tables[2]),
                     dict_entropy,
-                    output,
+                    output.inline(),
                     &mut state.scratch,
                 ),
                 false,
@@ -198,15 +198,12 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
                 replace_previous(old_tables[1].take(), tables.ml, &mut state.scratch.fse);
             state.fse_tables.of_previous =
                 replace_previous(old_tables[2].take(), tables.of, &mut state.scratch.fse);
-            let mut prefix = [0u8; 3];
-            BlockHeader {
-                last_block,
-                block_type: crate::blocks::block::BlockType::Compressed,
-                block_size: compressed_size as u32,
-            }
-            .serialize_into(&mut prefix);
             if !headers_final {
-                output[start..start + 3].copy_from_slice(&prefix);
+                output.patch(start, BlockHeader {
+                    last_block,
+                    block_type: crate::blocks::block::BlockType::Compressed,
+                    block_size: compressed_size as u32,
+                });
             }
             hasher.hash_tail(&state.matcher.get_last_space()[hashed..]);
             last_header
@@ -236,10 +233,10 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum>(
                 block_size,
             };
             // Write the header, then the block (hashing as it goes)
-            header.serialize(output);
+            header.serialize(output.inline());
             #[cfg(feature = "job_trace")]
             let trace_raw = std::time::Instant::now();
-            hasher.raw_out(output, state.matcher.get_last_space(), hashed);
+            output.push_raw(hasher, state.matcher.get_last_space(), hashed);
             #[cfg(feature = "job_trace")]
             crate::encoding::job_trace::add_emit_raw(trace_raw);
             start

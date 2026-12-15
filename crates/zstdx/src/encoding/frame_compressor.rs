@@ -6,6 +6,8 @@ use core::convert::TryInto;
 use std::sync::Mutex;
 
 #[cfg(feature = "std")]
+use super::block_enc::BlockSink;
+#[cfg(feature = "std")]
 use super::ldm::LdmSeq;
 #[cfg(feature = "std")]
 use super::match_generator::{LdmPrefixSnapshot, SharedRowStripGate, StripSnapshot};
@@ -1040,13 +1042,43 @@ pub(crate) fn compress_job_blocks_inner(
     spf: JobSpf<'_>,
     origin: u64,
 ) -> Vec<u8> {
+    let floor = state.matcher.block_size().min(pre_split::SPLIT_MIN);
+    let output = Vec::new_out(prefix, src, job.len(), floor);
+    compress_job_blocks_with(
+        state,
+        src,
+        job,
+        level,
+        overlap,
+        is_last_job,
+        start_cursor,
+        output,
+        chain_overlap,
+        spf,
+        origin,
+    )
+}
+
+/// [`compress_job_blocks_inner`] into an arbitrary [`BlockSink`]: the slice
+/// rows pass a `Vec`, the bulk job path a [`JobOut`] that defers raw
+/// payload copies to assembly.
+#[cfg(feature = "std")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compress_job_blocks_with<S: BlockSink>(
+    state: &mut CompressState<MatchGeneratorDriver>,
+    src: &[u8],
+    job: core::ops::Range<usize>,
+    level: Level,
+    overlap: usize,
+    is_last_job: bool,
+    start_cursor: usize,
+    mut output: S,
+    chain_overlap: usize,
+    spf: JobSpf<'_>,
+    origin: u64,
+) -> S {
     let block_size = state.matcher.block_size();
     let max_window = state.matcher.window_size() as usize;
-    let mut output = prefix;
-    // Jobs never carry the raw-block level, so the splittable floor
-    // applies wherever the window allows full blocks.
-    let floor = block_size.min(pre_split::SPLIT_MIN);
-    output.reserve(job.len() + 3 * (job.len() / floor + 1) + 8);
     // Uniform detection still runs (the RLE path), but the frame checksum is
     // the mt driver's job over the whole input.
     let mut hasher = SliceChecksum::new(0, false);
