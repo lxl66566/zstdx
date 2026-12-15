@@ -315,6 +315,56 @@ The landed change is that resolve in the entry domain (`parse_fast.rs`, `resolve
 
 Locked position-balanced interleaved A/B, one core, eight rounds a side at a 250 ms cell budget, medians of `matrix --mode enc-st --parallel 1`: jsonreal.fastest 850.5 -> 860 MiB/s (+1.1 percent, per-round ranges 847-855 against 854-862) and textreal.fastest 246 -> 248 (+0.8, 245-247 against 247-250), with the fast cells flat (jsonreal.fast +0.6 inside overlapping ranges, textreal.fast -0.2), the balanced controls flat (jsonreal 197 -> 197.5, textreal 56 -> 56) and the libzstd column flat on every row (1103-1119 and 445-452).
 
+### The dfast row's real cells per symbol (R150)
+
+The [R146 census](#the-r146-encode-speed-census) reads level 3 at `jsonreal` x1.149 and 750 MiB/s, `textreal` x1.083 and 242, `json` x1.048 and 446, and `text` x1.036 and 330, 0.024 s per 32 MiB over the four cells, and the dfast row was the census's only encode row with no attribution. This pass ran the Fastest row's per-symbol method on its two real cells.
+
+**Method.** Both sides encode the same payload at the same geometry: level 3 is libzstd's dfast at W21, H17/H16 and minMatch 5 in both trees, and the 1 MiB frames differ by 44 B on `textreal` and 30 B on `jsonreal`. Ours is a release build carrying debug info (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench`); the reference is libzstd 1.6.0 from the `zstd-sys` 2.2.0 sources at `-O2 -g` behind a one-shot `ZSTD_compressCCtx` harness. Both ran one pass per payload under `valgrind --tool=callgrind --dump-instr=yes`, read with `callgrind_annotate --inclusive=no --threshold=100`. The event volumes are a throwaway `scan_census` counter block in our dfast body and in `ZSTD_compressBlock_doubleFast_noDict_generic`, both reverted: 214,368 against 213,821 pair iterations and 103,079 against 103,368 sequences on `textreal`, 100,064 against 100,071 and 29,883 against 29,868 on `jsonreal`. The two bodies therefore pay the same events, and every instruction comparison below is per event.
+
+Ours, split by inline symbol (M Ir and Ir per pair iteration):
+
+| symbol | textreal | per pair | jsonreal | per pair |
+|---|---:|---:|---:|---:|
+| `parse_dfast.rs` spine (pair pipeline, probes, folds, rep chain) | 9.233 | 43.1 | 3.455 | 34.5 |
+| `hash.rs` (hash8/hash5, 8/4-byte loads, the extend asm) | 6.212 | 29.0 | 2.366 | 23.6 |
+| `tables.rs` (table get/put, anchor re-seeds, emit) | 6.942 | 32.4 | 2.247 | 22.5 |
+| `core::num::uint_macros` (the resolve and position arithmetic) | 5.406 | 25.2 | 1.872 | 18.7 |
+| `seq_codes.rs` (pack) | 1.610 | 7.5 | 0.578 | 5.8 |
+| `core::ptr::mod` (table slot and read helpers) | 1.604 | 7.5 | 0.528 | 5.3 |
+| `sequence_execution.rs` (rep history) | 0.763 | 3.6 | 0.197 | 2.0 |
+| `core::cmp` (the reach and step minima) | 0.598 | 2.8 | 0.220 | 2.2 |
+| `alloc::vec` + `alloc::raw_vec` (literal copy and sequence push) | 0.703 | 3.3 | 0.212 | 2.1 |
+| `core::ptr::mut_ptr` + `core::num::nonzero` | 0.311 | 1.5 | 0.090 | 0.9 |
+| scan total | 33.383 | 155.7 | 11.764 | 117.6 |
+
+Reference, by inlined source file (M Ir and Ir per pair iteration):
+
+| file | textreal | per pair | jsonreal | per pair |
+|---|---:|---:|---:|---:|
+| `zstd_double_fast.c` (pair loop body and complementary inserts) | 13.367 | 62.5 | 4.775 | 47.7 |
+| `zstd_compress_internal.h` (hash, `ZSTD_count`, `ZSTD_storeSeq`) | 9.205 | 43.0 | 3.627 | 36.2 |
+| `mem.h` (`MEM_read*`) | 0.680 | 3.2 | 0.403 | 4.0 |
+| `emmintrin.h` | 0.208 | 1.0 | 0.067 | 0.7 |
+| `bits.h` | 0.114 | 0.5 | 0.034 | 0.3 |
+| `zstd_internal.h` | 0.105 | 0.5 | 0.036 | 0.4 |
+| scan total | 23.678 | 110.7 | 8.942 | 89.4 |
+
+**Reading.** The scan is 33.38 against libzstd's 23.68M on `textreal` and 11.76 against 8.94M on `jsonreal`, 1.41x and 1.32x at event parity. The whole encode is 47.90 against 41.67M and 17.78 against 16.48M, 1.15x and 1.08x, so the entropy stage is 20 percent lighter than libzstd's and the scan carries the deficit. Grouping the same self costs by what the lines do:
+
+| group | textreal ours / libzstd | x | jsonreal ours / libzstd | x |
+|---|---:|---:|---:|---:|
+| hash and extends | 6.212 / 6.850 | 0.91 | 2.366 / 2.600 | 0.91 |
+| table traffic and emission | 9.314 / 5.608 | 1.66 | 3.022 / 1.752 | 1.73 |
+| body and core arithmetic | 17.857 / 11.220 | 1.59 | 6.376 / 4.590 | 1.39 |
+| scan total | 33.383 / 23.678 | 1.41 | 11.764 / 8.942 | 1.32 |
+| whole encode | 47.903 / 41.665 | 1.15 | 17.781 / 16.477 | 1.08 |
+
+The hash and extends are 9 percent ahead of libzstd's on both shapes, which repeats the Fastest row's verdict on that group. The two excess groups are the table traffic plus emission at 1.66x and 1.73x, and the body plus core arithmetic at 1.59x and 1.39x. The body group carries 6.64M of `textreal`'s 9.70M scan excess, 13.9 percent of the whole encode, and the table group 3.71M, 7.7 percent. On `jsonreal` they are 1.79M (10.1 percent) and 1.27M (7.1 percent).
+
+The body group's largest owner is the candidate resolve, which is still in the distance domain on this row: `uint_macros` plus `cmp` is 6.01M on `textreal` and 2.09M on `jsonreal`, 12.5 and 11.8 percent of the whole encode. The Fastest row's port of the identical resolve to the entry domain removed 9.55M of its 264.55M scan at byte-identical output, 3.6 percent, which scales to about 1.2M here, 2.5 percent of the `textreal` encode. The table group runs three bound tests and `push_seq_packed` per sequence against libzstd's one `step < 4` test and unconditional complementary inserts; a form at libzstd's own volume is worth 7.7 percent of the `textreal` encode and 7.1 of `jsonreal`. The row is therefore not at its floor: two byte-identical forms are priced above the round's 2 percent bar, and item `r150-dfast-real-cell-decomposition` carries the entry-domain port as the next slice.
+
+Reproduction. Build both sides as above, `head -c 1048576 bench/corpus/<shape>.raw` for the probe cell, and run `valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=<out> <binary> prof enc 3 1 <prefix>` for ours and `<harness> 3 <prefix>` for the reference, then `callgrind_annotate --inclusive=no --threshold=100 --auto=yes`. The groups are the inline symbols above for ours; for the reference they are the `ZSTD_hash8`/`ZSTD_hash5` and `ZSTD_count` lines of `zstd_compress_internal.h` for hash and extends, its `seqStorePtr->*` and `ZSTD_copy16` lines plus the `hashLong[...]`/`hashSmall[...]` store lines of `zstd_double_fast.c` for table traffic and emission, and the remaining self cost for the body.
+
 ### Level-1 real-shape cell-scale attribution (R133)
 
 R130 priced the fastest row's real-cell gap on 8 MiB slices and per position; R131 lane J then moved the candidate resolve. This round re-derived the question on the whole 32 MiB payload with four instruments at once, because the row's cells straddle two regimes: on `textreal` the scan becomes increasingly overhead-bound close to libzstd while on the generated `text` shape it reaches 0.64x libzstd's instructions and 9 GiB/s. Method: whole-program `valgrind --tool=callgrind --cache-sim=yes --branch-sim=yes --dump-instr=yes`, one `prof enc 1 1` pass per binary on `bench/corpus/{textreal,jsonreal,json,text}.raw`; `perf stat` over `prof enc 1 5` on both sides (cycles, instructions, branch misses, L1 and dTLB load misses, frontend stalls; LLC and backend-stall counters are unavailable on this host); the `scan_census` counters at cell scale; and for the reference side libzstd 1.6.0 built from the `zstd-sys` 2.2.0 sources at `-O2 -g` behind a one-shot `ZSTD_compressCCtx` harness, with the fast row's events counted by a throwaway patch in `ZSTD_compressBlock_fast_noDict_generic` (iterations, emits, match bytes, rep emits). The census reproduces `seqstats` exactly, and the C counters reproduce the two `seqstats --ref-frame` sequence counts (1,996,913 and 852,537). The reference source at `/root/programs/fork/zstd` d9c0c7e2 reads the same extends and a 7 percent lighter body on both shapes (scan 627.09M textreal, 217.42M jsonreal against 674.95M and 233.94M here, extends 203.99M and 91.79M identical), so the `zstd-sys` copy's `compiler.h` patch only changes the body's inlining.
@@ -2873,6 +2923,8 @@ Four R146 lanes hand-built a `scan_census` counter patch for one question each (
 | `census cmp:` | per-site mean resolved length `ml`, inherited prefix `start`, `verified = ml - start`, `lt4` calls resolving inside four bytes; `sortcmp/search` is the batch sort's compare count per search |
 | `census sort:` | the batch-sort resolved-length histogram in bands [0,4), [4,8), [8,16), [16,32), [32,64), [64,inf) and the summed bytes per band |
 | `census price:` | `price_of` calls, `pays_for_offset_lit` calls, and its rejects (rep hits count as calls and never reject) |
+
+**Band edges.** The `census sort` bands are half-open and a compare resolving exactly on an edge belongs to the upper band, so an `ml` of 4 is band 1. The predicate is `partition_point(|&b| b <= ml)` over the five edges, which leaves the [64, inf) band open without a sentinel entry. `lt4` on `census cmp` is the separate `ml < 4` counter. The R147 review's reading was a 1 MiB `textreal` L13 pass, not L1: the Fastest row runs no DUBT compare, so its `census sort` line is empty. At the corrected predicate that L13 pass reads `bands=9741/1080463/456970/60235/21963/7395 bytes=578/6193156/4474379/1284163/999075/913601`; the old predicate read `bands=9741/1232434/314724/51914/20807/7147`, because 151,971 compares resolved exactly at 8 and stayed one band low there, and its `lt4` was unchanged. No table on this page quotes a band histogram, so no recorded row moves: the [compare-volume census](#the-best-tiers-compare-volume-census-r146) `lt4` columns count `ml < 4`, and the [prefix census](#the-batch-sorts-compare-prefix-census-r146) `lt8` and `lt16` shares came from a throwaway half-open histogram of its own.
 
 The counters are relaxed atomics, so a census build is for one single-threaded pass and never for timing; they add about 3 percent of the instructions and must stay out of every timing binary. The feature is a no-op codegen-wise: a base binary at `ee0da7bf` and a feature-off build of this tree dump `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) with an empty `diff -r`.
 

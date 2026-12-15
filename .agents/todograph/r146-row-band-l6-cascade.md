@@ -6,9 +6,9 @@ priority: 2
 type: task
 tags: [encode, matchers, row-band]
 created_at: 2026-12-14T09:48:25.54462092Z
-updated_at: 2026-12-15T03:45:10.275007452Z
+updated_at: 2026-12-15T04:34:30.723871784Z
 ---
-The R146 encode-speed census reads bulk single-thread level 6 against libzstd-6 at json x1.102, text x1.189, jsonreal x1.100, textreal x1.228 and dll100 x1.153, with skewed x0.043 and random x0.735 winning. The same ladder reads level 3 at 1.092 or below and level 9 at 0.771 to 1.014 on the structured payloads, so the deficit is the row(20, 4, W21, 16 attempts, lazy 1) geometry on this box, worth 0.263 s across the five losing cells of the census, behind the two textreal.l13 cells at 1.272 s. No mechanism is attributed yet. Grid and ranking: docs/src/dev/perf/matchers.md ('The R146 encode-speed census').
+The R146 encode-speed census reads bulk single-thread level 6 against libzstd-6 at json x1.102, text x1.189, jsonreal x1.100, textreal x1.228 and dll100 x1.153, with skewed x0.043 and random x0.735 winning. The same ladder reads level 3 at 1.092 or below and level 9 at 0.771 to 1.014 on the structured payloads, so the deficit is the row(19, 4, W21, 8 attempts, lazy 1) geometry on this box, worth 0.263 s across the five losing cells of the census, behind the two textreal.l13 cells at 1.272 s. The mechanism is the row body's instruction volume per probe, and the one class substitution the R150 round priced is refused: a W21 chain is 17 to 40 percent under the shipped ladder's chord on all four cells (docs/src/dev/negative/matchers.md, 'The level-6 matcher-class substitution (R150)'). Grid and ranking: docs/src/dev/perf/matchers.md ('The R146 encode-speed census').
 
 ## Attribution (r146-textreal69)
 
@@ -30,3 +30,7 @@ The R150 structural round priced the one form neither the R146 attribution nor t
 The measurement is the R129 arm swap, which is precedented and cheap: a `cfg_dump` build whose `LEVEL_PARAMS[5]` takes a chain arm at the band's W21 window (C21 at the window cap, lazy 2, min_match 5), four shapes, `matrix --mode enc-st --level 6 --parallel 1` plus the 98-frame bulk ladder for the byte set. Kill conditions: the arm must beat 92 MiB/s on textreal.l6 and 116 on text.l6 at denser-or-equal bytes, and it must be a ladder point under the R146/R147 curve rule; a chain point that falls on the level-3-to-level-9 interpolation is refused regardless of its own cell.
 
 Ceiling: 0.262 s per 32 MiB across the five losing cells, 11.5 percent of the R146 census's 2.270 s, on the byte side an unmeasured sign. Record: docs/src/dev/research.md, 'R150 round map'.
+
+## Matcher-class substitution: refused (r150-l6class)
+
+Measured on the arm latch with eight arms against the stock row, one binary, bulk ST, three position-balanced interleaved rounds, four shapes, medians. Every chain arm sits under the shipped ladder's ratio-speed chord on all four cells, and both kill conditions fail: textreal.l6 reads 53 to 67 MiB/s against the 92 bar, text.l6 75 to 97 against 116. C21 at lazy 1 is iso-size on the prose cells (+0.06 percent text, -0.62 textreal) and pays 17.6 and 25.6 percent of the wall for it; C21 lazy 2 buys 2.0 percent of prose bytes for 28.1 and 34.0 percent of the wall; the libzstd-geometry C18 chain is 22 to 40 percent under the chord on all four. The row knobs fail the same way: H20 clears its chord on the two prose cells (+2.0, +6.3 percent) and sits 19.8 percent under on json, where level 9 alone reaches 4,661,008 B at 154 MiB/s against its 4,857,447 at 121. The class axis is closed. What survives is the item's reopen condition, a byte-identical form that cuts level 6's instructions per prose probe at the stock geometry. Arithmetic: docs/src/dev/negative/matchers.md, 'The level-6 matcher-class substitution (R150)'; the eight-arm ladder is in the table above.

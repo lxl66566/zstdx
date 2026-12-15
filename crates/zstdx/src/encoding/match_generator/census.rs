@@ -205,13 +205,21 @@ static CMP_ML: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES]
 static CMP_START: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
 static CMP_LT4: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
 
-/// Batch-sort compare-length bands: [0, 4), [4, 8), [8, 16), [16, 32),
-/// [32, 64), [64, inf).
-const SORT_BOUNDS: [u64; 6] = [4, 8, 16, 32, 64, u64::MAX];
+/// Batch-sort compare-length band upper edges: [0, 4), [4, 8), [8, 16),
+/// [16, 32), [32, 64), [64, inf). The open last band has no edge.
+const SORT_BOUNDS: [u64; 5] = [4, 8, 16, 32, 64];
 
-static SORT_BAND: [AtomicU64; SORT_BOUNDS.len()] = [const { AtomicU64::new(0) }; SORT_BOUNDS.len()];
-static SORT_BYTES: [AtomicU64; SORT_BOUNDS.len()] =
-    [const { AtomicU64::new(0) }; SORT_BOUNDS.len()];
+const SORT_BANDS: usize = SORT_BOUNDS.len() + 1;
+
+static SORT_BAND: [AtomicU64; SORT_BANDS] = [const { AtomicU64::new(0) }; SORT_BANDS];
+static SORT_BYTES: [AtomicU64; SORT_BANDS] = [const { AtomicU64::new(0) }; SORT_BANDS];
+
+/// Band of a batch-sort compare of resolved length `ml`. A compare resolving
+/// exactly on an edge belongs to the upper band, which matches the half-open
+/// documentation above.
+fn sort_band(ml: u64) -> usize {
+    SORT_BOUNDS.partition_point(|&b| b <= ml)
+}
 
 /// Repcode candidate-distance histogram bounds in window bytes. The buckets
 /// separate the offset classes the prefilter's candidate load can hold: L1d
@@ -261,7 +269,7 @@ pub fn cmp(site: CmpSite, ml: u64, start: u64) {
         CMP_LT4[i].fetch_add(1, Ordering::Relaxed);
     }
     if matches!(site, CmpSite::Sort) {
-        let band = SORT_BOUNDS.partition_point(|&b| b < ml);
+        let band = sort_band(ml);
         SORT_BAND[band].fetch_add(1, Ordering::Relaxed);
         SORT_BYTES[band].fetch_add(ml, Ordering::Relaxed);
     }
@@ -495,4 +503,32 @@ pub fn report() {
     }
     REP_GATE_DIST_SUM.store(0, Ordering::Relaxed);
     REP_HIT_DIST_SUM.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sort_band;
+
+    /// Each documented edge and its neighbours, including the open top band.
+    #[test]
+    fn sort_band_splits_on_its_upper_edges() {
+        let cases = [
+            (0, 0),
+            (3, 0),
+            (4, 1),
+            (7, 1),
+            (8, 2),
+            (15, 2),
+            (16, 3),
+            (31, 3),
+            (32, 4),
+            (63, 4),
+            (64, 5),
+            (65, 5),
+            (u64::MAX, 5),
+        ];
+        for (ml, want) in cases {
+            assert_eq!(sort_band(ml), want, "ml={ml}");
+        }
+    }
 }

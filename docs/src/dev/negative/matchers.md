@@ -1860,3 +1860,55 @@ The R146 two-pass fusion left one named reopening: "a literal encoder that consu
 **The floor.** The staging copy is 23.4M Ir on textreal, 1.45 percent of the cell, or 0.6 percent of wall at the recorded 0.4 exchange; the histogram and writer rereads it feeds are 109.3M, 6.8 percent, and are the entropy code itself. A form that fused the histogram into the staging copy would move 29.1M out of the post-pass into the spine at 4.22 increments per emitted sequence on a 50.4 Ir emit path, and that loop's allocation is the recorded saturated one, so it is refused without a build.
 
 **Verdict: refused, no encoder code lands.** The activation is the census counter alone; the feature-off timing binary is frame-identical to the base commit on the 98-frame bulk ladder and the 392-frame stream grid. The named cells were read on the base binary in the same session (textreal.fastest x1.530, text.fastest x1.454, json.fastest x1.207, jsonreal.fastest x1.225, textreal.l6 x1.221, dll100.l6 x1.128, textreal.l9 x1.218), which is the record's band; the position-balanced A/B of the two timing arms did not complete against the machine lock's queue, so no wall delta is claimed. **Reopen condition:** a literal section whose body is verbatim on a literal-dominated cell (the counter reads 0 raw sections in every measured cell), or a block format whose literal type and table are decided before the parse, which is a frame-level decision the current ladder does not carry.
+
+### The level-6 matcher-class substitution (R150)
+
+The [R150 map](../research.md#r150-round-map-the-structural-inventory-and-its-priced-remainder)'s first candidate reads the level-6 band as a class mismatch: libzstd runs `ZSTD_lazy` there and this tree runs the tagged row, because the level table gives rows 5-12 one row geometry. This entry closes that axis. Every arm is dominated by the shipped ladder's ratio-speed chord on the four cells, so no encoder code lands.
+
+**Method.** One release binary carries a throwaway latch that swaps the level-6 params inside `apply_level`, so the stock row and every arm are measured by the same binary in the same session: `matrix --mode enc-st --parallel 1 --budget-ms 400` over json, text, jsonreal and textreal, three position-balanced interleaved rounds an arm, medians. Every run also carries the shipped rungs at levels 3, 5, 6, 7 and 9, so an arm's point sits on the session's own ladder curve. The `x` column is `AbReport::print`'s duration ratio, ours over libzstd's, and the controls read as recorded: level 3 at x1.037 to 1.165, level 9 at x0.762 to 1.252. Cells are frame bytes at MiB/s of raw.
+
+The ladder in this session:
+
+<!-- prettier-ignore -->
+| rung | json | text | jsonreal | textreal |
+|---|---|---|---|---|
+| 3 | 6336103 @ 439 | 8379687 @ 330 | 3684504 @ 737 | 11896929 @ 241 |
+| 5 | 5694965 @ 245 | 7815260 @ 173 | 3483668 @ 356 | 11384879 @ 139 |
+| 6 | 5033697 @ 175 | 7458974 @ 117 | 3348276 @ 274 | 11001814 @ 94 |
+| 7 | 4973556 @ 149 | 7271452 @ 101 | 3300002 @ 242 | 10775331 @ 81 |
+| 9 | 4661008 @ 154 | 642448 @ 860 | 2829985 @ 217 | 10388175 @ 60 |
+
+The arms, all at level 6:
+
+<!-- prettier-ignore -->
+| arm | json | text | jsonreal | textreal |
+|---|---|---|---|---|
+| stock row `row(H19, r4, W21, 8, lazy 1)` | 5033697 @ 175 x1.058 | 7458974 @ 117 x1.201 | 3348276 @ 274 x1.079 | 11001814 @ 94 x1.215 |
+| chain `chain(H19, C18, W21, 8, lazy 1)` | 4949962 @ 105 x1.766 | 7599438 @ 93 x1.521 | 3415665 @ 244 x1.213 | 11107488 @ 64 x1.781 |
+| `chain(H19, C21, W21, 8, lazy 1)` | 4957110 @ 116 x1.593 | 7463152 @ 97 x1.427 | 3357218 @ 262 x1.129 | 10933481 @ 67 x1.690 |
+| `chain(H19, C21, W21, 8, lazy 2)` | 4703388 @ 101 x1.824 | 7310616 @ 75 x1.877 | 3295288 @ 218 x1.341 | 10763365 @ 53 x2.154 |
+| `row(H19, r4, W21, 4, lazy 1)` | 5013737 @ 145 x1.275 | 7661236 @ 128 x1.099 | 3423040 @ 292 x1.012 | 11161880 @ 102 x1.107 |
+| `row(H20, r4, W21, 8, lazy 1)` | 4857447 @ 121 x1.535 | 7397411 @ 114 x1.225 | 3337772 @ 265 x1.115 | 10872144 @ 92 x1.233 |
+| `row(H20, r4, W21, 4, lazy 1)` | 5013709 @ 139 x1.334 | 7611042 @ 126 x1.109 | 3414316 @ 284 x1.041 | 11051506 @ 102 x1.117 |
+| `row(H19, r4, W21, 16, lazy 1)` | 4788096 @ 110 x1.672 | 7347229 @ 104 x1.347 | 3311789 @ 251 x1.176 | 10927267 @ 85 x1.345 |
+
+The curve margin is the arm's wall against the shipped chord at the arm's own frame size, in percent. On text the level-9 rung is the recorded corpus artifact (frame 640,329 B), so its chords use rungs 3 to 7; the artifact rung dominates every arm in the strict rung reading, which says nothing about level 6.
+
+<!-- prettier-ignore -->
+| arm | json | text | jsonreal | textreal |
+|---|---|---|---|---|
+| chain C18 | -29.7% (l7-l9 149.4) | -33.1% (l5-l6 139.1) | -22.5% (l5-l6 314.8) | -39.9% (l5-l6 106.4) |
+| chain C21 | -22.3% (l7-l9 149.3) | -17.6% (l5-l6 117.7) | -6.2% (l5-l6 279.4) | -25.6% (l6-l7 90.1) |
+| chain C21 lazy2 | -34.1% (l7-l9 153.3) | -28.1% (l6-l7 104.3) | -9.8% (l7-l9 241.7) | -34.0% (l7-l9 80.4) |
+| row 4 attempts | -12.8% (l6-l7 166.4) | -14.0% (l5-l6 148.8) | -8.5% (l5-l6 319.3) | -9.6% (l5-l6 112.8) |
+| row H20 | -19.8% (l7-l9 150.9) | +2.0% (l6-l7 111.7) | -0.8% (l6-l7 267.0) | +6.3% (l6-l7 86.6) |
+| row H20 4 attempts | -16.4% (l6-l7 166.4) | -10.6% (l5-l6 140.9) | -9.6% (l5-l6 314.0) | +2.2% (l5-l6 99.8) |
+| row 16 attempts | -27.6% (l7-l9 152.0) | -3.2% (l6-l7 107.5) | +0.5% (l6-l7 249.8) | -5.3% (l6-l7 89.7) |
+
+**Verdict: refused, no encoder code lands.** The priced candidate is the worst of the family. The R150 form at lazy 1 is iso-size on the prose cells, text +0.06 percent and textreal -0.62 percent, and pays 17.6 and 25.6 percent of the wall for it; lazy 2 buys 2.0 and 2.2 percent of prose bytes for 28.1 and 34.0 percent of the wall. Both kill conditions fail by a wide margin: textreal.l6 reads 53 to 67 MiB/s against the 92 bar and text.l6 75 to 97 against 116. The chain buys bytes on json only, 1.5 percent at C21 and 6.6 at C21 lazy 2, and the ladder sells those bytes cheaper: level 9 reads 4661008 B at 154 MiB/s against C21 lazy 2's 4703388 at 101. The libzstd-geometry chain, C18, is 22 to 40 percent under its chord on all four cells and sparser than the stock row on every prose cell, +1.9 and +1.0 percent.
+
+The row knobs price the same exchange. Two arms clear their chord anywhere: H20 at +2.0 percent on text and +6.3 on textreal, and H20 with 4 attempts at +2.2 on textreal. Both sit 10 to 20 percent under on json, where level 9 alone reaches 4661008 B at 154 MiB/s against H20's 4857447 at 121, so neither is a ladder point. The four-attempts arms lose 8.5 to 14.0 percent on all four cells, which is the R137 attempts diet read again: halving the budget is not a free parameter on this row.
+
+The mechanism is the chain walk. The level table's own comment prices the link chase at about 66 cycles per step over a 4-6 MiB two-table working set, and a W21 chain is a 1 to 8 MiB link table behind a 2 MiB head table, which is that set, where the row reads one cache line per row. The recorded level-9 chain point, textreal 45.55 against the row's 56.66 MiB/s, is a C20 table with that row's extras, so its distance to the row does not transfer to a bare chain at W21. The residue is the level-6 row body's instruction volume per probe, which the R146 attribution owns and which this refusal leaves as the item's only lever.
+
+**Residue.** The eight-arm latch is the table above; it is a throwaway and stays unlanded. **Reopen condition:** a level-6 form that is byte-identical at the stock geometry, or a class substitution whose table keeps every step in L1; the W21 chain is refused on the curve, not on its own cell.

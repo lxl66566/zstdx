@@ -1153,3 +1153,46 @@ Named cells, position-balanced interleaved matrix medians, ours against libzstd 
 The census's `x1.079` and the session's `x1.104` are the same cell's band; the 32 MiB controls reproduce their census readings (json `x0.451`, textreal `x1.285`), so the payload and the tree are the census's.
 
 **Verdict: refused, no code lands.** The body is closed for this geometry by the priced refusals: the far-class floor lift and its widened ring (2.0x instructions, 4.1x MT wall), the head-table and tree-domain frontier (no point clears 2 percent at unchanged size), the descent's node layout and step width, the prefix prune, and the per-event codegen diet. The json cell's search-budget S3 knee is the same family priced on another payload. A sixth form needs a new mechanism in the finder or the row tree, and the round assigns the DUBT finder and row tree to another lane, so this one does not touch them. The schedule half is pinned byte-load-bearing: the best rows' job size is worker-independent by design (R85) and the open stream's `JobGrid::Deep` body step is R141's landed form, so a different grid moves the frame. The only byte-identical non-body lever left is the LDM ingest's lane count, capped at 1.5 percent of wall. Reopen on a body mechanism or on an operator decision that trades the job grid's bytes.
+
+## The bulk deep cell's job grid keeps its pin (R148)
+
+Recorded 2026-12-15 (R148). [R140](../perf/mt-stream.md#the-deep-rows-head-ramp-on-the-open-stream-r140) landed the `JobGrid::Deep` head ramp on the open stream, where job zero alone was 2.99 s of the cell's 3.03 s w8 wall, and left the bulk planner and the pledged stream on the pinned lattice. This pass priced the bulk cell through a temporary boundary list and refuses the transfer.
+
+**The bulk cell's makespan is a body band.** `dll100.best` level 13 runs the deep band's pinned grid, seven jobs of 16, 16, 16, 16, 16, 16 and 4 MiB, at every worker count. Per-job walls from `ZSTDX_TRACE_TIMELINE` (`emitframe bench/big/dll100.raw --level 13`, trace build, medians of three w8 frames and two w4 frames, ms):
+
+<!-- prettier-ignore -->
+| job span, MiB | [0,16) | [16,32) | [32,48) | [48,64) | [64,80) | [80,96) | [96,100) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| w8 | 1659 | 1236 | 1657 | 2636 | 2301 | 1949 | 1400 |
+| w4 | 937 | 638 | 774 | 2164 | 1465 | 1053 | 686 |
+
+The two w4 frames agree to within 8 percent and the wall there is job three's own 2164 ms. At eight workers the wall is job three's 2636 ms, and job zero holds 12.7 percent of the summed job time against the open stream's 39 percent. The head ramp removes a job-zero makespan, and this grid has none.
+
+**The four-worker wall is already the mean.** Summed job time is 7717 ms at w4 against a 2165 ms wall, so the pool retires 3.6 job-seconds per wall second. At w8 the same jobs read 13038 ms summed against a 2636 ms wall, 4.9 job-seconds per wall second, because seven concurrent deep jobs run 1.7x slower per job than four (1863 against 1102 ms). The pool shares its bandwidth, so summed job time is not a conserved work measure and only walls read.
+
+**Every content-independent lattice ties or doubles.** Same binary, four position-alternating `emitframe` rounds a side, medians (the wall includes the feed and the roundtrip gate):
+
+<!-- prettier-ignore -->
+| lattice | jobs | w8 ms | w4 ms | frame, B |
+|---|---:|---:|---:|---:|
+| pinned 16 MiB step | 7 | 1468 | 1529 | 19,565,951 |
+| `JobGrid::Deep`'s head (4, 8, 16, then a 17 step) | 8 | 1524 | 1638 | 19,585,703 |
+| the capture lattice's `len/8` (12.5 MiB) | 8 | 2965 | 3797 | 19,582,325 |
+
+The open ramp is 3.8 percent slower at w8 and 7.1 at w4. The `len/8` density is 2.0x slower at w8 and 2.5x at w4. `matrix --mode enc-mt` on the same binary reads the pinned cell 75 MiB/s at w8 and 72 at w4.
+
+**The one list that clears the bar is the payload's density boundary.** Splitting the make-span band at 48 and 56 MiB (`0,16,32,48,56,64,80,96,100`) reads 1241 ms at w8 against 1468 and 1473 at w4 against 1529, -15.5 and -3.7 percent on the emitframe wall and 94 against 75 MiB/s at w8 and 77 against 72 at w4 on the matrix cell, for +5,225 B (+0.027 percent, 19,565,951 to 19,571,176). The cut keeps the finder's DUBT volume flat, 129.9M calls and 7.89 GiB to 130.5M and 7.90 GiB.
+
+The boundary is `dll100`'s own. A 2 MiB lattice over the frame prices the field (50 jobs at eight workers, trace spans): [10,14) reads 1604 to 1610 ms/MiB, [40,42) 527 and [88,90) 1067 against 23 to 70 on the quietest bands. The dense set sits at fixed payload offsets, so the 48 and 56 MiB cuts are a constant of this content. The same kind of cut on a neighbouring band of the same payload family is expensive: `dll32.raw` is `dll100.raw`'s first 32 MiB (byte-identical prefix), and cutting it at 12 MiB lengthens the batch sort's mean compare 88x, 81 to 7,125 B/call and 1.73 to 162.73 GiB over a 7 percent larger call count, which doubles the cell:
+
+<!-- prettier-ignore -->
+| lattice | jobs | w8 ms | w4 ms | frame, B |
+|---|---:|---:|---:|---:|
+| pinned 16 MiB step | 2 | 461 | 450 | 4,229,760 |
+| head 4 + 4 + 8 + 16 | 4 | 988 | 1022 | 4,227,650 |
+| head 8 + 8 + 16 | 3 | 997 | 1000 | 4,227,667 |
+| 12 + 4 + 16 | 3 | 3102 | 3088 | 4,219,886 |
+
+The head pieces lose 114 percent of the cell for 2,110 B. `jobdecomp` reads the per-job fixed cost at 0.8 percent of job time on `dll32` and 1.5 to 2.0 on `dll100`, so the price is the parse's own movement with the cut.
+
+**Verdict: refused, no code lands.** A landing needs the 48 and 56 MiB cut, and that cut exists only as a measured constant of this payload. [R140](../perf/mt-stream.md#the-deep-rows-head-ramp-on-the-open-stream-r140) already refuses the per-band estimator that would place it at runtime: the field is spiky at a granularity an estimator cannot resolve and the per-byte cost is superlinear in the span. The open stream cannot wait for such a pass at all because its jobs post as the bytes arrive. The reopen is an operator decision to fit the one measured constant on the dll pin, `3*size + size/2` on the deep band's body when the frame runs past `4*size`, priced above at +0.027 percent bytes, -15.5 percent at w8 and -3.7 at w4 on `dll100.l13`, with `dll32` and the corpus cells unchanged (the 400 MB class is unpriced). Its gates are the R85 grid sweep over the moved deep cells and the R93 pledged-equals-bulk re-derivation, because the pledged stream keeps the egal grid.
