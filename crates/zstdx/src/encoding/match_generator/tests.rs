@@ -622,8 +622,9 @@ fn bt_domain_class_separates_head_classes() {
 }
 
 /// The domain class's geometry substitution, pinned at the ladder row:
-/// Far keeps the wide ring and reach, Dense re-keys the row to the
-/// stock domain (the pre-domain-verdict geometry), Near shrinks to the
+/// Far keeps the far repeat class's stock ring and reach (the 8 MiB
+/// knee), Dense re-keys the row to the stock domain (the pre-domain-verdict
+/// 4 MiB geometry), Near shrinks to the
 /// probe's reach — and the strip mapping keeps the near class on the
 /// default row's strip (the strip carries the LDM's within-job history,
 /// so a near frame keeps its pinned MT bytes), while rows outside the
@@ -652,8 +653,8 @@ fn bt_row_domain_geometry_pins_the_ring() {
         Strategy::BtLazy(k) | Strategy::Opt(k) => k,
         _ => panic!("l{which} must stay a tree row"),
     };
-    assert_eq!(knobs(&row(BtDomain::Far), "far").bt_log, 24);
-    assert_eq!(row(BtDomain::Far).chain_reach, Some(1 << 24));
+    assert_eq!(knobs(&row(BtDomain::Far), "far").bt_log, 23);
+    assert_eq!(row(BtDomain::Far).chain_reach, Some(1 << 23));
     assert_eq!(knobs(&row(BtDomain::Dense), "dense").bt_log, 22);
     assert_eq!(row(BtDomain::Dense).chain_reach, Some(1 << 22));
     assert_eq!(

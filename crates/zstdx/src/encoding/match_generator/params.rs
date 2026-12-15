@@ -688,23 +688,24 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
     // ([`OptKnobs::pays_gate`]) — the port's longest-match acceptance
     // emitted five-byte matches megabytes back whose offset add bits cost
     // more than the literals they displaced — and the tree domain is a
-    // per-frame class (see [`BtDomain`]): the stock row carries the Far
-    // geometry (a 16 MiB ring, one step under the opt rows' cap and the
-    // footprint rows 20-22 already hold) for the far repeat class, the
-    // wide classes whose repeats the 4 MiB domain serves resolve down to
-    // that domain, and near-local heads resolve down to SHRINK_REACH. The
+    // per-frame class (see [`BtDomain`]): the stock row carries the far
+    // repeat class's geometry, an 8 MiB reach and a 64 MiB ring at the
+    // measured domain frontier's knee (R135: the 16 MiB point buys 4.22
+    // percent of jsonreal size for 0.88x wall at level 13), the wide
+    // classes whose repeats the 4 MiB domain serves resolve down to that
+    // domain, and near-local heads resolve down to SHRINK_REACH. The
     // frame window still rides LDM's W26 far reach.
     with_ldm(with_chain_reach(
-        btlazy(22, 1 << 26, bt_row_knobs(4, 24)),
-        1 << 24,
+        btlazy(22, 1 << 26, bt_row_knobs(4, 23)),
+        1 << 23,
     )),
     with_ldm(with_chain_reach(
-        btlazy(23, 1 << 26, bt_row_knobs(5, 24)),
-        1 << 24,
+        btlazy(23, 1 << 26, bt_row_knobs(5, 23)),
+        1 << 23,
     )),
     with_ldm(with_chain_reach(
-        btlazy(23, 1 << 26, bt_row_knobs(6, 24)),
-        1 << 24,
+        btlazy(23, 1 << 26, bt_row_knobs(6, 23)),
+        1 << 23,
     )),
     // 16: libzstd's btopt rows begin. The opt family keeps a wide frame
     // window (W26, the LDM far reach — C's --long shape) with the tree's
@@ -866,13 +867,13 @@ const fn row_light_search_depth(level: i32) -> Option<u32> {
 /// The classes are measured on the real cells at 32 MiB level 13, with the
 /// domain forced under one binary (six position-rotating rounds each side,
 /// sizes against zstd-13): a 4 MiB domain runs 1.55x textreal's and 1.33x
-/// jsonreal's stock wall and produces 2.9 percent denser textreal against
+/// jsonreal's 16 MiB wall and produces 2.9 percent denser textreal against
 /// 9.5 percent sparser jsonreal; an 8 MiB domain sits at 1.17x on both and
 /// 1.3 points denser textreal against 3.1 sparser jsonreal. Rows 14-15 read
 /// wider margins of the same sign (4 MiB runs 1.80x and 2.02x textreal's
 /// wall at 3.5 and 3.9 percent denser), and every other measured wide class
 /// (text, json, skewed, random) is equal or denser at 4 MiB. Only the far
-/// repeat class pays for the wide ring; a narrow head's repeats are
+/// repeat class pays for a wide ring; a narrow head's repeats are
 /// near-local, where a wide domain only feeds the selection far candidates
 /// whose offsets cost more than the literals they displace. Every frame and
 /// every MT job starts at [`BtDomain::Far`]; the verdict is per-frame state
@@ -883,9 +884,11 @@ const fn row_light_search_depth(level: i32) -> Option<u32> {
 /// row.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum BtDomain {
-    /// The row's full domain: a 16 MiB tree ring, for the far repeat class
-    /// ([`BT_DOMAIN_FAR_MIN`]) whose multi-megabyte match mass the 4 MiB
-    /// domain cannot serve.
+    /// The far repeat class ([`BT_DOMAIN_FAR_MIN`]) whose multi-megabyte
+    /// match mass the 4 MiB domain cannot serve: the ladder rows' stock
+    /// geometry, an 8 MiB reach and a 64 MiB ring at the measured
+    /// frontier's knee. The 16 MiB point above it is a ratio buy this row
+    /// does not take (R135: 0.88x wall for 4.22 percent of jsonreal.best).
     #[default]
     Far,
     /// Near-local heads: the domain shrinks to the chain row's probe
@@ -894,8 +897,8 @@ pub(crate) enum BtDomain {
     Near,
     /// The stock ladder domain — a 4 MiB ring and reach: every wide head
     /// the far repeat class does not claim, including the compare-volume
-    /// class ([`BT_DENSE_COMMON`]) whose twins make the 16 MiB ring's
-    /// compare volume the parse's own wall.
+    /// class ([`BT_DENSE_COMMON`]) whose twins make a wide ring's compare
+    /// volume the parse's own wall.
     Dense,
 }
 
@@ -941,7 +944,7 @@ const BT_DENSE_COMMON: usize = 512;
 const BT_DENSE_MIN: usize = 128;
 
 /// The far class's bar on a sampled twin's forward common length: a repeat
-/// this long pays the offset a 4-16 MiB candidate costs, so the share of
+/// this long pays the offset an 8 MiB candidate costs, so the share of
 /// sampled positions carrying one is the head's reading on the repeat class
 /// the 4 MiB domain cannot serve. dll100 orders the two bars (32.5 percent
 /// at 8 bytes, 3.2 at 32, 1.9 at 512), so the far bar sits below the
@@ -1027,10 +1030,11 @@ pub(super) fn head_twins(head: &[u8]) -> HeadTwins {
 /// The frame head's domain class (see [`BtDomain`]): the narrow-alphabet
 /// bar first, then the head's sampled twin reading on the wide remainder.
 /// The two wide classes split on repeat length: a head whose twins reach
-/// [`BT_DENSE_COMMON`] pays the wide ring's compare volume in full, one
-/// whose twins reach only [`BT_DOMAIN_FAR_COMMON`] in enough places needs
-/// the 4 MiB domain's reach, and a head without that repeat mass keeps the
-/// 4 MiB domain (see the frontier on [`BtDomain::Dense`]). A pure function
+/// [`BT_DENSE_COMMON`] pays a wide ring's compare volume in full and keeps
+/// the 4 MiB domain, one whose twins reach only [`BT_DOMAIN_FAR_COMMON`]
+/// in enough places keeps the far repeat class's 8 MiB reach, and a head
+/// without that repeat mass keeps the 4 MiB domain (see the frontier on
+/// [`BtDomain::Dense`]). A pure function
 /// of the head bytes; every resolution path feeds it the same head span
 /// (see [`BT_DOMAIN_DENSE_SPAN`]).
 pub(crate) fn bt_domain_class(head: &[u8]) -> BtDomain {
