@@ -545,6 +545,25 @@ The two other shapes were priced and refused before the edit. An offset or seque
 
 The session's cells are `/root/programs/fork/zstdx-targets/r146-e/ab-*.log`, the binaries `.../zstdx-bench-base` and `.../zstdx-bench-cand`, the callgrind outputs `.../cg/{zx1,ref1,cand1}.out` with the annotated sources beside them.
 
+## Uniform code literals
+
+The skewed corpus has 16-symbol alphabets whose weights are all equal, so every literal code has length 4. That uniform code is the whole gap on `skewed.zst19`: callgrind on the R151 baseline attributes 64.34% of a streaming decode's 787.7M instructions to `decompress_4streams_interleaved_x2_bmi2` and 80.00% of a bulk decode's 422.4M, with `xxh64::Xxh64::absorb` at 8.79% and 10.93% and `execute_decoded_flat_bmi2` at 6.25% and 7.69%.
+
+`build_flat_tables` (2026-12-16, R151 lane AR) recognizes a uniform code space up to length 5 and stores the code-ordered symbols plus a `2L`-bit pair table. The 4-stream path validates each lane's byte length and stop bit against `n*L` bits before decoding `K` pair windows per 64-bit load, and writes unaligned `u16` pairs; anything whose geometry differs falls back to the generic X1/X2 loops. Three interleaved `dec-st` matrix rounds per side read:
+
+| cell | base | candidate | delta | x |
+|---|---:|---:|---:|---:|
+| skewed.zst1 bulk | 3159 | 5032 | +59.3% | 0.969 to 0.610 |
+| skewed.zst1 stream | 3014 | 4651 | +54.3% | 0.932 to 0.603 |
+| skewed.zst3 bulk | 1674 | 1934 | +15.5% | 0.945 to 0.812 |
+| skewed.zst3 stream | 1539 | 1823 | +18.5% | 0.976 to 0.821 |
+| skewed.zst9 bulk | 1010 | 1017 | +0.7% | 0.788 to 0.794 |
+| skewed.zst9 stream | 830 | 836 | +0.7% | 0.863 to 0.858 |
+| skewed.zst19 bulk | 2903 | 4274 | +47.2% | 1.023 to 0.692 |
+| skewed.zst19 stream | 2732 | 3975 | +45.5% | 0.981 to 0.670 |
+
+skewed.zst9 moves 0.7% because its uniform literals are a few percent of the frame. The json and text controls stay within 0.6% on every cell, and both default and paranoid test suites pass with the generic fallback unchanged.
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

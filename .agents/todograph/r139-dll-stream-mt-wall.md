@@ -1,13 +1,12 @@
 ---
 id: r139-dll-stream-mt-wall
 description: "R139: dll100 stream-MT reads x1.49-1.85 at fastest and 1.30-1.63 at best against 0.92 bulk-st"
-status: in_progress
+status: open
 priority: 2
 type: task
 tags: [perf, encode, mt, stream, wall]
-assignee: r141-g
 created_at: 2026-12-11T16:44:04.651228847Z
-updated_at: 2026-12-13T13:43:20.155003186Z
+updated_at: 2026-12-15T18:58:02.04715749Z
 ---
 State: target. The DLL payloads lose their lead on the streaming MT schedule while the same rows stay ahead single-threaded:
 
@@ -30,3 +29,9 @@ The open-stream half of this item is landed. `JobGrid::Deep` now widens the body
 ## R141-fast2: the fastest row's open capture lattice, refused
 
 The open fastest stream does not run the pledge grid the parameter line above describes: with no declared length the fast capture arms at the 4 MiB far screen and cuts ten jobs of 4, 4, 4, 8, 8, 8, 16, 16, 16 and 16 MiB (`JobGrid::Capture`, bands of three doubling to the 16 MiB cap) at both worker counts. Every job cold-fills its clamped W26 window's LDM strip, 14.11 ms of per-job fixed cost at w8 (34.3 percent of the job) against 0.229 ms on the unarmed growing grid, and one body job sets both walls (`[52,68)` is 78.8 of 103.1 ms at w8 and 73.8 of 105.3 at w4). A sixteen-arm band/cap sweep finds no worker-independent constant that moves the w8 cell outside its session spread while the w4 cell wants the opposite granularity: the 8-job wide-cap arm reads +5.9 percent at w4 and -3.8 at w8 (and -22 percent on dll32), the 12 MiB caps +1 to +2 at w8 in one session and -3 in the second at -13 percent on w4. The cell sits at 94 percent of its own bulk-mt8 ceiling (1031 against 1099 MiB/s), and 2.53x zstdmt's cycles on the frame bound the schedule term. Record: docs/src/dev/perf/mt-stream.md `## The fastest row's open capture lattice (R141)`, docs/src/dev/negative/mt-stream.md, todograph `fastest-open-capture-grid`.
+## R151 state (2026-12-15)
+
+The dll stream cell improved without changing bytes. The LDM split batch shares its fingerprint batch and bucket prefetch (`0716e14a`): `dll100 fastest stream-mt8` reads 1.0593 mean and 1.0587 median over eight pairs, with instructions -2.8 percent and cycles -6.9. The LDM gear scan then fuses split staging inline and prefetches bucket cursors (`a1ffe258`): twelve pairs read 1.0306 mean and 1.0315 median, range 1.0039 to 1.0463; instructions fall 11.3 percent and cycles 1.7. The stream raw-block delivery also defers copies (`4973b3f6`): the random level-9 read shape moves 4202.8 to 6998.9 MiB/s, while the dll100 control stays within 0.5 percent. The target's original x1.30 to 1.85 range is closed by these landings.
+
+The remaining `dll100 fastest` stream scaling is not the LDM body. R151-AT priced the 16-byte LDM candidate compare at 46 percent of `generate` cycles and refused both 15-line burst prefetch and a sliding 512-byte lookahead (mean 1.0054 slower on twelve pairs). R151-AX measured w1 637, w4 1299 and w8 1310 MiB/s; the `[52,68)` ticket is claimed at 15.1 ms and retires at 83.1 ms. A 12 MiB cold-fill cutoff reads 1276.5 against 1289.6 MiB/s (-1.0 percent), and extending to 52 MiB changes the frame by +4,792 bytes because removing a ticket moves a walk gap boundary through `win_base`. Reopen only with a walk-preserving form that moves the critical ticket's adoption cost off its parse path, or with an operator byte decision on the gap boundary.
+R151 closed the LDM body and raw-delivery halves; remaining dll stream scaling is the critical ticket schedule recorded in the body.

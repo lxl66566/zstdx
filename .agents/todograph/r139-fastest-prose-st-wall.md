@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, st, wall]
 created_at: 2026-12-11T16:44:04.652761878Z
-updated_at: 2026-12-14T08:52:39.1545481Z
+updated_at: 2026-12-15T18:58:02.008775332Z
 ---
 State: target. The prose bodies carry the round's slowest single-threaded cells:
 
@@ -58,3 +58,9 @@ Numbers ([perf](../docs/src/dev/perf/matchers.md#the-level-1-folds-candidate-rea
 The extension behind the candidate pays nothing: `back_extend_len`'s word pair at the candidate reads 0 and 13 L1 misses over 2.42M and 0.84M reads and no last-level miss, and `extend_match`'s first word pair is the fold's own line. Consuming the candidate word, i.e. seeding the extend with the fold's xor, has an instruction ceiling of about 1 percent of the cell and is not built.
 
 Refused with numbers, and this prices the reopen arm the fold-hoist entry left open: a resident near-field slice or a head-slot candidate has only L2 latency to remove, which R146's fold-hoist loss already reads as covered by the out-of-order window. Target unchanged at x1.541 textreal and x1.478 text. The row's DRAM read misses sit in the extend loop's repcode arm, 147,561 of 539,130 on textreal and 368,560 of 530,115 on jsonreal under the 32 MiB model, filed as `r146-fastest-repcode-extend-fill`.
+
+## R151 state (2026-12-15)
+
+R151 landed four byte-identical Fastest-row changes. The level-1 extend's first 16 bytes now decode with one SSE2 compare (`ea11bf0b`): `textreal.l1` 304.3 to 319.5 MiB/s (+4.99 percent, six pairs, minimum +3.26) and `text.l1` 354.8 to 368.7 (+3.90), with `jsonreal.l1` +1.02. The pair scan folds its second position's length into the steady loop (`dcbe236a`): +4.5 percent `textreal.l1` and +2.8 on `text`. The covered fill unrolls its two stores per trip (`eb721c60`): +2.67 percent `textreal.l1` and +2.14 on `text`, cutting branch misses 9.3 percent. Lane R151-B moved the dfast resolve into the entry domain at level 3 (+2.1 to +3.6 percent), and R151-N/S tightened the level-3 bounds (+2 to +3.7 percent).
+
+The remaining Fastest-row target is still the spine. R151 closed the single-branch admission merge (`43073404`, branch misses -5.5 percent but cycles +5.9 percent), the two-entry fold split (`28749ec3`, instructions +1.94 percent in the scan and wall -0.6 to -1.5 percent), the scalar covered-fill rewrite (`c62a358a`, `text` +2.27 and `jsonreal` +2.94 percent slower), and the eight-lane AVX-512 batch hash (`2a8c42b6`, cycles +5.3 to +6.3 percent from the six-register frame). The reopen is unchanged in shape: a spine that removes at least 7.7 instructions per probed position with the current register allocation, or a covered fill at 3 instructions per insert without widening the frame.

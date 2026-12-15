@@ -374,6 +374,143 @@ fn decompress_literals(
 /// offsets into `region`. The output is written into `out` (exactly the section's
 /// regenerated size; every byte is written on success). Every stream must decode
 /// exactly its quarter of the output, as guaranteed by the format.
+/// Read `n` (1..=11) little-endian bits starting at bit `lo` of `s`. The
+/// caller keeps `lo + n` inside `s`.
+#[inline(always)]
+fn flat_read_field(s: &[u8], lo: usize, n: u32) -> usize {
+    let byte = lo >> 3;
+    let off = (lo & 7) as u32;
+    let mut v = (s[byte] as u32) >> off;
+    let mut got = 8 - off;
+    let mut j = 1usize;
+    while got < n {
+        v |= (s[byte + j] as u32) << got;
+        got += 8;
+        j += 1;
+    }
+    (v & ((1u32 << n) - 1)) as usize
+}
+
+/// Decode one lane of a 4-stream literals section whose Huffman code is
+/// uniform: every present symbol is `L` bits, so the lane's `n * L` data bits
+/// sit at the low end of `stream` and each symbol has a fixed bit offset.
+/// The lane is decoded from its top data bit down, `K` two-symbol lookups per
+/// 64-bit window (the window advances a whole number of bytes) and a scalar
+/// tail under 64 bits. `K` is the largest count with `K * 2L <= 64` and
+/// `8 | K * 2L`.
+#[inline(always)]
+fn decode_flat_lane<const L: u32, const K: usize>(
+    stream: &[u8],
+    out: &mut [u8],
+    syms: &[u8],
+    pairs: &[u16],
+) {
+    const {
+        assert!(K * 2 * L as usize <= 64 && (K * 2 * L as usize) % 8 == 0);
+    }
+    let code_bits = L as usize;
+    let lane_len = out.len();
+    let total_bits = lane_len * code_bits;
+    // Head symbols up to the byte boundary of the remaining data bits.
+    let mut head = 0usize;
+    while ((lane_len - head) * code_bits) % 8 != 0 {
+        head += 1;
+    }
+    for (i, slot) in out[..head].iter_mut().enumerate() {
+        let code = flat_read_field(stream, total_bits - (i + 1) * code_bits, L);
+        *slot = syms[code];
+    }
+    let rem = lane_len - head;
+    debug_assert_eq!(rem % 2, 0);
+    let pair_bits = 2 * code_bits;
+    let step = K * pair_bits / 8;
+    let mut ip = rem * code_bits / 8;
+    let mut o = head;
+    let mut left = rem / 2;
+    while left * pair_bits >= 64 {
+        debug_assert!(left >= K);
+        let mut win = u64::from_le_bytes(stream[ip - 8..ip].try_into().unwrap());
+        for _ in 0..K {
+            let idx = (win >> (64 - pair_bits)) as usize;
+            win <<= pair_bits;
+            // SAFETY: `o + 2 <= lane_len` because every lookup writes two
+            // symbols of a zone whose remaining symbol count is even; the u16
+            // store is unaligned and little-endian so the pair's low byte
+            // lands at `out[o]`.
+            unsafe {
+                out.as_mut_ptr()
+                    .add(o)
+                    .cast::<u16>()
+                    .write_unaligned(pairs[idx].to_le());
+            }
+            o += 2;
+        }
+        left -= K;
+        ip -= step;
+    }
+    for t in 0..left {
+        let lo = (left - 1 - t) * pair_bits;
+        let first = flat_read_field(stream, lo + code_bits, L);
+        let second = flat_read_field(stream, lo, L);
+        out[o + 2 * t] = syms[first];
+        out[o + 2 * t + 1] = syms[second];
+    }
+    debug_assert_eq!(o + 2 * left, lane_len);
+}
+
+/// Fast path for either 4-stream interleaved decode when the Huffman code is
+/// uniform (`2L <= 11`). Returns `None` unless all four lanes carry the exact
+/// valid-frame geometry: `lane_len == (n * L) / 8 + 1` with the stop bit
+/// directly above the `n * L` data bits, so every corrupt or unusual section
+/// keeps the generic loops' verdict.
+#[inline(never)]
+fn try_decompress_4streams_flat(
+    table: &HuffmanTable,
+    region: &[u8],
+    stream_bounds: &[(usize, usize); 4],
+    out: &mut [u8],
+) -> Option<()> {
+    let l = table.flat_len() as u32;
+    if l == 0 {
+        return None;
+    }
+    let total_out = out.len();
+    let segment = total_out.div_ceil(4);
+    let seg_end = [segment, 2 * segment, 3 * segment, total_out];
+    let mut seg_start = 0usize;
+    for (s, &(b0, b1)) in stream_bounds.iter().enumerate() {
+        let n = seg_end[s] - seg_start;
+        if n == 0 {
+            return None;
+        }
+        let lane = region.get(b0..b1)?;
+        let total_bits = n * l as usize;
+        if lane.len() != (total_bits >> 3) + 1 {
+            return None;
+        }
+        if (lane[total_bits >> 3] >> (total_bits & 7)) != 1 {
+            return None;
+        }
+        seg_start = seg_end[s];
+    }
+    let syms = table.flat_syms();
+    let pairs = table.flat_pairs();
+    let mut seg_start = 0usize;
+    for (s, &(b0, b1)) in stream_bounds.iter().enumerate() {
+        let dst = &mut out[seg_start..seg_end[s]];
+        let lane = &region[b0..b1];
+        match l {
+            1 => decode_flat_lane::<1, 32>(lane, dst, syms, pairs),
+            2 => decode_flat_lane::<2, 16>(lane, dst, syms, pairs),
+            3 => decode_flat_lane::<3, 8>(lane, dst, syms, pairs),
+            4 => decode_flat_lane::<4, 8>(lane, dst, syms, pairs),
+            _ => decode_flat_lane::<5, 4>(lane, dst, syms, pairs),
+        }
+        seg_start = seg_end[s];
+    }
+    Some(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn decompress_4streams_interleaved(
     table: &HuffmanTable,
@@ -388,6 +525,11 @@ fn decompress_4streams_interleaved(
     // 7 bytes per iteration, which stays in bounds only while 5 symbols
     // cost at most 55 bits, i.e. tl <= 11.
     debug_assert!((1..=11).contains(&tl));
+    if table.flat_len() != 0
+        && try_decompress_4streams_flat(table, region, stream_bounds, out).is_some()
+    {
+        return Ok(());
+    }
     let shift = 64 - tl as u32;
     let packed = table.packed_table();
     debug_assert_eq!(packed.len(), 1 << tl);
@@ -833,6 +975,11 @@ fn decompress_4streams_interleaved_x2(
     stream_bounds: &[(usize, usize); 4],
     out: &mut [u8],
 ) -> Result<(), DecompressLiteralsError> {
+    if table.flat_len() != 0
+        && try_decompress_4streams_flat(table, region, stream_bounds, out).is_some()
+    {
+        return Ok(());
+    }
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         if super::simd_tier::bmi2() {
@@ -1406,6 +1553,106 @@ mod tests {
         let mut target = Vec::new();
         decode_literals(section, scratch, source, &mut target)?;
         Ok(target)
+    }
+
+    /// Table description for `2^l` present symbols of uniform code length
+    /// `l` plus two absent symbols at indices 1 and 2. Returns the table
+    /// bytes and the present symbols in code order.
+    fn uniform_table(l: u32) -> (Vec<u8>, Vec<u8>) {
+        let present_count = 1usize << l;
+        let absent = [1usize, 2usize];
+        let num = present_count + absent.len();
+        let mut present = Vec::new();
+        let mut weights = Vec::new();
+        for idx in 0..num - 1 {
+            if absent.contains(&idx) {
+                weights.push(0u8);
+            } else {
+                weights.push(1u8);
+                present.push(idx as u8);
+            }
+        }
+        if !absent.contains(&(num - 1)) {
+            present.push((num - 1) as u8);
+        }
+        assert_eq!(present.len(), present_count);
+        let mut table = Vec::new();
+        table.push(127 + weights.len() as u8);
+        for chunk in weights.chunks(2) {
+            let hi = chunk[0] << 4;
+            let lo = if chunk.len() == 2 {
+                chunk[1]
+            } else {
+                0
+            };
+            table.push(hi | lo);
+        }
+        (table, present)
+    }
+
+    /// Pack one stream: symbols in output order occupy the top data bits
+    /// down, with a single stop bit directly above them and zero padding to
+    /// the byte boundary.
+    fn pack_lane(codes: &[u8], l: u32) -> Vec<u8> {
+        let bits = codes.len() * l as usize + 1;
+        let mut bytes = alloc::vec![0u8; bits.div_ceil(8)];
+        let mut pos = 0usize;
+        for &c in codes.iter().rev() {
+            for b in 0..l as usize {
+                if (c >> b) & 1 == 1 {
+                    let p = pos + b;
+                    bytes[p / 8] |= 1 << (p % 8);
+                }
+            }
+            pos += l as usize;
+        }
+        bytes[pos / 8] |= 1 << (pos % 8);
+        bytes
+    }
+
+    /// Build a 4-stream uniform-code section whose lanes hold `lane_symbols`
+    /// symbols each, and decode it through `decode_literals`.
+    fn decode_uniform(l: u32, lane_symbols: usize) {
+        let (table, present) = uniform_table(l);
+        let present_count = present.len();
+        let mut source = table;
+        let mut lanes = Vec::new();
+        let mut expected = Vec::new();
+        for s in 0..4usize {
+            let mut codes = Vec::new();
+            for i in 0..lane_symbols {
+                let code = (i * (s + 1) + s) % present_count;
+                codes.push(code as u8);
+                expected.push(present[code]);
+            }
+            lanes.push(pack_lane(&codes, l));
+        }
+        for lane in &lanes[..3] {
+            source.extend_from_slice(&(lane.len() as u16).to_le_bytes());
+        }
+        for lane in &lanes {
+            source.extend_from_slice(lane);
+        }
+        let section = LiteralsSection {
+            regenerated_size: expected.len() as u32,
+            compressed_size: Some(source.len() as u32),
+            num_streams: Some(4),
+            ls_type: LiteralsSectionType::Compressed,
+        };
+        let mut scratch = HuffmanScratch::new();
+        let out = decode(&mut scratch, &section, &source).unwrap();
+        assert_eq!(scratch.table.flat_len(), l as u8, "l={l}");
+        assert_eq!(out, expected, "l={l} lane_symbols={lane_symbols}");
+    }
+
+    #[test]
+    fn flat_uniform_code_decodes_every_stream_length() {
+        for l in 1..=5u32 {
+            // Byte-aligned lane data bits: no head symbol.
+            decode_uniform(l, 72);
+            // Non-aligned lane data bits: head symbols plus a sub-64-bit tail.
+            decode_uniform(l, 75);
+        }
     }
 
     #[test]

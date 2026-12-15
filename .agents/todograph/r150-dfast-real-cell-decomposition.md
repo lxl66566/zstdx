@@ -1,12 +1,13 @@
 ---
 id: r150-dfast-real-cell-decomposition
 description: "The dfast row's real cells are priced: the excess is body/core arithmetic and the table/emission path at event parity"
-status: open
+status: done
 priority: 3
 type: task
 tags: [perf, encode, matchers, fast-row]
 created_at: 2026-12-15T03:45:15.001833259Z
-updated_at: 2026-12-15T04:45:12.279261995Z
+updated_at: 2026-12-15T18:58:02.024470688Z
+done_at: 2026-12-15T18:58:02.024470688Z
 ---
 The dfast row's real cells now have a per-symbol decomposition. Level 3 reads `jsonreal` x1.149 at 750 MiB/s, `textreal` x1.083 at 242, `json` x1.048 at 446 and `text` x1.036 at 330 in the R146 census, 0.024 s per 32 MiB over the four cells.
 
@@ -31,3 +32,8 @@ A byte-identical dfast form that removes one of the two priced groups, measured 
 - docs/src/dev/perf/matchers.md `### The dfast row's real cells per symbol (R150)` (tables, event parity, reproduction)
 - docs/src/dev/perf/matchers.md `### The R146 encode-speed census` (the four cell readings)
 - docs/src/dev/perf/matchers.md `### Level-1 real-shape per-symbol split` (the Fastest row's resolve port and its measured cut)
+## R151 landing and close (2026-12-15)
+
+The R150 next slice landed as `b2b9e8a6`: the level-3 dfast resolve uses the entry domain, reads 2.1 percent faster on `textreal.l3` and 3.6 on `jsonreal.l3`. R151-N (`1a42b5f7`) tightened the level-3 anchor, chain and resolve bounds (+3.7 percent `textreal.l3`, +2.8 `jsonreal.l3`), and R151-S (`380baccd`) reused probe words and strictly bounded candidates (+2.4 `textreal.l3`, +3.6 `jsonreal.l3`).
+
+The remaining dfast pair-loop rewrites were refused with byte-identical candidates: the shared-word/backward-extend port (`11db1136`, instructions +5.81 percent on `textreal` and +6.15 on `jsonreal`), the four pair-loop variants A to D (`2534da08`, best `jsonreal.l3` +4.99 percent slower), and variant E (`51174935`, `jsonreal.l3` median 0.9939 and `textreal.l3` 0.9920, under the 2 percent bar). The row's decomposition and the first two entry-domain cuts are closed; reopen only with a per-symbol form that removes the remaining 1.59x body/core arithmetic without adding the candidate's window words.

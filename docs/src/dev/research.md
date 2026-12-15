@@ -1769,3 +1769,46 @@ Direction 2's rows have no attribution at all. Every real-axis decomposition on 
 R150 closes with no engine edit, one new measurement, five priced refusals of the operator's named families and two attributions filed, one as a new item and one as an extension. The structural wall that remains is the operator's: the `textreal.l13` domain frontier and the `jsonreal` tree-domain trade are the two decisions that own the largest cells, and both are priced on record. The one class the build rounds can act on without a decision is the level-6 band, whose 0.262 s is 11.5 percent of the census and whose class substitution is unmeasured.
 
 The round's method note is worth keeping. Six of the eight candidates it evaluated were already priced somewhere in the registry (`opt-per-block-prices`, the two-row escalation, the rep-probe diet, the suffix index, the LDM clear and the decode band), and the one unpublished axis it found, the row family's clear, measured to 0.4 percent. A mature tree's unpriced space is not where the intuition puts it: the largest remaining numbers all have an owner, and the unowned axes are small.
+
+## R151 round map: wide structural passes across the fast, row, opt, MT and decode rows
+
+R151 started from the R150 inventory. The two unowned classes were the level-6 row's per-probe instruction volume, worth 0.262 s per 32 MiB across the losing cells, and the dfast real cells, worth 0.024 s. The wider floor ledger put the remaining wall on the Fastest spine, the Best row's `textreal.l13` domain, the level-6/9 row bodies, the MT shared-strip schedule and the single-thread decode row. The round attacked each row with byte-identical forms first and priced the forms that failed. Every landing below is byte-identical on the 98-frame bulk and 392-frame stream ladders against the R151 baseline.
+
+### Landed forms
+
+| row | mechanism | measured reading |
+|---|---|---|
+| Fastest | one SSE2 mask answers the extend's first 16 bytes | `textreal.l1` 304.3 to 319.5 MiB/s (+4.99 percent), `text.l1` 354.8 to 368.7 (+3.90) |
+| Fastest | the steady pair loop folds the second length | `textreal.l1` +4.5 percent, `text.l1` +2.8 |
+| Fastest | the covered fill writes two stores per trip | `textreal.l1` +2.67 percent, `text.l1` +2.14, branch misses -9.3 percent |
+| dfast | entry-domain resolve and strict probe bounds | `textreal.l3` +3.7 percent, `jsonreal.l3` +3.6 |
+| row | lazy thresholds in registers, carried row hash, rep bounds, overlapped priced-byte load | `textreal.l6` -2.73 percent mean over eight pairs, `textreal.l9` -2.32, all structured controls -1.3 to -5.6 |
+| Best | compare candidates from the first differing word | `textreal.l13` 2.671 to 2.548 s (-4.6 percent), `dll100.l13` 2.974 to 2.787 (-6.3), instructions -18.15 percent |
+| opt | prefix-compare two words in tree descents | `textreal.l19` instructions 66.48G to 60.08G (-9.6 percent), cycles -4.3 |
+| opt | read both child slots and prefetch both child lines in the search descent | `textreal.l19` 0.9588 median wall over eight pairs, `textreal.l17` 0.9742, `dll100` flat |
+| MT bulk | demand-driven shared strip build | `random.l9.mt8` 637 to 1834 MiB/s, x1.737 to x0.600, build and adoption fall to zero on all-raw frames |
+| MT bulk | defer raw-block assembly copies into the final copy | `random.balanced.mt8` 1822.2 to 2033.0 MiB/s (+11.6 percent), checksummed shape 60.29 to 55.65 ms |
+| MT stream | defer raw-block delivery to the consumer | `random` level-9 read shape 4202.8 to 6998.9 MiB/s, checksummed write 1269.2 to 1505.4 |
+| MT stream | share the fast prefix fill across jobs and let idle cores widen it | `dll100 fastest stream-mt8` +6.3 percent at the shared-prefix landing, a further +4.1 percent from the idle-core walk |
+| MT stream | batch LDM split fingerprints and fuse gear-scan split staging | `dll100 fastest stream-mt8` reaches a 1.0306 pair-ratio mean and 1.0315 median; instructions -11.3 percent at the fused scan |
+| decode | uniform-code Huffman flat four-stream literal path | `skewed.zst1` 3159 to 5032 MiB/s bulk and 3014 to 4651 stream, x0.969 to 0.610; `skewed.zst19` +45.2 percent bulk; json and text within 0.6 percent |
+
+The Fastest landings share one property: they shorten a dependency or remove a loop-carried update without widening the scan's register frame. The pair fold removes the second dynamic length; the SSE2 extension mask removes the serial byte-compare chain; the two-store fill unroll removes the parity tail. The opt landings apply the same rule to the ring chase: the first differing word removes a byte-search step from each candidate, the two-word prefix compare shortens the long compare, and the two child hints overlap the next ring line with the current compare.
+
+### Refused families
+
+The Fastest spine remains the largest unowned single-thread wall. R151 refused the merged admission branch (branch misses -5.5 percent, cycles +5.9 percent), the two-entry fold split (scan instructions +1.94 percent), the scalar covered-fill rewrite (`text.l1` 2.27 and `jsonreal.l1` 2.94 percent slower), and the eight-lane AVX-512 covered-fill hash (cycles +5.3 to +6.3 percent from a six-register frame). The spine and fill now each have a measured floor: a Fastest form must remove at least 7.7 instructions per probed position at the current register count, or reach 3 instructions per covered insert without adding the sixth register.
+
+The dfast row's entry-domain cuts now carry its remaining gap. The shared-word and backward-extend port raised instructions 5.81 percent on `textreal` and 6.15 percent on `jsonreal`; four pair-loop variants and the final variant E all failed the 2 percent wall bar, with E reading 0.9939 median on `jsonreal.l3` and 0.9920 on `textreal.l3`.
+
+The level-6 row body kept its stock attempts and storage. The four-position prefetch block and single-tag phase-2 check raised level-6 instructions 2.20 and 3.77 percent; the outlined fill rewrite and the scalar covered-fill double loop also lost. The R151-AP driver and price cuts are the only row landings, worth 2.3 to 2.7 percent on the prose levels.
+
+The DUBT and opt descents closed their instruction-shape forms. DUBT fill unrolling, branchless two-word resolve and the tree descent carry did not move wall, and the opt insert descent's distance-domain rewrite cut instructions 1.9 percent while adding 1.7 percent cycles. The insert-side child prefetch cut `textreal.l17` L1D fills 23.2 percent and cycles 3.6 percent at +4.2 percent instructions, with the l19 wall landing at 0.85 to 1.48 percent; the l17 target is filed as `r151-opt-insert-l17-prefetch`.
+
+On the MT side, the block-stream split, the prefix-gap staging at sub-8 MiB shares, the wider 8-lane prefix fill and the LDM candidate prefetch all read flat or negative. The LDM candidate prefetch is the cleanest negative: the 16-byte compare holds 46 percent of `generate` cycles, yet a 15-line content burst leaves the 12-pair mean 1.0054 slower and the sliding 512-byte lookahead spans 0.996 to 1.025. The `dll100 fastest` stream cell now sits at w1 637, w4 1299 and w8 1310 MiB/s; the `[52,68)` ticket is claimed at 15.1 ms and retires at 83.1 ms, a 12 MiB cold-fill cutoff loses 1.0 percent, and a 52 MiB cutoff moves the frame by +4,792 bytes through a walk boundary. The remaining stream slice needs a walk-preserving ticket schedule.
+
+### Round position
+
+The largest single-thread wall is still `textreal.l13` on the Best row. R151 shortened its per-candidate compare by 18 percent of instructions and its per-search arithmetic by 4.6 percent of wall, while the R150 domain frontier stays an operator decision. The level-6 and level-9 prose rows are 2.3 to 2.7 percent faster after AP, with their per-probe volume and fill floor priced. Level 1 is about 5 percent faster on prose and still carries the spine floor. The decode row gained its largest landing of the round on `skewed`; the remaining `jsonreal` band stays at 1.3 to 3.6 percent and is dominated by the fused executor's branch stream.
+
+The MT ledger is half closed and half schedule-bound. The raw-block bulk and stream walls are closed by deferred assembly and delivery; the balanced random cell is 1.8 to 2.9 times faster than the R151 baseline. The dll stream cells closed their LDM body cuts and now sit near the reference; their remaining loss is the capture-grid ticket schedule rather than parse arithmetic. The R151 todograph fold closes `r139-raw-block-stream-wall`, `r140-shared-build-first-scan`, `r150-dfast-real-cell-decomposition` and `dll-payload-pin`, keeps the level-6 row and Fastest spine items open, and files the l17 opt prefetch as the one new insert-side candidate.

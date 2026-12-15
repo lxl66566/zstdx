@@ -97,6 +97,15 @@ pub struct HuffmanTable {
     /// consumed for the entry, bit 24 = number of symbols (1 or 2).
     /// Empty unless `build_x2_table` ran after the regular table was built.
     x2: Vec<u32>,
+    /// Uniform-code specialization: the common code length when every present
+    /// symbol shares it and `2 * length <= 11`, otherwise 0. `flat_syms` maps
+    /// a code value to its symbol; `flat_pairs` maps a `2 * flat_len`-bit
+    /// field (first code in the high half) to the two decoded symbols, first
+    /// in the low byte. Built with `bits`, so it survives every table
+    /// selection.
+    flat_len: u8,
+    flat_syms: Vec<u8>,
+    flat_pairs: Vec<u16>,
     /// In some cases, the list of weights is compressed using FSE compression.
     fse_table: FSETable,
 }
@@ -112,6 +121,9 @@ impl HuffmanTable {
             bits: Vec::with_capacity(256),
             bit_ranks: Vec::with_capacity(11),
             x2: Vec::new(),
+            flat_len: 0,
+            flat_syms: Vec::new(),
+            flat_pairs: Vec::new(),
             // The weight alphabet is 0..=11, not the u8 range: libzstd sizes
             // HUF_readStats' FSE workspace at
             // FSE_DECOMPRESS_WKSP_SIZE_U32(6, HUF_TABLELOG_MAX - 1), so a
@@ -152,6 +164,9 @@ impl HuffmanTable {
         self.bits.extend_from_slice(&other.bits);
         self.bit_ranks.extend_from_slice(&other.bit_ranks);
         self.x2.extend_from_slice(&other.x2);
+        self.flat_len = other.flat_len;
+        self.flat_syms.extend_from_slice(&other.flat_syms);
+        self.flat_pairs.extend_from_slice(&other.flat_pairs);
         self.fse_table.reinit_from(&other.fse_table);
     }
 
@@ -163,6 +178,9 @@ impl HuffmanTable {
         self.bits.clear();
         self.bit_ranks.clear();
         self.x2.clear();
+        self.flat_len = 0;
+        self.flat_syms.clear();
+        self.flat_pairs.clear();
         self.fse_table.reset();
     }
 
@@ -389,6 +407,9 @@ impl HuffmanTable {
         // weights this call rebuilds from, and is re-created on demand by
         // `build_x2_table` (treeless blocks reuse whatever was last built)
         self.x2.clear();
+        self.flat_len = 0;
+        self.flat_syms.clear();
+        self.flat_pairs.clear();
 
         self.bits.clear();
         self.bits.resize(self.weights.len() + 1, 0);
@@ -458,8 +479,54 @@ impl HuffmanTable {
         for num_bits in &self.bits {
             self.bit_ranks[(*num_bits) as usize] += 1;
         }
-
+        self.build_flat_tables();
         Ok(())
+    }
+
+    /// Detect a uniform code (every present symbol at the same length `L`,
+    /// Kraft-exact, so exactly `2^L` symbols) with `2L <= 11` and build its
+    /// code-to-symbol and two-symbol tables. Code values follow the table
+    /// fill: the single rank's symbols in ascending order.
+    fn build_flat_tables(&mut self) {
+        self.flat_len = 0;
+        self.flat_syms.clear();
+        self.flat_pairs.clear();
+        let l = self.max_num_bits as usize;
+        if l == 0 || 2 * l > 11 || self.bit_ranks[l] != (1 << l) {
+            return;
+        }
+        for (sym, &b) in self.bits.iter().enumerate() {
+            if b as usize == l {
+                self.flat_syms.push(sym as u8);
+            }
+        }
+        debug_assert_eq!(self.flat_syms.len(), 1 << l);
+        let n = 1usize << (2 * l);
+        self.flat_pairs.resize(n, 0);
+        let mask = (1usize << l) - 1;
+        for (idx, dst) in self.flat_pairs.iter_mut().enumerate() {
+            let first = self.flat_syms[idx >> l];
+            let second = self.flat_syms[idx & mask];
+            *dst = u16::from_le_bytes([first, second]);
+        }
+        self.flat_len = l as u8;
+    }
+
+    /// Common code length of a uniform code with `2L <= 11`, else 0.
+    pub(crate) fn flat_len(&self) -> u8 {
+        self.flat_len
+    }
+
+    /// Symbol for each code value of the uniform code (`2^flat_len` entries).
+    pub(crate) fn flat_syms(&self) -> &[u8] {
+        &self.flat_syms
+    }
+
+    /// Two-symbol lookup for a uniform code: index is the `2*flat_len`-bit
+    /// field with the first code in its high half, value is the pair of
+    /// symbols with the first in the low byte.
+    pub(crate) fn flat_pairs(&self) -> &[u16] {
+        &self.flat_pairs
     }
 
     /// Fill `packed` from `bits` and `bit_ranks` rank by rank, the port of

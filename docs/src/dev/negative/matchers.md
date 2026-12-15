@@ -2497,3 +2497,157 @@ The wall columns are six position-balanced interleaved pairs of the 32 MiB bench
 The remaining byte-identical surface inside this loop is thin. The 39.2 percent emission region is extend, backward extend, `rep1_chain` and the state update, all carried work. The reentry shuffle is about 2.2 percent of the encode's instructions. The fold branch already absorbs the two candidate compares, and lane AL measured that merging the two admissions further loses wall on all three shapes. A split entry duplicates more work than the shuffle it removes. **Reopen condition:** a single-entry steady loop whose reentry drops the duplicated state without duplicating the probe or rep prefilter, or hardware counters showing the fold branch below the 0.40 misses per pair that lane AL measured on textreal, which would leave a miss budget the current branch layout hides.
 
 Reproduction. `zstdx-targets/r151-aq/base/release/zstdx-bench` is the `43073404` build, `r151-aq/cand` the two-entry build, `out/cg.base.out` and `out/cg.cand.out` the callgrind profiles of `prof enc 1 1 out/textreal4m.raw`, `out/ab6.txt` the wall pairs, and `out/parse_fast.new.rs` the candidate source.
+## R151 lane AU: level-3 dfast pair-loop refactors
+
+Base was `ad0d008f` on `jsonreal.l3`. `perf stat -x, -e instructions,cycles,branches,branch-misses,L1-dcache-load-misses` over four 32 MiB encodes read 1,764.62M instructions, 973.59M cycles, 223.34M branches, 11.78M branch misses and 62.67M L1D load misses. `perf record -e cycles:u -F 4000` attributed 81.68 percent of samples to `start_matching_dfast::<false,false,17,16,false>`, 7.84 to `encode_sequences`, 2.25 to `choose_tables_fast`, 1.69 to `write_packed_codes_dual_bmi2` and 1.07 to `build_table_body`. Annotation put 11.80 percent of cycles on the long-probe hit branch, 7.25 on the short-probe miss branch, 3.58 on the long entry load for the prepared position and 3.41 on the pair step's register copy. The compiled pair body reloads the long prime, short mask and short prime from immediates, spills `ip1`, `reach_plus` and the two table bases, and reloads the table base twice per miss step.
+
+Four byte-identical refactors were timed in position-balanced interleaved pairs on one core, with ratios below as candidate seconds over base seconds, so a value above 1 is slower. A split the seeded and steady pair loops, hoisted the pair state and shared one probe macro. B kept A's split and compared the rep candidate through `(v0 >> 8) as u32`, reusing the loaded window word. C changed only the rep compare to `(v0 >> 8) as u32`. D started from C and moved the long entry load for the current pair from the tail to the loop head before the stores, sinking the second table lookup into the short-probe hit block.
+
+<!-- prettier-ignore -->
+| variant | cell | pairs | median | mean | range |
+|---|---|---:|---:|---:|---|
+| A | `jsonreal.l3` | 8 | 1.04993 | 1.05167 | 1.03939 .. 1.07034 |
+| A | `textreal.l3` | 6 | 1.03008 | 1.03239 | 1.02794 .. 1.03924 |
+| A | `text.l3` | 4 | 1.03822 | 1.03603 | 1.02406 .. 1.04360 |
+| B | `jsonreal.l3` | 8 | 1.03794 | 1.03780 | 1.01775 .. 1.05488 |
+| B | `textreal.l3` | 4 | 1.03414 | 1.03368 | 1.03003 .. 1.03640 |
+| C | `jsonreal.l3` | 8 | 1.02286 | 1.02208 | 1.00604 .. 1.03354 |
+| C | `textreal.l3` | 6 | 1.01059 | 1.00896 | 0.99303 .. 1.01831 |
+| D | `jsonreal.l3` | 8 | 1.00307 | 1.00085 | 0.97892 .. 1.01869 |
+| D | `textreal.l3` | 6 | 0.99800 | 0.99756 | 0.98014 .. 1.01113 |
+
+A grew the dfast monomorphizations from 0x6d89..0x868a bytes to about 0x92aa..0xb859, so splitting the steady and sparse phases duplicated the loop and cost 3.0 to 5.0 percent wall. B's rep reuse recovered about 1.2 points on `jsonreal` inside that duplicated body. C shows the same reuse alone costs 2.29 percent on `jsonreal` and 1.06 on `textreal`, which rules out the shift as a free replacement for the probe load. D recovered 1.94 points on `jsonreal` and 1.23 on `textreal` over C. Its total table lookups match C's: the current-pair load moved from the tail to the head, and the second lookup moved into the hit block, so the gain came from removing one loop-carried register and its spill traffic. D still ends at parity.
+
+Variant E is D without the rep reuse: it keeps only the entry-load rotation, sinks the upgrade lookup and leaves the original probe load. Its dfast monomorphizations are 0x6ca7..0x869c bytes, 226 bytes smaller at the hot instantiation. The paired C and D deltas predict about 1.9 percent wall improvement, but E could not be timed in this round because sibling lanes held the machine locks for the rest of the window. It is unmeasured and no code lands. No dumps were generated for an unmeasured candidate; the tree is back at `ad0d008f` with only this record.
+
+**Verdict: no encoder code lands.** The level-3 dfast pair loop is dominated by loop-carried state pressure, not instruction count: the retry variants that add duplicated loop bodies or replace the rep load with a dependent shift lose 1.0 to 5.0 percent wall, while the one change that drops a carried table entry recovers most of that loss.
+
+**Reopen condition.** Measure E first on an idle machine: twelve position-balanced pairs on `jsonreal.l3` must clear 2 percent and `textreal.l3`, `text.l3`, `json.l3`, `skewed.l3` and `dll100.l3` must stay within 1 percent, with both dumps byte-identical. Any wider four-position or software-pipelined pair rewrite needs the compiled hot monomorphization within 2 percent of 0x6d89 bytes and must reduce the live loop-carried vector without adding a per-pair table lookup; both were required to beat the parity bound here.
+
+Reproduction. Base and candidate binaries and the pair driver are in `zstdx-targets/r151-au`: `bench-{base,A,B,C,D,E}`, `measure.sh`, `screen-status`, `screen2-status`, `stat-base-jsonreal.csv`, `perf-base-jsonreal.data` and `annot-base-jsonreal.txt`.
+## R151 lane AV: eight-lane AVX-512 hash batches in the Fastest covered fill
+
+Base `28749ec3` holds the pair-unrolled scalar dense fill and the clean Fastest row. `perf record` at level 1 puts the covered fill at 14.13 percent of `textreal` self samples and 21.77 percent of `text`. The `scan_census` build reads 2,434,333 sequences on `textreal` and 4,835,922 on `text`, with 5.71 and 8.25 covered inserts per sequence, 0.062 and 0.137 long fills, and short-fill spans averaging about 6.0 and 9.2 bytes. The all-sequence mean match lengths are 9.57 and 11.97 bytes.
+
+The candidate batches the 5-byte multiply-shift hashes of eight consecutive covered positions. A 64-byte permute index builds eight overlapping windows in `zmm`, `vpmullq` multiplies by `HASH_PRIME`, `vpsrlvq` applies the runtime table shift, and eight scalar lane extracts store the packed positions into the head table in ascending order. The order preserves the scalar collision winner, and every table entry matches the scalar fill. The vector block handles `floor(span / 8)` groups of eight positions, two groups being the maximum for the `match_len <= 16` arm, and leaves the existing scalar pair loop for the tail. Dispatch uses the shared `ZSTDX_SIMD_FORCE` tier clamp and `avx512f`/`avx512dq`/`avx512bw`/`avx512vbmi` checks, resolved once in a `OnceLock`.
+
+Both block forms are byte-identical on level 1: the seven bulk frames and 28 stream frames match `zstdx-targets/r151-base` with `dump` and `dump --stream` exit status zero and zero differing files. The source is reverted after the wall result, so no code change reaches the tree.
+
+`perf stat` over eight level-1 encodes of `textreal` and 24 of `text`, pinned to one core under both machine locks:
+
+<!-- prettier-ignore -->
+| cell | instructions | cycles | branches | branch misses | L1 load misses |
+|---|---:|---:|---:|---:|---:|
+| `textreal.l1` | 11.9267G -> 12.2272G (+2.52%) | 4.2827G -> 4.5518G (+6.28%) | 1.1147G -> 1.1261G (+1.03%) | 44.263M -> 44.333M (+0.16%) | 241.49M -> 243.62M (+0.88%) |
+| `text.l1` | 29.6594G -> 30.5228G (+2.91%) | 11.2723G -> 11.8693G (+5.30%) | 2.7488G -> 2.8093G (+2.20%) | 136.72M -> 136.65M (-0.06%) | 562.74M -> 563.71M (+0.17%) |
+
+Position-balanced interleaved wall pairs on the release binaries, candidate over base elapsed time (positive speed delta is faster):
+
+<!-- prettier-ignore -->
+| cell | pairs | base median | candidate median | speed delta |
+|---|---:|---:|---:|---:|
+| `textreal.l1` | 12 | 0.4025 s | 0.4210 s | -4.22% |
+| `text.l1` | 12 | 0.3520 s | 0.3705 s | -5.26% |
+| `jsonreal.l1` | 8 | 0.1360 s | 0.1420 s | -4.18% |
+| `json.l1` | 8 | 0.1815 s | 0.1865 s | -2.68% |
+| `dll100.l1` | 6 | 0.3190 s | 0.3195 s | -0.16% |
+| `skewed.l1` | 8 | 0.0470 s | 0.0470 s | 0.00% |
+| `zeros.l1` | 6 | 0.0020 s | 0.0030 s | -20.00% |
+| `text.l3` | 4 | 0.1845 s | 0.1840 s | +0.27% |
+| `text.l6` | 4 | 0.2405 s | 0.2410 s | -0.00% |
+| `text.l9` | 4 | 0.0355 s | 0.0325 s | +9.23% |
+| `text.l13` | 4 | 0.1695 s | 0.1730 s | -3.70% |
+
+The `zeros` and deep-level entries sit on millisecond rounding and unaffected rows: `zeros` reads 2 to 3 ms per four-iteration run, and the level-9 and level-13 cells never enter `insert_covered_fast`. The two level-1 prose cells move in the same direction as their instruction and cycle counts.
+
+The rejected shape is a call-frame regression, not a hash-work shortfall. The scalar base function pushes and pops only `rbp` and `rbx`, four stack instructions per call. Inlining the vector batch raises the live set to `rbx`, `rbp` and `r12` through `r15` plus a 24-byte stack slot: six pushes, one `sub rsp`, one `add rsp` and six pops, ten extra instructions on every covered fill call before the span test. The dispatched block itself is 44 instructions for the first eight positions, of which the permute, multiply and shift are three; the eight qword extracts, eight stores, eight position increments and the loop branch carry the rest. On `text`, the ten extra frame instructions across 4.836M sequences account for 48.4M instructions per encode, while the observed net rise is 36.0M, so the eight-position batches recover only about 12.4M and the frame cost dominates. On `textreal` the frame adds 24.3M against an observed rise of 37.6M, with the remaining excess in the reshuffled scalar loop. An earlier `#[target_feature]` helper that kept the eight stores inside the outlined vector function read +3.95 percent cycles on `textreal` and +3.85 percent on `text`; it was dropped before the wall sweep.
+
+**Verdict: no encoder code lands.** The measured form loses 4.2 to 5.3 percent wall on the two target cells and raises their instructions by 2.5 to 2.9 percent. Both copies of the eight-position per-fill block are refused: the inlined form raises the callee-save frame on every call, and the outlined form pays call and stack round-trip per batch. The covered fill at this span distribution has no eight-lane vector win.
+
+**Reopen condition.** A batch form that keeps `insert_covered_fast`'s two-push frame intact and removes the per-call span, bound and feature tests on sub-eight fills, or a block-scope schedule that collects several fills before one vector hash pass so one frame serves multiple batches. A single-fill kernel needs a span distribution with most calls at two or more batches (span at least 16) and a scatter or lane repair that stores eight slots without eight scalar extracts; the current short-fill means of about 6.0 on `textreal` and 9.2 on `text` leave too many calls with one batch or less.
+
+Reproduction. Base binary is `zstdx-targets/r151-au/bench-base`, candidate `zstdx-targets/r151-av/bench-c3`, and the final logs `zstdx-targets/r151-av/final-stat-*.csv`, `final.status`, `wall.tsv` and `run-body.sh`. The operation dump logs are `final-dump1.log` and `final-stream1.log`.
+## R151 lane AW: the opt insert descent child prefetch
+
+Base `325b581b` carries lane AS's child-pair prefetch in the search walk of `opt::Finder::get_all_matches`. The fill's `update_tree` calls `insert_bt1` through `fill_sweep`, and the strip crossing `update_tree_strip` is inlined into `run_once`. The opt rows fill with `insert_log = search_log - 1`, which is 128 compares at level 19 and 32 at level 17.
+
+**Attribution.** `perf record -e cycles:u` and `perf record -e ls_dmnd_fills_from_sys.all:u` on the release base, one `prof enc <level> 1` pass for the single-threaded cells and one `prof enc-stream-read <level> 1 bench/big/dll100.raw 8 owned` pass for the MT cells. The table gives each symbol's share of the sampled cycles and of the sampled L1D demand fills:
+
+| cell | `update_tree` cycles | cycle share in `get_all_matches` | `update_tree` fills | fill share in `get_all_matches` |
+|---|---:|---:|---:|---:|
+| `dll100.l19` ST | 7.04% | 53.52% | 11.90% | 59.59% |
+| `dll100.l19` MT8 | 7.68% | 53.33% | 11.29% | 58.72% |
+| `textreal.l19` ST | 1.64% | 63.97% | 1.16% | 81.03% |
+| `textreal.l17` ST | 26.52% | 45.19% | 42.71% | 41.22% |
+| `dll100.l17` MT8 | 30.78% | 36.89% | 41.20% | 32.14% |
+| `dll100.best` MT8 | 0 | 0 | 0 | 0 |
+
+`dll100.best` MT8 is level 13, whose DUBT finder produces no `opt::Finder` frame in the profile. On both l19 target cells the insert descent holds under 8 percent of cycles and under 12 percent of L1D demand fills, while the search walk holds 53 to 64 percent of cycles and 59 to 81 percent of fills. The insert-heavy cells are the l17 rows.
+
+**Candidate.** `insert_bt1` reads both child slots of the current ring pair before `compare_from` and hints both child ring nodes through `ring_slot_of_entry`. The stored form is `pos + origin + POS_BIAS`, so `(entry - (origin + POS_BIAS)) & bt_mask` recovers the candidate's low ring bits, and each hint drops one subtract relative to seeking through `q - entry` and `pos - dist`. `get_all_matches` uses the same helper. The tree writes, candidate order and hint-visible state stay unchanged, and both dump ladders are byte-identical to `zstdx-targets/r151-base`.
+
+**Measured.** Position-balanced interleaved `prof enc 19 1` under both machine locks, first position alternating per pair:
+
+| cell | pairs | base s | cand s | ratio median | ratio mean | gain median |
+|---|---:|---:|---:|---:|---:|---:|
+| `dll100.l19` ST | 8 | 10.184 | 10.159 | 0.99146 | 0.99156 | +0.85% |
+| `textreal.l19` ST | 4 | 8.485 | 8.359 | 0.98517 | 0.98464 | +1.48% |
+
+The `dll100.l19` MT8 profile has the same 7.68 percent insert cycle share as the ST cell, so the eight-pair ST run carries the verdict for that row.
+
+One `perf stat` pass per side reads:
+
+| cell | instructions | cycles | L1D demand fills |
+|---|---:|---:|---:|
+| `dll100.l19` ST | 106.67G to 107.00G (+0.31%) | 54.56G to 54.35G (-0.40%) | 405.3M to 384.2M (-5.21%) |
+| `textreal.l19` ST | 66.91G to 66.88G (-0.05%) | 46.00G to 44.96G (-2.27%) | 305.2M to 296.4M (-2.88%) |
+| `textreal.l17` ST | 41.06G to 42.79G (+4.22%) | 26.09G to 25.14G (-3.64%) | 265.4M to 203.9M (-23.18%) |
+
+The fill counts and instruction counts are stable columns. The cycle column is one pass per side and carries the process clock drift the position-balanced wall table cancels.
+
+**Verdict: no encoder code lands; the tree returns to `325b581b`.** `dll100.l19` gains 0.85 percent median over eight pairs and `textreal.l19` gains 1.48 percent over four, both under the 2 percent bar. The hints do remove demand fills where the insert walk matters: `textreal.l17` reads 23.2 percent fewer L1D fills, 26.4 percent fewer CCX fills and 36.4 percent fewer DRAM fills, at 4.2 percent more instructions and 3.6 percent fewer cycles in the same pass. At l19 the insert share caps the win, and the remaining misses sit in the search walk, which AS already covers. The origin-bias hint address arithmetic alone leaves the search-dominated `textreal.l19` cell half a point under the bar.
+
+**Reopen condition.** A byte-identical insert form that removes the ring link load from the per-step chain, such as a node layout that puts the link pair and the candidate window word in one cache line, or a round whose target is the l17 opt cells, where the insert descent holds 26 to 31 percent of cycles and 41 to 43 percent of fills. Another hint placement inside the l19 insert walk has no remaining headroom: both children are already requested one step ahead, and the target's insert share bounds the possible wall gain.
+
+Reproduction. Base and candidate release binaries are `zstdx-targets/r151-aw/base-target/release/zstdx-bench` and `cand-target/release/zstdx-bench`, the candidate diff is `zstdx-targets/r151-aw/cand.patch`, and the drivers are `prof.sh`, `fillprof.sh`, `diag.sh`, `dump.sh` and `tests.sh` with logs and `rep-*`/`frep-*` under `zstdx-targets/r151-aw/out/`.
+## R151 lane AY: measured level-3 dfast entry rotation (variant E)
+
+Base `2534da08` carries lane AU's record and lane AS's opt prefetch. This pass times AU's variant E on that head. E reads the current pair's long-hash entry at the loop head, ahead of the two head stores, and moves the next-position long-hash read into the short-probe hit block. The loop-carried `entry_l0` and its tail update disappear. The entry sequence is unchanged: the head read of the next iteration still follows the current iteration's stores, so every read returns the value the removed tail read returned.
+
+**Output.** Bulk levels 1, 3, 9 and 13 over the seven corpus shapes (28 frames) and stream levels 1 and 3 with four workers (56 frames) are byte-identical to `zstdx-targets/r151-base`.
+
+**Wall.** Position-balanced interleaved `prof enc <level> <iters>` A/B of the two release binaries on core 16 under both machine locks, with the base and candidate order swapped every pair. The ratio is candidate seconds over base seconds, so a value below 1 favors E.
+
+<!-- prettier-ignore -->
+| cell | iters | pairs | median | mean | range |
+|---|---:|---:|---:|---:|---|
+| `jsonreal.l3` | 8 | 12 | 0.99391 | 0.99676 | 0.98485 .. 1.01238 |
+| `textreal.l3` | 4 | 8 | 0.99195 | 0.99221 | 0.98397 .. 0.99798 |
+| `text.l3` | 4 | 8 | 1.00407 | 0.99845 | 0.97305 .. 1.01667 |
+| `json.l3` | 4 | 8 | 0.98264 | 0.98108 | 0.96907 .. 1.00353 |
+| `skewed.l3` | 2 | 8 | 1.00182 | 1.00543 | 0.98936 .. 1.03597 |
+| `dll100.l3` | 2 | 6 | 0.99157 | 0.99083 | 0.97150 .. 1.00243 |
+| `jsonreal.l1` | 4 | 6 | 1.00373 | 1.00373 | 0.99265 .. 1.01481 |
+| `jsonreal.l6` | 2 | 6 | 1.00000 | 1.00078 | 0.99533 .. 1.00469 |
+| `jsonreal.l9` | 2 | 6 | 0.99052 | 0.99180 | 0.98106 .. 1.00000 |
+| `jsonreal.l13` | 1 | 4 | 1.00380 | 1.00237 | 0.97393 .. 1.02795 |
+
+E gains 0.61 percent median on `jsonreal.l3` and 0.80 percent on `textreal.l3`. Every control row stays inside 1 percent of parity, with `json.l3` the largest gain at 1.74 percent. The `jsonreal.l3` mean gain is 0.32 percent, and `text.l3` and `skewed.l3` sit on parity.
+
+**Counters.** Interleaved `perf stat -x` medians of three pairs, eight encodes per sample on `jsonreal` and four on `textreal`:
+
+<!-- prettier-ignore -->
+| cell | instructions | cycles | branches | branch misses |
+|---|---:|---:|---:|---:|
+| `jsonreal.l3` base | 3,470.8M | 1,827.2M | 432.7M | 22.05M |
+| `jsonreal.l3` E | 3,441.7M (-0.84%) | 1,820.8M (-0.35%) | 439.0M (+1.46%) | 21.94M (-0.53%) |
+| `textreal.l3` base | 5,573.1M | 2,753.4M | 683.8M | 24.15M |
+| `textreal.l3` E | 5,517.8M (-0.99%) | 2,737.7M (-0.57%) | 697.1M (+1.94%) | 23.86M (-1.16%) |
+
+The hot monomorphization `start_matching_dfast::<false,false,17,16,false>` shrinks from 0x6d89 to 0x6ca7 bytes and its static conditional-branch count rises from 659 to 661. Retired instructions fall by 0.84 and 0.99 percent, which prices the removed tail read and the dropped loop-carried value. Executed branches rise 1.46 and 1.94 percent, so the cycle gain stays near half a percent and matches the wall measurement. The 1.9 percent estimate from the paired C and D deltas did not hold: D's recovery over C came from the same loop-carried reduction that E already contains.
+
+**Verdict: no encoder code lands; the tree stays at `2534da08`.** The rotation is a real 0.5 to 0.6 percent gain on the level-3 dfast row, below the 1.5 percent level that would justify another rewrite on top of it.
+
+**Reopen condition.** A level-3 dfast change on a different axis: it must clear 2 percent median wall on `jsonreal.l3` with the mean in the same direction over at least twelve position-balanced pairs, keep `textreal.l3`, `text.l3`, `json.l3`, `skewed.l3`, `dll100.l3` and the `jsonreal` levels 1, 6, 9 and 13 inside 1 percent, and keep both dumps byte-identical. The entry rotation alone leaves about 1.4 percent to find, and any further candidate that leans on the same loop-carried entry can start from variant E here.
+
+Reproduction. `zstdx-targets/r151-ay/` holds `parse_dfast_base.rs`, `parse_dfast_E.rs`, the release binaries `bench-base` and `bench-E`, the pair driver `measure.sh`, and the logs `run1.out`, `stat2.out` and `gate.log`.

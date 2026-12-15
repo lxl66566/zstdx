@@ -1,12 +1,13 @@
 ---
 id: dll-payload-pin
 description: "The gen_big dll payload tracks the system generation: its content has no fingerprint and our best row moves 1.6x on it while libzstd stays flat"
-status: open
+status: done
 priority: 2
 type: task
 tags: [bench, measurement]
 created_at: 2026-12-12T16:40:33.463881401Z
-updated_at: 2026-12-13T08:07:54.260354136Z
+updated_at: 2026-12-15T18:58:01.985904279Z
+done_at: 2026-12-15T18:58:01.985904279Z
 ---
 Item: the dll payload's content.
 
@@ -33,3 +34,6 @@ The payload concatenates 74 ELF files, the first 73 whole (98,547,657 B) plus a 
 - Track a manifest of the 74 `/nix/store` paths with their sha256, about 7 KB. The concatenation is then bit-exact on any Nix host whose binary cache serves that closure, and the non-NixOS `find` root caveat stands as today. It pins the recipe rather than the bytes a host carries, so the script owes a loud manifest-version error.
 
 Neither form is measured work; both wait on the operator's size decision. The fingerprint line is what makes either checkable, and it already turns the R140 drift into a recorded fact: the recorded R139 dll100.zst3 was 19,554,291 B against 32,860,974 B here.
+## R151 landing (2026-12-15)
+
+The payload is pinned in `8ea761b8`. `bench/gen_big.sh` generates `bench/big/dll100.raw` and its 32 MiB prefix `dll32.raw` from `bench/gen_dll_pin.py` with integer splitmix64 draws, a fixed literal table and no host inputs. The pinned SHA-256 values are `ee6483c7b25dab5dd0515747d338d1f3d61d538405e05406e45c8933bbf2207b` for `dll100.raw` and `21e5a1e3f9a45cdd3215700f5812c254a06e1575c1a51747074f283323408713` for `dll32.raw`. The fingerprint line and the generator record live in `docs/src/dev/bench/dll-payload.md`; cross-round dll quotes now carry the pinned payload identity.
