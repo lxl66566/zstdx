@@ -498,6 +498,35 @@ The table geometry moved the compile-time pin: `LADDER_ROW_COLLISIONS` reads 384
 
 Gates: the 120-cell `ratio` sweep reads geo-mean +4.03% against the recorded +4.02% with the six sweep tiers outside the edit, the skewed rows 10-12 are byte-identical, the rows 10-12 matrix cells read on json, text, skewed and dll32, and the debug, release, no-default-features and paranoid suites pass.
 
+### The narrow head's smaller table on rows 5-8 (R137)
+
+Rows 5-8 keep libzstd's logs (H19/H19/H20/H20), and the level row cannot take one step down there: the negative record's R137 sweep prices one step at json +3.6 to +13.6 percent of wall for -0.047 to -0.095 percent of size and text +0.9 to +4.5 percent for +1.0 to +1.9 percent of size, so it misses the bar and charges the wide classes a percent of size. The class that carries the win is the attempts diet's own narrow-alphabet verdict, so the boxed `RowAttempts::Light` class now also drops two head-log steps at rows 5-8 (`row_light_head_steps`): json takes H17/H17/H18/H18, and every wide-alphabet single-threaded frame (text, jsonreal, textreal, dll, random) keeps its stock log and its bytes exactly.
+
+The two-step table was priced as a same-binary interleaved A/B through a throwaway `ZSTDX_ROW_HASH` override that was deleted with the landing, forcing the steps on every shape: 32 MiB payloads, `--parallel 1`, three rounds a side, x is our time over libzstd's at the same numeric level in the same run, and speed is the pair's `stock_x / arm_x - 1`:
+
+<!-- prettier-ignore -->
+| cell | stock H | arm H | stock x | arm x | speed | size delta |
+|---|---|---:|---:|---:|---:|---:|
+| json.l5 | 19 | 17 | 1.302 | 1.104 | +17.9% | -0.618% |
+| json.l6 | 19 | 17 | 1.288 | 1.107 | +16.4% | -0.596% |
+| json.l7 | 20 | 18 | 1.274 | 1.145 | +11.3% | -0.018% |
+| json.l8 | 20 | 18 | 1.210 | 1.094 | +10.6% | -0.095% |
+| text.l5 | 19 | 17 | 1.126 | 1.105 | +1.9% | +3.895% |
+| text.l6 | 19 | 17 | 1.204 | 1.159 | +3.9% | +4.801% |
+| text.l7 | 20 | 18 | 1.208 | 1.134 | +6.5% | +3.231% |
+| text.l8 | 20 | 18 | 1.225 | 1.132 | +8.2% | +3.217% |
+| jsonreal.l5-l8 | 19/19/20/20 | 17/17/18/18 | 1.06-1.12 | 1.00-1.02 | +6.6% to +9.9% | +1.432% to +5.801% |
+| textreal.l5-l8 | 19/19/20/20 | 17/17/18/18 | 1.16-1.24 | 1.13-1.16 | +2.8% to +10.3% | +3.855% to +5.123% |
+| dll32.l5-l8 | 19/19/20/20 | 17/17/18/18 | 1.15-1.19 | 1.44-2.12 | -42% to -46% | +110% to +133% |
+| dll100.l5-l8 | 19/19/20/20 | 17/17/18/18 | 1.12-1.18 | 1.44-1.47 | -20% to -22% | +44.4% to +50.6% |
+| skewed.l5-l8 | 19/19/20/20 | 17/17/18/18 | | | | byte-identical |
+
+The table is what the class gate buys. The json rows clear the round's bar at +10.6 to +17.9 percent of wall for -0.02 to -0.62 percent of size, and the wide classes would pay 44 to 133 percent of their frame on dll, 3.2 to 5.8 percent on jsonreal and textreal, and 3.9 to 4.8 percent on text. The landed binary re-read the json single-threaded cells at x 1.115, 1.101, 1.133 and 1.081 against the stock arm's 1.289, 1.288, 1.289 and 1.232, with sizes 0.618, 0.596, 0.018 and 0.095 percent smaller, and the text cells at x 1.138, 1.217, 1.222 and 1.252 against 1.138, 1.218, 1.223 and 1.241 on unchanged bytes.
+
+The verdict is per frame state resolved before the tables are sized. The single-threaded entries resolve it at the frame's first matching entry, where the window holds the frame head and the scan has not written the tables; the multithreaded job paths resolve it over the job's own strip head in `compress_job_blocks_inner`, before the strip prefill, because the Light class's resize would otherwise drop the fill. The job strip is the sample, so one narrow mid-frame strip takes the class for its job alone: textreal's bulk-mt4 and stream-mt4 l5-l8 cells move +0.334 to +0.493 percent of size, skewed's move -0.004 to -0.002 percent, and their wall reads -1.5, 0.0, +1.1 and -1.4 percent on textreal (three rounds a side, ten on l6 and l7).
+
+Gates: the bulk single-threaded differential moved exactly {json.raw.l5-l8}, the bulk mt4 differential adds {skewed, textreal l5-l8}, and the stream grid moved the json cells on all four modes plus the skewed and textreal mt4 cells. The ratio sweep reads geo-mean +4.03%, its recorded value, because the six sweep tiers lie outside the edit. The compile-time pin moved `LADDER_ROW_COLLISIONS` from 3840 (3 x 1280) to 2808 (3 x 936), the rows 5-8 Light class's narrower head span leaving fewer row-level pairs on one row count. The debug, release, no-default-features and paranoid suites pass, with `row_light_head_log_separates_head_classes`, `row_light_head_log_is_per_frame` and `row_light_head_log_job_verdict_is_per_job` pinning the class split and the per-frame reset.
+
 ## Chain rows
 
 ### Selection and storage

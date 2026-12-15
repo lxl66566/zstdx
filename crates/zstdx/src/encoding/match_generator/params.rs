@@ -825,7 +825,8 @@ pub(crate) enum RowAttempts {
     #[default]
     Stock,
     /// The reduced candidate budget for narrow-alphabet frame heads
-    /// (see [`row_light_search_depth`]), and for the balanced twin's dll
+    /// (see [`row_light_search_depth`]), the smaller head table at rows
+    /// 5-8 (see [`row_light_head_steps`]), and the balanced twin's dll
     /// class (see [`BalancedStore::Row`] and
     /// [`BALANCED_ROW_LIGHT_ATTEMPTS`]).
     Light,
@@ -917,6 +918,32 @@ const fn row_light_search_depth(level: i32) -> Option<u32> {
         10 => Some(12),
         11 | 12 => Some(32),
         _ => None,
+    }
+}
+
+/// Whether a row takes the attempts diet's head-log component (see
+/// [`row_light_head_steps`]).
+pub(crate) const fn row_light_head_band(level: i32) -> bool {
+    matches!(level, 5..=8)
+}
+
+/// Head-log steps the Light class takes at rows 5-8 (see [`RowAttempts`]).
+/// Those rows' wall is the candidate collection, and a narrow-alphabet
+/// frame's repeats sit near-local, where a smaller table's newest-wins
+/// churn keeps the same candidates. Two steps measured on the 32 MiB bulk
+/// single-threaded json cells at x 1.289/1.288/1.289/1.232 to
+/// 1.115/1.101/1.133/1.081 with sizes -0.618/-0.596/-0.018/-0.095 percent.
+/// One step pays more size than wall on every row (see the negative
+/// record's R137 sweep), and the same table on the wide-alphabet classes
+/// costs text 1.0 to 1.9 percent of size and the dll class most of its
+/// frame because its 1-2 MiB repeats need the wider table's retention, so
+/// the steps ride the narrow-head verdict. The rows 10-12 Light class
+/// keeps its stock log: those rows run one log under libzstd already.
+const fn row_light_head_steps(level: i32) -> Option<u32> {
+    if row_light_head_band(level) {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -1427,13 +1454,17 @@ pub(super) const fn params_for_row(
         p.min_match = 4;
     }
     // The row band's attempts diet (see [`RowAttempts`]): a resolved
-    // Light verdict takes the reduced candidate budget. Pure queries
+    // Light verdict takes the reduced candidate budget and, at rows 5-8,
+    // the smaller head table (see [`row_light_head_steps`]). Pure queries
     // never resolve a verdict, so headers and strip geometry keep the
     // stock row.
-    if let RowAttempts::Light = attempts
-        && let Some(depth) = row_light_search_depth(level.as_i32())
-    {
-        p.search_depth = depth;
+    if let RowAttempts::Light = attempts {
+        if let Some(depth) = row_light_search_depth(level.as_i32()) {
+            p.search_depth = depth;
+        }
+        if let Some(steps) = row_light_head_steps(level.as_i32()) {
+            p.hash_log = p.hash_log.saturating_sub(steps);
+        }
     }
     let p = if level.as_i32() == 0 {
         p
@@ -1957,9 +1988,11 @@ const fn prove_ladder_geometry() -> usize {
 // representative per source-length class times the windows that class can
 // clamp, so every cell with distinct geometry is walked once. The undeduped
 // 30 x 361 x 23 grid is what overran the const evaluator's
-// long_running_const_eval budget.
+// long_running_const_eval budget. The rows 5-8 Light class's two head-log
+// steps moved the count 3 x 1280 to 3 x 936: a narrower head span leaves
+// fewer row-level pairs sharing a row count.
 const LADDER_ROW_COLLISIONS: usize = prove_ladder_geometry();
 const _: () = assert!(
-    LADDER_ROW_COLLISIONS == 3840,
+    LADDER_ROW_COLLISIONS == 2808,
     "row-geometry collision count moved: re-verify resize_tables' rows-kept lockstep branch"
 );

@@ -472,6 +472,11 @@ pub struct MatchGeneratorDriver {
     /// `ZSTD_initStats_ultra` on such a frame, so the ultra seed parse
     /// stands down (see `opt::run_block`).
     dict_prefix: bool,
+    /// A dictionary frame ([`Self::load_dictionary`] sets it, [`Self::reset`]
+    /// clears it). The row band's frame head verdicts sample the frame's own
+    /// bytes, which a dictionary frame's window leads with dictionary
+    /// content, so those frames keep the stock rows.
+    dict_frame: bool,
     /// Armed deep-offset ramp for the current job ([`RampGate`]); OFF on
     /// every single-job path.
     ramp: RampGate,
@@ -1411,6 +1416,7 @@ impl MatchGeneratorDriver {
             strip_parse: false,
             dict_row: false,
             dict_prefix: false,
+            dict_frame: false,
             rep: [1, 4, 8],
             rep_pending: 0,
             lit_lens: DEFAULT_LIT_LENS,
@@ -1496,6 +1502,7 @@ impl MatchGeneratorDriver {
             strip_parse: false,
             dict_row: false,
             dict_prefix: false,
+            dict_frame: false,
             rep: [1, 4, 8],
             rep_pending: 0,
             lit_lens: DEFAULT_LIT_LENS,
@@ -2052,14 +2059,46 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// Resolve the row band's attempts verdict from a head sample the
+    /// caller holds before the matcher tables are sized (see
+    /// [`RowAttempts`]): the multithreaded job paths call this over the
+    /// job's strip head before their prefill, which the resolve's table
+    /// resize (the Light class's head log at rows 5-8) would otherwise
+    /// drop. The sample is final for the job: the first-matching-entry
+    /// resolve (`resolve_row_attempts`) must not re-run it from the same
+    /// strip's tail. A row the band's small-src swap replaced keeps its
+    /// own row.
+    pub(crate) fn consider_row_attempts(&mut self, head: &[u8], level: Level) {
+        if !matches!(self.params.strategy, Strategy::Row(_)) || self.dict_frame {
+            return;
+        }
+        let span = head.len().min(ROW_ATTEMPTS_HEAD_SPAN);
+        let attempts = if span > 0 && row_attempts_light(&head[..span]) {
+            RowAttempts::Light
+        } else {
+            RowAttempts::Stock
+        };
+        if attempts != self.row_attempts {
+            self.row_attempts = attempts;
+            self.apply_level(level);
+            #[cfg(feature = "cfg_dump")]
+            if matches!(attempts, RowAttempts::Light) {
+                self.cfg_flip("row_attempts_light");
+            }
+        }
+        // Armed by the reset and by the Light arm's own re-apply check; the
+        // verdict stands for the job regardless of which class it resolved.
+        self.row_attempts_pending = None;
+    }
+
     /// Resolve the pending row-band attempts verdict from the frame's
     /// head (see [`RowAttempts`]): a narrow sampled alphabet takes the
-    /// reduced candidate budget for the frame. Like
-    /// [`Self::resolve_small_src_row`], this runs at the frame's first
-    /// matching entry, where the head sits in the window; dictionary
-    /// frames never resolve (the head a resolution would sample is
-    /// dictionary content — `load_dictionary` cancels the pending
-    /// verdict).
+    /// reduced candidate budget and the smaller head table for the frame.
+    /// Like [`Self::resolve_small_src_row`], this runs at the frame's
+    /// first matching entry, where the head sits in the window and before
+    /// the scan writes the tables; dictionary frames never resolve (the
+    /// head a resolution would sample is dictionary content —
+    /// `load_dictionary` cancels the pending verdict).
     fn resolve_row_attempts(&mut self) {
         if let Some(level) = self.row_attempts_pending.take() {
             let head = window_slice(&self.win, self.ext.as_ref());
@@ -2231,6 +2270,7 @@ impl MatchGeneratorDriver {
         self.deep_effort_pending = None;
         self.bt_domain_pending = None;
         self.bal_store = BalancedStore::Chain;
+        self.dict_frame = true;
         // The extended class-swap band (5-8, 11-17) stands down here:
         // `small_dict_row`'s band owns these levels on dictionary frames,
         // and its rows key on the ladder strategy; 9/10 keep R8's swap
@@ -4136,6 +4176,7 @@ impl Matcher for MatchGeneratorDriver {
         // Every frame starts at the stock attempts: the verdict is
         // per-frame state, resolved at the first matching entry.
         self.row_attempts = RowAttempts::Stock;
+        self.dict_frame = false;
         // Every frame starts at the stock deep-row effort: the verdict is
         // per-frame state, resolved at the first matching entry.
         self.deep_effort = DeepEffort::Stock;
@@ -5343,14 +5384,15 @@ pub(in crate::encoding) use hash::{
 use params::SMALL_SRC_MAX;
 pub(crate) use params::{
     BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
-    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, balanced_store, bt_domain_class,
+    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, ROW_ATTEMPTS_HEAD_SPAN,
+    balanced_store, bt_domain_class, row_light_head_band,
 };
 use params::{
     BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,
     HEAD_LIMIT, HEAD_MIN_TOTAL, HEAD_SYMS_MIN, HeadPhase, LDM_CANARY, LDM_QUIET, LEVEL_PARAMS,
-    LdmFill, LevelParams, ROW_ATTEMPTS_HEAD_SPAN, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow,
-    SmallSrcRow, Strategy, deep_narrow_head, ldm_min_window, params_for, params_for_level,
-    params_for_row, row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
+    LdmFill, LevelParams, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow, SmallSrcRow, Strategy,
+    deep_narrow_head, ldm_min_window, params_for, params_for_level, params_for_row,
+    row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
     small_src_class_plain_only, small_src_class_swapped,
 };
 #[cfg(feature = "std")]

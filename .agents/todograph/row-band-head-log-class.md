@@ -1,12 +1,13 @@
 ---
 id: row-band-head-log-class
 description: Rows 5-8 carry the head-log win on json only, so the knob needs the narrow-head verdict instead of a level row
-status: open
+status: done
 priority: 2
 type: task
 tags: [perf, encode, matcher, row]
 created_at: 2026-12-11T07:04:03.900859852Z
-updated_at: 2026-12-11T07:04:03.900859852Z
+updated_at: 2026-12-11T10:23:41.259426802Z
+done_at: 2026-12-11T10:23:41.259426802Z
 ---
 Item: the row band's head-table log as a per-class value.
 

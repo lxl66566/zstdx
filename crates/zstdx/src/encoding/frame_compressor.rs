@@ -18,8 +18,8 @@ use super::{
     frame_header::FrameHeader,
     levels::*,
     match_generator::{
-        BALANCED_STORE_HEAD_SPAN, BalancedStore, LdmArming, MatchGeneratorDriver, balanced_store,
-        fast_row_screen_pending,
+        BALANCED_STORE_HEAD_SPAN, BalancedStore, LdmArming, MatchGeneratorDriver,
+        ROW_ATTEMPTS_HEAD_SPAN, balanced_store, fast_row_screen_pending, row_light_head_band,
     },
     pre_split, reach_probe,
 };
@@ -945,6 +945,7 @@ pub(crate) fn compress_job_blocks(
     state: &mut CompressState<MatchGeneratorDriver>,
     src: &[u8],
     job: core::ops::Range<usize>,
+    level: Level,
     overlap: usize,
     is_last_job: bool,
 ) -> Vec<u8> {
@@ -953,6 +954,7 @@ pub(crate) fn compress_job_blocks(
         state,
         src,
         job,
+        level,
         overlap,
         is_last_job,
         start,
@@ -1048,6 +1050,7 @@ pub(crate) fn compress_job_blocks_inner(
     state: &mut CompressState<MatchGeneratorDriver>,
     src: &[u8],
     job: core::ops::Range<usize>,
+    level: Level,
     overlap: usize,
     is_last_job: bool,
     start_cursor: usize,
@@ -1074,6 +1077,15 @@ pub(crate) fn compress_job_blocks_inner(
     #[cfg(feature = "job_trace")]
     let trace_job = std::time::Instant::now();
     let strip = job.start.saturating_sub(chain_overlap);
+    // The row band's head verdict (see `RowAttempts`): resolved from the
+    // job's strip head before the prefill writes the tables, because the
+    // Light class's smaller head table resizes them. The job's own strip
+    // is the sample (the attempts diet's own granularity), so a mid-frame
+    // strip whose head reads narrow takes the class for that job alone.
+    if row_light_head_band(level.as_i32()) {
+        let head = &src[strip..src.len().min(strip + ROW_ATTEMPTS_HEAD_SPAN)];
+        state.matcher.consider_row_attempts(head, level);
+    }
     #[cfg(feature = "job_trace")]
     let trace_prefill = std::time::Instant::now();
     // A donated continuation already prefilled (and parsed): the prefill

@@ -2435,17 +2435,66 @@ mod mt {
         // must retire every output-shaping carryover, so the pool's reuse
         // keeps a job's bytes a function of the frame content alone.
         let b = 5 * 1024 * 1024..10 * 1024 * 1024;
-        let fresh = compress_job_blocks(&mut mk(), &data, b.clone(), 4096, false);
+        let fresh = compress_job_blocks(&mut mk(), &data, b.clone(), Level::Balanced, 4096, false);
         for a in [
             0..5 * 1024 * 1024usize,
             0..4096usize,
             1024 * 1024..3 * 1024 * 1024usize,
         ] {
             let mut st = mk();
-            compress_job_blocks(&mut st, &data, a.clone(), 4096, false);
+            compress_job_blocks(&mut st, &data, a.clone(), Level::Balanced, 4096, false);
             reset(&mut st);
-            let reused = compress_job_blocks(&mut st, &data, b.clone(), 4096, false);
+            let reused =
+                compress_job_blocks(&mut st, &data, b.clone(), Level::Balanced, 4096, false);
             assert_eq!(reused, fresh, "job A {a:?}");
+        }
+    }
+
+    /// The row band's attempts verdict (levels 5-8) keys on each job's own
+    /// strip head, so the dieted head table a narrow job resolves must not
+    /// survive into the next job's reset: a wide job after a narrow one
+    /// reads its stock bytes back.
+    #[test]
+    fn row_light_head_log_job_verdict_is_per_job() {
+        use crate::encoding::{
+            frame_compressor::{compress_job_blocks, new_slice_state, reset_slice_state},
+            match_generator::LdmArming,
+            reach_probe::ReachChoice,
+        };
+        let level = Level::from_zstd(5);
+        let shape = crate::InputShape::default();
+        let reset =
+            |st: &mut encoding::frame_compressor::CompressState<encoding::MatchGeneratorDriver>| {
+                reset_slice_state(st, level, shape, ReachChoice::Shrink, LdmArming::Job);
+            };
+        let mk = || {
+            let mut st = new_slice_state();
+            reset(&mut st);
+            st
+        };
+        // Incompressible bytes under a wide head, then jsonish content: the
+        // two jobs' strip heads resolve opposite classes.
+        const WIDE: usize = 4 * 1024 * 1024;
+        let mut data = Vec::with_capacity(2 * WIDE);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        while data.len() < WIDE {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            data.extend_from_slice(&s.to_le_bytes());
+        }
+        data.truncate(WIDE);
+        data.extend(jsonish(WIDE));
+        let wide_job = 0..2 * 1024 * 1024;
+        let narrow_job = WIDE..WIDE + 2 * 1024 * 1024;
+        for (first, second) in [
+            (wide_job.clone(), narrow_job.clone()),
+            (narrow_job.clone(), wide_job.clone()),
+        ] {
+            let fresh = compress_job_blocks(&mut mk(), &data, second.clone(), level, 4096, false);
+            let mut st = mk();
+            compress_job_blocks(&mut st, &data, first.clone(), level, 4096, false);
+            reset(&mut st);
+            let reused = compress_job_blocks(&mut st, &data, second.clone(), level, 4096, false);
+            assert_eq!(reused, fresh, "job {second:?} after {first:?}");
         }
     }
 

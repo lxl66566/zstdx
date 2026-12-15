@@ -2476,6 +2476,92 @@ fn row_attempts_verdict_tracks_head_alphabet() {
     }
 }
 
+/// The attempts verdict's head-log component (see `row_light_head_steps`):
+/// the Light class drops two logs at rows 5-8 and keeps its stock log on
+/// the other rows, the wide head keeps the stock log everywhere, and a
+/// dictionary frame stands the verdict down (its strip head is dictionary
+/// content).
+#[test]
+fn row_light_head_log_separates_head_classes() {
+    let shape = crate::InputShape {
+        len: Some(32 * 1024 * 1024),
+        window_log: None,
+    };
+    for level in 1..=22i32 {
+        let log = |attempts: RowAttempts| {
+            params_for_row(
+                crate::Level::from_zstd(level),
+                shape,
+                SmallSrcRow::Stock,
+                attempts,
+                BalancedStore::Chain,
+                BtDomain::Far,
+                DeepEffort::Stock,
+            )
+            .hash_log
+        };
+        let stock = log(RowAttempts::Stock);
+        assert_eq!(
+            log(RowAttempts::Light),
+            if matches!(level, 5..=8) {
+                stock - 2
+            } else {
+                stock
+            },
+            "l{level}: the Light class's head log"
+        );
+    }
+    let (narrow, _textish, wide) = balanced_store_heads();
+    let level = crate::Level::from_zstd(5);
+    let mut driver = MatchGeneratorDriver::new_direct();
+    driver.reset(level);
+    assert!(matches!(driver.params.strategy, super::Strategy::Row(_)));
+    let stock = driver.params.hash_log;
+    driver.consider_row_attempts(&narrow, level);
+    assert_eq!(driver.row_attempts, RowAttempts::Light);
+    assert_eq!(
+        driver.params.hash_log,
+        stock - 2,
+        "the narrow strip head takes the smaller table"
+    );
+    driver.reset(level);
+    driver.consider_row_attempts(&wide, level);
+    assert_eq!(driver.row_attempts, RowAttempts::Stock);
+    assert_eq!(
+        driver.params.hash_log, stock,
+        "the wide strip head keeps the stock table"
+    );
+    driver.reset(level);
+    driver.load_dictionary(&narrow, [1, 4, 8], level);
+    driver.consider_row_attempts(&narrow, level);
+    assert_eq!(driver.row_attempts, RowAttempts::Stock);
+    assert_eq!(driver.params.hash_log, stock);
+}
+
+/// The head-log component is per-frame state: the next frame's reset
+/// restores the verdict and the stock row log, so a pooled driver cannot
+/// inherit a dieted table from the frame before it.
+#[test]
+fn row_light_head_log_is_per_frame() {
+    let (narrow, _textish, wide) = balanced_store_heads();
+    let level = crate::Level::from_zstd(6);
+    let mut driver = MatchGeneratorDriver::new_direct();
+    driver.reset(level);
+    let stock = driver.params.hash_log;
+    driver.consider_row_attempts(&narrow, level);
+    assert_eq!(driver.row_attempts, RowAttempts::Light);
+    assert_eq!(driver.params.hash_log, stock - 2);
+    driver.reset(level);
+    assert_eq!(driver.row_attempts, RowAttempts::Stock);
+    assert_eq!(
+        driver.params.hash_log, stock,
+        "the next frame starts on the stock table"
+    );
+    driver.consider_row_attempts(&wide, level);
+    assert_eq!(driver.row_attempts, RowAttempts::Stock);
+    assert_eq!(driver.params.hash_log, stock);
+}
+
 /// The deep ladder rows' effort verdict (levels 16-22): a narrow-alphabet
 /// frame head runs the balanced tier's chain row, a wide head keeps the
 /// level's opt row. The bar separates the corpus's skewed class (16 sampled
