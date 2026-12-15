@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, stream]
 created_at: 2026-12-12T02:35:00Z
-updated_at: 2026-12-13T16:35:48.403373214Z
+updated_at: 2026-12-14T05:43:47.144571448Z
 ---
 State: priced, unlanded. The Growing grid cuts one job per worker, so the job count follows the pool width while each job keeps the frame's `strip_span()`: 16 MiB at row 9, 8 MiB at rows 17 and 19, worker-count independent. Summed strip work doubles from w4 to w8 (random.balanced 48 to 112 MiB, textreal.opt 24 to 56 MiB), and the same doubling costs the four extra job boundaries (jsonreal.opt 2,803,166 to 2,841,222 B, textreal.opt 9,500,247 to 9,601,091, textreal.ultra 9,226,091 to 9,319,545).
 
@@ -25,3 +25,8 @@ At the l9 field shape the cap is the job body against a 64 MiB strip: 33.3 MiB a
 
 Recorded 2026-12-14. The strip's seed scan and gate replay were priced against the body-capped band's byte contract: they hold 15.7 percent of the w16 prefill and 8.2 at w8, they early-exit (the gate replay stops at about 0.55M of 1.03M samples), and their fusion into the forward ingest is byte-identical but reads 63 and 54 percent worse. The one byte-bound term stays the ingest's 64 MiB window, i.e. the band's far-class price stands. Refusal and spans in docs/src/dev/negative/mt-stream.md and docs/src/dev/perf/mt-stream.md `## The l9 field fill's second passes (R143)`.
 Correction, same pass: the second passes hold 15.7 percent of the w16 prefill and 15.9 at w8, 2.8 and 1.1 percent of the cell's wall at the measured 0.7 follow.
+## The retirement wait is a strip-width term (R144)
+
+Recorded 2026-12-14. The field cell's caller table leaves a 776 to 805 ms retirement wait at w16 and 1038 to 1107 ms at w8, and it is the second wrap's lap gate, whose geometry follows two schedule constants: the 256 MiB live set and `movable_lo`'s `job_start - strip`. A per-job strip at the band's scale, 8.3 to 33.3 MiB against the frame's 64 at this shape, raises the first wrap's keep and leaves the pump one wrap on 400 MiB, deleting that wait outright. The band form's byte price stands as R142 recorded it: the LDM ingest would index the job body instead of the row's 64 MiB far window, which carries this cell's 22 percent frame advantage over libzstd's 4 MiB no-LDM l9.
+
+The wait is not a wall term, so it does not reopen the cut. The per-job ledger puts the wait's end on the retiree generation's last reader (to 0.006 and 0.000 ms) and the wall on a second-wave job posted before the wait began, with the tail's last completion 70.6 and 64.2 ms ahead of it and a FIFO claim queue between them; the removal form, a third generation instead of the barrier, is byte-identical and reads inside the window's 1.2 to 1.5 percent floor at the hint cells, +14.6 percent on the w16 read pump and +71.3 MiB of `memat` peak. Details in `docs/src/dev/perf/mt-stream.md` `## The retirement wait after the caller build stand-downs (R144)` and `docs/src/dev/negative/mt-stream.md` `### The retirement wait is the retiree generation's makespan (R144)`. The strip cut's wall account is the prefill it deletes, 28.9 to 18.3 ms per job at w4 and 44.0 to 19.9 at w8, not the wait.

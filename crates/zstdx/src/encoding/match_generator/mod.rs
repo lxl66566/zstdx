@@ -2738,7 +2738,7 @@ impl MatchGeneratorDriver {
         }
         #[cfg(feature = "job_trace")]
         super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Ldm, trace_ldm);
-        let uniform = strip_is_uniform(strip_win);
+        let uniform = super::util::is_uniform(strip_win);
         #[cfg(feature = "job_trace")]
         let trace_gate = std::time::Instant::now();
         self.seed_gate_probe(strip_win, uniform);
@@ -2939,7 +2939,7 @@ impl MatchGeneratorDriver {
         // like the from-scratch fill's (the remainder fill below stays on
         // the stock loop — snapshot continuations are alive-frame
         // exotica, not the zeros-class fast path).
-        let uniform = strip_is_uniform(data);
+        let uniform = super::util::is_uniform(data);
         self.seed_gate_probe(data, uniform);
         self.strip_fill_continue(data, base, snap.upto - base);
         if data.len() < HASH_READ {
@@ -3287,7 +3287,7 @@ impl MatchGeneratorDriver {
         // repeat period between the reach and the window loses its seed).
         #[cfg(feature = "job_trace")]
         let trace_uniform = std::time::Instant::now();
-        let uniform = strip_is_uniform(ldm_win);
+        let uniform = super::util::is_uniform(ldm_win);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_uniform(trace_uniform);
         self.seed_gate_probe(ldm_win, uniform);
@@ -3327,7 +3327,7 @@ impl MatchGeneratorDriver {
     /// candidate can serve them.
     #[cfg(feature = "std")]
     pub(crate) fn seed_gate_span(&mut self, span: &[u8]) {
-        let uniform = strip_is_uniform(span);
+        let uniform = super::util::is_uniform(span);
         self.seed_gate_probe(span, uniform);
     }
 
@@ -3551,14 +3551,14 @@ impl MatchGeneratorDriver {
                 super::job_trace::add_ldm_fill(trace_ldm);
             }
         }
-        // A fully uniform strip (see `strip_is_uniform`) collapses both the
+        // A fully uniform strip (see `util::is_uniform`) collapses both the
         // probe walk above and the strategy grid fills below to O(1)
         // table state; non-uniform strips exit the check on the first
         // 64-byte block. Dictionary loads keep the stock paths (cold,
         // once per dictionary).
         #[cfg(feature = "job_trace")]
         let trace_uniform = std::time::Instant::now();
-        let uniform = grid == FillGrid::Strip && strip_is_uniform(data);
+        let uniform = grid == FillGrid::Strip && super::util::is_uniform(data);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_uniform(trace_uniform);
         if fill != StripFill::Snapshot {

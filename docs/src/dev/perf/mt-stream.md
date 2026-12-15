@@ -1327,3 +1327,24 @@ The form moves bytes on the mid-stream adopter class, which the prefix jobs hide
 The open fast capture's walk has no such twin: its adopters are exactly the jobs whose window base is the frame start, so the snapshot it banks is the cold fill of a prefix. The dumps confirm that shape: the stream ladder over the fastest, fast, balanced and best rows (112 frames, `{st, mt} × {pledged, open}`) diffs empty, the level-9 stream ladder at workers 8 and 16 (28 frames each, the pledged cells included) diffs empty, and the bulk `--all-levels` ladder (98 frames) diffs empty. `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files.
 
 The read-pump cells keep the sweep's verdict: `dll100.fastest.stream-mt8` is the walk's own cell and its A/B is run there. The balanced cells' capture products stay inert by construction (the chain band needs a pledge, the `opt` feed needs the opt rows), and the two arms' spans read zero on them. The stop is [`FAST_PREFIX_ENGAGED`](../../../../crates/zstdx/src/stream/encoder_mt.rs), and the pin `fast_open_capture_prefix_walk_stands_down` fails loudly if the walk is re-opened without restoring its adopter.
+
+## The retirement wait after the caller build stand-downs (R144)
+
+Recorded 2026-12-14. The finish tail's build (`SPF_BUILD_ENGAGED`) and the open fast capture's prefix walk (`FAST_PREFIX_ENGAGED`) stood down, so the MT caller's own span was re-measured instead of carried: `jobdecomp <file> --level balanced --modes stream-mt --hint --iters 2` on the `job_trace` build, the FFI write-feed shape (128 KiB continues, the payload length as a `srcSizeHint`, no pledge), one 400 MiB payload cell at a time under the box lock, a load average of 4 to 5 from co-tenant lanes. The `caller builds` line reads 0.00 ms for chain pub, feed gen and fast prefix on every cell and 0.01 to 0.04 ms for bal head, so the posting thread carries no build product on this class, and `spf build`, `row build` and `probe` read zero as well. Milliseconds:
+
+| cell | wall | write | chunk copy | live-tail copy | retirement wait | finish |
+|---|---:|---:|---:|---:|---:|---:|
+| dll400 l9 w8 | 1622.1 to 1622.9 | 1295 to 1304 | 157 to 211 (400.0 MiB) | 40 to 45 (192.0 MiB, 2 calls) | 1038 to 1107 (1 wait) | 285 to 290 |
+| dll400 l9 w16 | 1434.5 to 1438.0 | 1128 to 1179 | 281 to 290 (400.0 MiB) | 71 to 83 (192.0 MiB, 2 calls) | 776 to 805 (1 wait) | 231 to 277 |
+| dll100 l9 w16 | 434 to 474 (mean 458) | 11 | 11 (100 MiB) | 0 | 0 | 418 to 460 |
+
+The table is the R143 one minus its build product: the w16 row reproduces that window (wall 1434 to 1438 against 1462 to 1515, live-tail copies 71 to 83 against 64 to 74, wait 776 to 805 against 772 to 848, finish 231 to 277 against 252 to 307), while the w8 row's wall sits 1622 against that window's 1484 to 1536. The wait is the write loop's largest term at both widths, and `dll100` carries neither a wrap nor a wait because one growing epoch fits the 256 MiB cap.
+
+**The wait is the retired generation's reader makespan.** A `job_trace` probe prints the job spans, the `make_space` calls and the wait's boundaries to the `ZSTDX_TRACE_TIMELINE` stream (diff `zstdx-targets/r144-sched/r144-wait-probe.patch`). Offsets in ms from the timed frame's first post, on the probe runs, whose walls are 1490.3 ms at w16 and 1602.9 at w8; the frame is 16 jobs of 12 MiB, 16 of 12 and 16 of 1 at w16 and 8 of 24, 8 of 24 and 8 of 2 at w8:
+
+| cell | first wrap (buffer full at 256 MiB) | second wrap (buffer full at 384 MiB) | wait | wait end, the retiree generation's last reader | tail posts | tail's last completion | wall's last completion |
+|---|---:|---:|---:|---|---:|---:|---:|
+| w16 | +100.9 | +291.6 | 774.6 | +1066.2, job `[48,60)` | +1076.4 | +1290.2, job `[398,400)` | +1360.8, job `[348,360)` |
+| w8 | +41.4 | +160.9 | 1132.8 | +1293.8, job `[48,72)` | +1302.4 | +1480.2, job `[398,400)` | +1544.4, job `[360,384)` |
+
+The first wrap copies the live tail into the spare and retires the generation behind the first wave's readers; the second finds that set unreaped and waits it out. The wait ends on the set's last reader to 0.006 and 0.000 ms, and it gates the tail alone: the pump then recycles 192 MiB in place, reads the last 16 MiB and posts the tail 10.2 and 8.6 ms after the wait. The wall is a second-wave job, posted 291.6 and 161.0 ms after the first wave, i.e. before the wait began, and the tail's last completion lands 70.6 and 64.2 ms before it; the claim queue is FIFO, so an earlier tail post cannot overtake the jobs it is queued behind. The removal is priced at +14.6 percent on the w16 read pump and inside the window's 1.2 to 1.5 percent floor elsewhere, with its mechanism and the two bypasses, in [negative MT](../negative/mt-stream.md#the-retirement-wait-is-the-retiree-generations-makespan-r144).

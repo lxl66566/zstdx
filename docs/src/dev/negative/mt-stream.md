@@ -1065,3 +1065,48 @@ The [caller-span decomposition](../perf/mt-stream.md#the-mt-callers-span-and-the
 **The windowed capture band's publisher is stood down but refused on its bytes.** `LdmChain` publishes an LDM snapshot per cadence on the posting thread, 238 to 253 ms of a 1130 ms pledged `dll100` l9 w16 frame, against the clamped-window fills it deletes. Standing it down keeps the band's grid, window and `LdmPrefix` arming and reads 602.4 against 538.2 ms medians over six position-balanced rounds a side, -10.7 percent. It moves bytes on the mid-stream adopter class: the adapters past the window cold-fill a mid-frame span from zero, where the bulk frame's own jobs adopt a snapshot restored into view coordinates (`LdmState::restore_shifted`), and `stream::tests::mt::stream_windowed_midstream_adoption_matches_bulk` fails at w4, 8 and 16 because the pledged stream stops equalling its bulk twin. The publication schedule is the byte contract on the capture class, so the form stays out of the tree as `r143-chain-pub-standdown.patch` in the lane's target directory, and the record carries the numbers.
 
 The walk's own measurement is on [the MT page](../perf/mt-stream.md#the-mt-callers-other-build-products-and-their-stand-downs-r143): it was landed as a stand-down because the serial build prices higher per byte than the parallel fills it deletes, and its reopening condition is the one the finish tail's build carries, a caller-side scan at the stock fills' rate.
+
+### The finish-tail publication's snapshot pool (carried patch, R143)
+
+The publication prices 21 ms per snapshot because each one allocates a fresh hugepage mapping, first-touches it and munmaps it, and the first touch is most of that. A pool of retired capture buffers, keyed by table length and holding sixteen, was written but not measured: the lane that wrote it ran out of time with the patch uncommitted. The diff is kept at `zstdx-targets/r143-publish-snapshot-pool.patch` and its shape is a `Drop` that returns the table to the pool, `snapshot_pool::take` in `LdmState::snapshot` and one length-keyed reuse. It needs a wall A/B against the engaged build and both dump ladders before it can land.
+
+### The retirement wait is the retiree generation's makespan (R144)
+
+The [caller table](../perf/mt-stream.md#the-retirement-wait-after-the-caller-build-stand-downs-r144) leaves the retirement wait as the write loop's largest term on the l9 field cell, 776 to 805 ms of a 1128 to 1179 ms write span at w16 and 1038 to 1107 of 1295 to 1304 at w8. The `job_trace` ledger closes it as the retired wave's work rather than a removable schedule artifact, and its removal is priced on the current tree.
+
+**The mechanism.** `make_space` at 384 MiB finds the generation the first wrap retired unreaped, because its readers, the first wave's 16 (8) jobs, are still in flight, so `await_retirements` waits that set out. The wait ends on the set's last reader to 0.006 and 0.000 ms, and it gates the tail alone: the pump's in-place 192 MiB recycle and the last 16 MiB of input put the tail's posts 10.2 and 8.6 ms after it. The wall is a second-wave job posted before the wait began, and the tail's last completion lands 70.6 and 64.2 ms before it; the claim queue is FIFO, so the tail cannot overtake the second wave it is queued behind, and the removal's wall ceiling is that straggler's own completion. R141's removal latch measured the same shape from the other side (284.0 against 286.0 MiB/s medians over six position-balanced rounds at w16).
+
+**The removal priced.** The removal form is the unbounded retired set: a wrap that takes a fresh generation instead of waiting for the spare. It is byte-identical by construction and by measurement (the 400 MiB lapping stream hashes equal, `6359d4533e52127123cc80061c88e60eb60d321e766289c1f391028680d25d58`, and the five A/B cells' frame sizes are equal on both arms). Same-binary `ZSTDX_WAIT_OFF` latch over six position-balanced rounds a side, one invocation at a time under the box lock, medians of each invocation's mean wall in ms; the probe diff is `zstdx-targets/r144-sched/r144-wait-probe.patch` and the binary it measured is `zstdx-targets/r144-sched/probe-bench`:
+
+| cell | stock | removal | delta |
+|---|---:|---:|---:|
+| dll400 l9 w16, hint | 1503.6 | 1497.9 | -0.4% |
+| dll400 l9 w8, hint | 1613.4 | 1590.1 | -1.5% |
+| dll100 l9 w16, hint (one epoch, control) | 438.2 | 432.8 | -1.2% |
+| dll400 l9 w16, read pump | 1398.1 | 1602.9 | +14.6% |
+| dll400 l9 w8, read pump | 1155.0 | 1147.7 | -0.6% |
+
+The control cell, where the latch is inert by construction, moves with the hint cells, so this window's floor is 1.2 to 1.5 percent and the hint cells read inside it. The read pump's w16 loss is the cold destination: the landed wrap copies into a retired generation whose pages are already faulted, while the spareless path takes `unwrap_or_default` and the pool, so each lap first-touches a cap-scale generation. R141's `memat` priced the same form at +71.3 MiB of peak on this cell, and R130's unbounded-set arm read 1446 to 1517 ms against 1390 to 1410.
+
+**Verdict: refused, no code lands.** A wave cannot finish before its own work does: the wait is the retired wave's makespan, and the wall belongs to the last wave, whose jobs are queued ahead of the tail. The reopen is a wait-free wrap that allocates nothing, a warm third generation in the buffer pool, and its ceiling stays the second wave's own straggler, 70.6 and 64.2 ms of the wall at the two widths. A wider `BUF_CAP_MAX` carries R141's price (a 512 MiB one-constant read 274 MiB/s against the stock ceiling, and the resident-byte ledger owns the cap). The strip-width route would delete the second wrap outright on this payload, because `movable_lo` is `job_start - strip` and a per-job strip at the band's scale leaves the pump one wrap, and it stays refused on the R142 far class.
+
+## The pooled publication buffer pays on its own pass and loses the cell (R144)
+
+The publication was a fresh hugepage mapping per snapshot, its first touch and a munmap, 0.77 to 0.9 GB/s, 47 ms at w8 and 110 at w16 for the finish tail's ten snapshots. A length-keyed process-wide pool of retired tables, a `Drop` that returns one and its use in `LdmState::snapshot`, cuts that pass to 3.2 ms at w8 and 7.0 at w16 and leaves the LDM ingest's 30.9 and 30.4 ms as the finish-tail build's whole residue.
+
+The cell still loses. The bulk windowed plan publishes up to thirteen snapshots per frame and is the live caller, and it reads 2.77 percent slower on `dll100.balanced.mt16` and 2.67 on `dll400.balanced.mt16`, six position-balanced rounds a side, every round worse on `dll100` (197 to 199 against 202 to 206). The pool spends a mutex and a full clone per snapshot where the mapping it replaces was already warm in the allocator's own paths, and publication is not the bulk cell's serial term.
+
+| cell | stock median | pooled median | ratio |
+|---|---:|---:|---:|
+| dll100 l9 mt16 | 198.5 | 204.0 | 1.0277 |
+| dll400 l9 mt16 | 336.5 | 345.5 | 1.0267 |
+
+**Verdict: refused, no code lands.** The patch is `zstdx-targets/r144-publish-snapshot-pool.patch`, its committed form is `5612923c`, and the binary it measured is `zstdx-targets/r144-publish/zstdx-bench-pool` against `zstdx-bench-base`. The reopen needs a publisher whose mapping actually leaves the cache, which the finish tail's own stand-down already removed from the wall.
+
+## The chain grid fill's line-major transpose reaches each line once and loses (R144)
+
+The stock grid fill reaches an output 64-byte link line in three or four bursts, because its sixteen slots are named by grid positions a table width apart. The line-major twin keeps the insert loop's position order, writes every link value to a stage buffer, and then writes each line with one store, gathering the sixteen values from three or four consecutive stage lines.
+
+On the field cell the grid fill's span reads 304.36 ms on the line-major arm against 285.31 on the stock scatter arm, six rounds a side, and 249.95 on the arm that skips the pass. The feed cells are flat: `dll100.balanced.feed-mt16` 235.5 against 233.5, `mixed.balanced.feed-mt16` 730.0 against 735.0, `mixed.balanced.feed-mt8` 542.0 against 545.5. The stage buffer adds a full write pass and a second read of the same bytes, which prices above the write-allocate the line store saves.
+
+**Verdict: refused, no code lands.** The forms are `zstdx-targets/r144-grid/r144-grid-store-forms-full.patch`, measured binaries and the per-arm span logs are in the same directory. A line-major fill needs the stage to live in cache, which the 4 MiB grid does not fit.

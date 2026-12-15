@@ -336,6 +336,59 @@ The two remaining terms, priced separately per decode on the base tree. The wrap
 
 The band stays open on the R142 terms, with the reopening condition unchanged: a wrap instantiation whose cold-path state costs the loop nothing, which the `virt_base` form reaches at +0.14 percent bulk and 2.4 percent of the stream executor, a wrapped-copy kernel that reaches the call's own 74 to 80 instructions per wrapped sequence, or a streaming entry that hands the block body over as a slice. The refusal is recorded in [negative](../negative/decoding.md).
 
+### The R145 rebuilt instantiation on the literal-heavy real axes
+
+The 2026-12-14 R145 lane re-checked the real axes and then re-priced the rebuilt instantiation where its absolute term is largest: R143's wall A/B covered jsonreal only, while textreal and dll100 carry three to five times its sequence count and were never wall-priced. The base tree's interleaved `dec-st` cells read textreal 0.877 to 0.960 and dll100 0.958 to 0.974, both leads, with jsonreal the one real-axis deficit, 1.013 to 1.036 stream and 0.974 to 1.011 bulk, so the axis is not uniformly behind and the open terms are the three R143 priced.
+
+The tax is per sequence. `prof dec` minus `prof dec-bulk` whole-frame instructions over the same bytes, `perf stat -e instructions:u` on the base build, per decode (the streaming loop carries one calibration decode, so its count divides by `iters + 1`):
+
+| frame | sequences | stream Ir | bulk Ir | stream - bulk | per sequence |
+|---|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | 856,107 | 196.6M | 184.8M | +11.8M | 13.8 |
+| textreal.zst1 | - | 401.8M | 379.0M | +22.8M | - |
+| textreal.zst3 | 3,416,508 | 530.3M | 488.4M | +41.9M | 12.3 |
+| textreal.zst9 | - | 483.1M | 440.1M | +43.0M | - |
+| dll100.zst3 | 6,010,000 | 1181.3M | 1111.4M | +69.9M | 11.6 |
+
+R141's split puts the executor's share at 29.0M of textreal.zst3's 41.9M, 69 percent, and that term scales with the sequence count at 8.5 to 9.0 instructions per sequence (7.72M over 856K at jsonreal, 29.0M over 3.42M at textreal); the wrapped copy and the staging copy are the two costs that do not scale with it.
+
+The form is R143's rebuilt spelling, rebuilt from the record and tightened once: the hot loop carries only `prefix_start`, the wrapped-source window check moves into the cold `copy_wrapped_match` (its generic walk already reports the identical `reach = virt_base + pos - prev_origin`), and `exec_sequence_end` rebuilds `virtual_start = prefix_start + prev_origin - origin` and `folded_base = out_base - virtual_start` from `prefix_start` and `view`. Byte-exact by construction, and it reproduces R143's jsonreal arm at -2.34 percent against the recorded -2.46 percent stream instructions:
+
+| frame | stream base | stream form | x | bulk base | bulk form | x |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | 196.6M | 192.0M | 0.977 | 184.8M | 188.4M | 1.019 |
+| textreal.zst1 | 401.8M | 391.7M | 0.975 | 379.0M | 387.0M | 1.021 |
+| textreal.zst3 | 530.3M | 515.2M | 0.971 | 488.4M | 502.2M | 1.028 |
+| textreal.zst9 | 483.1M | 471.0M | 0.975 | 440.1M | 452.4M | 1.028 |
+| dll100.zst3 | 1181.3M | 1155.1M | 0.978 | 1111.4M | 1135.5M | 1.022 |
+
+The locked interleaved A/B, twelve position-alternated rounds of six per binary at a 250 ms per-side budget and `--parallel 1`, run twice in the same session. Per cell the two sessions' medians of our MiB/s at base and form, and the form's wall delta in each session:
+
+| cell | base s1 | form s1 | base s2 | form s2 | delta s1 | delta s2 |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 bulk | 2936 | 2884 | 2938 | 2896 | -1.77 | -1.41 |
+| jsonreal.zst1 stream | 2808 | 2830 | 2810 | 2836 | +0.80 | +0.89 |
+| jsonreal.zst3 bulk | 2961 | 2892 | 2962 | 2900 | -2.35 | -2.08 |
+| jsonreal.zst3 stream | 2828 | 2842 | 2830 | 2846 | +0.48 | +0.57 |
+| jsonreal.zst9 bulk | 2967 | 2922 | 2977 | 2922 | -1.53 | -1.85 |
+| jsonreal.zst9 stream | 3081 | 3094 | 3082 | 3106 | +0.41 | +0.80 |
+| textreal.zst1 bulk | 1798 | 1776 | 1803 | 1778 | -1.28 | -1.39 |
+| textreal.zst1 stream | 1712 | 1717 | 1708 | 1717 | +0.29 | +0.53 |
+| textreal.zst3 bulk | 1555 | 1536 | 1556 | 1535 | -1.25 | -1.38 |
+| textreal.zst3 stream | 1492 | 1494 | 1492 | 1496 | +0.13 | +0.27 |
+| textreal.zst9 bulk | 1658 | 1646 | 1658 | 1646 | -0.72 | -0.75 |
+| textreal.zst9 stream | 1484 | 1492 | 1484 | 1492 | +0.61 | +0.54 |
+| dll100.zst3 bulk | 1742 | 1732 | 1741 | 1729 | -0.63 | -0.69 |
+| dll100.zst3 stream | 1672 | 1657 | 1669 | 1670 | -0.90 | +0.06 |
+| json.zst3 bulk | 2095 | 2090 | 2104 | 2094 | -0.21 | -0.52 |
+| json.zst3 stream | 1864 | 1882 | 1866 | 1882 | +0.97 | +0.86 |
+| text.zst3 bulk | 1708 | 1688 | 1716 | 1700 | -1.20 | -0.93 |
+| text.zst3 stream | 1663 | 1666 | 1662 | 1670 | +0.15 | +0.48 |
+| skewed.zst3 bulk | 1648 | 1645 | 1650 | 1646 | -0.21 | -0.24 |
+| skewed.zst3 stream | 1557 | 1570 | 1562 | 1578 | +0.83 | +1.02 |
+
+Nothing converts. The form removes 48 to 60 percent of the tax, 4.4 instructions per sequence at textreal.zst3 and dll100 and 5.4 at jsonreal.zst1, and cuts 2.2 to 2.9 percent of the streaming frame's instructions, but every bulk instantiation pays 1.9 to 2.8 percent and the wall reads +0.1 to +1.0 percent on nine of the ten stream cells against -0.2 to -2.4 percent on all ten bulk cells, with both sessions agreeing on every sign; the tenth stream cell, dll100.zst3.stream, reads -0.90 then +0.06. The literal-heavy cells' instruction cut does not reach their wall at all: textreal.zst3.stream takes -2.85 percent instructions for +0.13 and +0.27 percent wall, and dll100.zst3.stream -2.22 for -0.90 and +0.06, so the streaming cell on the real axes is not bound by this loop's instruction volume even where the volume is largest. The rebuilt form's bulk-side cost is the same placement draw R143 measured, now with the seven bulk cells of the real axes inside it. The three R142 terms are therefore priced on both real axes and refuse on the same control, and the lane lands no executor change; the diff and the binary it was measured as are `/root/programs/fork/zstdx-targets/r145-d/r145-decstream-rebuilt.patch` and `.../zstdx-bench-cand`, with the base build beside them as `.../zstdx-bench-base`, and the record is in [negative](../negative/decoding.md).
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

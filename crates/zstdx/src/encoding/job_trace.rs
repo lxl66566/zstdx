@@ -50,7 +50,7 @@ pub struct Snapshot {
     /// The incompressibility probe's strip sample pass (`seed_gate_probe`;
     /// a sub-span of `prefill_ns`).
     pub gate_ns: u64,
-    /// The `strip_is_uniform` whole-span scan (`windowed_ldm_prefill`'s
+    /// The `is_uniform` whole-span scan (`windowed_ldm_prefill`'s
     /// window span plus the strip scans inside `fill_window_grid`; a
     /// sub-span of `prefill_ns`).
     pub uniform_ns: u64,
@@ -368,7 +368,7 @@ pub fn add_gate(started: Instant) {
     add_ns(&C.gate_ns, started.elapsed());
 }
 
-/// Record one `strip_is_uniform` span (the window-span scan of
+/// Record one `is_uniform` span (the window-span scan of
 /// `windowed_ldm_prefill`, the strip scans inside `fill_window_grid`).
 #[inline]
 pub fn add_uniform(started: Instant) {

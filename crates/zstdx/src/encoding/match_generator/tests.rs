@@ -1821,7 +1821,7 @@ fn dubt_head_hands_off_across_gated_block() {
 fn gate_probe_empty_strip_on_warm_table() {
     // A pooled matcher whose probe table is warm from a previous job's
     // replay can meet a zero-length strip at a staging/freeze boundary;
-    // `strip_is_uniform` reports an empty strip uniform, so the guard
+    // `is_uniform` reports an empty strip uniform, so the guard
     // must return after the clear — the uniform sample's `read8` cannot
     // touch the empty slice's dangling pointer (found as a flaky
     // stream-mt finish segfault, faulting at address 1).

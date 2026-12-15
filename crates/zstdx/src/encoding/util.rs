@@ -1,17 +1,61 @@
 use alloc::vec::Vec;
 use core::convert::TryInto;
 
-/// Exact uniform-run detection, word-at-a-time like libzstd's `ZSTD_isRLE`.
-/// Batches of four u64 comparisons keep the common non-uniform exit cheap
-/// (one batch) while the independent xor/or chains pipeline: a plain
-/// early-exit loop spends one branchy compare per 8 bytes, which dominated
-/// fully-uniform blocks (zero-filled corpora tails).
+/// Exact uniform-run detection, the whole-frame and per-block RLE gate: every
+/// encode of a redundant block and every strategy-grid strip scan runs it,
+/// and it exits at the first differing block on non-uniform data.
 ///
 /// Out-of-line on purpose: inlining it into the (large) block-encoding
 /// callers cost the loop its data pointer, which then reloaded from the
 /// stack every 32 bytes and halved the scan throughput.
 #[inline(never)]
 pub(crate) fn is_uniform(data: &[u8]) -> bool {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    {
+        use crate::common::simd::{self, SimdTier};
+        if data.len() >= 64
+            && simd::allows(SimdTier::Avx512)
+            && std::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: the feature was just detected; every load reads a full
+            // 64-byte block inside `data`.
+            return unsafe { is_uniform_avx512(data) };
+        }
+    }
+    is_uniform_portable(data)
+}
+
+/// AVX-512 form: one broadcast byte against one 64-byte load per block,
+/// exiting at the first mismatch. `avx512bw` is required for the byte
+/// compare mask; without it the intrinsic stays a call and spills the
+/// broadcast every block.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512bw")]
+unsafe fn is_uniform_avx512(data: &[u8]) -> bool {
+    // SAFETY: AVX-512 intrinsics only; the fn's `target_feature` attribute
+    // guarantees the CPU support, and every load reads a full block of `data`.
+    unsafe {
+        use core::arch::x86_64::*;
+        let pat = _mm512_set1_epi8(data[0] as i8);
+        let (blocks, tail) = data.as_chunks::<64>();
+        for b in blocks {
+            // SAFETY: `b` is a 64-byte slice of `data`.
+            let v = _mm512_loadu_si512(b.as_ptr().cast());
+            if _mm512_cmpeq_epi8_mask(v, pat) != 0xffff_ffff_ffff_ffff {
+                return false;
+            }
+        }
+        let v0 = data[0];
+        tail.iter().all(|&b| b == v0)
+    }
+}
+
+/// Portable form, word-at-a-time like libzstd's `ZSTD_isRLE`. Batches of
+/// four u64 comparisons keep the common non-uniform exit cheap (one batch)
+/// while the independent xor/or chains pipeline: a plain early-exit loop
+/// spends one branchy compare per 8 bytes.
+#[inline(never)]
+fn is_uniform_portable(data: &[u8]) -> bool {
     let Some(&first) = data.first() else {
         return true;
     };

@@ -797,6 +797,20 @@ The reach probe's same-size table re-zero came from `apply_level` keying its tab
 
 The third cost was the LDM alphabet gate dropping the pooled `LdmState`. On shapes below 128 symbols the gate's `self.ldm = None` freed a 2 MiB table every frame and `apply_level` re-allocated it, paying a calloc memset, `restart`'s eager 2 MiB fill and kernel fault churn, and a trace counted three new and restart cycles in three iterations at l13. The gate now parks the state beside the pool, and `restart` defers its table clear to the first `fill` or `generate`. Zeros opt and ultra moved 30,874 and 29,958 to 41,208 and 39,633, and best carries the same win. Gates were a byte-identical full-ladder dump and 120-cell sweep including zeros, with the probe's Shrink edge and every parse decision unchanged, and `pooled_state_reuse_is_output_neutral` green. The lesson is that the limited-update family is not only about insert volume: every per-frame O(tables) fixed cost is a hidden RLE-shape tax, and deferring clears to first use keeps their determinism contract byte-intact because clear-before-first-read equals clear-at-reset when nothing reads in between.
 
+### The RLE gate's vector kernel (R145)
+
+The uniform-run gate `encoding::util::is_uniform` is the whole cost of a zeros-class frame. `perf record -F 2000` over `prof enc 1 400 bench/corpus/zeros.raw` puts 92.4 percent of the cell's cycles in it, the file's remaining 7 percent spread over the checksum, the frame header and kernel fault churn, and `perf stat` reads 12.07M instructions and 5.29M branches per 32 MiB encode, 0.36 Ir/byte for a shape that runs no scan at all. `prof enc` reads 43,965 MiB/s on that payload against libzstd's 9,994, so the ladder's zeros.fastest x0.20 is a 4.7x win and the gate is a pure wall term on a won cell.
+
+The shipped body compared four u64 words per 32-byte batch. LLVM lowered the xor/or fold into four `cmp` plus four `jne` there, so the gate was branch-bound at 11 instructions and 5 branches per 32 bytes, and the 5.29M branches are that lowering rather than the data. The kernel is now one 64-byte AVX-512 mask compare per block (`vpcmpneqd` + `kortestw` + `jne`, 6 instructions and 2 branches per 64 bytes) behind one `SimdTier::Avx512` clamp check and one `is_x86_feature_detected!`, with the former body kept as `is_uniform_portable`. The early exit is unchanged, because the compare runs per block and returns on the first mismatch, which is what every non-uniform frame pays. `avx512bw` is required in both the `target_feature` and the runtime detect: with `avx512f` alone the byte-compare intrinsic stays an out-of-line call that spills the broadcast to the stack and reloads it every block, so the `avx512bw` feature and detect are both load-bearing.
+
+Six interleaved position-balanced rounds a side, `matrix --mode enc-st --parallel 1 --budget-ms 200`, medians: zeros.fastest 49,003 to 62,382 MiB/s (x0.204 to 0.161, +27.3 percent), zeros.fast 48,414 to 62,636 (x0.176 to 0.137, +29.4), zeros.balanced 31,213 to 35,386 (x0.056 to 0.049, +13.4), and json.fastest -0.4, json.fast -1.5, json.balanced -0.6, text.fastest -1.2, text.fast -0.2, text.balanced +0.3, random.fastest -0.2, random.fast +0.1 and random.balanced -0.4 percent. The non-uniform cells are the gate's early-exit arm, one 64-byte load against the portable body's one 8-byte compare, so their readings are the host's own spread.
+
+The ceiling is the read stream, not the compare. The portable body reads 59,812 MiB/s on 256 KiB, 55,216 on 1 MiB, 58,674 on 4 MiB and 47,461 on 32 MiB, so it is instruction-bound inside L2 at 13.3 B/cycle and loses 21 percent to L3 at 32 MiB. The vector kernel lands the 32 MiB cell at 61,687, past the portable body's own 4 MiB figure, so further kernel width has nothing left to win and the remaining term is the 32 MiB streaming read, tracked as todograph item `r145-rle-gate-stream-form`.
+
+`match_generator::gates::strip_is_uniform` was the same predicate with a second copy of the same AVX-512 body, used by the strategy grid's strip prefill and span gate. Its five call sites and the adopters now call `util::is_uniform`, so one kernel serves the block encoder, the checksum backend and the strip prefill, and the strip's portable fallback moves from a byte-at-a-time loop to the same word batching.
+
+Gates: `dump --all-levels` and `dump --stream --all-levels` at `--parallel 2` from the base binary and the patched one, 70 bulk and 280 streaming frames over the five synthetic shapes and every covered row, both `diff -r` empty.
+
 ### Frame-start clear and head-load hoist
 
 The frame-start clear diet made the clear heads-only and the ring clear provenance-based. Every btlazy2 frame start cleared both DUBT tables, 48 MiB of zeroing at H22 and bt22 before the first searching block, and the MT job path paid it twice over through the eager `fill_window_grid` heads clear plus the deferred `dubt_stale` clear of both. The ring clear is redundant because every ring read is reached through a link whose value names a position the current parse already filled: entry points are the heads and fill-time chain links, both zeroed or this-parse, and followed links were written by this parse's fills or descents. The fill rewrites both ring slots of every position it covers, so stale ring slots are unreachable and not merely range-checked, with a provenance note in `dubt.rs`. Effects over interleaved and solo A/B with cycles at equal instructions: dll100.best bulk moved 25 to 27-28 MiB/s at -10.2% cycles and identical instructions because the 32 MiB ring fill was evicting the whole L3 before the parse, so the win is cache-side rather than memset-side, text.best bulk +4%, text.balanced bulk +5% from the head's 12 MiB fill, and text.best stream +2% on top of the pool. NT stores at the frame-start site are falsified because the plain fill's L3-warm lines serve the first fill and search pass. Gates were a byte-identical full-ladder dump and 120-cell sweep and a green suite.
@@ -2060,3 +2074,83 @@ The priced form. The descent's compare was outlined behind a `#[inline(never)]` 
 | textreal.best wall, locked 6-round A/B | 2.912 s | 3.092 s (ratio 0.9325) |
 
 The outlined leaf buys half the loop's line count and, with it, the highest op-cache hit rate this lane measured, and it costs 29 percent more instructions: 145.5M count calls each pay the leaf's argument setup and its reload of the spilled frame, and the six-round position-balanced A/B reads the base binary 7.2 percent faster on `textreal.best`. Instruction count and op-cache rate both move, the wall moves the other way, which is the R140 law again: an instruction that the next step's load address does not depend on is worth zero cycles. The form is a patch at `r143-treecode-out/r143-treecode-count-leaf.patch` and its refusal is in [negative](../negative/matchers.md#the-descents-loop-layout-r143).
+
+### The Best tier's descent pair as work (R144)
+
+R143 landed the descent's 8-byte slot-pair read plus two child-line prefetches and named the selected child's fetch as the round's open lever: the line the hint fetches is the line the next step's pair read wants, so a form that fetches both children before the compare, or carries the taken pair across the back edge, would turn the hint into the step's own work. This lane built the three spellings, prices them here against the landed build, and lands nothing: the tier's wall follows none of them.
+
+**Method.** One release build per form against a stock build of the same commit (`codegen-units = 1`). Every pass is `prof enc 13 1` over the full 32 MiB `bench/corpus/{textreal,jsonreal}.raw` with the frame xor printed and checked against the stock frame. The forms are patches on the same base, `r144-h1.patch`, `r144-f2.patch` and `r144-w2.patch` under `zstdx-targets/r144-tree`, each beside the binary it measured (`bench-h1b`, `bench-f2b`, `bench-w2`). Instruction counts are one `perf stat -e instructions:u` pass, reproducible to under 0.01 percent on the same binary. All three forms are also byte-identical to the base build on both ladders, `dump --all-levels` in 98 frames and `dump --stream --all-levels` in 392, each `diff -r` empty. Walls are interleaved A/B pinned to one core under the exclusive machine lock, order rotated per round. The two positions of a pair differ by up to 5 percent on this host, in either direction and with the session, so the reading is the mean of the two position medians, which cancels that drift.
+
+The forms. **h1** moves the pair read and both hints above the step's count, so they issue before the compare's bytes instead of behind them. **f2** is the candidate the round names: no hints at all, since each step demands both children's slot pairs and carries the taken one's pair and ring pointer across the back edge — the next step's pair is a register and the loop top computes no ring base, so the hint's fetch is the step's own load. **w2** keeps the landed form and adds the same two hints for the children's *window* lines, the next step's count line, i.e. the other fetch on the step chain.
+
+Whole-encode instructions over R137's 54,239,488 textreal and 9,693,119 jsonreal descent steps:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | textreal Ir | Ir/step | jsonreal Ir | Ir/step |
+|---|---:|---:|---:|---:|
+| landed (pair read + two child-line hints) | 14,959.99M | 275.9 | 5,110.36M | 527.2 |
+| h1, pair and hints above the count | 14,804.00M (-1.04%) | 273.0 | 5,147.63M (+0.73%) | 531.0 |
+| f2, both children demanded, pair carried | 14,420.30M (-3.61%) | 265.9 | 5,026.20M (-1.65%) | 518.5 |
+| w2, landed plus two window-line hints | 14,932.28M (-0.19%) | 275.3 | 5,063.87M (-0.91%) | 522.4 |
+
+Wall, the mean of the two position medians of the per-round form/base ratio, rounds a side:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | landed median | form median | ratio | rounds |
+|---|---:|---:|---:|---:|
+| textreal.best, h1 | 2.7190 s | 2.7155 s | 0.9975 | 8 |
+| textreal.best, f2 | 2.6340 s | 2.6735 s | 1.0102 | 12 |
+| textreal.best, f2, second session | 2.6675 s | 2.6890 s | 1.0063 | 8 |
+| textreal.best, f2, third session | 2.6625 s | 2.6690 s | 1.0074 | 6 |
+| textreal.best, w2 | 2.7260 s | 2.7715 s | 1.0072 | 8 |
+| jsonreal.best, f2 | 0.7125 s | 0.7085 s | 1.0027 | 8 |
+| jsonreal.best, w2 | 0.7525 s | 0.7480 s | 0.9993 | 8 |
+
+The per-round f2 ratios on the twelve-round session read 1.0165 1.0630 1.0246 1.0343 1.0229 0.9970 1.0233 0.9985 1.0163 0.9939 1.0218 0.9977, so the a-first rounds' median is 1.0224 and the b-first rounds' 0.9981, and the mean of the two is the reading. No form clears the round's 2 percent bar, and the largest instruction cut of the three, 3.61 percent of `textreal`'s cell, reads 0.7 to 1.0 percent *slower* wall in three independent sessions.
+
+**The same-line census.** The last candidate asks how often the two children sit in one 64-byte ring line, where one fetch serves both. A throwaway counter build (`r144-child-line-census.patch`, `scan_census` feature) counts the steps that reach the pair read (R137's step totals include the 232 and 1,338 that break before it) and the two predicates: the children's slot offsets in one 16-slot line (`(low ^ high) < 16` in ring slots), and a child in the parent's own line.
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | pair-read steps | both children in one line | a child in the parent's line |
+|---|---:|---:|---:|
+| textreal | 54,239,256 | 4,426,435 (8.16%) | 12,246 (0.023%) |
+| jsonreal | 9,691,781 | 1,083,964 (11.18%) | 7,411 (0.076%) |
+
+The rate sits two orders of magnitude above the 8-of-2^22 a uniform ring index would read, because the ring slots are the source positions themselves and a bucket's repeat run inserts adjacent positions beside each other, so the two children of a node are near neighbours far more often than not. The saving is nevertheless bounded by one prefetch and its address computation on those steps, 13 to 18M instructions or 0.09 to 0.12 percent of `textreal`'s cell and 3 to 4M or 0.06 to 0.08 percent of `jsonreal`'s, and naming the case costs a compare and a branch on every step, 0.7 to 1.1 percent. The landed form already keeps one fetch there in the only sense that has a price: the second hint targets a line the first already has in flight, so it is an L1 access, not a fill. The child-in-parent line is 0.02 percent, which restates R143's five-orders claim from the census side.
+
+**Verdict.** Refused, no code lands. The pair read is not on the step's binding chain — R140 measured the out-of-order engine issuing it speculatively in parallel with the compare's bytes — so making it the step's own load cannot shorten a chain it was never on, and the twin demand instead puts one more register-filling L1 load per step on the load queue: that is the 3.61 percent instruction cut that reads 1 percent slower. The window-line hint's flat wall says the same about the chain's other fetch. The refusal, the mechanism and the reopening are in [negative](../negative/matchers.md#the-best-tiers-descent-pair-as-work-r144).
+
+### The json Best cell's search budget (R145)
+
+The Best tier's cell-scale records are all on the real payloads and dll100. `json.best` is the one ladder cell that reads the `Near` class, it is the round's named cell at x0.46 and 78 MiB/s against libzstd-13, and its layout wanders 0.37 to 0.46 across passes. This lane censused its search and priced the effort counter, the per-node bookkeeping, the block split and the ring prune there. The descent body's forms are refused on record, so the counts are the new fact.
+
+Cell. `prof enc 13 1 bench/corpus/json.raw`, 33,554,523 B in, 4,635,395 B out (ratio 7.24) in 0.401 to 0.465 s, 78 to 79 MiB/s on this session, which reproduces the matrix cell. `perf stat` over three encodes: 2.173G cycles, 6.872G instructions, IPC 3.16, 29.7M branch misses and 31.9M L1d load misses per encode, i.e. an issue-bound regime at 210 instructions per input byte (textreal's cell runs IPC 0.95 to 1.0).
+
+Position counts, from a throwaway thread-local counter block in `dubt.rs` (patch `r145-bt-probe.patch` in the lane's target dir, deleted with the round):
+
+<!-- prettier-ignore -->
+| event, 32 MiB json level 13 | count |
+|---|---:|
+| `find_best` searches | 6,977,625 |
+| descent steps (mean per search) | 17,169,435 (2.460) |
+| descent exits: admission / budget / `OPT_NUM` / ring prune | 6,848,659 / 128,673 / 293 / 0 |
+| improving candidates | 4,831,251 (28.1% of the steps) |
+| unsorted-chain walk steps | 2,918,601 |
+| batch-sort descents (mean per search) | 2,918,601 (0.418) |
+| batch-sort steps (mean per sort) | 14,411,791 (4.938) |
+| count calls (descent plus batch sort) | 31,581,226 (4.526 per search) |
+
+The budget slope is json's alone and it is flat: the descent's 16 compares bind on 1.84 percent of the searches, the ring prune never fires (json's `chain_reach` and ring half ride the same `SHRINK_REACH` clamp), and 71.9 percent of the candidates the walk visits fail the accept bar (`ml > best_len`), so the search spends 2.46 steps per position on content the selection rejects. The batch sort is the second half of the bookkeeping: 14.4M sort steps against 17.2M candidate steps, all of them counts whose only product is the tree's order.
+
+The effort knob, one throwaway `ZSTDX_BT_SEARCH_LOG` latch on the class resolution, three interleaved rounds per level on the same binary (bytes are deterministic, wall is the median):
+
+<!-- prettier-ignore -->
+| search log | B | Δ vs stock | MiB/s |
+|---|---:|---:|---:|
+| S2 | 4,707,999 | +1.566% | 106 to 109 |
+| S3 | 4,644,593 | +0.198% | 83 to 87 |
+| S4 (stock) | 4,635,395 | 0 | 78 to 79 |
+| S5 | 4,635,541 | +0.003% | 76 to 77 |
+| S6 | 4,635,258 | -0.003% | 73 to 74 |
+
+The curve is a knee at the stock row on both axes: one step of budget more buys nothing in bytes (S5 and S6 sit inside the ladder's own ±0.15 percent geometry noise) and loses 3 to 8 percent of wall, and one step less buys 7.7 percent of wall (0.406 against 0.377 s medians) for 0.198 percent of size. **The budget is not the cell's wall**, which is what 98.2 percent admission exits and a 28.1 percent improve rate say: the search visits the tree's insertion path, and the counter that would shorten it is already at its knee. The S3 point is a ratio trade the operator has not authorized this round; the refusal with the three other candidates is in [negative/matchers.md](../negative/matchers.md#the-json-best-cells-search-budget-r145).
