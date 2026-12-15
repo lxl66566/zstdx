@@ -593,7 +593,7 @@ pub(super) const FAST_EPOCH_SPAN: u64 = 1 << 31;
 /// may be split and resumed exactly (see `LdmState::fill_to_freeze`).
 /// Tail jobs whose strip extends the same prefix adopt it via
 /// [`MatchGeneratorDriver::adopt_strip_snapshot`] instead of re-running
-/// the whole strip fill. The row storage's twin is [`RowStripSnapshot`].
+/// the whole strip fill.
 #[cfg(feature = "std")]
 pub(crate) struct StripSnapshot {
     /// The fused head+chain buffer with its split (the pair moves as one;
@@ -624,30 +624,16 @@ pub(crate) struct RowSharedStrip {
     row_heads: Vec<u8>,
 }
 
-/// Captured strip-fill state of a [`MatchGeneratorDriver`] in the row
-/// storage — [`StripSnapshot`]'s twin for the frames whose head verdict
-/// takes the row family: the fields [`RowSharedStrip`] carries after a grid
-/// fill of `[0, upto)`, plus the LDM fill state the remainder continues
-/// from. A stride-aligned cut resumes exactly (see
-/// [`MatchGeneratorDriver::adopt_row_strip_snapshot`]).
-#[cfg(feature = "std")]
-pub(crate) struct RowStripSnapshot {
-    strip: RowSharedStrip,
-    ldm: Option<LdmSnapshot>,
-    /// Absolute stream offset the fill covered.
-    upto: u64,
-}
-
-/// Captured LDM fill state for the windowed capture band (the full-window
-/// population of [`MatchGeneratorDriver::prefix_ldm_window`]): the LDM
-/// table after a sequential fill of `[0, upto)` stopped at a batch-freeze
-/// point. A windowed job adopts it and continues the fill to its own
-/// start — and the adoption is byte-invariant in `upto` while `upto` sits
-/// at or above the job's window base: a freeze-point continuation is
-/// exact, so restoring any covering snapshot and filling the remainder
-/// produces the same table as the from-scratch fill of `[0, start)`. An
-/// adoption below the window base re-arms there, and the re-armed
-/// buckets' insert phase then depends on `upto` (see
+/// Captured LDM fill state for a shared prefix fill: the LDM table after a
+/// sequential fill of `[0, upto)` stopped at a batch-freeze point. Two
+/// builds publish it, the windowed capture band's publisher and the stream
+/// finish tail's shared prefix fill; a job adopts it and continues the
+/// fill to its own start — and the adoption is byte-invariant in `upto`
+/// while `upto` sits at or above the job's window base: a freeze-point
+/// continuation is exact, so restoring any covering snapshot and filling
+/// the remainder produces the same table as the from-scratch fill of
+/// `[0, start)`. An adoption below the window base re-arms there, and the
+/// re-armed buckets' insert phase then depends on `upto` (see
 /// [`MatchGeneratorDriver::windowed_ldm_prefill`]), so the adopter side
 /// pins each job to a snapshot that covers its base — which one is a
 /// lattice pick, never claim timing.
@@ -2617,8 +2603,21 @@ impl MatchGeneratorDriver {
     /// dll100-gated, see dev/negative).
     #[cfg(feature = "std")]
     pub(crate) fn prefill_job_strip(&mut self, data: &[u8], base: u64) {
+        self.prefill_job_strip_fill(data, base, StripFill::Job);
+    }
+
+    /// [`Self::prefill_job_strip`]'s table half: the per-job clear, grid
+    /// fill, gate replay and seed scan, with the LDM state left to the
+    /// shared prefix fill's adopter ([`Self::adopt_strip_ldm`]).
+    #[cfg(feature = "std")]
+    pub(crate) fn prefill_job_strip_ldm(&mut self, data: &[u8], base: u64) {
+        self.prefill_job_strip_fill(data, base, StripFill::DeferredLdm);
+    }
+
+    #[cfg(feature = "std")]
+    fn prefill_job_strip_fill(&mut self, data: &[u8], base: u64, fill: StripFill) {
         self.defer_job_strip_prefill(data, base);
-        self.prefill_window(data, base);
+        self.fill_window_grid(data, base, FillGrid::Strip, fill);
         if matches!(self.params.strategy, Strategy::Opt(_)) {
             let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
             let bound = base + (data.len() as u64).saturating_sub(tree_back);
@@ -2683,19 +2682,6 @@ impl MatchGeneratorDriver {
             tables: self.tables.clone(),
             ldm: self.ldm.as_ref().map(LdmState::snapshot),
             origin: self.head_origin,
-            upto,
-        }
-    }
-
-    /// [`Self::snapshot_strip_fill`] in the row storage (see
-    /// [`RowStripSnapshot`]): valid right after a row strip fill segment or
-    /// a [`Self::strip_fill_continue`] on a row driver.
-    #[cfg(feature = "std")]
-    pub(crate) fn snapshot_row_strip_fill(&self, upto: u64) -> RowStripSnapshot {
-        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        RowStripSnapshot {
-            strip: self.row_strip_snapshot(),
-            ldm: self.ldm.as_ref().map(LdmState::snapshot),
             upto,
         }
     }
@@ -2842,7 +2828,7 @@ impl MatchGeneratorDriver {
 
     /// Continue this driver's own strip fill from `[base, base + from)`
     /// to `[base, data.len())` — the adopter's half of the shared prefix
-    /// fill (see [`StripSnapshot`] and [`RowStripSnapshot`]). No clears,
+    /// fill (see [`StripSnapshot`] and [`LdmPrefixSnapshot`]). No clears,
     /// no seed: exactly the work a from-scratch `prefill_window` over the
     /// longer span would still do after having filled the shorter one,
     /// resumed at a freeze point (see `strip_fill_segment`).
@@ -2963,47 +2949,37 @@ impl MatchGeneratorDriver {
         self.acquire_seed(data, last);
     }
 
-    /// [`Self::adopt_strip_snapshot`] in the row storage: take the
-    /// snapshot's packed table and cycling heads and continue the fill to
-    /// this job's own strip end. The row entries carry absolute positions
-    /// and the heads carry the slot cycling, so an aligned cut resumes
-    /// exactly and the state afterwards is bit-identical to a
-    /// `prefill_window(data, base)` of the same strip.
+    /// Adopt a shared prefix fill's LDM state (see
+    /// [`LdmPrefixSnapshot`]) as this job's strip prefill: `data` is the
+    /// job's whole strip at absolute offset `base`, and its table half
+    /// already ran the stock per-job fill ([`Self::prefill_job_strip_ldm`]).
+    /// The snapshot covers `[0, snap.upto)`, so the fill continues to the
+    /// strip's end and the LDM table afterwards is bit-identical to
+    /// `prefill_window(data, base)`'s.
     #[cfg(feature = "std")]
-    pub(crate) fn adopt_row_strip_snapshot(
-        &mut self,
-        snap: &RowStripSnapshot,
-        data: &[u8],
-        base: u64,
-    ) {
-        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        debug_assert_eq!(self.tables.len(), snap.strip.tables.len());
+    pub(crate) fn adopt_strip_ldm(&mut self, snap: &LdmPrefixSnapshot, data: &[u8], base: u64) {
+        debug_assert!(matches!(
+            self.params.strategy,
+            Strategy::Chain(_) | Strategy::Row(_)
+        ));
+        debug_assert!(snap.upto >= base);
         debug_assert!(snap.upto <= base + data.len() as u64);
-        self.dubt_head = HeadPhase::Off;
-        self.bt_step = BtStepPhase::Off;
-        self.tables.clone_from(&snap.strip.tables);
-        self.row_heads.clone_from_slice(&snap.strip.row_heads);
-        self.gap_start = u64::MAX;
-        self.gate_hold = false;
-        self.strip_parse = true;
+        let Some(ldm) = self.ldm.as_mut() else {
+            unreachable!("same row params arm LDM identically");
+        };
+        ldm.restore(&snap.ldm);
+        self.ldm_deferred = false;
         self.ldm_quiet = 0;
         self.ldm_dead = false;
         self.ldm_canary = 0;
-        match (&mut self.ldm, &snap.ldm) {
-            (Some(ldm), Some(snap_ldm)) => ldm.restore(snap_ldm),
-            (None, None) => {},
-            _ => unreachable!("same row params arm LDM identically"),
+        debug_assert_eq!(ldm.fed(), snap.upto);
+        if data.len() as u64 > snap.upto - base {
+            #[cfg(feature = "job_trace")]
+            let trace_ldm = std::time::Instant::now();
+            ldm.fill(data, base, snap.upto, base + data.len() as u64);
+            #[cfg(feature = "job_trace")]
+            crate::encoding::job_trace::add_adopt_ldm(trace_ldm);
         }
-        // Same uniform-strip collapse as the chain adopter: the remainder
-        // fill below stays on the stock loop.
-        let uniform = strip_is_uniform(data);
-        self.seed_gate_probe(data, uniform);
-        self.strip_fill_continue(data, base, snap.upto - base);
-        if data.len() < HASH_READ {
-            return;
-        }
-        let last = data.len() - HASH_READ;
-        self.acquire_seed(data, last);
     }
 
     /// Reset the incompressibility gate's repeat probe to exactly the

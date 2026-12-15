@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, decode, lever]
 created_at: 2026-12-13T14:43:37.608289528Z
-updated_at: 2026-12-13T17:16:10.151141772Z
+updated_at: 2026-12-13T18:18:00.809935609Z
 ---
 The R142 re-measurement reproduces jsonreal's real-axis deficit in the streaming path alone: bulk straddles parity, all six stream cells trail with no round reversing, `perf stat` reads 6.1 to 6.6 percent more instructions on stream at 0.997 to 1.006 on bulk, and the callgrind split puts the excess in the fused executor's multi-generation instantiation (123.04M against its own bulk loop's 115.32M at zst1, 128.83 against 121.13 at zst3, 112.76 against 106.77 at zst9) while the reference's streaming instantiation is flat against its bulk.
 
@@ -15,3 +15,4 @@ The R143 lane rebuilt every form against one fresh base build in one session and
 The two remaining terms are priced separately: the wrapped match copy at 2.18, 4.88 and 6.11M instructions (0.9 to 2.9 percent of the frame) over 27,125, 65,564 and 82,217 wrapped sequences, 74 to 80 instructions per sequence and 28 per 16-byte trip where the in-generation loop pays 2, short-match heavy enough that a kernel cannot reach the call's price; the reader's staging copy at 4.3, 3.7 and 3.2M instructions (1.8 to 1.5 percent of the frame) at the drain's 1.0 Ir/B.
 
 Reopen condition: a wrap instantiation whose whole-frame stream cut clears the 2 percent wall band, a wrapped-copy kernel that reaches the 74 to 80 instructions per wrapped sequence the call already costs, or a streaming entry that hands the block body over as a slice (barred for a generic `Read` source; takes a source-typed constructor). Tables: docs/src/dev/bench/dec-gap.md '### The R143 re-measurement of the wrap instantiation and the placement band', refusal in docs/src/dev/negative/decoding.md '### The wrap instantiation re-measured against the placement band (R143)'.
+R143 rebuilt the lazy in-branch mapping from the record after its worktree was removed, and the recorded wall win does not reproduce. The arrangement that keeps the loop carrying only `prefix_start` and derives the floor in the wrapped branch reads flat bulk and -0.16 percent stream instructions with a flat wall. The arrangement that adds the recorded +2.0 to +2.3 percent stream class reads +2.87 to +3.10 percent bulk and a uniform -1.1 to -4.9 percent wall across jsonreal, json, text, skewed and dll100, so its control is the whole matrix. The compiler hoists every loop-invariant spelling of the derivation. Reopen on the measured form's exact patch, or on a spelling that reads +2.2 percent stream instructions at flat bulk, then price its control in one wall session.

@@ -1200,6 +1200,26 @@ Per-job spans, microseconds per job. `w1` runs the single-thread fallback (one j
 
 **The lane budget's form is priced and refused (R143).** The residue above was re-measured on the same cell through a same-binary dev latch, `ZSTDX_FILL_LANES=headroom|full|<n>` (`fill_lane_form`): `headroom` is the stock `cores/inflight - 1`, `full` divides the cores over the fills outright, and a number forces that lane count for sweeps. At `w16` the stock form grants one lane per fill and `full` grants two. Six position-balanced rounds of `matrix --mode enc-feed --file bench/big/dll400.raw --level balanced --workers 16` read 262.5 MiB/s median for `headroom` against 261.0 for `full`, and the `job_trace` ladder reads the summed LDM span flat to worse (medians 2529 against 2729 ms over 48 jobs) although the scan term falls 1681 to 1427 ms, because the joiner's serial insert run absorbs it (848 to 1302 ms, 53 percent). Three and four lanes read the same shape, so the wall buys nothing at any width (1497, 1544, 1551 and 1496 ms medians). The cap is priced on the same ladder at `w8`: two lanes cost 11 percent of the per-job prefill and four lanes are inside the spread, so the constant three is the knee. At `w8` both forms resolve the cap, which makes the form inert where the light rows' fills are armed; both armed cells are lane-sensitive the other way, `dll100.fastest.stream-mt8` reading its LDM span at 34.06 ms over ten jobs with the stock three-lane split against 52.95 at two lanes and 65.59 serial, and `dll100.best.stream-mt8` 121.19 ms over eight jobs against 183.84 serial. The form is refused with its mechanism and reopen conditions in [negative MT](../negative/mt-stream.md#the-fill-lane-budget-forms-r143); the latch stays as the instrument.
 
+## The l9 field fill's serial insert run (R143)
+
+Recorded 2026-12-14. The [lane budget forms](../negative/mt-stream.md#the-fill-lane-budget-forms-r143) left the joiner's serial insert run as the term that absorbs a wider scan, and a byte-legal shortening of it as the reopen. This pass decomposes the run into its two streams and prices five forms; all are refused in [negative MT](../negative/mt-stream.md#the-l9-field-fills-serial-insert-run-r143).
+
+The run walks one lane's staged splits in position order, and per hit it makes two random accesses: a read-modify-write of the byte round-robin cursor at `bucket_offsets[hash]` in a 64 KiB array, and an 8-byte store into the 8 MiB bucket table at `16*hash + cursor`. It covers the post-join tail only, because lane zero inserts its share inline while the helpers scan and a one-lane fill interleaves its inserts with its own scan. The ladder is one `job_trace` binary, every form behind an interleaved arm latch, three rounds per arm and the arm order flipped every round, medians of the summed span over the cell's 48 jobs at w16. The stock arm reads 1034.7, 965.8, 917.6 and 938.4 ms medians across the four ladders, which is the box's spread.
+
+| arm | insert run, ms | share of that ladder's stock |
+|---|---:|---:|
+| cursor stream only (table store dropped) | 310 | 30 |
+| table store only (cursor stream dropped) | 831 | 80 |
+| round-robin dead stores trimmed | 1656 / 1509 | 160 / 156 |
+| cursor pass then a bare store pass | 1563 / 1304 | 151 / 135 |
+| cursor-line prefetch, 8 hits ahead | 902 | 93 |
+| cursor-line prefetch, 16 hits ahead | 930 | 96 |
+| bucket-range split over two threads | 945 | 103 |
+| bucket-range split over three threads | 837 | 91 |
+| non-temporal table store | 932 | 99 |
+
+Per job the stock run reads 19 to 22 ms, 3.5 to 4.5 percent of job time at this shape, and its two streams read 17.3 and 6.5 ms, so the drop-one-stream pair's 23.8 closes the stock 21.6 from above. Each table store costs 16.6 ns inside the run against the box's recorded 1.1 to 1.2 ns random-store rate at 16 threads, and each cursor read-modify-write 6.2 ns against an L2 hit. The run's own traffic is 134 MB per fill, 2.3 GB/s over a frame against a 48 GB/s ceiling, so the gap is contention with the sixteen fills' scan lanes sharing the box, which is the absorption the lane-budget ladder recorded from the other side. Every form that removes or reorders work therefore reads flat to worse: the sequence's two streams are irreducible per hit, and any pass that groups the hits per bucket pays the cursor stream's own 6.2 ns per hit before it can save anything.
+
 ## The l9 field fill's second passes (R143)
 
 Recorded 2026-12-14. The [memory bill](#the-l9-field-cells-strip-prefill-memory-bill-r142) bills 157 MiB of walk per fill, 89 of it the seed scan and the gate replay over strip lines the LDM ingest already read. This pass prices what those two passes actually walk and what a single-pass form would save; the three forms are refused in [negative MT](../negative/mt-stream.md#the-l9-field-fills-second-passes-r143).
@@ -1257,3 +1277,26 @@ The retirement wait is the second wrap's lap gate: it ends when the first wave's
 The build is byte-neutral by its own exactness contract (an adoption plus remainder at any LDM freeze point is bit-identical to the stock fill of the same span), so standing it down cannot move a byte, and the dumps confirm it: the stream level-9 ladder at workers 4, 8 and 16 diffs empty, as does the bulk `--all-levels` ladder (98 frames). `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files. The stop is [`SPF_BUILD_ENGAGED`](../../../../crates/zstdx/src/stream/encoder_mt.rs), and the adoption pin is replaced by `spf_finish_tail_build_stands_down`.
 
 The read-pump 32 MiB cells keep their verdict: the build is hidden inside the reach-probe wait there, and a four-round latch A/B reads `json.balanced.stream-mt8` +14 percent, `text` parity and `dll100` +3 percent without it, so no cell loses. The field cell cannot engage the build by construction (any job posted during the write phase makes it ineligible), and its six position-balanced pairs sit inside this window's co-tenant spread (x 1.906 to 1.730 medians at w8, 1.964 to 1.764 at w16, at a load average of 15). The pledged cells stay flat by construction: the pledged grid is `JobGrid::Fixed`, which the build's eligibility rejects.
+
+## The finish-tail build's LDM-only cut (R143)
+
+Recorded 2026-12-14 (R143). The [stand-down](#the-mt-callers-span-and-the-finish-tail-builds-stand-down-r143) left the build at 70 to 152 ms of caller time, so this pass decomposed its own span and landed one byte-identical cut on it: the build shares only the prefix's LDM ingest and leaves every tail job its stock table half.
+
+**Decomposition (pre-cut).** Vehicle: `jobdecomp bench/big/dll100.raw --level balanced --modes stream-mt --hint --iters 2 --workers 16` on the `job_trace` build with the build latched on (`ZSTDX_SPF_BUILD=1`), one payload cell at a time under the box lock, a load average of 13 to 16 from four co-tenant lanes. The build's span is three serial, latency-bound passes over a state whose tables are 20 MiB, and the 0.4 to 0.9 GB/s is their sum against the 64 MiB payload, not one scan:
+
+| term | span | mechanism |
+|---|---:|---|
+| LDM ingest | 35.0 ms | the segmented `fill_to_freeze` walk, one gear lane: 64 MiB of gear scan plus 1.0M round-robin inserts, 1.8 GB/s |
+| grid fill | 101.8 ms | `chain_grid_fill`/`row_grid_fill` over every segment's whole prefix at stride 3, 2.7 to 4.6 ns per newest-wins head-plus-link store (the stock strip fill's block prefetch is `chain_fill_grid`; the builder's resume loop has none) |
+| publish | 211.7 ms | 10 snapshots of the full strip-fill state (chain or row tables plus the LDM table) at 21 ms each: a fresh hugepage mapping, its first touch and its munmap, 0.97 GB/s, not a memcpy |
+| total | 348.5 ms | the same window's stand-down arm reads 600 ms of wall against the engaged arm's 954 |
+
+The table half is pure new serial work: the build cloned the tables at each publication and the adopters then continued their own remainder over the clone, so the serial grid pass bought only the difference between a job's remainder (about 2 MiB of the prefix) and its whole strip.
+
+**The cut.** The chain and row table halves are position-pure over the job's own strip, so the build now publishes `LdmPrefixSnapshot`s only (8.5 MiB each) and every adopting job runs its stock `prefill_job_strip`'s table half (`prefill_job_strip_ldm`) before it continues the adopted LDM state from the freeze point (`adopt_strip_ldm`, the `JobSpf::StripLdm` arm). The publication schedule, the freeze points and the pick rule are unchanged. The output is byte-identical: the stream level-9 ladder at workers 4, 8 and 16 (`ZSTDX_SPF_BUILD=1` against `=0`) and both full-ladder dumps against a main binary diff empty.
+
+**Post-cut spans** (`jobdecomp ... --hint --iters 3`, six position-alternating rounds a side; medians of each invocation's timed iteration): 77.8 ms at w8 and 140.6 at w16. The LDM ingest stays 30.9 and 30.4 ms; the publish is now 47 and 110 ms for 5 and 10 snapshots (0.77 to 0.9 GB/s, unchanged per byte) and is the build's largest term. The adopters' LDM remainders read 7.5 and 20.2 ms summed over the cell's 8 and 16 jobs (0.9 to 1.3 ms per adopting job), and their own table halves are back on their stock spans: the row-store field cell's per-job grid fill reads the stand-down's 35 ms.
+
+**The latch A/B** (`ZSTDX_SPF_BUILD=1` engaged against `=0` stand-down, six position-alternating rounds a side, `--parallel 1`, medians of the three-iteration mean wall, the same heavy window): the field cell still loses. `dll100 l9 w8` reads 576.0 against 489.8 ms (174 against 204 MiB/s) and `dll100 l9 w16` 592.7 against 483.8 (169 against 207). The read-pump cells the prefill was landed for read parity: `json.balanced.stream-mt8` 328.5 against 322.5 ms per cell invocation (97.5 against 99.3 MiB/s) and `text.balanced.stream-mt8` 530 against 488, both inside the co-tenant spread.
+
+**Why the cut cannot reach the field cell's makespan.** Six of the 16 tail jobs start past the 64 MiB overlap, so their strips are the mid-stream `[start - 64 MiB, start)` and they keep their stock 64 MiB LDM fill; they set the makespan. The build shortens only the ten prefix jobs' fills (about 1.0 GiB of summed LDM ingest deleted), and the caller pays the build's whole span before the posts, so the wall only follows the mid-stream jobs. The build pays on a shape where every job is a prefix, which the 32 MiB read-pump cells are; there the publish's per-snapshot mapping is what stays between the cut and a win.

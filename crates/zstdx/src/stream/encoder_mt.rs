@@ -151,9 +151,8 @@ use crate::{
         match_generator::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
-            MatchGeneratorDriver, OptStripFill, RowStripSnapshot, SPF_MIN_PREFIX, SPF_SEG,
-            StripSnapshot, bt_domain_class, far_repeat_dominant, fast_row_screen_pending,
-            ldm_head_parses,
+            MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG, bt_domain_class,
+            far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
@@ -432,48 +431,40 @@ struct KeepOutcome {
 }
 
 /// Whether the finish tail's shared prefix fill engages (see
-/// `MtEncoderCore::build_spf`). Its serial fill prices faster per byte than
-/// the nested per-job fills it deletes, so it stands down; the wall A/B and
-/// the reopening condition are in `docs/src/dev/negative/mt-stream.md`.
+/// `MtEncoderCore::build_spf`). Its serial LDM fill plus the publish's
+/// table mappings price above the nested per-job fills it deletes, so it
+/// stands down; the wall A/B, the per-term decomposition and the reopening
+/// condition are in `docs/src/dev/negative/mt-stream.md`.
 const SPF_BUILD_ENGAGED: bool = false;
 
-/// The finish tail's published prefix snapshot in the frame's storage
-/// form (see `mt::plain_job_balanced_store`): the chain rows'
-/// [`StripSnapshot`], or the row family's [`RowStripSnapshot`] once the
-/// frame's verdict takes the row twin. The build and the adoption carry
-/// the same form, so a job's parse always runs the tables it was filled
-/// with.
-enum SpfSnapshot {
-    Chain(StripSnapshot),
-    Row(RowStripSnapshot),
-}
-
-/// The plan's snapshot at `upto`, in the storage form the builder's state
-/// resolved (`row`: the frame head took the row twin).
-fn spf_snapshot(state: &CompressState<MatchGeneratorDriver>, row: bool, upto: u64) -> SpfSnapshot {
-    if row {
-        SpfSnapshot::Row(state.matcher.snapshot_row_strip_fill(upto))
-    } else {
-        SpfSnapshot::Chain(state.matcher.snapshot_strip_fill(upto))
-    }
+/// Dev override of [`SPF_BUILD_ENGAGED`] (`ZSTDX_SPF_BUILD=0|1`), parsed
+/// once: the stand-down's wall A/B runs both arms from one binary.
+fn spf_build_engaged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("ZSTDX_SPF_BUILD").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => SPF_BUILD_ENGAGED,
+    })
 }
 
 /// The finish tail's shared prefix fill (see `MtEncoderCore::build_spf`):
-/// the serial build's snapshots, published at LDM batch-freeze boundaries
-/// as the fill crosses each prefix job's start. One state fills the whole
-/// prefix chain `[0, s_max)` once — every tail job then adopts the newest
+/// the serial build's LDM snapshots, published at LDM batch-freeze
+/// boundaries as the fill crosses each prefix job's start. One state fills
+/// the whole prefix chain `[0, s_max)`'s LDM half once — every tail job
+/// then runs its own stock table half over its strip, adopts the newest
 /// published snapshot at or below its own start and fills only the short
-/// remainder, instead of each stock-filling its own nested whole-prefix
-/// strip. The build runs in the frame's storage form, so a snapshot
-/// carries the tables and cycling heads of the row its adopters parse
-/// with. Which freeze point a job adopts is pure scheduling: an adoption
-/// plus remainder at any freeze point is bit-identical to the stock fill
-/// of the same span (the r8 exactness contract), so the published set
-/// never reaches the bytes.
+/// LDM remainder, instead of each stock-filling its own nested
+/// whole-prefix strip. The chain and row storage twins fill their tables
+/// position-purely over the strip, which the jobs do themselves: only the
+/// LDM ingest is shared. Which freeze point a job adopts is pure
+/// scheduling: an adoption plus remainder at any freeze point is
+/// bit-identical to the stock fill of the same span (the r8 exactness
+/// contract), so the published set never reaches the bytes.
 struct SpfPlan {
-    /// Snapshots in publication (= fill) order: `(freeze point, tables)`.
-    /// Strictly ascending in the freeze point.
-    snapshots: Vec<(u64, Arc<SpfSnapshot>)>,
+    /// Snapshots in publication (= fill) order: `(freeze point, LDM
+    /// state)`. Strictly ascending in the freeze point.
+    snapshots: Vec<(u64, Arc<LdmPrefixSnapshot>)>,
     /// Largest job start whose strip is the whole prefix `[0, start)`: the
     /// overlap at plan build. A job starting beyond it carries a
     /// mid-stream strip `[start - overlap, start)` whose stock fill starts
@@ -486,7 +477,7 @@ impl SpfPlan {
     /// The snapshot the tail job starting at `start` (strip `[0, start)`
     /// when a prefix) adopts instead of filling its whole strip: the
     /// newest published at or below `start`, if one exists.
-    fn pick(&self, start: u64) -> Option<Arc<SpfSnapshot>> {
+    fn pick(&self, start: u64) -> Option<Arc<LdmPrefixSnapshot>> {
         if start > self.prefix_end {
             return None;
         }
@@ -503,7 +494,7 @@ impl SpfPlan {
 /// `PrefixPlan::SelfFill` split, ported verbatim.
 enum JobSpfStream {
     None,
-    Whole(Arc<SpfSnapshot>),
+    Whole(Arc<LdmPrefixSnapshot>),
     /// [`JobSpf::Windowed`] with no snapshot: `windowed_ldm_prefill`
     /// fills `[start - window, start)` from zero.
     Windowed,
@@ -1179,17 +1170,14 @@ fn run_claimed_job(
             } else {
                 let state = state.get_or_insert_with(take_pooled_state);
                 match spf {
-                    // Adopt the shared prefix snapshot: reset and gates as
-                    // any job's, then continue the fill to this job's own
-                    // strip end instead of re-running its whole prefix.
-                    // The snapshot's form is the frame's storage verdict
-                    // (the build's own), so the reset takes the head
-                    // sample exactly on the row twin.
+                    // Adopt the shared prefix fill's LDM state: reset and
+                    // gates as any job's, the stock table half over this
+                    // job's own strip, then the LDM continuation from the
+                    // snapshot's freeze point instead of re-running the
+                    // whole prefix's ingest. The tables are the job's own,
+                    // so the reset takes the frame's head sample as a
+                    // stock job's does.
                     JobSpfStream::Whole(snap) => {
-                        let (spf, head): (JobSpf<'_>, &[u8]) = match snap.as_ref() {
-                            SpfSnapshot::Chain(snap) => (JobSpf::Whole(snap), &[]),
-                            SpfSnapshot::Row(snap) => (JobSpf::Row(snap), bal_head),
-                        };
                         prepare_job_state(
                             state,
                             job.level,
@@ -1198,7 +1186,7 @@ fn run_claimed_job(
                             *ldm,
                             *first as u64,
                             job.ldm_mode,
-                            head,
+                            bal_head,
                             job.bt_domain,
                             job.opt_fill,
                         );
@@ -1212,7 +1200,7 @@ fn run_claimed_job(
                             *first,
                             Vec::new(),
                             *overlap,
-                            spf,
+                            JobSpf::StripLdm(snap.as_ref()),
                             0,
                         )
                     },
@@ -4063,14 +4051,13 @@ impl MtEncoderCore {
     /// `burst_jobs` whole windows — so at finish every tail job would
     /// prefill its own whole-prefix strip [0, start): nested prefixes,
     /// redundant fills jobdecomp put at ~84% of the tail's summed job
-    /// time. Instead one state fills the median tail boundary's prefix
-    /// once, and the tail jobs share it (the median job continues on the
-    /// pre-built state; the jobs above adopt a snapshot and fill only
-    /// their remainder; the jobs below keep the stock path — their
-    /// strips are the small half). Every fill loop is position-ordered
-    /// over position-indexed or newest-wins state, so the incremental
-    /// fill is bit-identical to the stock per-job fills and the frame
-    /// bytes cannot change.
+    /// time. Instead one state fills the LDM half of the whole prefix
+    /// `[0, s_max)` once, and the prefix jobs adopt the newest snapshot at
+    /// or below their start and fill only the short remainder. The table
+    /// halves are the jobs' own stock fills: they are position-ordered over
+    /// position-indexed or newest-wins state, so the incremental LDM fill
+    /// is bit-identical to the stock per-job fills and the frame bytes
+    /// cannot change.
     ///
     /// The build fills in bounded segments, polling the probe donation
     /// between them: a shrink verdict retires the build immediately (its
@@ -4082,7 +4069,7 @@ impl MtEncoderCore {
     /// donation wait drained during the write phase the whole build would
     /// otherwise land on the finish tail built-to-be-dropped.
     fn build_spf(&mut self, hi: u64) -> Option<SpfPlan> {
-        if !SPF_BUILD_ENGAGED {
+        if !spf_build_engaged() {
             return None;
         }
         // Eligibility: the growing grid with nothing posted yet (every
@@ -4144,20 +4131,16 @@ impl MtEncoderCore {
         // fills are the cheaper schedule).
         let med = starts[starts.len() / 2];
         let s_max = *starts.last().unwrap();
-        // The frame's storage verdict decides the build's form, exactly as
-        // it decides every job's: the row twin's fill writes the packed row
-        // tables, the chain's the head/chain pair (see
-        // `mt::plain_job_balanced_store`).
+        // The frame's storage verdict arms the builder's state exactly as
+        // it arms every job's (see `mt::plain_job_balanced_store`), so the
+        // LDM geometry and arming are the adopters' own.
         let bal_head = self.frame_bal_head();
-        let row_store = bal_head.is_some();
         let head = bal_head.as_deref().unwrap_or(&[]);
         let mut state = take_pooled_state();
         // The pooled take clears the switch to Auto; re-reset with the
         // frame's so the build parses exactly as the adopting jobs do
         // (identical under Auto; Enable's strip fills arm the split pass
-        // like the jobs they serve; Disable never reaches a build). The
-        // frame's head sample rides the same preparation, so the builder
-        // runs the storage form its adopters parse with.
+        // like the jobs they serve; Disable never reaches a build).
         prepare_job_state(
             &mut state,
             self.level,
@@ -4193,7 +4176,7 @@ impl MtEncoderCore {
         let publish =
             matches!(self.far_class, FarClass::Alive) || !self.far_screens_dead(ReachChoice::Keep);
         let mut upto = 0u64;
-        let mut snapshots: Vec<(u64, Arc<SpfSnapshot>)> = Vec::new();
+        let mut snapshots: Vec<(u64, Arc<LdmPrefixSnapshot>)> = Vec::new();
         loop {
             if self
                 .probe_wait
@@ -4257,14 +4240,18 @@ impl MtEncoderCore {
                     .iter()
                     .any(|&s| s > upto && s <= upto + SPF_PUBLISH_LOOK)
             {
-                snapshots.push((upto, Arc::new(spf_snapshot(&state, row_store, upto))));
+                snapshots.push((upto, Arc::new(state.matcher.ldm_snapshot(upto))));
             }
             let soft = (upto + SPF_SEG).min(s_max);
-            let Some(freeze) =
+            #[cfg(feature = "job_trace")]
+            let trace_ldm = std::time::Instant::now();
+            let freeze =
                 state
                     .matcher
-                    .strip_fill_segment(&self.input()[..cap as usize], 0, upto, soft)
-            else {
+                    .ldm_fill_segment(&self.input()[..cap as usize], 0, upto, soft);
+            #[cfg(feature = "job_trace")]
+            crate::encoding::job_trace::add_spf_ldm(trace_ldm);
+            let Some(freeze) = freeze else {
                 // No freeze before the cap: not a shape the snapshot can
                 // be cut at; the tail jobs keep their stock fills (any
                 // snapshots already published would be exact, but a build
@@ -4292,7 +4279,7 @@ impl MtEncoderCore {
         // below snapshot, or none exists and that job keeps a longer
         // remainder).
         if upto <= s_max {
-            snapshots.push((upto, Arc::new(spf_snapshot(&state, row_store, upto))));
+            snapshots.push((upto, Arc::new(state.matcher.ldm_snapshot(upto))));
         }
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_spf_build(trace_spf);
@@ -4445,7 +4432,7 @@ impl MtEncoderCore {
         start: u64,
         end: u64,
         last_frame_block: bool,
-        spf: Option<Arc<SpfSnapshot>>,
+        spf: Option<Arc<LdmPrefixSnapshot>>,
     ) {
         debug_assert!(self.pos >= end);
         // The far-class screen lands with the first post (the probe

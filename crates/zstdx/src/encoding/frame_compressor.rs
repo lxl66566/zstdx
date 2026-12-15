@@ -8,7 +8,7 @@ use std::sync::Mutex;
 #[cfg(feature = "std")]
 use super::ldm::LdmSeq;
 #[cfg(feature = "std")]
-use super::match_generator::{LdmPrefixSnapshot, RowSharedStrip, RowStripSnapshot, StripSnapshot};
+use super::match_generator::{LdmPrefixSnapshot, RowSharedStrip, StripSnapshot};
 use super::{
     Matcher,
     block_enc::compressed::DictEntropy,
@@ -980,11 +980,12 @@ pub(crate) fn compress_job_blocks(
 pub(crate) enum JobSpf<'a> {
     None,
     Whole(&'a StripSnapshot),
-    /// [`Self::Whole`] in the row storage (see `RowStripSnapshot`): the
-    /// frame's head verdict took the row twin, so the shared fill's tables
-    /// and cycling heads are the row family's.
-    Row(&'a RowStripSnapshot),
     Windowed(Option<&'a LdmPrefixSnapshot>),
+    /// The stream finish tail's LDM-only adoption (see [`LdmPrefixSnapshot`]):
+    /// the shared build filled the whole prefix's LDM state once, and the job
+    /// runs its own stock table half over the same span and continues the
+    /// LDM fill from the snapshot's freeze point.
+    StripLdm(&'a LdmPrefixSnapshot),
     /// The serial LDM feed's published span for this job (the opt rows'
     /// far class, see `mt::compress_slice_mt`): the job consumes the
     /// published candidates instead of running its own restarted LDM
@@ -1102,17 +1103,11 @@ pub(crate) fn compress_job_blocks_inner(
                 .matcher
                 .adopt_strip_snapshot(snap, &src[strip..job.start], strip as u64);
         },
-        JobSpf::Row(snap) => {
-            state
-                .matcher
-                .adopt_row_strip_snapshot(snap, &src[strip..job.start], strip as u64);
-        },
         JobSpf::Windowed(snap) => {
             if start_cursor <= job.start {
                 state
                     .matcher
-                    .prefill_job_strip_chain(&src[strip..job.start], strip as u64);
-                // The job's clamped window span: an adopted snapshot
+                    .prefill_job_strip_chain(&src[strip..job.start], strip as u64); // The job's clamped window span: an adopted snapshot
                 // continues its fill (a snapshot older than the window
                 // base re-arms there — same candidates, see
                 // `windowed_ldm_prefill`), and without one the cold fill
@@ -1128,6 +1123,16 @@ pub(crate) fn compress_job_blocks_inner(
                     snap,
                     origin,
                 );
+            }
+        },
+        JobSpf::StripLdm(snap) => {
+            if start_cursor <= job.start {
+                state
+                    .matcher
+                    .prefill_job_strip_ldm(&src[strip..job.start], strip as u64);
+                state
+                    .matcher
+                    .adopt_strip_ldm(snap, &src[strip..job.start], strip as u64);
             }
         },
         JobSpf::None => {
