@@ -268,6 +268,8 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     let idx = pos.idx();
     let pos_abs = pos.abs();
     let win_base = pos.base();
+    #[cfg(feature = "scan_census")]
+    census::add(census::Ev::RowSearches, 1);
     let row = t.row_base::<ROW_LOG>(hash);
     let tag = (hash & ROW_TAG_MASK) as u8;
     let mut matches = row_match_mask::<ROW_LOG>(row, tag);
@@ -341,6 +343,8 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
         cands[n].write(cand);
         n += 1;
         remaining -= 1;
+        #[cfg(feature = "scan_census")]
+        census::add(census::Ev::RowCands, 1);
     }
     // Phase 2: verify the collected candidates (their loads are in
     // flight from the phase-1 prefetches).
@@ -365,8 +369,12 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
         if !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
             && read4(win, cand + probe) == read4(win, idx + probe)
         {
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowGates, 1);
             let ml = extend_match(win, idx, cand);
             if ml > best_len {
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::RowImproves, 1);
                 best_len = ml;
                 best_cand = cand;
                 probe = ml - 3;
@@ -392,6 +400,8 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
 /// behind its own cold-line stores) and L2-resident at the row count.
 #[inline(always)]
 pub(super) fn row_insert<const ROW_LOG: u32>(t: RowHandle, hash: u32, abs: u64) {
+    #[cfg(feature = "scan_census")]
+    census::add(census::Ev::RowIns, 1);
     let hp = t.head_ptr(hash);
     // SAFETY: the head byte read/write is the row's own (head_ptr's
     // contract); the slot masks to the row width and the entry store
@@ -408,6 +418,8 @@ pub(super) fn row_insert<const ROW_LOG: u32>(t: RowHandle, hash: u32, abs: u64) 
 /// pair.
 #[inline(always)]
 pub(super) fn row_insert_fill<const ROW_LOG: u32>(t: RowHandle, hash: u32, abs: u64) {
+    #[cfg(feature = "scan_census")]
+    census::add(census::Ev::RowFill, 1);
     row_insert::<ROW_LOG>(t, hash, abs);
 }
 

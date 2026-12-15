@@ -8,6 +8,11 @@ use super::MIN_MATCH;
 /// exponent in ~bits. Repcode incumbents price 0.
 #[inline(always)]
 pub(super) fn price_of(idx: usize, cand: usize) -> i32 {
+    #[cfg(feature = "scan_census")]
+    crate::encoding::match_generator::census::add(
+        crate::encoding::match_generator::census::Ev::PriceOf,
+        1,
+    );
     ((idx - cand + 1) as u32).ilog2() as i32
 }
 
@@ -64,7 +69,16 @@ pub(crate) fn pays_for_offset_lit(
     for &b in &win[idx..idx + k] {
         cost += lit_lens[b as usize] as usize;
     }
-    cost * ml >= price * k
+    let pays = cost * ml >= price * k;
+    #[cfg(feature = "scan_census")]
+    {
+        use crate::encoding::match_generator::census::{self, Ev};
+        census::add(Ev::OffsetGate, 1);
+        if !pays {
+            census::add(Ev::OffsetGateReject, 1);
+        }
+    }
+    pays
 }
 
 /// The lazy walk's displaced-literal value of a match: the bits the match

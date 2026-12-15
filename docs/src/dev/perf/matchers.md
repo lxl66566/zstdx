@@ -2856,3 +2856,46 @@ The skip is inert on `json` (its head resolves `BalancedStore::Chain`, so no row
 **Re-attribution: the `price_of` row is the whole `price.rs` share.** The [offset-price record](../negative/matchers.md#the-level-9-rows-offset-price-is-at-its-floor-r146-priceof) splits that row on the same 8 MiB prefix: the offset log `ilog2(offset + 1)` is 6.3 Ir per search and the offset-pays gate 3.7, so the pair is 10.1 per search where this table sizes it at 29.9, and its removal ceiling, measured by ablation, is 1.13 percent of the whole encode. The rest of the row is `lit_value` at 4.2 and the inlined block's moves at 2.7, the literal-value model the walk needs to make the same decisions. The row's number stands as the `price.rs` file share under a `--profile bench` build (25.3 per search), not as the offset log alone, and the tag-mask row is that layout's price whose alternative is already refused in the [level-6 record](../negative/matchers.md#the-level-6-row-bands-4-byte-entry-is-at-its-floor-r146).
 
 Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-ll/build cargo build --release -j 3 -p zstdx-bench` for the timing binary and the same with `--features scan_census` for the probe; `valgrind --tool=callgrind --cache-sim=no --branch-sim=no` over `prof enc 9 1` on `head -c 8388608 bench/corpus/<shape>.raw` and over `zstd -9 -T1 -q -f -c` on the same prefix, with the reference's call count read from the `cfn=(N) ZSTD_RowFindBestMatch_noDict_5_4` `calls=` fields; `perf stat -e instructions,cycles` over `prof enc 9 1` and `zstd -9 -T1 -c` for the 32 MiB cells.
+
+### The scan census harness: the insert path against the search path (R146, parityscore)
+
+Four R146 lanes hand-built a `scan_census` counter patch for one question each (Best-tier compare volume, row phase-1 per-candidate cost, level-9 per-search split, level-6 probe attribution) and every patch was reverted, so this round folded the counter set into the compiled-out `scan_census` feature and used it once. The additions are test-and-tooling only: no encoder branch moves, and the feature-off release binary emits the same frames as the base commit. Where this page quotes a wall ratio, it is `AbReport::print`'s zstdx-over-libzstd duration ratio, so x > 1 is our deficit; the tables in this section carry no wall ratio.
+
+**Interface.** The counters live in `crates/zstdx/src/encoding/match_generator/census.rs` behind `#[cfg(feature = "scan_census")]`, with the row sites in `parse_row.rs`, the price sites in `price.rs` and the DUBT compare sites in `dubt.rs`. Build with `CARGO_TARGET_DIR=<dir> cargo build --release -j 3 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <level> <iters> <file...>` prints one `census <path>:` block per file and resets the counters after each file. The report lines and what each field counts:
+
+| line | fields |
+|---|---|
+| `census blocks=...` | the existing fast-family scan block, per-pair and per-sequence means (unchanged) |
+| `census row:` | `searches` row-search calls including lazy steps, `cands` phase-1 admitted candidates, `cands/search`, `gates/search` collected candidates whose 4-byte beat check passed (extend calls), `improves/search` candidates that extended the best, `ins` every `row_insert` (scan and block-start paths), `fill` `row_insert_fill` (covered fill, LDM catch-up, rep continuation), `scan_ins/search` = `(ins - fill) / searches`, `fill/scan` |
+| `census dubt:` | `searches` `find_best_inner` entries, `sorts/search` `insert_dubt1` batch-sort descents, `desc/search` sorted-descent compares, `rep/search` repcode-probe compares |
+| `census cmp:` | per-site mean resolved length `ml`, inherited prefix `start`, `verified = ml - start`, `lt4` calls resolving inside four bytes; `sortcmp/search` is the batch sort's compare count per search |
+| `census sort:` | the batch-sort resolved-length histogram in bands [0,4), [4,8), [8,16), [16,32), [32,64), [64,inf) and the summed bytes per band |
+| `census price:` | `price_of` calls, `pays_for_offset_lit` calls, and its rejects (rep hits count as calls and never reject) |
+
+The counters are relaxed atomics, so a census build is for one single-threaded pass and never for timing; they add about 3 percent of the instructions and must stay out of every timing binary. The feature is a no-op codegen-wise: a base binary at `ee0da7bf` and a feature-off build of this tree dump `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) with an empty `diff -r`.
+
+**The level-6 and level-9 cells, full payload.** Counts per named cell: 32 MiB bulk single-thread for `textreal` and `json`, one 100 MiB frame for `dll100` (`bench/big/dll100.raw`). `scan ins` = `ins - fill`; `price/search` = `price_of / searches`; the gate reject share is of the gate calls.
+
+<!-- prettier-ignore -->
+| cell | searches | cands/search | gates/search | scan ins/search | fill ins | price/search | gate/search | gate rejects |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal.l6 | 8,757,162 | 4.87 | 1.070 | 0.563 | 31,229,887 | 0.770 | 0.380 | 40,290 (1.2%) |
+| textreal.l9 | 11,009,095 | 10.05 | 1.367 | 0.357 | 31,530,105 | 0.870 | 0.276 | 82,038 (2.7%) |
+| json.l6 | 5,831,390 | 2.00 | 0.931 | 0.594 | 28,503,968 | 0.581 | 0.324 | 819,401 (43.4%) |
+| dll100.l9 | 17,867,456 | 3.68 | 0.778 | 0.548 | 47,984,604 | 0.541 | 0.164 | 66,207 (2.3%) |
+
+The level-9 cells run `price_of` on 0.87 and 0.54 of their searches and the offset gate on 0.28 and 0.16; at level 6 the prose cell gate is on 0.38 of searches, while `json.l6` rejects 43.4 percent of its gates, which is the lazy band's literal-price filter doing the work the prose cells do not need.
+
+**The insert path against the search path.** Instruction attribution is callgrind over an 8 MiB prefix per cell, on a build of this tree **without** the feature so the atomics do not inflate the count (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -j 3 -p zstdx-bench`), one `prof enc <level> 1` pass per cell and `callgrind_annotate --inclusive=no --auto=yes --threshold=100`. Sum the annotated self costs of the search path (`row_match_mask`, `row_search`/`row_search_cap`, the `head` lookup) and of the insert path (`row_entry`, `head_ptr`, `row_insert`, and the covered fill's loop control in `RowEmit::emit`); the shared `row_hash_at` inlined lines are excluded from both, and the parse-body denominator is every `parse_row.rs` self line plus callgrind's `<counts for unidentified lines>` row, so it equals the function's own self cost. Line ranges at this commit: search 175-201, 223-394 and 115-121; insert 157-160, 126-133, 402-418 and 546-560.
+
+<!-- prettier-ignore -->
+| cell (8 MiB) | search Ir/search | insert Ir/insert | insert/search | insert share of search+insert | insert share of parse body | search share of parse body | phase-1 Ir/cand |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| textreal.l6 | 118.9 | 14.2 | 0.488 | 32.8% | 19.0% | 39.0% | 15.1 |
+| textreal.l9 | 200.5 | 14.3 | 0.223 | 18.2% | 11.9% | 53.2% | 14.5 |
+| json.l6 | 70.6 | 13.8 | 1.069 | 51.7% | 28.7% | 26.8% | 16.7 |
+| dll100.l9 | 84.6 | 13.6 | 0.384 | 27.8% | 15.2% | 39.5% | 15.8 |
+
+**Reading.** The insert path is a roughly constant 13.6 to 14.3 Ir per stored entry across every cell and level, and it is cheaper than the search on three of the four cells: at `textreal.l6` it is 0.49 of the search's instructions, at `textreal.l9` 0.22 and at `dll100.l9` 0.38. Only `json.l6` inverts the ratio, where the search finds 2.00 candidates per call and the insert path pays the fixed per-entry price 1.07 times over. The level-6 to level-9 step lengthens the search per call from 118.9 to 200.5 Ir on prose while the entry store stays flat, so the level-9 deficit sits in the search's per-search work, not in the insert path. The phase-1 collection is also flat across the cells at 14.5 to 16.7 Ir per collected candidate, so it is a level-6-and-9 constant rather than a level-9-only term. The harness answers the four lanes' questions with one build: compare volumes and the sort histogram from `census dubt`/`census cmp`/`census sort`, the per-candidate phase-1 price from `cands` and the callgrind ranges, the per-search split from `census row`, and the level-9 `price_of`/gate volume from `census price`.
+
+Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-sc/census cargo build --release -j 3 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <level> 1 bench/corpus/<shape>.raw` and `zstdx-bench prof enc 9 1 bench/big/dll100.raw`; the Ir split build is the same tree without the feature and with `RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`, run under `valgrind --tool=callgrind --cache-sim=no --branch-sim=no` over an 8 MiB `head -c 8388608` prefix. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.

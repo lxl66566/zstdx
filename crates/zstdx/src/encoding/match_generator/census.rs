@@ -1,9 +1,12 @@
-//! Event counters for the fast-family scan census (`scan_census` feature).
+//! Event counters for the encoder's scan, row, tree-compare and price
+//! attribution (`scan_census` feature).
 //!
 //! Every counter is a relaxed atomic incremented once per event, so the
 //! census build is meant for one single-threaded block scan, never for timing.
 //! [`report`] prints the table; the class totals are paired with callgrind's
-//! per-symbol instruction attribution in the documentation.
+//! per-line instruction attribution in docs/src/dev/perf/matchers.md ("The
+//! scan census harness"), which also records the recipe. A new attribution
+//! question belongs in this module rather than in a throwaway patch.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -89,6 +92,30 @@ pub enum Ev {
     MissPairs,
     /// Summed pair advance in positions (the miss ramp's step included).
     StepSum,
+    /// Row-family scans entered (`row_search`, including the lazy steps).
+    RowSearches,
+    /// Row phase-1 candidates admitted into the collection buffer.
+    RowCands,
+    /// Collected candidates whose four-byte beat check passed (extend calls).
+    RowGates,
+    /// Collected candidates that extended the running best.
+    RowImproves,
+    /// Packed-entry stores through `row_insert` (scan and block-start paths).
+    /// Scan-only = this minus [`Ev::RowFill`].
+    RowIns,
+    /// Packed-entry stores through `row_insert_fill` (covered fill, LDM
+    /// catch-up and rep continuation).
+    RowFill,
+    /// DUBT searches entered.
+    DubtSearches,
+    /// DUBT batch-sort descents (one per unsorted-chain candidate).
+    DubtSorts,
+    /// `price_of` calls.
+    PriceOf,
+    /// `pays_for_offset_lit` calls.
+    OffsetGate,
+    /// `pays_for_offset_lit` calls that rejected the match.
+    OffsetGateReject,
     /// Marker past the last counted class: `COUNTS` sizes off its
     /// discriminant, so a new variant must land above it and the array
     /// follows at compile time instead of indexing out of bounds at
@@ -99,6 +126,32 @@ pub enum Ev {
 const N: usize = Ev::Last as usize;
 
 static COUNTS: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+/// The three DUBT compare sites the Best tier prices.
+#[derive(Clone, Copy, Debug)]
+pub enum CmpSite {
+    /// `insert_dubt1`'s budgeted batch-sort descent.
+    Sort,
+    /// `find_best_inner`'s sorted descent.
+    Descent,
+    /// The repcode probe's compare in `find_best_inner`.
+    Rep,
+}
+
+const CMP_SITES: usize = CmpSite::Rep as usize + 1;
+
+static CMP_CALLS: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
+static CMP_ML: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
+static CMP_START: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
+static CMP_LT4: [AtomicU64; CMP_SITES] = [const { AtomicU64::new(0) }; CMP_SITES];
+
+/// Batch-sort compare-length bands: [0, 4), [4, 8), [8, 16), [16, 32),
+/// [32, 64), [64, inf).
+const SORT_BOUNDS: [u64; 6] = [4, 8, 16, 32, 64, u64::MAX];
+
+static SORT_BAND: [AtomicU64; SORT_BOUNDS.len()] = [const { AtomicU64::new(0) }; SORT_BOUNDS.len()];
+static SORT_BYTES: [AtomicU64; SORT_BOUNDS.len()] =
+    [const { AtomicU64::new(0) }; SORT_BOUNDS.len()];
 
 /// Repcode candidate-distance histogram bounds in window bytes. The buckets
 /// separate the offset classes the prefilter's candidate load can hold: L1d
@@ -134,6 +187,24 @@ pub fn rep_dist(dist: u64, hit: bool) {
 #[inline]
 pub fn add(ev: Ev, n: u64) {
     COUNTS[ev as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Record one `site` compare of resolved length `ml` starting from the
+/// inherited prefix `start`.
+#[inline]
+pub fn cmp(site: CmpSite, ml: u64, start: u64) {
+    let i = site as usize;
+    CMP_CALLS[i].fetch_add(1, Ordering::Relaxed);
+    CMP_ML[i].fetch_add(ml, Ordering::Relaxed);
+    CMP_START[i].fetch_add(start, Ordering::Relaxed);
+    if ml < 4 {
+        CMP_LT4[i].fetch_add(1, Ordering::Relaxed);
+    }
+    if matches!(site, CmpSite::Sort) {
+        let band = SORT_BOUNDS.partition_point(|&b| b < ml);
+        SORT_BAND[band].fetch_add(1, Ordering::Relaxed);
+        SORT_BYTES[band].fetch_add(ml, Ordering::Relaxed);
+    }
 }
 
 /// Print every counter with its per-pair and per-sequence mean, then reset.
@@ -206,7 +277,82 @@ pub fn report() {
         REP_HIT_DIST[3].load(Ordering::Relaxed),
         REP_HIT_DIST[4].load(Ordering::Relaxed),
     );
+    let row_searches = get(Ev::RowSearches).max(1);
+    let row_ins = get(Ev::RowIns);
+    let row_fill = get(Ev::RowFill);
+    std::println!(
+        "census row: searches={} cands={} cands/search={:.2} gates/search={:.3} \
+         improves/search={:.3} ins={} fill={} scan_ins/search={:.3} fill/scan={:.2}",
+        get(Ev::RowSearches),
+        get(Ev::RowCands),
+        get(Ev::RowCands) as f64 / row_searches as f64,
+        get(Ev::RowGates) as f64 / row_searches as f64,
+        get(Ev::RowImproves) as f64 / row_searches as f64,
+        row_ins,
+        row_fill,
+        row_ins.saturating_sub(row_fill) as f64 / row_searches as f64,
+        row_fill as f64 / row_ins.saturating_sub(row_fill).max(1) as f64,
+    );
+    let dubt_searches = get(Ev::DubtSearches).max(1);
+    let site_mean = |site: CmpSite| -> (f64, f64) {
+        let i = site as usize;
+        let calls = CMP_CALLS[i].load(Ordering::Relaxed).max(1);
+        (
+            CMP_ML[i].load(Ordering::Relaxed) as f64 / calls as f64,
+            CMP_START[i].load(Ordering::Relaxed) as f64 / calls as f64,
+        )
+    };
+    let (sort_ml, sort_start) = site_mean(CmpSite::Sort);
+    let (desc_ml, desc_start) = site_mean(CmpSite::Descent);
+    let (rep_ml, rep_start) = site_mean(CmpSite::Rep);
+    std::println!(
+        "census dubt: searches={} sorts/search={:.3} desc/search={:.3} rep/search={:.3}",
+        get(Ev::DubtSearches),
+        get(Ev::DubtSorts) as f64 / dubt_searches as f64,
+        CMP_CALLS[CmpSite::Descent as usize].load(Ordering::Relaxed) as f64 / dubt_searches as f64,
+        CMP_CALLS[CmpSite::Rep as usize].load(Ordering::Relaxed) as f64 / dubt_searches as f64,
+    );
+    std::println!(
+        "census cmp: sortcmp/search={:.3} sort ml={sort_ml:.2} start={sort_start:.2} \
+         verified={:.2} lt4={} desc ml={desc_ml:.2} start={desc_start:.2} lt4={} rep \
+         ml={rep_ml:.2} start={rep_start:.2}",
+        CMP_CALLS[CmpSite::Sort as usize].load(Ordering::Relaxed) as f64 / dubt_searches as f64,
+        sort_ml - sort_start,
+        CMP_LT4[CmpSite::Sort as usize].load(Ordering::Relaxed),
+        CMP_LT4[CmpSite::Descent as usize].load(Ordering::Relaxed),
+    );
+    std::println!(
+        "census sort: bands={}/{}/{}/{}/{}/{} bytes={}/{}/{}/{}/{}/{}",
+        SORT_BAND[0].load(Ordering::Relaxed),
+        SORT_BAND[1].load(Ordering::Relaxed),
+        SORT_BAND[2].load(Ordering::Relaxed),
+        SORT_BAND[3].load(Ordering::Relaxed),
+        SORT_BAND[4].load(Ordering::Relaxed),
+        SORT_BAND[5].load(Ordering::Relaxed),
+        SORT_BYTES[0].load(Ordering::Relaxed),
+        SORT_BYTES[1].load(Ordering::Relaxed),
+        SORT_BYTES[2].load(Ordering::Relaxed),
+        SORT_BYTES[3].load(Ordering::Relaxed),
+        SORT_BYTES[4].load(Ordering::Relaxed),
+        SORT_BYTES[5].load(Ordering::Relaxed),
+    );
+    std::println!(
+        "census price: price_of={} gate={} gate_reject={}",
+        get(Ev::PriceOf),
+        get(Ev::OffsetGate),
+        get(Ev::OffsetGateReject),
+    );
     for c in &COUNTS {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in CMP_CALLS
+        .iter()
+        .chain(CMP_ML.iter())
+        .chain(CMP_START.iter())
+        .chain(CMP_LT4.iter())
+        .chain(SORT_BAND.iter())
+        .chain(SORT_BYTES.iter())
+    {
         c.store(0, Ordering::Relaxed);
     }
     for c in REP_GATE_DIST.iter().chain(REP_HIT_DIST.iter()) {

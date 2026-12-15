@@ -365,6 +365,11 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
     /// walk's last sorted index: the prune bound `d >= unsort_d` is
     /// `cidx <= unsort_idx`, so the descent never carries a distance.
     fn insert_dubt1(&mut self, curr_idx: usize, mut nb: usize, unsort_idx: usize) {
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::DubtSorts,
+            1,
+        );
         // `floor < cand < curr` is `d < span_d` with the floor's span.
         let span_d = curr_idx.min(self.max_window as usize).min(SORT_AGE_CAP);
         let win_low = self.win_base as u32;
@@ -403,7 +408,15 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 nb -= 1;
                 let cidx = PackedPos::from_slot(v).index(win_low);
                 let mut ml = common_smaller.min(common_larger);
+                #[cfg(feature = "scan_census")]
+                let start = common_smaller.min(common_larger);
                 ml = Self::count(self.win, curr_idx, cidx, ml, self.block_end_idx);
+                #[cfg(feature = "scan_census")]
+                crate::encoding::match_generator::census::cmp(
+                    crate::encoding::match_generator::census::CmpSite::Sort,
+                    ml as u64,
+                    start as u64,
+                );
                 // An equal tail cannot order the candidate; stop to keep
                 // the tree consistent.
                 if curr_idx + ml >= self.block_end_idx {
@@ -507,6 +520,11 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         scale: i32,
     ) -> Found {
         debug_assert!(idx + super::match_generator::HASH_READ <= self.block_end_idx);
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::DubtSearches,
+            1,
+        );
         let pos = self.win_base + idx as u64;
         let floor = self.cand_floor(pos);
         let mut best_len = length_to_beat - 1;
@@ -556,6 +574,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if hit {
                     let rep_len =
                         Self::count(self.win, idx, cand, self.min_match, self.block_end_idx);
+                    #[cfg(feature = "scan_census")]
+                    crate::encoding::match_generator::census::cmp(
+                        crate::encoding::match_generator::census::CmpSite::Rep,
+                        rep_len as u64,
+                        self.min_match as u64,
+                    );
                     if rep_len > best_len {
                         found.rep = Some(Match {
                             off: rep_code - ll0 + 1,
@@ -684,6 +708,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 let cidx = cand.index(win_low);
                 let mut ml = common_smaller.min(common_larger);
                 ml = Self::count(self.win, idx, cidx, ml, self.block_end_idx);
+                #[cfg(feature = "scan_census")]
+                crate::encoding::match_generator::census::cmp(
+                    crate::encoding::match_generator::census::CmpSite::Descent,
+                    ml as u64,
+                    common_smaller.min(common_larger) as u64,
+                );
                 let at_end = idx + ml >= self.block_end_idx;
                 if ml > best_len {
                     if self.win_base + cidx as u64 + ml as u64 > match_end {
