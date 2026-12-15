@@ -1260,20 +1260,26 @@ impl DfastEmit<'_> {
             self.literals,
             self.seqs,
         );
-        if curr_idx + 2 <= self.insert_max_idx {
+        // Every emission starts at or before `curr_idx + 1` and covers at
+        // least `MIN_MATCH` bytes, so `match_end - 2 >= curr_idx + 2`.
+        // Inside the insert bound the pair anchor is therefore always
+        // admitted and the match-end anchors share one test; the block
+        // tail, where only the pair anchor still fits, keeps its own.
+        let me2 = match_end - 2;
+        debug_assert!(me2 >= curr_idx + 2);
+        if me2 <= self.insert_max_idx {
             self.insert_both(win, curr_idx + 2);
-        }
-        if match_end >= 2 && match_end - 2 <= self.insert_max_idx {
-            self.long.put(
-                hash8_at_log(win, match_end - 2, self.long_log),
-                pack_pos(self.win_base + (match_end - 2) as u64),
-            );
-        }
-        if match_end >= 1 && match_end - 1 <= self.insert_max_idx {
-            self.small.put(
-                hash_at_width(win, match_end - 1, self.small_log, self.width),
-                pack_pos(self.win_base + (match_end - 1) as u64),
-            );
+            let pos2 = self.win_base + me2 as u64;
+            self.long
+                .put(hash8_at_log(win, me2, self.long_log), pack_pos(pos2));
+            if me2 < self.insert_max_idx {
+                self.small.put(
+                    hash_at_width(win, me2 + 1, self.small_log, self.width),
+                    pack_pos(pos2 + 1),
+                );
+            }
+        } else if curr_idx + 2 <= self.insert_max_idx {
+            self.insert_both(win, curr_idx + 2);
         }
         match_end
     }
@@ -1297,16 +1303,18 @@ impl DfastEmit<'_> {
     ) -> usize {
         let mut pos = pos_idx;
         while pos <= ilimit_idx {
-            let Some(cand_abs) = (self.win_base + pos as u64).checked_sub(rep[1] as u64) else {
-                break;
-            };
-            if cand_abs < self.win_base {
+            // A chain candidate needs `win_base + pos >= rep[1]` and
+            // `cand_abs = win_base + pos - rep[1] >= win_base`. Both reduce
+            // to `pos >= rep[1]`, and the candidate's window index is the
+            // same difference.
+            let dist = rep[1] as usize;
+            if pos < dist {
                 break;
             }
-            if RAMPED && ramp.blocks(self.win_base + pos as u64, cand_abs) {
+            let cand = pos - dist;
+            if RAMPED && ramp.blocks(self.win_base + pos as u64, self.win_base + cand as u64) {
                 break;
             }
-            let cand = (cand_abs - self.win_base) as usize;
             if read4(win, cand) != read4(win, pos) {
                 break;
             }
