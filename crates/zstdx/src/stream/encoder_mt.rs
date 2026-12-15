@@ -884,6 +884,16 @@ const PLEDGED_BUF_MAX: usize = 1024 * 1024 * 1024;
 /// that job's remainder fill, never the bytes.
 const SPF_PUBLISH_LOOK: u64 = 2 * 1024 * 1024;
 
+/// The finish tail's re-slice depth: each worker's slice is cut into this
+/// many jobs while the finer slice stays [`TAIL_SPLIT_COVER`] strips wide.
+const TAIL_SPLIT: u64 = 4;
+
+/// The finer tail slice's floor in per-job fixed cost units. The job's
+/// prefill is O(strip), so a slice several strips wide amortizes the split,
+/// while at the strip's own scale the split multiplies the fill work
+/// instead (the l9 field cell reads 47 percent slower split four ways).
+const TAIL_SPLIT_COVER: u64 = 2;
+
 /// The accumulate buffer's initial reserve for a schedule: a full round of
 /// in-flight jobs plus the `extra` strip/slack, capped at [`BUF_CAP_MAX`].
 /// The reserve is a scheduling scale, not a need — a huge pledge's grid
@@ -3840,7 +3850,17 @@ impl MtEncoderCore {
                         tail.div_ceil(self.burst_jobs as u64)
                             .max(MIN_JOB_SIZE as u64),
                     );
-                    let n = tail.div_ceil(target) as usize;
+                    // One slice per worker makes the tail the makespan's last
+                    // wave, so its own duration spread is the last term a
+                    // schedule can remove. Split it while the finer slice
+                    // still covers several strips (see [`TAIL_SPLIT_COVER`]).
+                    let n0 = tail.div_ceil(target);
+                    let strip = (self.overlap as u64).max(MIN_JOB_SIZE as u64);
+                    let n = if tail / n0 >= TAIL_SPLIT * TAIL_SPLIT_COVER * strip {
+                        n0 * TAIL_SPLIT
+                    } else {
+                        n0
+                    } as usize;
                     for i in 1..n {
                         bounds.push(lo + tail * i as u64 / n as u64);
                     }

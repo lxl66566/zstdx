@@ -1003,3 +1003,36 @@ The curve is spiky at the cell's content discontinuities, not flat: the boundari
 The locked interleaved A/B (six position-alternating rounds a side, one encode per round, medians) reads `dll100.best.stream-mt8` 51 to 70.5 MiB/s and `stream-mt4` 43 to 66, +38 and +53 percent, at +21,314 B on the open stream frame (+0.109 percent). The same protocol on the second window reads `dll32.best.stream-mt8` 48.5 to 48.5 and `stream-mt4` 50 to 49, flat inside the cell spread.
 
 Gates: the stream dump at `--all-levels` (392 frames) and the bulk dump at `--all-levels` (98 frames) diff empty against the base build, the 120-cell ratio sweep reads +4.03 percent geo-mean with the recorded worst `text.opt.stream-mt` -0.71 and best `text.balanced.stream-mt` +60.05, `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files, and the suites read 882 workspace tests, 338 no-default-features and 652 paranoid. Only the open deep band reads the new step: the pledged stream and the bulk planner keep `JobGrid::Fixed`, so their frames and the corpus ladder are untouched, and the pin `deep_grid_anchors_its_body_step_at_the_pinned_size` holds the lattice.
+||||||| parent of 60d99864 (perf(mt-stream): split the finish tail four ways above the strip scale)
+## The light rows' job grid and the finish tail (R141)
+
+Recorded 2026-12-13. Lane H priced the field cell's caller terms and left its wall to the worker parse. This round decomposed the light rows' job grid there and landed the finish tail's split.
+
+`jobdecomp bench/big/dll400.raw --level fastest,fast --workers 8,16 --modes stream-mt --hint` (the FFI caller shape: 128 KiB continues, the payload length as a `srcSizeHint`, no pledge) reads:
+
+| cell | jobs | job sum | wall | epoch lattice (MiB) | tail |
+|---|---:|---:|---:|---|---|
+| l1 w8 | 48 | 1000 to 1200 ms | 170 to 240 ms | 8 x 1, 2, 4, 8, 16 | 8 x 19 |
+| l1 w16 | 80 | 1105 to 1500 ms | 174 to 190 ms | 16 x 1, 2, 4, 8, 15.9 | 16 x 10 |
+| l3 w8 | 40 | 1390 to 1580 ms | 230 to 285 ms | 8 x 2, 4, 8, 16 | 8 x 20 |
+| l3 w16 | 64 | 2030 ms | 213 to 310 ms | 16 x 2, 4, 8 | 16 x 11 |
+
+zstdmt's own geometry on the same payload, from its `2^MAX(20, windowLog+2)` formula: 200 jobs of 2 MiB at l1 and 50 of 8 MiB at l3, with 64 KiB and 256 KiB overlaps. It cuts 25 jobs per worker at w8 against our 6.
+
+The summed job time is 2.5 to 6 times the wall, so the per-worker job rate is at the frame's own single-threaded rate (`jobdecomp --modes st` reads 246 MiB/s on the stock row of this payload), and every job's own span, at 0.25 ms fixed at l1 (1.2 percent of job time) and 2.52 at l3 (7.3, of which the gate replay is 1.0 and the seed scan 0.6), is a small share. The gap is neither the per-byte parse nor the per-job fixed cost: it is the schedule.
+
+`ZSTDX_TRACE_TIMELINE` shows one wave per epoch. At l1 w16 the sixteen jobs of each epoch post at +0, +6, +18, +45 and +83 ms, exactly as the feed completes each epoch's span, and each is claimed only when a worker frees; the pool's occupancy reads 40 to 55 percent at w16 and 70 to 88 at w8. The caller's own spans at l1 w8 are a 57.8 ms write loop (55.2 of chunk copies over 400.0 MiB), a 79.2 ms finish and one 4.1 ms recycle, and at l1 w16 a 55.2 ms write loop, a 32.2 ms finish and the delivery copy of the 195.9 MiB frame into the caller's Vec (60 ms under this host's load; the core's own drop is 33 us). Those spans overlap the waves, so they bound the cell from below rather than summing with it.
+
+The finish tail is the makespan's last wave: one job per worker leaves its own duration spread as the last term the schedule can remove. At l1 w8 the eight 19 MiB tail jobs run 40 to 77 ms, and the eight 20 MiB ones at l3 the same. `build_bounds`' Growing arm now cuts each worker's tail slice into `TAIL_SPLIT` = 4 jobs while the finer slice still covers `TAIL_SPLIT_COVER` = 2 strips, the per-job prefill's own scale.
+
+| cell | before | after | wall | frame bytes |
+|---|---:|---:|---:|---|
+| l1 w8 | 232.0 ms | 197.7 ms | -14.8% | 195,773,696 to 195,866,804 (+0.0476%) |
+| l3 w8 | 252.6 ms | 241.0 ms | -4.6% | 120,236,764 to 120,272,216 (+0.0295%) |
+| l1 w16 | 203.7 ms | 189.1 ms | -7.2% | 195,911,725 to 196,140,353 (+0.117%) |
+
+The A/B form is six position-balanced interleaved rounds per side at `--parallel 1` over the two binaries, medians. The split also reads 0.5 to 1 percent under the summed job time at l1, so the finer slices parse slightly cheaper per byte as well.
+
+The guard is load-bearing and measured. The tail's slice is 1.4 to 6.5 strips wide at l3 w16 and l1, where the prefill amortizes; at l9 w8 the slice is 2 MiB against a 64 MiB strip, and an unguarded four-way split reads 47 percent slower (job sum 11.3 to 22.6 s) because it fills the whole window four more times. The guard keeps every cell byte-identical where the slice is under 8 strips: l3 w16 (11 MiB slices), l9 and l19 at both worker counts, and the 32 MiB corpus, whose tails are strip-scale everywhere, so the `ratio` sweep, `dump --all-levels` and `dump --stream --all-levels` all come back diff-empty while the field payload's own frames carry the deltas above.
+
+Item 33's and lane H's records stand: the caller terms are not this cell's wall, and the epoch gate is a byte contract (see [negative MT](../negative/mt-stream.md#posting-an-incomplete-growing-epoch) and [the open field cell's caller terms](../negative/mt-stream.md#the-open-field-cells-caller-terms-after-the-strip-cuts-r141)).
