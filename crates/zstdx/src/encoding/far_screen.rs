@@ -37,12 +37,17 @@ use super::{
 /// past it for the verdict to see more than the near-field tail.
 pub(crate) const SCREEN_SPAN: usize = 4 << 20;
 
-/// Twins (duplicate window fingerprints) an accepted head must show:
-/// dll32's 4 MiB head carries ~13.6K (a 50x margin; the early exit
-/// accepts mid-scan), random exactly 0. Sources an order of magnitude
-/// sparser than dll32's head still clear the bar; sparser ones stay
-/// stock (a missed arming, not a broken one).
-const TWIN_ACCEPT: usize = 256;
+/// Twins (duplicate window fingerprints) an accepted head must show, the
+/// far-repeat density class. Measured over 4 MiB head samples of the
+/// encode cells: textreal carries 879 twins, text, json, skewed, random
+/// and zeros 0, dll100 13,865 and jsonreal 21,045. The bar sits 4.7x
+/// over the prose head and 3.4x under the nearest paying one, and the
+/// prose class pays no far candidates at all (its frames read byte-equal
+/// with the far machinery disarmed). jsonreal accepts at about 0.7 MiB
+/// and dll100 at about 3.25, where the prose head pays the sample scan
+/// and rejects at its end: no earlier reject separates them, dll100
+/// carrying 796 twins at 3 MiB against the 13.9K at 4.
+const TWIN_ACCEPT: usize = 4096;
 
 /// Cheap rejection: a head whose first [`REJECT_SPAN`] bytes show fewer
 /// than [`REJECT_TWINS`] twins is sparse — the rejected class pays the
@@ -243,9 +248,10 @@ fn twin_at(head: &[u8], table: &mut [u64], mask: usize, p: usize) -> bool {
 /// The screen over a head sample (`head.len() <= SCREEN_SPAN`; callers
 /// clamp). The alphabet bar runs first (a strided pass, µs-scale) —
 /// low-alphabet heads reject without the sampling pass — then the
-/// content-aligned twin count: dll-class heads accept mid-span at
-/// [`TWIN_ACCEPT`], a twinless opening rejects at [`REJECT_SPAN`], and
-/// only a head that showed early signal pays the full scan to its end.
+/// content-aligned twin count: the far-repeat density class accepts
+/// mid-span at [`TWIN_ACCEPT`], a twinless opening rejects at
+/// [`REJECT_SPAN`], and only a head that showed early signal pays the
+/// full scan to its end.
 pub(crate) fn screen(head: &[u8]) -> FarHead {
     if head.len() < WIN || strided_distinct(head) < LDM_SYMS_MIN {
         return FarHead::Sparse;
@@ -359,5 +365,27 @@ mod tests {
         }
         let b = a;
         assert_eq!(window_fp(&a), window_fp(&b));
+    }
+
+    /// The bar's own three classes, on the sample's span: a twinless head
+    /// rejects at [`REJECT_SPAN`], a head carrying the prose class's twin
+    /// mass (48 1 KiB pairs, the textreal cell's scale on a 4 MiB
+    /// sample) rejects, and a duplicated-block head (one 768 KiB pair in
+    /// the sample's opening, the far-class fixture's shape) arms.
+    #[test]
+    fn twin_accept_bar_separates_prose_from_duplicated_blocks() {
+        let base: alloc::vec::Vec<u8> = (0..SCREEN_SPAN)
+            .map(|i| mix64(i as u64 ^ 0x51) as u8)
+            .collect();
+        let mut prose = base.clone();
+        for k in 0..48 {
+            let a = (128 << 10) + k * (8 << 10);
+            prose.copy_within(a..a + 1024, a + (32 << 10));
+        }
+        assert_eq!(screen(&base), FarHead::Sparse);
+        assert_eq!(screen(&prose), FarHead::Sparse);
+        let mut blocks = base.clone();
+        blocks.copy_within(..768 << 10, 768 << 10);
+        assert_eq!(screen(&blocks), FarHead::FarRepeats);
     }
 }

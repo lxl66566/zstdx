@@ -104,6 +104,32 @@ The light rows carry no far machinery at the field shape at all. A hint at or pa
 
 No keyable verdict form exists in this evidence. A prefix-keyed paying bar is defeated by construction on exactly this corpus class, a twin-dense head over a far-barren body (twinspect: job 0 carries 95,309 twins, the body jobs 2,485), the same construction that killed the ramp's frame-head screen ("a pre-parse screen can never see content behind its own job's strip", [shapes](../bench/shapes.md)). The honest statistics leave only 2-3x bar margins: gear far-twin trigger mass over a 64 MiB prefix reads 1.03 percent on game-mid against 6.84 on dll100 (whole-frame twin mass 5.4 against 47.4 percent, and the strided 8-gram statistic of `far_repeat_dominant` itself reads 0.4 against 3.1 percent), a gap calibrated against one synthetic payload and one dll store snapshot with the field corpora's position unmeasured, while the size cost of a misfired demotion scales with the same statistic the bar reads. Job-zero keying serializes the first epoch (the growing grid posts a whole 192 MiB epoch at the first post, so jobs 1 through 15 start before job 0's parse exists) and per-job keying pays a strip-scale scan per job, the cost it removes. Reopening needs a non-prefix evidence source, far-win density data from the real field corpora, or an ingest-side quiet latch whose cross-job keying does not serialize the burst. Nothing landed.
 
+### The capture's content key is the head's far-twin density (R137)
+
+The mixed-head demotion's "no keyable verdict form exists" stands for the game-mid class, a twin-dense head over a far-barren body. The corpus and real-corpus scale does key, on the statistic the far screen already computes. Measured 2026-12-10 with the screen forced to reject in one binary, position-balanced, stock against disarmed:
+
+| cell | armed | disarmed | armed bytes vs disarmed |
+|---|---:|---:|---:|
+| text.fastest.bulk-st l1 / l3 | 343 / 335 | 344 / 336 | identical |
+| text.fastest.stream-st l1 / l3 | 343 / 343 | 344 / 344 | identical |
+| text.fastest.stream-mt8 l1 / l3 | 2392 / 1632 | 2392 / 1797 | identical |
+| textreal.fastest.bulk-st l1 / l3 | 303 / 246 | 306 / 249 | identical |
+| textreal.fastest.stream-st l1 / l3 | 308 / 261 | 310 / 256 | +0.029% / identical |
+| textreal.fastest.stream-mt8 l1 / l3 | 782 / 678 | 1847 / 1352 | +0.127% / +0.068% |
+| json.fastest cells, all three modes | flat | flat | identical |
+| jsonreal.fastest.bulk-st l1 / l3 | 939 / 762 | 943 / 765 | identical |
+| jsonreal.fastest.stream-st l1 / l3 | 890 / 764 | 901 / 761 | +1.882% / identical |
+| jsonreal.fastest.stream-mt8 l1 / l3 | 1506 / 1309 | 4696 / 2823 | +2.202% / -0.420% |
+| dll100.fastest.bulk-st l1 / l3 | 576 / 447 | 435 / 380 | +102.783% / +43.407% |
+| dll100.fastest.stream-st l1 / l3 | 524 / 427 | 426 / 393 | +104.190% / +43.407% |
+| dll100.fastest.stream-mt8 l1 / l3 | 948 / 830 | 2499 / 1784 | +105.781% / +42.527% |
+
+The disarm arm skipped the screen scan itself, so its walls are upper bounds on what demoting can buy. The frontier names three classes. The prose class pays nothing: textreal reads byte-equal at l1 and l3 in every mode while the no-hint stream's capture costs 106 percent wall at l1 and 81 at l3. The dll class pays the full far machinery and cannot be demoted at any size. jsonreal splits by level: l1 keeps 2.2 percent density over the demoted frame, l3 reads 0.42 percent denser demoted, and both sit at the capture's 2.2 to 3.1x stream-mt8 wall.
+
+The landed key is the screen's own twin count with the accept bar at `TWIN_ACCEPT = 4096` (see [matchers](../perf/matchers.md)). Measured over the 4 MiB samples it separates the classes by 4.7x and 3.4x on the two margins, so textreal and the other prose calls disarm while jsonreal, dll100 and the far-class fixture arm. The moved set is textreal's l1 and l3 cells at every stream shape, +0.029 percent at stream l1, +0.085 percent at stream-mt4 l1 and +0.068 percent at stream-mt8 l3. The accept-side scan span is the price on the paying classes: dll32 reads 3 to 5 percent behind on all six l1 and l3 cells because its accept moved from about 1.3 to 3.25 MiB of the 4 MiB sample, dll100 flat inside the box spread on its 180 to 235 ms frames, and the prose class pays the full 4 MiB to reject, 2 percent on textreal's bulk cells.
+
+Three residues stay open. jsonreal l1 keeps its capture for 2.2 percent density at 212 percent stream-mt8 wall, a class decision the bar forbids taking here. jsonreal l3 would be demoted at +116 percent wall for -0.42 percent bytes, and the density statistic cannot see that the 2 MiB row window already reaches its twin mass, so a distance-keyed form is the reopen. The accept path's span tax is the same blind spot from the other side, and a position-carrying twin statistic would also let the prose class reject without walking to the sample's end.
+
 ### Chain head origin in the u32 domain
 
 The chain head origin in the u32 entry domain was measured on 2026-09-23, with `dist = (pos + origin + 1) - entry` mod 2^32 and an explicit empty-sentinel reject, plus a never-zero-links companion where link slots store their own position pack when the threaded head is empty, making every link read check-free. gungraun Ir read json.balanced +3.94% and text +3.68%, with json.balanced bulk-ST wall at -5% and every paired round slower. The links form alone, on top of the checked head read, read json +12.24% and text +14.86%. The write-side select per insert dwarfs the saved per-link compare, because inserts run per position and the saved compares per walk step do not outnumber them until searches run multi-step per position, and the select also broke the insert block's scheduling.
