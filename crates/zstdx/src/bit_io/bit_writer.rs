@@ -12,9 +12,6 @@ pub(crate) struct BitWriter<V: AsMut<Vec<u8>>> {
     /// holds a partially filled byte which gets put in outpu when it's fill with a write_bits call
     partial: u64,
     bits_in_partial: usize,
-    /// The index pointing to the next unoccupied bit. Effectively just
-    /// the number of bits that have been written into the buffer so far.
-    bit_idx: usize,
 }
 
 impl BitWriter<Vec<u8>> {
@@ -24,26 +21,46 @@ impl BitWriter<Vec<u8>> {
             output: Vec::new(),
             partial: 0,
             bits_in_partial: 0,
-            bit_idx: 0,
         }
     }
 }
 
+/// A batched bit-emitting loop's view of its [`BitWriter`]: the covering reserve and the
+/// published end behind one entry.
+///
+/// `Vec::reserve` counts from the buffer's published length, and a batched loop's stores run
+/// ahead of it, so a reserve sized from the buffer alone under-covers as soon as the loop has
+/// written past its entry position. [`Self::reserve`] therefore takes the loop's own position
+/// and computes the shortfall in one place, and [`Self::publish`] lands the end in the length and
+/// the accumulator together. The view owns the writer's only mutable handle, so no writer method
+/// can move the length while the loop runs.
+pub(crate) struct HotWriter<'a, V: AsMut<Vec<u8>>> {
+    writer: &'a mut BitWriter<V>,
+}
+
 impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     /// Initialize a new writer.
-    pub fn from(mut output: V) -> BitWriter<V> {
+    pub fn from(output: V) -> BitWriter<V> {
         BitWriter {
-            bit_idx: output.as_mut().len() * 8,
             output,
             partial: 0,
             bits_in_partial: 0,
         }
     }
 
+    /// Enter a batched bit-emitting loop (see [`HotWriter`]).
+    pub(crate) fn hot(&mut self) -> HotWriter<'_, V> {
+        HotWriter { writer: self }
+    }
+
     /// Get the current index. Can be used to reset to this index or to later change the bits at
     /// this index
-    pub fn index(&self) -> usize {
-        self.bit_idx + self.bits_in_partial
+    ///
+    /// Derived from the buffer's length plus the bits pending in `partial`: the writer never
+    /// exposes uninitialized capacity, so the length is the whole written-byte prefix and one
+    /// copy of it is all the writers keep.
+    pub fn index(&mut self) -> usize {
+        self.output.as_mut().len() * 8 + self.bits_in_partial
     }
 
     /// Reset to an index. Currently only supports resetting to a byte aligned index
@@ -51,7 +68,6 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         assert!(index.is_multiple_of(8));
         self.partial = 0;
         self.bits_in_partial = 0;
-        self.bit_idx = index;
         self.output.as_mut().resize(index / 8, 0);
     }
 
@@ -114,7 +130,6 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         );
         self.flush();
         self.output.as_mut().extend_from_slice(data);
-        self.bit_idx += data.len() * 8;
     }
 
     /// Flush temporary internal buffers to the output buffer. Only works if this is currently byte
@@ -127,7 +142,6 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             .extend_from_slice(&self.partial.to_le_bytes()[..full_bytes]);
         self.partial >>= full_bytes * 8;
         self.bits_in_partial -= full_bytes * 8;
-        self.bit_idx += full_bytes * 8;
     }
 
     /// Write the lower `num_bits` from `bits` into the writer. `bits` *MUST* only contain zeroes in
@@ -152,12 +166,11 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         let len = output.len();
         // SAFETY: the reserve covers the store and the overshoot publish
         // (`common::overrun`); the low bytes are the semantic output once
-        // bit_idx advances.
+        // the length advances.
         unsafe {
             overrun::store_u64(output, len, merged);
             overrun::publish_len(output, len + 8);
         }
-        self.bit_idx += 64;
         self.partial = 0;
         self.bits_in_partial = 0;
 
@@ -170,7 +183,6 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             let byte = bits as u8;
             self.output.as_mut().push(byte);
             num_bits -= 8;
-            self.bit_idx += 8;
             bits >>= 8;
         }
 
@@ -281,13 +293,14 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         const ROUND: usize = 5;
         const MAX_NB: u32 = 11;
         let n = data.len();
-        let entry_bits = self.bits_in_partial;
+        let mut hot = self.hot();
+        let (entry_partial, entry_bits, mut pos) = hot.enter();
         // Entry state conversion: the writer's pending bits sit in the low
         // bits of `partial`; the containers keep them top-aligned.
         let mut c0 = if entry_bits == 0 {
             0
         } else {
-            self.partial << (64 - entry_bits)
+            entry_partial << (64 - entry_bits)
         };
         // Bit counter as a whole-element accumulator: each element's low
         // BYTE is exactly its nb (codes start at bit 64-nb >= 53), and
@@ -295,18 +308,10 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         // a fortiori its low six bits) stays exact through garbage-high
         // adds — one `add` per symbol replaces the nb extract + add pair.
         let mut b0 = entry_bits as u64;
-        let output = self.output.as_mut();
-        let mut pos = self.bit_idx / 8;
         // One reserve covers every flush store below (n symbols of <= 11
-        // bits plus one store overshoot). Sized from pos: the length only
-        // catches up with pos at the end, a fixed reserve would be a no-op
-        // once capacity reaches len + N and later stores would run past the
-        // allocation.
-        let bound = n * MAX_NB as usize / 8 + 16;
-        if pos + bound > output.capacity() {
-            output.reserve(pos + bound - output.len());
-        }
-        let ptr = output.as_mut_ptr();
+        // bits plus one store overshoot).
+        hot.reserve(pos, n * MAX_NB as usize / 8 + 16);
+        let ptr = hot.base();
         // Flush the pending window (top b0 bits of the container) into the
         // output at pos. The container is left untouched: the leftover bits
         // keep their top-aligned positions for the next round.
@@ -384,17 +389,15 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             flush!();
             i -= group;
         }
-        // SAFETY: pos matches the semantic end of the output; the publish
-        // (`common::overrun`) keeps length == bit_idx / 8.
-        unsafe { overrun::publish_len(output, pos) };
+        // The publish lands the loop's end and the pending accumulator
+        // together.
         let pending = (b0 & 7) as u32;
-        self.partial = if pending == 0 {
+        let partial = if pending == 0 {
             0
         } else {
             c0 >> (64 - pending)
         };
-        self.bits_in_partial = pending as usize;
-        self.bit_idx = pos * 8;
+        hot.publish(partial, pending as usize, pos);
     }
 
     /// Bulk tail of [`write_packed_codes_rev`] for flat four-bit tables:
@@ -404,8 +407,8 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     /// for the generic loop. Caller guarantees `bits_in_partial % 4 == 0`
     /// and `data.len() >= 16`.
     fn write_uniform4_bulk<'a>(&mut self, packed: &[u16; 256], data: &'a [u8]) -> &'a [u8] {
-        let mut acc = self.partial;
-        let mut bits = self.bits_in_partial;
+        let mut hot = self.hot();
+        let (mut acc, mut bits, mut pos) = hot.enter();
         let mut n = data.len();
         // Peel trailing symbols until the pending bits hit a byte border so
         // the bulk groups start byte-aligned (at most two four-bit symbols).
@@ -415,17 +418,13 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             bits += 4;
             n -= 1;
         }
-        let output = self.output.as_mut();
-        let mut pos = self.bit_idx / 8;
         let k = bits / 8;
         if k > 0 {
-            if pos + 16 > output.capacity() {
-                output.reserve(pos + 16 - output.len());
-            }
-            // SAFETY: the capacity check covers the store (`common::overrun`);
+            hot.reserve(pos, 16);
+            // SAFETY: the covering reserve holds past `pos` (`common::overrun`);
             // only the low k bytes are semantic, the overshoot is overwritten
             // by the bulk stores or snapped off by the final publish.
-            unsafe { overrun::store_u64(output, pos, acc) };
+            unsafe { hot.store_u64(pos, acc) };
             pos += k;
             acc >>= 8 * k;
             bits -= 8 * k;
@@ -436,14 +435,12 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         let bulk_end = n - groups * 16;
         if groups > 0 {
             let total = groups * 8;
-            if pos + total + 16 > output.capacity() {
-                output.reserve(pos + total + 16 - output.len());
-            }
+            hot.reserve(pos, total + 16);
             // SAFETY: the reserve covers every store below; positions stay
             // within pos..pos+total. Four-bit codes cannot exceed the low
             // nibble, so two packed codes exactly form one output byte.
             unsafe {
-                let mut p = output.as_mut_ptr().add(pos);
+                let mut p = hot.base().add(pos);
                 let lut = |b: u8| (packed[b as usize] >> 4) as u8;
                 let mut i = n;
                 // AVX-512 packs whole 64-symbol chunks (four groups) with
@@ -524,11 +521,7 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             }
             pos += total;
         }
-        // SAFETY: pos is the semantic end; see write_packed_codes_rev.
-        unsafe { overrun::publish_len(output, pos) };
-        self.partial = acc;
-        self.bits_in_partial = bits;
-        self.bit_idx = pos * 8;
+        hot.publish(acc, bits, pos);
         &data[..bulk_end]
     }
 
@@ -549,7 +542,7 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     }
 
     /// Returns how many bits are missing for an even byte
-    pub fn misaligned(&self) -> usize {
+    pub fn misaligned(&mut self) -> usize {
         let idx = self.index();
         if idx.is_multiple_of(8) {
             0
@@ -557,34 +550,59 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             8 - (idx % 8)
         }
     }
+}
 
-    /// Hot-loop bit state as `(partial, bits_in_partial, byte_position)` so
-    /// batched writers can keep the accumulator in registers instead of
-    /// round-tripping it through the writer's fields on every push. The
-    /// output buffer's length equals the byte position at this point.
-    pub(crate) fn hot_state(&self) -> (u64, usize, usize) {
-        (self.partial, self.bits_in_partial, self.bit_idx / 8)
+impl<V: AsMut<Vec<u8>>> HotWriter<'_, V> {
+    /// The loop's entry state as `(partial, bits_in_partial, byte_position)`,
+    /// so the loop keeps the accumulator in registers instead of
+    /// round-tripping it through the writer's fields on every push. The byte
+    /// position is the published length.
+    pub(crate) fn enter(&mut self) -> (u64, usize, usize) {
+        let pos = self.writer.output.as_mut().len();
+        (self.writer.partial, self.writer.bits_in_partial, pos)
     }
 
-    /// Direct output access for the batched-writer flush stores.
-    pub(crate) fn out(&mut self) -> &mut Vec<u8> {
-        self.output.as_mut()
+    /// Cover `bound` bytes of capacity past `pos`, the loop's own in-flight
+    /// position.
+    ///
+    /// Every later store below `pos + bound` is covered. The published length
+    /// lags `pos`, and `Vec::reserve` counts from it, so the shortfall is
+    /// computed here and nowhere else.
+    pub(crate) fn reserve(&mut self, pos: usize, bound: usize) {
+        let output = self.writer.output.as_mut();
+        debug_assert!(pos >= output.len(), "a loop position behind the length");
+        if pos + bound > output.capacity() {
+            output.reserve(pos + bound - output.len());
+        }
+        debug_assert!(pos + bound <= output.capacity());
     }
 
-    /// Restore state produced by a batched loop that started from
-    /// [`hot_state`]: `pos` is the new semantic end (the caller's stores may
-    /// have written past it within reserved capacity), with `bits` pending
-    /// bits left in `partial`.
-    pub(crate) fn set_hot_state(&mut self, partial: u64, bits: usize, pos: usize) {
-        let output = self.output.as_mut();
+    /// The buffer's base pointer for the loop's unaligned stores.
+    pub(crate) fn base(&mut self) -> *mut u8 {
+        self.writer.output.as_mut().as_mut_ptr()
+    }
+
+    /// Store `val` unaligned at byte `pos`, the loop's in-span store.
+    ///
+    /// # Safety
+    /// [`Self::reserve`] must cover `pos + 8`.
+    pub(crate) unsafe fn store_u64(&mut self, pos: usize, val: u64) {
+        // SAFETY: the caller's covering reserve holds at `pos`.
+        unsafe { overrun::store_u64(self.writer.output.as_mut(), pos, val) }
+    }
+
+    /// Publish the loop's end: `pos` becomes the buffer's length, with `bits`
+    /// pending bits left in `partial`. The length and the accumulator move
+    /// together here, so the writer's index and the buffer's length agree
+    /// again.
+    pub(crate) fn publish(&mut self, partial: u64, bits: usize, pos: usize) {
+        let output = self.writer.output.as_mut();
         debug_assert!(pos <= output.capacity());
-        // SAFETY: the batched loop reserved pos + slack and only advanced pos
-        // over bytes it wrote, so the publish (`common::overrun`) keeps the
-        // length == bit_idx / 8 invariant.
+        // SAFETY: the loop advanced `pos` only over bytes it stored, each of
+        // them inside the covering reserve (`Self::reserve`).
         unsafe { overrun::publish_len(output, pos) };
-        self.partial = partial;
-        self.bits_in_partial = bits;
-        self.bit_idx = pos * 8;
+        self.writer.partial = partial;
+        self.writer.bits_in_partial = bits;
     }
 }
 
@@ -826,6 +844,71 @@ mod tests {
         bw.write_bits(0u8, 8);
         bw.flush();
         assert_eq!(vec![255, 0], existing_vec);
+    }
+
+    /// The index and the published length are one value: the scalar path,
+    /// the cold path's eight-byte publish and the partial container all move
+    /// them together.
+    #[test]
+    fn index_reports_the_published_length() {
+        let mut writer = BitWriter::new();
+        writer.write_bits(0xabcu32, 12);
+        assert_eq!((writer.index(), writer.output.len()), (12, 0));
+        writer.write_bits(0u8, 4);
+        assert_eq!((writer.index(), writer.output.len()), (16, 0));
+        // 60 pending bits followed by 8 more cross the container: the cold
+        // path publishes eight bytes and re-stages the leftover four bits.
+        writer.write_bits(u64::MAX >> 4, 60);
+        assert_eq!((writer.index(), writer.output.len()), (76, 9));
+        writer.write_bits(0xffu64, 8);
+        assert_eq!((writer.index(), writer.output.len()), (84, 9));
+        writer.write_bits(0u8, 4);
+        writer.flush();
+        assert_eq!((writer.index(), writer.output.len()), (88, 11));
+    }
+
+    /// A batched loop's covering reserve is absolute: it holds at the loop's
+    /// own position whatever the buffer's published length and spare capacity
+    /// are, so the stores it licenses stay inside the allocation.
+    ///
+    /// In-process sequence over one writer, because the class needs an entry
+    /// state whose capacity already satisfies a fixed reserve while the loop's
+    /// position runs ahead of the published length.
+    #[test]
+    fn hot_reserve_covers_the_loop_position() {
+        let mut writer = BitWriter::new();
+        let mut state = 0x5dee_ce66_d000_0001u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _round in 0..64 {
+            // Entry residue: pending bits and the published length carry over
+            // from the previous round.
+            let entry_bits = (next() % 8) as usize;
+            writer.write_bits(next() & ((1 << entry_bits) - 1), entry_bits);
+            let mut hot = writer.hot();
+            let (_, _, pos) = hot.enter();
+            // One reserve covers a span the loop then stores across, stepping
+            // eight bytes at a time like the flush stores.
+            let bound = 16 + (next() % 2048) as usize;
+            hot.reserve(pos, bound);
+            let steps = bound / 8;
+            for k in 0..steps {
+                // SAFETY: `reserve` covered `pos + bound >= pos + 8 * (k + 1)`.
+                unsafe { hot.store_u64(pos + 8 * k, k as u64) };
+            }
+            hot.publish(0, 0, pos + steps * 8);
+            let end = pos + steps * 8;
+            assert_eq!(writer.output.len(), end);
+            assert!(writer.output.capacity() >= end);
+            assert_eq!(writer.index(), end * 8);
+        }
+        let fill = writer.misaligned();
+        writer.write_bits(0u8, fill);
+        writer.dump();
     }
 
     #[test]

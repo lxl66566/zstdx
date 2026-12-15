@@ -20,7 +20,7 @@ During SoA construction the -1 symbol is filtered out by `prob <= 0`, so its sta
 ## BitWriter hot-state handover
 
 
-A batched writer that takes `hot_state()` and reasons that its adds are at most N bits, with the flush keeping `nb < 48`, must establish that invariant with one conditional flush before the first add. The entry `bits_in_partial` is unbounded from 0 to 63, so the first add can shift bits past the u64 top.
+A batched writer that takes the writer's hot-loop state and reasons that its adds are at most N bits, with the flush keeping `nb < 48`, must establish that invariant with one conditional flush before the first add. The entry `bits_in_partial` is unbounded from 0 to 63, so the first add can shift bits past the u64 top.
 
 `FSETable::write_table` lost exactly the high bits of its first description entries this way. The symptom surfaced far downstream as a sequence-section underflow in `ramp_frames_decode_byte_exact`, not at the write site.
 ## Table coverage at every emit site

@@ -107,11 +107,11 @@ Items that rest on `zstd_safe` have no counterpart: `stream::{raw,zio}`, `with_c
 
 Known deviations:
 
-- `compression_level_range` answers 1..=22, with no accelerated levels.
+- `compression_level_range` answers 1..=22, with no accelerated levels. A level value names the row of the same number, anchored on libzstd's strategy families, while the window, the long-distance matcher and the search parameters inside a row are this crate's own: `-mx9` reads as libzstd's `lazy2` class at a 64 MiB window with LDM armed, where libzstd 9 runs a 4 MiB window without it. The `compat` module documents the anchor row by row.
 - `read::{Encoder,Decoder}` take `R: Read` directly and wrap it in no `BufReader`, so `get_ref` and `finish` expose `R`.
 - `bulk::Decompressor::decompress` treats `capacity` as a growing hint, where the zstd crate errors.
 - A prepared dictionary that fails to parse replays the error at use, where the zstd crate panics.
-- `set_target_cblock_size` stays unimplemented, because sub-block splitting is falsified for ratio, as recorded in [falsified directions](dev/negative/entropy.md).
+- `set_target_cblock_size` stays unimplemented, because sub-block splitting is falsified for ratio, as recorded in [falsified directions](dev/negative/entropy.md). The setter asks for fixed-size transport chunks, so it reopens only behind an explicit transport-chunk API.
 
 `long_distance_matching(bool)` maps onto `EncoderOptions::long_distance_matching`. A value of true forces the far-match source on with libzstd's window-27 default when no window is forced. A value of false restores the automatic per-level arming, because the upstream bool cannot express an explicit disable. `with_ref_prefix` is the raw-dictionary path under libzstd's prefix name. A refPrefix loads raw content, which brings no entropy tables, no dictionary id and format-default repcodes.
 

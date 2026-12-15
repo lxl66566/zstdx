@@ -42,7 +42,7 @@ The 4-stream interleaved fast loops for X1 and X2 are sound. Since 2026-11-04 th
 
 ### BitWriter
 
-The BitWriter's cold-path unaligned u64 store is reserve-covered. The `length == bit_idx/8` invariant holds across `write_bits_64_cold`, `write_packed_codes_dual_impl`, `write_uniform4_bulk` and `set_hot_state`, each of which reserves `pos` plus a bound derived from the semantic position. `flush`'s byte-alignment assert holds at every call site by protocol, because the `change_bits` callers are the aligned jump-table and size-field writes. The uniform4 AVX2 and AVX512 packers store within the bulk reserve and are bit-identical to the scalar group loop. A dedicated randomized AVX2-versus-scalar test and the tier-forced dump gate cover them.
+The BitWriter's cold-path unaligned u64 store is reserve-covered. The published length is the output buffer's length, so the index derives from it and no second copy of it exists. Every batched loop establishes one covering reserve through its `HotWriter` view, sized from the loop's own position, and publishes its end through the same view. `flush`'s byte-alignment assert holds at every call site by protocol, because the `change_bits` callers are the aligned jump-table and size-field writes. The uniform4 AVX2 and AVX512 packers store within the bulk reserve and are bit-identical to the scalar group loop. A dedicated randomized AVX2-versus-scalar test and the tier-forced dump gate cover them.
 
 ### BitReaderReversed
 

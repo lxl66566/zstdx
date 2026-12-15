@@ -32,6 +32,8 @@ The decoder side's offset resolution carries `NonZero` since 2026-11-03. `do_off
 
 `HeadTables` puts the `tables` and `second` pair behind private fields with one mutation entry per resize shape. The lockstep comment from the encoder-edge review rides that single entry, and the desync class becomes unrepresentable.
 
+The bit writer's published length and its reserve baseline are one value since 2026-12-10. `BitWriter` keeps no byte index: the published length is the output buffer's length and the index derives from it plus the pending bits, so a second copy cannot drift. The batched loops reach the buffer only through `HotWriter`, the one handle that can move the length: `enter` hands out the accumulator and the entry position, `reserve` covers the loop's span from the loop's own position (the `Vec::reserve` baseline is the published length, which the loop has not reached yet, so the shortfall arithmetic lives in that one method), and `publish` lands the end in the length and the accumulator together. `out()` used to hand out `&mut Vec<u8>`, so a loop could reserve from the published length while its stores addressed a position ahead of it. The five reserve sites each recomputed the delta by hand: `write_uniform4_bulk`'s bulk store needed the subtraction, and the other four were no-ops that held only while the loop's position equalled the published length. The class this closes is the recorded reserve-against-len bug, where a fixed reserve turns into a no-op once capacity suffices, the later stores run past the allocation, and the corruption surfaces as `realloc(): invalid next size` (see [pitfalls/encoding](../pitfalls/encoding/memory-safety.md)); the hand-written `pos + N - output.len()` forms at the other three sites were the same compensation. Two in-process sequences pin it: `hot_reserve_covers_the_loop_position` runs 64 reserve-and-store rounds over one writer, whose carried-over capacity already satisfies a fixed reserve in the later rounds, and `index_reports_the_published_length` walks the scalar, cold-path and flush publishes.
+
 ### Compile-time constant proof
 
 The ladder geometry in `params_for_*` and `adjust_params` is `const fn`. A `const _` walk over level 0..=22 and src_log 2^10..=2^27 asserts every relation that `resize_tables` relies on. A pair walk pins `LADDER_ROW_COLLISIONS`, which is the same row count at different hash logs, the precondition of the third defect in the [encoder edges](encparity.md) review, and the Row arm cites it. A bad ladder edit now fails the build. The walk covers distinct geometry only (36,570 cells, one length representative per class and the windows that class can clamp), which keeps it inside the const evaluator's `long_running_const_eval` budget; [matchers](../perf/matchers.md) prices the grid. This was verified live with a corrupted row and a shifted hash, and both trip it.
@@ -82,7 +84,7 @@ Poison asserts fire at checkpoints, so a touch whose evidence is legitimately ov
 
 | Historical bug | Wall |
 |---|---|
-| reserve baseline, len against pos | writer-API consolidation, tracked as todograph item 45 |
+| reserve baseline, len against pos | one length plus `HotWriter`'s reserve-and-publish entry, landed |
 | HASH_READ tail lockstep and catch-up fill margin | poison, window past logical end |
 | insert_max underflow, `(end-p)&1` peel, rep-tail bars | IdxRange, empty-span floor |
 | dist-0 self-compare | wrapping-resolve helper, landed |

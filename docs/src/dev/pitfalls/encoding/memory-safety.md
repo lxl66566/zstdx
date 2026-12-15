@@ -3,6 +3,8 @@
 
 
 In bulk bit-write loops `pos` often runs ahead of `len` because `set_len` is deferred to the end. `reserve(fixed value)` becomes a no-op once capacity suffices, and later stores run out of bounds and corrupt heap metadata, which explodes later as `realloc(): invalid next size`. Use `reserve(pos + N - len)`.
+
+The bit writer no longer leaves this to the call sites: `BitWriter` derives its index from the published length, and a batched loop reaches the buffer only through `HotWriter`, whose `reserve` takes the loop's position and whose `publish` lands the end. A staging buffer outside that type, such as the block encoder's literals vector, still owns the discipline itself, and there the reserve is a per-parse contract (see the ultra seed parse below).
 ## Tail guards move with payload width
 
 

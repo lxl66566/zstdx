@@ -18,13 +18,33 @@
 //!   no `'a` lifetime, and `with_context`/`with_writer`/`with_encoder`/`with_decoder`/
 //!   `set_parameter`/`context_mut` and the borrowing
 //!   `dict::{EncoderDictionary,DecoderDictionary}::new` constructors have no counterpart.
-//!   `set_target_cblock_size` is out as well: honoring it needs sub-block splitting, which loses
-//!   ratio on every measured shape.
+//!   `set_target_cblock_size` is out as well: it asks for fixed-size transport chunks, and the
+//!   sub-block splitting that would honor it loses ratio on every measured shape, so the setter
+//!   reopens only behind an explicit transport-chunk API.
 //! - `bulk::Decompressor::decompress` treats `capacity` as a growing hint, where the zstd crate
 //!   errors when the content exceeds it; [`bulk::Decompressor::upper_bound`] always answers
 //!   (upstream needs the `experimental` feature).
 //! - `stream::read::{Encoder,Decoder}` take `R: Read` directly instead of wrapping it in a
 //!   `BufReader`, so `get_ref`/`get_mut`/`finish` expose `R`, not `BufReader<R>`.
+//!
+//! ## Level anchor
+//!
+//! A level value names the row of the same number here and in libzstd, and the rows are anchored
+//! on libzstd's strategy families, so a drop-in caller keeps the class it asked for:
+//!
+//! | level | zstdx row | libzstd default row |
+//! |---|---|---|
+//! | 1 | `fast`, 768 KiB window | `fast`, 512 KiB window |
+//! | 3 | `dfast`, 2 MiB window | `dfast`, 2 MiB window |
+//! | 9 | chain (`lazy2`), 64 MiB window, 4 MiB reach, LDM | `lazy2`, 4 MiB window, no LDM |
+//! | 13 | `btlazy2`, 64 MiB window, 8 MiB reach, LDM | `btlazy2`, 4 MiB window |
+//! | 19 | `btultra2` over the optimal parser, 64 MiB window, 8 MiB reach, LDM | `btultra2`, 8 MiB window, no LDM below window log 27 |
+//!
+//! The search geometry inside a row is this crate's own, so `-mx9` selects libzstd's `lazy2`
+//! class at a wider window with the long-distance matcher armed. Re-anchoring the ladder on
+//! libzstd's rows moves frame bytes by design, which makes it a parity decision rather than a
+//! compat gap. The per-row geometry and the field measurements are in
+//! `docs/src/dev/bench/ffi-stream-gap.md`.
 //!
 //! [`zstd` crate]: https://docs.rs/zstd/0.13
 

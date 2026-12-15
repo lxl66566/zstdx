@@ -1044,9 +1044,9 @@ fn encode_sequences(
     // per-sequence writes through the writer used to reload and store its
     // fields each time. Flushes leave fewer than eight bits pending, so
     // neither push (≤36 transition bits, ≤58 add bits) can overflow.
-    let (mut acc, mut bits, pos) = writer.hot_state();
+    let mut hot = writer.hot();
+    let (mut acc, mut bits, pos) = hot.enter();
     {
-        let out = writer.out();
         // One reserve covers the whole loop: the last sequence adds ≤58
         // bits, every earlier one ≤94 (36 transition + 58 add), and each
         // flush stores eight bytes at the running position — the per-push
@@ -1057,16 +1057,16 @@ fn encode_sequences(
         // need ll + ml ≥ 16387 of block content (the width-26 literal/match
         // bases at 8192 + 8195), so at most seven land in one block and the
         // +32-byte slack covers their excess.
-        out.reserve(nb_seq * 11 + 32);
-        let base = out.as_mut_ptr();
+        hot.reserve(pos, nb_seq * 11 + 32);
+        let base = hot.base();
         let sp = seqs.as_ptr();
         // The output cursor carries `base + pos` in ONE register: keeping
         // `pos` as an index forced the loop to reload `base` from its stack
         // slot every sequence (register pressure) and pay the add in the
         // store's addressing anyway. The loop below also terminates on the
         // SeqWord cursor instead of a counter, so no index stays live.
-        // SAFETY: `hot_state` guarantees `out.len()` equals the byte
-        // position, so `base + pos` stays inside the Vec's buffer.
+        // SAFETY: `enter` reports the buffer's length as `pos`, so
+        // `base + pos` stays inside the Vec's buffer.
         let mut cur = unsafe { base.add(pos) };
         // SAFETY: the reserve above covers every flush store (≤ nb_seq*11+8
         // bytes past the entry position, with ≤16 bytes of store overshoot).
@@ -1172,7 +1172,7 @@ fn encode_sequences(
         // SAFETY: cur advanced only over reserved bytes; the offset stays
         // in the buffer.
         let pos = unsafe { cur.offset_from(base) } as usize;
-        writer.set_hot_state(acc, bits, pos);
+        hot.publish(acc, bits, pos);
     }
 
     // The final states are written unbiased (the low acc_log bits of the

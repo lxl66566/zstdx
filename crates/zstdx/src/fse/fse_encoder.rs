@@ -7,7 +7,6 @@ use crate::{
         LL_DEFAULT_ACC_LOG, LL_DEFAULT_DISTRIBUTION, ML_DEFAULT_ACC_LOG, ML_DEFAULT_DISTRIBUTION,
         OF_DEFAULT_ACC_LOG, OF_DEFAULT_DISTRIBUTION,
     },
-    common::overrun,
     encoding::seq_codes::SEQ_CODE_SPACE,
 };
 
@@ -436,25 +435,22 @@ pub(crate) fn write_ncount<V: AsMut<Vec<u8>>>(
     // instead of one BitWriter call per symbol, and `threshold`/
     // `nb_bits` track ilog2(remaining) incrementally instead of a
     // per-symbol lzcnt.
-    let (mut acc, mut nb, mut pos) = writer.hot_state();
-    let output = writer.out();
+    let mut hot = writer.hot();
+    let (mut acc, mut nb, mut pos) = hot.enter();
     // Upper bound: 4 header bits, acc_log+1 (<= 13) bits per symbol and
     // one 2-bit marker per zero symbol (zero runs cost less).
-    let bound = (4 + 15 * nsym) / 8 + 16;
-    if pos + bound > output.capacity() {
-        output.reserve(pos + bound - output.len());
-    }
+    hot.reserve(pos, (4 + 15 * nsym) / 8 + 16);
 
     // Push the full bytes of `acc` to the output; the u64 store's
     // overshoot past pos + nb/8 is overwritten by the next store or cut
-    // off by set_hot_state. Entering any add below, nb <= 47, so the
+    // off by the publish. Entering any add below, nb <= 47, so the
     // widest add (16 bits) never overflows the accumulator.
     macro_rules! flush {
         () => {
             if nb >= 48 {
-                // SAFETY: the reserve above covers pos + 8 for every
-                // store (`common::overrun`); see `bound`.
-                unsafe { overrun::store_u64(output, pos, acc) };
+                // SAFETY: the covering reserve above holds at every pos this
+                // loop reaches (`common::overrun`).
+                unsafe { hot.store_u64(pos, acc) };
                 pos += nb >> 3;
                 acc >>= (nb >> 3) * 8;
                 nb &= 7;
@@ -518,8 +514,9 @@ pub(crate) fn write_ncount<V: AsMut<Vec<u8>>>(
         }
         flush!();
     }
-    writer.set_hot_state(acc, nb, pos);
-    writer.write_bits(0u8, writer.misaligned());
+    hot.publish(acc, nb, pos);
+    let fill = writer.misaligned();
+    writer.write_bits(0u8, fill);
 }
 
 /// libzstd's `ZSTD_NCountCost`: the exact serialized description size of a
