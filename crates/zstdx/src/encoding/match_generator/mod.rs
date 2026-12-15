@@ -96,6 +96,7 @@ enum StripFill {
     /// The windowed capture band's split prefill (see
     /// `prefill_job_strip_chain`) ingests the LDM state itself
     /// (`windowed_ldm_prefill`); the gate replay and the seed scan stay.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     DeferredLdm,
     /// The reach-band shared build (`fill_row_strip_shared_build`): its
     /// consumer is a [`RowSharedStrip`], which carries the tables and the
@@ -565,7 +566,7 @@ pub(super) const FAST_EPOCH_SPAN: u64 = 1 << 31;
 /// may be split and resumed exactly (see `LdmState::fill_to_freeze`).
 /// Tail jobs whose strip extends the same prefix adopt it via
 /// [`MatchGeneratorDriver::adopt_strip_snapshot`] instead of re-running
-/// the whole strip fill.
+/// the whole strip fill. The row storage's twin is [`RowStripSnapshot`].
 #[cfg(feature = "std")]
 pub(crate) struct StripSnapshot {
     /// The fused head+chain buffer with its split (the pair moves as one;
@@ -594,6 +595,20 @@ pub(crate) struct StripSnapshot {
 pub(crate) struct RowSharedStrip {
     tables: HeadTables,
     row_heads: Vec<u8>,
+}
+
+/// Captured strip-fill state of a [`MatchGeneratorDriver`] in the row
+/// storage — [`StripSnapshot`]'s twin for the frames whose head verdict
+/// takes the row family: the fields [`RowSharedStrip`] carries after a grid
+/// fill of `[0, upto)`, plus the LDM fill state the remainder continues
+/// from. A stride-aligned cut resumes exactly (see
+/// [`MatchGeneratorDriver::adopt_row_strip_snapshot`]).
+#[cfg(feature = "std")]
+pub(crate) struct RowStripSnapshot {
+    strip: RowSharedStrip,
+    ldm: Option<LdmSnapshot>,
+    /// Absolute stream offset the fill covered.
+    upto: u64,
 }
 
 /// Captured LDM fill state for the windowed capture band (the full-window
@@ -2068,6 +2083,7 @@ impl MatchGeneratorDriver {
     /// resolve (`resolve_row_attempts`) must not re-run it from the same
     /// strip's tail. A row the band's small-src swap replaced keeps its
     /// own row.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn consider_row_attempts(&mut self, head: &[u8], level: Level) {
         if !matches!(self.params.strategy, Strategy::Row(_)) || self.dict_frame {
             return;
@@ -2592,6 +2608,19 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// [`Self::snapshot_strip_fill`] in the row storage (see
+    /// [`RowStripSnapshot`]): valid right after a row strip fill segment or
+    /// a [`Self::strip_fill_continue`] on a row driver.
+    #[cfg(feature = "std")]
+    pub(crate) fn snapshot_row_strip_fill(&self, upto: u64) -> RowStripSnapshot {
+        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        RowStripSnapshot {
+            strip: self.row_strip_snapshot(),
+            ldm: self.ldm.as_ref().map(LdmState::snapshot),
+            upto,
+        }
+    }
+
     /// The shared strip's builder half: the strip grid fill over the shared
     /// span and nothing else — the adopters run their own stock-span LDM
     /// state, gate replay and seed scan, so the builder's copies of all
@@ -2712,13 +2741,16 @@ impl MatchGeneratorDriver {
 
     /// Continue this driver's own strip fill from `[base, base + from)`
     /// to `[base, data.len())` — the adopter's half of the shared prefix
-    /// fill (see [`StripSnapshot`]). No clears, no seed: exactly the work
-    /// a from-scratch `prefill_window` over the longer span would still
-    /// do after having filled the shorter one, resumed at a freeze point
-    /// (see `strip_fill_segment`).
+    /// fill (see [`StripSnapshot`] and [`RowStripSnapshot`]). No clears,
+    /// no seed: exactly the work a from-scratch `prefill_window` over the
+    /// longer span would still do after having filled the shorter one,
+    /// resumed at a freeze point (see `strip_fill_segment`).
     #[cfg(feature = "std")]
     pub(crate) fn strip_fill_continue(&mut self, data: &[u8], base: u64, from: u64) {
-        debug_assert!(matches!(self.params.strategy, Strategy::Chain(_)));
+        debug_assert!(matches!(
+            self.params.strategy,
+            Strategy::Chain(_) | Strategy::Row(_)
+        ));
         if let Some(ldm) = self.ldm.as_mut() {
             debug_assert_eq!(ldm.fed(), base + from);
             if data.len() as u64 > from {
@@ -2735,7 +2767,7 @@ impl MatchGeneratorDriver {
         let last = data.len() - HASH_READ;
         #[cfg(feature = "job_trace")]
         let trace_chain = std::time::Instant::now();
-        self.chain_grid_fill(data, base, from, last);
+        self.strip_grid_fill(data, base, from, last);
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_adopt_chain(trace_chain);
     }
@@ -2754,7 +2786,10 @@ impl MatchGeneratorDriver {
         from: u64,
         soft: u64,
     ) -> Option<u64> {
-        debug_assert!(matches!(self.params.strategy, Strategy::Chain(_)));
+        debug_assert!(matches!(
+            self.params.strategy,
+            Strategy::Chain(_) | Strategy::Row(_)
+        ));
         #[cfg(feature = "job_trace")]
         let trace_ldm = std::time::Instant::now();
         let upto = self.ldm.as_mut().and_then(|ldm| {
@@ -2775,7 +2810,7 @@ impl MatchGeneratorDriver {
         if upto > base + HASH_READ as u64 {
             #[cfg(feature = "job_trace")]
             let trace_chain = std::time::Instant::now();
-            self.chain_grid_fill(data, base, from, (upto - base - HASH_READ as u64) as usize);
+            self.strip_grid_fill(data, base, from, (upto - base - HASH_READ as u64) as usize);
             #[cfg(feature = "job_trace")]
             crate::encoding::job_trace::add_spf_chain(trace_chain);
         }
@@ -2816,6 +2851,49 @@ impl MatchGeneratorDriver {
         // like the from-scratch fill's (the remainder fill below stays on
         // the stock loop — snapshot continuations are alive-frame
         // exotica, not the zeros-class fast path).
+        let uniform = strip_is_uniform(data);
+        self.seed_gate_probe(data, uniform);
+        self.strip_fill_continue(data, base, snap.upto - base);
+        if data.len() < HASH_READ {
+            return;
+        }
+        let last = data.len() - HASH_READ;
+        self.acquire_seed(data, last);
+    }
+
+    /// [`Self::adopt_strip_snapshot`] in the row storage: take the
+    /// snapshot's packed table and cycling heads and continue the fill to
+    /// this job's own strip end. The row entries carry absolute positions
+    /// and the heads carry the slot cycling, so an aligned cut resumes
+    /// exactly and the state afterwards is bit-identical to a
+    /// `prefill_window(data, base)` of the same strip.
+    #[cfg(feature = "std")]
+    pub(crate) fn adopt_row_strip_snapshot(
+        &mut self,
+        snap: &RowStripSnapshot,
+        data: &[u8],
+        base: u64,
+    ) {
+        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        debug_assert_eq!(self.tables.len(), snap.strip.tables.len());
+        debug_assert!(snap.upto <= base + data.len() as u64);
+        self.dubt_head = HeadPhase::Off;
+        self.bt_step = BtStepPhase::Off;
+        self.tables.clone_from(&snap.strip.tables);
+        self.row_heads.clone_from_slice(&snap.strip.row_heads);
+        self.gap_start = u64::MAX;
+        self.gate_hold = false;
+        self.strip_parse = true;
+        self.ldm_quiet = 0;
+        self.ldm_dead = false;
+        self.ldm_canary = 0;
+        match (&mut self.ldm, &snap.ldm) {
+            (Some(ldm), Some(snap_ldm)) => ldm.restore(snap_ldm),
+            (None, None) => {},
+            _ => unreachable!("same row params arm LDM identically"),
+        }
+        // Same uniform-strip collapse as the chain adopter: the remainder
+        // fill below stays on the stock loop.
         let uniform = strip_is_uniform(data);
         self.seed_gate_probe(data, uniform);
         self.strip_fill_continue(data, base, snap.upto - base);
@@ -2957,6 +3035,55 @@ impl MatchGeneratorDriver {
         // adopters run fills without scanning): fold its extent into the
         // origin's write mark.
         self.strip_mark = self.strip_mark.max(base + last as u64);
+    }
+
+    /// The Row family's stride grid fill over `[resume, last)` —
+    /// `prefill_window`'s Row arm with the same split entry point, so a
+    /// continuation resumes at the aligned position the from-scratch pass
+    /// would next take. The row heads ride along, which is what makes an
+    /// aligned cut exact: the inserts continue the snapshot's slot cycling.
+    #[cfg(feature = "std")]
+    fn row_grid_fill(&mut self, data: &[u8], base: u64, from: u64, last: usize) {
+        let hash_log = self.params.hash_log;
+        let width = ChainHashWidth::of(self.dict_row);
+        let tables = RowHandle::at(
+            self.tables.buf_mut().as_mut_ptr(),
+            self.row_heads.as_mut_ptr(),
+            self.row_heads.len(),
+        );
+        let Strategy::Row(row_log) = self.params.strategy else {
+            unreachable!();
+        };
+        // The from-scratch loop runs idx = 0, 3, 6, ... while idx < last;
+        // a prefix fill to `from` exited at the first aligned idx >=
+        // from - HASH_READ, which is exactly where this resumes.
+        let mut idx = (from as usize)
+            .saturating_sub(HASH_READ)
+            .div_ceil(PREFILL_STRIDE)
+            * PREFILL_STRIDE;
+        while idx < last {
+            let abs = base + idx as u64;
+            let h = row_hash_at(data, idx, hash_log, row_log, width);
+            match row_log {
+                4 => row_insert_fill::<4>(tables, h, abs),
+                5 => row_insert_fill::<5>(tables, h, abs),
+                _ => row_insert_fill::<6>(tables, h, abs),
+            }
+            idx += PREFILL_STRIDE;
+        }
+    }
+
+    /// The shared strip fill's grid half in the calling row's storage:
+    /// resume the grid inserts [`Self::fill_window_grid`] runs from the
+    /// aligned position a from-scratch fill of the same prefix would next
+    /// take.
+    #[cfg(feature = "std")]
+    fn strip_grid_fill(&mut self, data: &[u8], base: u64, from: u64, last: usize) {
+        match self.params.strategy {
+            Strategy::Chain(_) => self.chain_grid_fill(data, base, from, last),
+            Strategy::Row(_) => self.row_grid_fill(data, base, from, last),
+            _ => unreachable!("only the chain and row grids share a strip fill"),
+        }
     }
 
     /// The stride-aligned start index below which a chain-row strip fill
@@ -5381,19 +5508,25 @@ pub(in crate::encoding) use hash::{
 };
 // SMALL_SRC_MAX feeds only `dict_seed_key`'s std-gated body.
 #[cfg(feature = "std")]
+#[cfg(feature = "std")]
 use params::SMALL_SRC_MAX;
+#[cfg(feature = "std")]
+use params::params_for_level;
+// The row-band verdict's head sample feeds the job path alone.
+#[cfg(feature = "std")]
+pub(crate) use params::row_light_head_band;
 pub(crate) use params::{
     BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
     LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, ROW_ATTEMPTS_HEAD_SPAN,
-    balanced_store, bt_domain_class, row_light_head_band,
+    balanced_store, bt_domain_class,
 };
 use params::{
     BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,
     HEAD_LIMIT, HEAD_MIN_TOTAL, HEAD_SYMS_MIN, HeadPhase, LDM_CANARY, LDM_QUIET, LEVEL_PARAMS,
     LdmFill, LevelParams, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow, SmallSrcRow, Strategy,
-    deep_narrow_head, ldm_min_window, params_for, params_for_level, params_for_row,
-    row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
-    small_src_class_plain_only, small_src_class_swapped,
+    deep_narrow_head, ldm_min_window, params_for, params_for_row, row_attempts_light,
+    sampled_distinct, small_dict_row, small_src_btlazy_head, small_src_class_plain_only,
+    small_src_class_swapped,
 };
 #[cfg(feature = "std")]
 pub(crate) use params::{far_repeat_dominant, ldm_head_parses};

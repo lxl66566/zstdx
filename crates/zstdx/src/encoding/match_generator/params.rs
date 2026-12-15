@@ -960,6 +960,7 @@ pub(crate) enum OptStripFill {
     /// The stock half reach: a head without far twins repeats inside the
     /// row's own reach, so the ring's extra fill buys no candidates (row
     /// 16's json reads 1,238 to 1,407 ms for +454 B under the ring).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     HalfReach,
 }
 

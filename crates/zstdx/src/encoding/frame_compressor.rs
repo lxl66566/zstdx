@@ -8,7 +8,7 @@ use std::sync::Mutex;
 #[cfg(feature = "std")]
 use super::ldm::LdmSeq;
 #[cfg(feature = "std")]
-use super::match_generator::{LdmPrefixSnapshot, RowSharedStrip, StripSnapshot};
+use super::match_generator::{LdmPrefixSnapshot, RowSharedStrip, RowStripSnapshot, StripSnapshot};
 use super::{
     Matcher,
     block_enc::compressed::DictEntropy,
@@ -18,11 +18,13 @@ use super::{
     frame_header::FrameHeader,
     levels::*,
     match_generator::{
-        BALANCED_STORE_HEAD_SPAN, BalancedStore, LdmArming, MatchGeneratorDriver,
-        ROW_ATTEMPTS_HEAD_SPAN, balanced_store, fast_row_screen_pending, row_light_head_band,
+        BALANCED_STORE_HEAD_SPAN, BalancedStore, LdmArming, MatchGeneratorDriver, balanced_store,
+        fast_row_screen_pending,
     },
     pre_split, reach_probe,
 };
+#[cfg(feature = "std")]
+use crate::encoding::match_generator::{ROW_ATTEMPTS_HEAD_SPAN, row_light_head_band};
 use crate::{
     Level,
     fse::fse_encoder::{FSETable, default_ll_table, default_ml_table, default_of_table},
@@ -978,6 +980,10 @@ pub(crate) fn compress_job_blocks(
 pub(crate) enum JobSpf<'a> {
     None,
     Whole(&'a StripSnapshot),
+    /// [`Self::Whole`] in the row storage (see `RowStripSnapshot`): the
+    /// frame's head verdict took the row twin, so the shared fill's tables
+    /// and cycling heads are the row family's.
+    Row(&'a RowStripSnapshot),
     Windowed(Option<&'a LdmPrefixSnapshot>),
     /// The serial LDM feed's published span for this job (the opt rows'
     /// far class, see `mt::compress_slice_mt`): the job consumes the
@@ -1095,6 +1101,11 @@ pub(crate) fn compress_job_blocks_inner(
             state
                 .matcher
                 .adopt_strip_snapshot(snap, &src[strip..job.start], strip as u64);
+        },
+        JobSpf::Row(snap) => {
+            state
+                .matcher
+                .adopt_row_strip_snapshot(snap, &src[strip..job.start], strip as u64);
         },
         JobSpf::Windowed(snap) => {
             if start_cursor <= job.start {

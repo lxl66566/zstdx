@@ -742,10 +742,6 @@ fn pooled_opt_strip_fill_is_per_frame() {
         tests::mem_gate::{HeavyMem, heavy_mem},
     };
 
-    // 209 MiB solo: the level-16 opt tables plus the 5 MiB fixtures, on the
-    // worker state pool's fresh allocations.
-    let _mem = heavy_mem(HeavyMem::Mid);
-
     fn bulk(payload: &[u8], opts: &crate::EncoderOptions) -> Vec<u8> {
         crate::bulk::compress_with(payload, opts).unwrap()
     }
@@ -757,6 +753,12 @@ fn pooled_opt_strip_fill_is_per_frame() {
         enc.finish().unwrap()
     }
 
+    type Entry = fn(&[u8], &crate::EncoderOptions) -> Vec<u8>;
+
+    // 209 MiB solo: the level-16 opt tables plus the 5 MiB fixtures, on the
+    // worker state pool's fresh allocations.
+    let _mem = heavy_mem(HeavyMem::Mid);
+
     let level = crate::Level::from_zstd(16);
     // Two jobs at the row's 4 MiB job floor: the second job's history strip
     // is the span both bounds disagree on.
@@ -765,7 +767,6 @@ fn pooled_opt_strip_fill_is_per_frame() {
     let twinless = shape("text", len);
     // Long uniform runs repeat whole 64-byte windows.
     let tiled = shape("run_mix", len);
-    type Entry = fn(&[u8], &crate::EncoderOptions) -> Vec<u8>;
     let cells: [(&str, Entry, u32); 3] = [
         ("bulk-mt", bulk, 2),
         ("stream-mt", stream, 2),

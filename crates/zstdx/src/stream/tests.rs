@@ -2461,6 +2461,9 @@ mod mt {
             match_generator::LdmArming,
             reach_probe::ReachChoice,
         };
+        // Incompressible bytes under a wide head, then jsonish content: the
+        // two jobs' strip heads resolve opposite classes.
+        const WIDE: usize = 4 * 1024 * 1024;
         let level = Level::from_zstd(5);
         let shape = crate::InputShape::default();
         let reset =
@@ -2472,9 +2475,6 @@ mod mt {
             reset(&mut st);
             st
         };
-        // Incompressible bytes under a wide head, then jsonish content: the
-        // two jobs' strip heads resolve opposite classes.
-        const WIDE: usize = 4 * 1024 * 1024;
         let mut data = Vec::with_capacity(2 * WIDE);
         let mut s = 0x9e37_79b9_7f4a_7c15u64;
         while data.len() < WIDE {

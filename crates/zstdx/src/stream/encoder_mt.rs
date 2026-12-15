@@ -148,8 +148,9 @@ use crate::{
         match_generator::{
             BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain,
             LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
-            MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG, StripSnapshot,
-            bt_domain_class, far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
+            MatchGeneratorDriver, OptStripFill, RowStripSnapshot, SPF_MIN_PREFIX, SPF_SEG,
+            StripSnapshot, bt_domain_class, far_repeat_dominant, fast_row_screen_pending,
+            ldm_head_parses,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
@@ -379,20 +380,43 @@ struct KeepOutcome {
     donation: Donation,
 }
 
+/// The finish tail's published prefix snapshot in the frame's storage
+/// form (see `mt::plain_job_balanced_store`): the chain rows'
+/// [`StripSnapshot`], or the row family's [`RowStripSnapshot`] once the
+/// frame's verdict takes the row twin. The build and the adoption carry
+/// the same form, so a job's parse always runs the tables it was filled
+/// with.
+enum SpfSnapshot {
+    Chain(StripSnapshot),
+    Row(RowStripSnapshot),
+}
+
+/// The plan's snapshot at `upto`, in the storage form the builder's state
+/// resolved (`row`: the frame head took the row twin).
+fn spf_snapshot(state: &CompressState<MatchGeneratorDriver>, row: bool, upto: u64) -> SpfSnapshot {
+    if row {
+        SpfSnapshot::Row(state.matcher.snapshot_row_strip_fill(upto))
+    } else {
+        SpfSnapshot::Chain(state.matcher.snapshot_strip_fill(upto))
+    }
+}
+
 /// The finish tail's shared prefix fill (see `MtEncoderCore::build_spf`):
 /// the serial build's snapshots, published at LDM batch-freeze boundaries
 /// as the fill crosses each prefix job's start. One state fills the whole
 /// prefix chain `[0, s_max)` once — every tail job then adopts the newest
 /// published snapshot at or below its own start and fills only the short
 /// remainder, instead of each stock-filling its own nested whole-prefix
-/// strip. Which freeze point a job adopts is pure scheduling: an adoption
+/// strip. The build runs in the frame's storage form, so a snapshot
+/// carries the tables and cycling heads of the row its adopters parse
+/// with. Which freeze point a job adopts is pure scheduling: an adoption
 /// plus remainder at any freeze point is bit-identical to the stock fill
 /// of the same span (the r8 exactness contract), so the published set
 /// never reaches the bytes.
 struct SpfPlan {
     /// Snapshots in publication (= fill) order: `(freeze point, tables)`.
     /// Strictly ascending in the freeze point.
-    snapshots: Vec<(u64, Arc<StripSnapshot>)>,
+    snapshots: Vec<(u64, Arc<SpfSnapshot>)>,
     /// Largest job start whose strip is the whole prefix `[0, start)`: the
     /// overlap at plan build. A job starting beyond it carries a
     /// mid-stream strip `[start - overlap, start)` whose stock fill starts
@@ -405,7 +429,7 @@ impl SpfPlan {
     /// The snapshot the tail job starting at `start` (strip `[0, start)`
     /// when a prefix) adopts instead of filling its whole strip: the
     /// newest published at or below `start`, if one exists.
-    fn pick(&self, start: u64) -> Option<Arc<StripSnapshot>> {
+    fn pick(&self, start: u64) -> Option<Arc<SpfSnapshot>> {
         if start > self.prefix_end {
             return None;
         }
@@ -415,14 +439,14 @@ impl SpfPlan {
 }
 
 /// The job's share of a frame-level prefix-fill schedule, as the posting
-/// core hands it to the worker: the finish tail's whole-strip snapshot
-/// (chain rows, see [`SpfPlan`]), or the fast rows' engaged capture
-/// (see [`FastCapture::Engaged`]) whose above-median jobs cold-fill
-/// their clamped window span — the bulk planner's `PrefixPlan::SelfFill`
-/// split, ported verbatim.
+/// core hands it to the worker: the finish tail's whole-strip snapshot in
+/// the frame's storage form (see [`SpfPlan`]), or the fast rows' engaged
+/// capture (see [`FastCapture::Engaged`]) whose above-median jobs
+/// cold-fill their clamped window span — the bulk planner's
+/// `PrefixPlan::SelfFill` split, ported verbatim.
 enum JobSpfStream {
     None,
-    Whole(Arc<StripSnapshot>),
+    Whole(Arc<SpfSnapshot>),
     /// [`JobSpf::Windowed`] with no snapshot: `windowed_ldm_prefill`
     /// fills `[start - window, start)` from zero.
     Windowed,
@@ -1075,7 +1099,14 @@ fn run_claimed_job(
                     // Adopt the shared prefix snapshot: reset and gates as
                     // any job's, then continue the fill to this job's own
                     // strip end instead of re-running its whole prefix.
+                    // The snapshot's form is the frame's storage verdict
+                    // (the build's own), so the reset takes the head
+                    // sample exactly on the row twin.
                     JobSpfStream::Whole(snap) => {
+                        let (spf, head): (JobSpf<'_>, &[u8]) = match snap.as_ref() {
+                            SpfSnapshot::Chain(snap) => (JobSpf::Whole(snap), &[]),
+                            SpfSnapshot::Row(snap) => (JobSpf::Row(snap), bal_head),
+                        };
                         prepare_job_state(
                             state,
                             job.level,
@@ -1084,11 +1115,7 @@ fn run_claimed_job(
                             *ldm,
                             *first as u64,
                             job.ldm_mode,
-                            // The build and the adoption are the chain
-                            // form's (`StripSnapshot`,
-                            // `adopt_strip_snapshot`), so the frame's row
-                            // verdict cannot ride here.
-                            &[],
+                            head,
                             job.bt_domain,
                             job.opt_fill,
                         );
@@ -1102,7 +1129,7 @@ fn run_claimed_job(
                             *first,
                             Vec::new(),
                             *overlap,
-                            JobSpf::Whole(&snap),
+                            spf,
                             0,
                         )
                     },
@@ -3845,12 +3872,13 @@ impl MtEncoderCore {
     fn build_spf(&mut self, hi: u64) -> Option<SpfPlan> {
         // Eligibility: the growing grid with nothing posted yet (every
         // tail strip is then the prefix [0, start)), buffers still at
-        // stream offset zero, a chain-row strip fill (the snapshot's
-        // build/adopt machinery is the chain grid + LDM split pass; the
-        // opt/btlazy rows fill different tables), and a prefix strip
-        // large enough to pay for the machinery. The strategy gate plus
-        // the threshold admit exactly the whole-window chain rows: every
-        // other row's stream strip is its search domain (<= 8 MiB).
+        // stream offset zero, a grid-plus-LDM-split strip fill (the
+        // snapshot's build/adopt machinery — the chain row and its row
+        // storage twin; the opt/btlazy rows fill different tables), and a
+        // prefix strip large enough to pay for the machinery. The strategy
+        // gate plus the threshold admit exactly the whole-window chain
+        // rows: every other row's stream strip is its search domain
+        // (<= 8 MiB).
         // A far-dead frame skips the build (its strips cap at the row's
         // reach — no nesting, nothing to share); the segment loop below
         // resolves a still-pending screen as soon as the probe machinery
@@ -3901,18 +3929,31 @@ impl MtEncoderCore {
         // fills are the cheaper schedule).
         let med = starts[starts.len() / 2];
         let s_max = *starts.last().unwrap();
+        // The frame's storage verdict decides the build's form, exactly as
+        // it decides every job's: the row twin's fill writes the packed row
+        // tables, the chain's the head/chain pair (see
+        // `mt::plain_job_balanced_store`).
+        let bal_head = self.frame_bal_head();
+        let row_store = bal_head.is_some();
+        let head = bal_head.as_deref().unwrap_or(&[]);
         let mut state = take_pooled_state();
         // The pooled take clears the switch to Auto; re-reset with the
         // frame's so the build parses exactly as the adopting jobs do
         // (identical under Auto; Enable's strip fills arm the split pass
-        // like the jobs they serve; Disable never reaches a build).
-        reset_slice_state_mode(
+        // like the jobs they serve; Disable never reaches a build). The
+        // frame's head sample rides the same preparation, so the builder
+        // runs the storage form its adopters parse with.
+        prepare_job_state(
             &mut state,
             self.level,
             self.shape,
             ReachChoice::Keep,
             LdmArming::Job,
+            0,
             self.ldm_mode,
+            head,
+            self.frame_bt_domain(),
+            self.frame_opt_fill(),
         );
         // The clears of a stock prefill, then the fill itself segmented at
         // LDM batch-freeze points (the exact boundaries — see
@@ -3937,7 +3978,7 @@ impl MtEncoderCore {
         let publish =
             matches!(self.far_class, FarClass::Alive) || !self.far_screens_dead(ReachChoice::Keep);
         let mut upto = 0u64;
-        let mut snapshots: Vec<(u64, Arc<StripSnapshot>)> = Vec::new();
+        let mut snapshots: Vec<(u64, Arc<SpfSnapshot>)> = Vec::new();
         loop {
             if self
                 .probe_wait
@@ -4001,7 +4042,7 @@ impl MtEncoderCore {
                     .iter()
                     .any(|&s| s > upto && s <= upto + SPF_PUBLISH_LOOK)
             {
-                snapshots.push((upto, Arc::new(state.matcher.snapshot_strip_fill(upto))));
+                snapshots.push((upto, Arc::new(spf_snapshot(&state, row_store, upto))));
             }
             let soft = (upto + SPF_SEG).min(s_max);
             let Some(freeze) =
@@ -4036,7 +4077,7 @@ impl MtEncoderCore {
         // below snapshot, or none exists and that job keeps a longer
         // remainder).
         if upto <= s_max {
-            snapshots.push((upto, Arc::new(state.matcher.snapshot_strip_fill(upto))));
+            snapshots.push((upto, Arc::new(spf_snapshot(&state, row_store, upto))));
         }
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_spf_build(trace_spf);
@@ -4181,7 +4222,7 @@ impl MtEncoderCore {
         start: u64,
         end: u64,
         last_frame_block: bool,
-        spf: Option<Arc<StripSnapshot>>,
+        spf: Option<Arc<SpfSnapshot>>,
     ) {
         debug_assert!(self.pos >= end);
         // The far-class screen lands with the first post (the probe

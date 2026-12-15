@@ -1,9 +1,10 @@
 use alloc::vec::Vec;
 
+#[cfg(feature = "std")]
+use super::OptStripFill;
 use super::{
-    BtDomain, DeepEffort, LdmArming, MatchGeneratorDriver, OptStripFill, RowAttempts, ScanDensity,
-    SmallSrcRow, deep_narrow_head, ldm_min_window, pack_pos, params::BalancedStore, params_for_row,
-    unpack_pos,
+    BtDomain, DeepEffort, LdmArming, MatchGeneratorDriver, RowAttempts, ScanDensity, SmallSrcRow,
+    deep_narrow_head, ldm_min_window, pack_pos, params::BalancedStore, params_for_row, unpack_pos,
 };
 use crate::{
     encoding::{Matcher, Sequence, reach_probe::ReachChoice},
@@ -139,6 +140,100 @@ fn strip_snapshot_adopt_is_exact() {
         s_ldm.snapshot().same_as(&b_ldm.snapshot()),
         "builder LDM diverges"
     );
+}
+
+/// [`strip_snapshot_adopt_is_exact`] in the row storage: a row driver that
+/// adopts a `RowStripSnapshot` of a shorter prefix and continues it, and a
+/// builder that continues its own fill, both end with exactly the tables,
+/// cycling heads and seed a from-scratch `prefill_job_strip` of the same
+/// strip produced.
+#[cfg(feature = "std")]
+#[test]
+fn row_strip_snapshot_adopt_is_exact() {
+    // A wide alphabet resolves the storage verdict's row class (see
+    // `balanced_store`'s 96-symbol bar).
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    // Far repeats (a block duplicated megabytes apart) so the LDM split
+    // pass and the stride grid both have entries to evolve.
+    let head: Vec<u8> = (0..512 * 1024).map(|_| (rand() & 0xff) as u8).collect();
+    let mut data = head.clone();
+    for _ in 0..(1024 * 1024 / 8) {
+        data.extend_from_slice(&rand().to_le_bytes());
+    }
+    data.extend_from_slice(&head);
+    while data.len() < 4 * 1024 * 1024 {
+        data.extend_from_slice(&head[..data.len().min(1024)]);
+    }
+    // An unaligned final strip end exercises the tail resume both paths
+    // share; the segment boundaries stay grid-aligned as `build_spf` keeps
+    // them.
+    data.truncate(data.len() - 5);
+    let (seg, med) = (1024 * 1024, 2 * 1024 * 1024);
+
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::Job);
+        d.reset(crate::Level::Balanced);
+        d.consider_balanced_store(&data[..8192], crate::Level::Balanced);
+        assert!(
+            matches!(d.params.strategy, super::Strategy::Row(_)),
+            "the fixture must resolve the row class"
+        );
+        d
+    };
+    let mut stock = fresh();
+    stock.prefill_job_strip(&data, 0);
+
+    let mut builder = fresh();
+    builder.prefill_window(&data[..0], 0);
+    let mut from = 0u64;
+    let mut upto;
+    loop {
+        let soft = (from + seg as u64).min(med as u64);
+        upto = builder
+            .strip_fill_segment(&data, 0, from, soft)
+            .expect("a freeze lands within each segment's slack");
+        from = upto;
+        if upto >= med as u64 {
+            break;
+        }
+    }
+    let snap = builder.snapshot_row_strip_fill(upto);
+    builder.strip_fill_continue(&data, 0, upto);
+
+    let mut adopted = fresh();
+    adopted.adopt_row_strip_snapshot(&snap, &data, 0);
+
+    // The builder's own seed scan is the adopter's work (see
+    // `strip_fill_continue`), so only the tables and the LDM state are
+    // comparable on both sides.
+    assert_eq!(
+        stock.seed_offset, adopted.seed_offset,
+        "adopted seed offset diverges"
+    );
+    for (side, d) in [("adopted", &adopted), ("builder", &builder)] {
+        assert_eq!(
+            stock.tables.buf(),
+            d.tables.buf(),
+            "{side} row grid diverges"
+        );
+        assert_eq!(stock.row_heads, d.row_heads, "{side} cycling heads diverge");
+        assert!(
+            stock
+                .ldm
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .same_as(&d.ldm.as_ref().unwrap().snapshot()),
+            "{side} LDM diverges"
+        );
+    }
 }
 
 /// The shared row-strip build fills the snapshot's two fields and nothing

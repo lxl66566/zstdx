@@ -27,6 +27,7 @@ Walk the contracts below before changing an encoding hot path. Every one comes f
 - Job view indices anchor at `strip_lo`, the convention every posted job and the inline path share. R69 was an inline anchor mistake that silently corrupted output. When adding an inline twin of a worker path, build the same view the worker gets.
 - The post and gate boundary functions and the stepping must share the same clamp ("a job may not cross an epoch"), not only the arithmetic.
 - Pooled state (the thread-local bulk pool, the stream core's cross-frame residue) is a real input dimension that fresh-process dump and fuzz runs cannot see. Regression tests covering pooling must be in-process sequences: `pooled_row_geometry`, `pooled_ladder_sweep`, and the artifact walker's forward and reverse passes.
+- The shared prefix fill's snapshot carries the storage row it was filled with (`StripSnapshot` for the chain, `RowStripSnapshot` for the row family). The builder prepares its state with the frame's head sample and the adopter passes the same sample, so the snapshot form and the job's storage agree; a mismatch fills one row's tables and parses another's, which is silent table corruption in release.
 
 ## Poison wall protocol (debug detection layer)
 

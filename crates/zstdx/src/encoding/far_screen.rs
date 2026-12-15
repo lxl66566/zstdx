@@ -266,6 +266,7 @@ pub(crate) fn screen(head: &[u8]) -> FarHead {
 /// tiled `text` head reads 23,728 twins over 4 MiB and 102 sampled symbols
 /// — so a caller keying on repeat distance alone (the opt rows' MT strip
 /// fill bound, see `MatchGeneratorDriver::opt_strip_fill`) reads this.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) fn far_twin_density(head: &[u8]) -> bool {
     head.len() >= WIN && twin_scan(head)
 }
@@ -312,6 +313,8 @@ fn twin_scan(head: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec::Vec;
+
     use super::*;
 
     /// The bar cap fires without walking the rest: a wide-alphabet head
@@ -394,15 +397,14 @@ mod tests {
     fn twin_density_reads_past_the_alphabet_bar() {
         // A narrow-alphabet block repeated every 256 KiB: the second copy
         // twins inside the twinless-opening reject span.
-        let block: alloc::vec::Vec<u8> = (0..256 * 1024)
+        let block: Vec<u8> = (0..256 * 1024)
             .map(|i| (mix64(i as u64 ^ 0x9e) % 100) as u8)
             .collect();
-        let narrow_tiled: alloc::vec::Vec<u8> =
-            block.iter().copied().cycle().take(4 << 20).collect();
+        let narrow_tiled: Vec<u8> = block.iter().copied().cycle().take(4 << 20).collect();
         assert_eq!(screen(&narrow_tiled), FarHead::Sparse);
         assert!(far_twin_density(&narrow_tiled));
         let mut state = 0x0123_4567_89ab_cdefu64;
-        let wide: alloc::vec::Vec<u8> = (0..SCREEN_SPAN)
+        let wide: Vec<u8> = (0..SCREEN_SPAN)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -420,7 +422,7 @@ mod tests {
     /// the sample's opening, the far-class fixture's shape) arms.
     #[test]
     fn twin_accept_bar_separates_prose_from_duplicated_blocks() {
-        let base: alloc::vec::Vec<u8> = (0..SCREEN_SPAN)
+        let base: Vec<u8> = (0..SCREEN_SPAN)
             .map(|i| mix64(i as u64 ^ 0x51) as u8)
             .collect();
         let mut prose = base.clone();

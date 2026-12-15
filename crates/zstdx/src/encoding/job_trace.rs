@@ -72,7 +72,8 @@ pub struct Snapshot {
     /// The builder's LDM `fill_to_freeze` segments (a sub-span of
     /// `spf_build_ns`).
     pub spf_ldm_ns: u64,
-    /// The builder's chain grid segments (a sub-span of `spf_build_ns`).
+    /// The builder's strip grid segments, chain or row storage (a
+    /// sub-span of `spf_build_ns`).
     pub spf_chain_ns: u64,
     /// The caller-side reach-band shared row-strip build
     /// (`fill_row_strip_shared_build` plus its snapshot clone). NOT a
@@ -90,7 +91,8 @@ pub struct Snapshot {
     pub row_replay_ns: u64,
     /// The adopters' LDM remainder fills (`strip_fill_continue`).
     pub adopt_ldm_ns: u64,
-    /// The adopters' chain grid remainders (`strip_fill_continue`).
+    /// The adopters' strip grid remainders (`strip_fill_continue`), chain
+    /// or row storage.
     pub adopt_chain_ns: u64,
     /// The whole `finish` call — the finish tail's total span.
     pub fin_ns: u64,
