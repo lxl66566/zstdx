@@ -140,6 +140,7 @@ use crate::{
     blocks::block::BlockType,
     common::MAX_BLOCK_SIZE,
     encoding::{
+        block_enc::JobOut,
         block_header::BlockHeader,
         checksum::{BlockChecksum as _, FrameHasher},
         far_screen,
@@ -726,7 +727,7 @@ enum JobKind {
         /// are absolute — the windowed adoption shifts by this (see
         /// `windowed_ldm_prefill`).
         view_base: u64,
-        out: Mutex<Option<Vec<u8>>>,
+        out: Mutex<EncodedSeg>,
         /// Set (Release) once `out` holds the job's bytes: the assembling
         /// side polls this instead of taking the mutex per tick.
         done: core::sync::atomic::AtomicBool,
@@ -761,7 +762,8 @@ impl Job {
     fn abort(&self) {
         match &self.kind {
             JobKind::Encode { out, done, .. } => {
-                *out.lock().unwrap() = Some(Vec::new());
+                let mut slot = out.lock().unwrap();
+                slot.seg = Some(OutSeg::Owned(Vec::new()));
                 done.store(true, Ordering::Release);
             },
             JobKind::DonateKeep { done, .. } | JobKind::DonateShrink { done, .. } => {
@@ -791,6 +793,98 @@ unsafe impl Send for FrozenSrc {}
 // SAFETY: same contract as `Send` — the view's bytes are frozen for the
 // job's lifetime and never mutated through a shared reference.
 unsafe impl Sync for FrozenSrc {}
+
+/// One in-order delivery segment: bytes already in place, or a job output
+/// whose raw payloads stay in the input buffer until delivery (or until a
+/// buffer recycle materializes them).
+enum OutSeg {
+    Owned(Vec<u8>),
+    Deferred(JobOut),
+}
+
+impl OutSeg {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(v) => v.len(),
+            Self::Deferred(j) => j.emitted(),
+        }
+    }
+
+    /// Whether any byte still lives in the input buffer.
+    fn is_deferred(&self) -> bool {
+        matches!(self, Self::Deferred(j) if j.deferred() > 0)
+    }
+
+    #[cfg(debug_assertions)]
+    fn inline_wall(&self) -> &Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Deferred(j) => j.inline(),
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn arm_wall(&mut self) {
+        match self {
+            Self::Owned(v) => vec_poison::fill(v),
+            Self::Deferred(j) => vec_poison::fill(j.inline_mut()),
+        }
+    }
+
+    /// Copy virtual bytes `[from, to)` into `dst`.
+    fn copy_range(&self, from: usize, to: usize, dst: &mut [u8], src: &[u8], src_base: u64) {
+        match self {
+            Self::Owned(v) => dst.copy_from_slice(&v[from..to]),
+            Self::Deferred(j) => j.copy_range(from, to, dst, src, src_base),
+        }
+    }
+
+    /// Materialize the whole segment, resolving raw runs from `src`.
+    fn into_owned(self, src: &[u8], src_base: u64) -> Vec<u8> {
+        match self {
+            Self::Owned(v) => v,
+            Self::Deferred(j) => j.into_owned(src, src_base),
+        }
+    }
+
+    /// Write the segment's bytes from `*cur` to `end`, advancing `*cur` by
+    /// the bytes actually accepted.
+    fn write_range(
+        &self,
+        cur: &mut usize,
+        end: usize,
+        src: &[u8],
+        src_base: u64,
+        w: &mut impl crate::io::Write,
+    ) -> Result<(), crate::io::Error> {
+        match self {
+            Self::Owned(v) => write_pending_output(v, cur, w),
+            Self::Deferred(j) => {
+                let mut res = Ok(());
+                j.for_each_piece(*cur, end, src, src_base, &mut |start, piece| {
+                    if res.is_err() {
+                        return;
+                    }
+                    let mut off = *cur - start;
+                    res = write_pending_output(piece, &mut off, &mut *w);
+                    *cur = start + off;
+                });
+                res
+            },
+        }
+    }
+}
+
+/// One encode job's published segment plus the wrap's materialization
+/// request. A wrap that drops part of the job's source view either
+/// materializes an already published segment itself (while the old buffer is
+/// still in place) or sets `materialize`, which makes the worker copy its
+/// deferred payloads out of its own view before publishing.
+#[derive(Default)]
+struct EncodedSeg {
+    seg: Option<OutSeg>,
+    materialize: bool,
+}
 
 /// Frozen job source handed to the worker pool: one span of the accumulate
 /// buffer's initialized extent.
@@ -853,6 +947,18 @@ impl OwnedView {
             ptr: src.as_ptr(),
             len: src.len(),
         }
+    }
+}
+
+/// The core's live input bytes ([buf_base, pos) in absolute stream offsets)
+/// with that base: the heap accumulate buffer under the Read/write feeds, the
+/// stable owned source (base 0) under the zero-copy feed.
+fn input_parts<'a>(buf: &'a [u8], owned: &Option<OwnedView>, buf_base: u64) -> (&'a [u8], u64) {
+    match owned {
+        // SAFETY: the enclosing encoder owns the source for the core's
+        // lifetime (see `OwnedView`).
+        Some(view) => (unsafe { slice::from_raw_parts(view.ptr, view.len) }, 0),
+        None => (buf, buf_base),
     }
 }
 
@@ -1148,13 +1254,23 @@ fn run_claimed_job(
             // The frame's storage verdict: carried only by the stock chain
             // job (see the `JobSpfStream::None` arm).
             let bal_head: &[u8] = job.bal_head.as_deref().unwrap_or(&[]);
+            let view_origin = *view_base;
+            // A deferred job output resolves its raw runs against the input
+            // buffer's absolute offsets once it reaches the delivery queue.
+            let deferred = |mut out: JobOut| -> OutSeg {
+                if out.deferred() == 0 {
+                    return OutSeg::Owned(out.into_owned(&[], 0));
+                }
+                out.set_run_origin(view_origin);
+                OutSeg::Deferred(out)
+            };
             #[cfg_attr(not(debug_assertions), allow(unused_mut))]
-            let mut bytes = if let Some(dict) = &job.dict {
+            let mut bytes: OutSeg = if let Some(dict) = &job.dict {
                 // The frame's dictionary job: job zero (the only carrier —
                 // see `post_job`), seeded and staged through the
                 // owned-window runner; the pooled lease state stays cold.
                 debug_assert_eq!(*first, 0, "a dictionary job starts the frame");
-                crate::encoding::mt::run_dict_job_zero(
+                OutSeg::Owned(crate::encoding::mt::run_dict_job_zero(
                     src,
                     *first..frozen.end,
                     *last_frame_block,
@@ -1163,7 +1279,7 @@ fn run_claimed_job(
                     dict,
                     *ldm,
                     job.ldm_mode,
-                )
+                ))
             } else if let Some(don) = donation.lock().unwrap().take() {
                 // The donated continuation: job zero's state already carries
                 // its reset, strip prefill and parsed span — the
@@ -1187,7 +1303,7 @@ fn run_claimed_job(
                     0,
                 );
                 crate::encoding::mt::return_donation_state(dstate);
-                out
+                OutSeg::Owned(out)
             } else {
                 let state = state.get_or_insert_with(take_pooled_state);
                 match spf {
@@ -1211,7 +1327,7 @@ fn run_claimed_job(
                             job.bt_domain,
                             job.opt_fill,
                         );
-                        compress_job_blocks_inner(
+                        OutSeg::Owned(compress_job_blocks_inner(
                             state,
                             src,
                             *first..frozen.end,
@@ -1223,13 +1339,13 @@ fn run_claimed_job(
                             *overlap,
                             JobSpf::StripLdm(snap.as_ref()),
                             0,
-                        )
+                        ))
                     },
                     // The windowed capture band's adopter: the pinned
                     // publish (the post gate's covering pick) continues its
                     // LDM fill from the snapshot's freeze point — the bulk
                     // `wait_ldm_snapshot` adopter's exact arm.
-                    JobSpfStream::WindowedSnap(snap) => run_job_with(
+                    JobSpfStream::WindowedSnap(snap) => deferred(run_job_with::<JobOut>(
                         state,
                         src,
                         *first..frozen.end,
@@ -1247,7 +1363,7 @@ fn run_claimed_job(
                         job.bt_domain,
                         job.opt_fill,
                         *view_base,
-                    ),
+                    )),
                     // The fast rows' engaged capture prefix walk: advance
                     // the shared LDM fill to this job's start and adopt it
                     // in place, or cold-fill when the walk's resume point
@@ -1307,7 +1423,7 @@ fn run_claimed_job(
                             job.choice,
                             job.bt_domain,
                         ) as usize;
-                        compress_job_blocks_inner(
+                        OutSeg::Owned(compress_job_blocks_inner(
                             state,
                             src,
                             *first..frozen.end,
@@ -1323,42 +1439,44 @@ fn run_claimed_job(
                                 JobSpf::Windowed(None)
                             },
                             0,
-                        )
+                        ))
                     },
                     // The fast rows' engaged capture: the SelfFill split's
                     // above-median arm, `run_job_with`'s `JobSpf::Windowed`
                     // path (chain tables over the reach tail, LDM
                     // cold-filled over the clamped window span).
-                    cold @ (JobSpfStream::Windowed | JobSpfStream::None) => run_job_with(
-                        state,
-                        src,
-                        *first..frozen.end,
-                        *overlap,
-                        *last_frame_block,
-                        job.level,
-                        job.shape,
-                        job.choice,
-                        *ldm,
-                        match cold {
-                            JobSpfStream::Windowed => JobSpf::Windowed(None),
-                            _ => JobSpf::None,
-                        },
-                        job.ldm_mode,
-                        // The SelfFill arm keeps the stock chain (the
-                        // R120 flip's own branch); the stock job resolves
-                        // the frame's storage verdict.
-                        match cold {
-                            JobSpfStream::Windowed => &[],
-                            _ => bal_head,
-                        },
-                        job.bt_domain,
-                        job.opt_fill,
-                        0,
-                    ),
+                    cold @ (JobSpfStream::Windowed | JobSpfStream::None) => {
+                        deferred(run_job_with::<JobOut>(
+                            state,
+                            src,
+                            *first..frozen.end,
+                            *overlap,
+                            *last_frame_block,
+                            job.level,
+                            job.shape,
+                            job.choice,
+                            *ldm,
+                            match cold {
+                                JobSpfStream::Windowed => JobSpf::Windowed(None),
+                                _ => JobSpf::None,
+                            },
+                            job.ldm_mode,
+                            // The SelfFill arm keeps the stock chain (the
+                            // R120 flip's own branch); the stock job resolves
+                            // the frame's storage verdict.
+                            match cold {
+                                JobSpfStream::Windowed => &[],
+                                _ => bal_head,
+                            },
+                            job.bt_domain,
+                            job.opt_fill,
+                            0,
+                        ))
+                    },
                     // The serial feed's job (the opt rows' far class): the
                     // posted span replaces the driver's own LDM, the
                     // window arg is the adopted row window.
-                    JobSpfStream::Feed(seqs, window) => run_job_with(
+                    JobSpfStream::Feed(seqs, window) => deferred(run_job_with::<JobOut>(
                         state,
                         src,
                         *first..frozen.end,
@@ -1374,16 +1492,22 @@ fn run_claimed_job(
                         job.bt_domain,
                         job.opt_fill,
                         0,
-                    ),
+                    )),
                 }
             };
+            let mut slot = out.lock().unwrap();
+            if slot.materialize
+                && let OutSeg::Deferred(deferred) = bytes
+            {
+                bytes = OutSeg::Owned(deferred.into_owned(src, view_origin));
+            }
             // Arm the job-bytes wall: the assembly checkpoint (the next
             // post's `assemble_ready`, possibly on another thread) asserts
             // it, catching any touch of the encoded span's slack across the
             // post/complete handoff.
             #[cfg(debug_assertions)]
-            vec_poison::fill(&mut bytes);
-            *out.lock().unwrap() = Some(bytes);
+            bytes.arm_wall();
+            slot.seg = Some(bytes);
         },
         JobKind::DonateKeep {
             arming, outcome, ..
@@ -1655,7 +1779,7 @@ pub(crate) struct MtEncoderCore {
     /// so partial deliveries across calls cannot move the bytes (the MT
     /// schedule is a pure function of absolute offsets) — the jobs'
     /// buffers reach the consumer without a staging copy.
-    out_queue: VecDeque<Vec<u8>>,
+    out_queue: VecDeque<OutSeg>,
     /// Consumed prefix of the queue's head segment.
     queue_read: usize,
     /// Total undelivered bytes across the queue (O(1) `pending_output`).
@@ -1721,10 +1845,7 @@ impl MtEncoderCore {
     /// carry the absolute span `[buf_base, pos)`. Callers must not hold the
     /// borrow across a `&mut self` call.
     fn input(&self) -> &[u8] {
-        match &self.owned {
-            Some(view) => Self::view_bytes(view),
-            None => &self.buf,
-        }
+        input_parts(&self.buf, &self.owned, self.buf_base).0
     }
 
     /// The frame's btlazy domain class, resolved once at the first job
@@ -2485,7 +2606,7 @@ impl MtEncoderCore {
         if self.checksum {
             tail.extend_from_slice(&self.hasher.finish32().to_le_bytes());
         }
-        self.push_out_segment(tail);
+        self.push_out_segment(OutSeg::Owned(tail));
         self.retire_ldm_chain();
         self.retire_fast_prefix();
         self.finished = true;
@@ -2566,9 +2687,9 @@ impl MtEncoderCore {
     // The debug-only poison fill below is the only writer.
     fn push_out_segment(
         &mut self,
-        #[cfg_attr(not(debug_assertions), allow(unused_mut))] mut bytes: Vec<u8>,
+        #[cfg_attr(not(debug_assertions), allow(unused_mut))] mut seg: OutSeg,
     ) {
-        if bytes.is_empty() {
+        if seg.len() == 0 {
             return;
         }
         // Arm the segment's wall here (the poison protocol's lifecycle
@@ -2577,9 +2698,9 @@ impl MtEncoderCore {
         // segments and re-arms a worker segment idempotently. Segment
         // lengths never move again, so no later re-arm is needed.
         #[cfg(debug_assertions)]
-        vec_poison::fill(&mut bytes);
-        self.out_bytes += bytes.len();
-        self.out_queue.push_back(bytes);
+        seg.arm_wall();
+        self.out_bytes += seg.len();
+        self.out_queue.push_back(seg);
     }
 
     /// Entry-side wall check over the queue's head (the bytes the caller
@@ -2588,7 +2709,7 @@ impl MtEncoderCore {
     #[cfg(debug_assertions)]
     fn out_gate(&self, ctx: &str) {
         if let Some(head) = self.out_queue.front() {
-            vec_poison::assert(head, ctx);
+            vec_poison::assert(head.inline_wall(), ctx);
         }
     }
 
@@ -2606,9 +2727,24 @@ impl MtEncoderCore {
     ) -> Result<(), crate::io::Error> {
         while let Some(head) = self.out_queue.front() {
             #[cfg(debug_assertions)]
-            vec_poison::assert(head, "mt out head (drain entry)");
+            vec_poison::assert(head.inline_wall(), "mt out head (drain entry)");
             let before = self.queue_read;
-            let res = write_pending_output(head, &mut self.queue_read, w);
+            let end = head.len();
+            let res = {
+                let Self {
+                    out_queue,
+                    queue_read,
+                    buf,
+                    owned,
+                    buf_base,
+                    ..
+                } = self;
+                let (src, src_base) = input_parts(buf, owned, *buf_base);
+                out_queue
+                    .front()
+                    .unwrap()
+                    .write_range(queue_read, end, src, src_base, w)
+            };
             // Deduct the delivered prefix on both arms, like `split_output`
             // does per take: the accounting must track real delivery (the
             // `queue_read` cursor), so a mid-drain failure leaves
@@ -2627,20 +2763,35 @@ impl MtEncoderCore {
     pub(crate) fn split_output(&mut self, buf: &mut [u8]) -> usize {
         let mut taken = 0;
         while taken < buf.len() {
-            let Some(head) = self.out_queue.front() else {
+            let Self {
+                out_queue,
+                queue_read,
+                out_bytes,
+                buf: in_buf,
+                owned,
+                buf_base,
+                ..
+            } = self;
+            let Some(head) = out_queue.front() else {
                 break;
             };
             #[cfg(debug_assertions)]
-            vec_poison::assert(head, "mt out head (split entry)");
-            let n = (head.len() - self.queue_read).min(buf.len() - taken);
-            let src = &head[self.queue_read..self.queue_read + n];
-            buf[taken..taken + n].copy_from_slice(src);
+            vec_poison::assert(head.inline_wall(), "mt out head (split entry)");
+            let n = (head.len() - *queue_read).min(buf.len() - taken);
+            let (src, src_base) = input_parts(in_buf, owned, *buf_base);
+            head.copy_range(
+                *queue_read,
+                *queue_read + n,
+                &mut buf[taken..taken + n],
+                src,
+                src_base,
+            );
             taken += n;
-            self.queue_read += n;
-            self.out_bytes -= n;
-            if self.queue_read == head.len() {
-                self.out_queue.pop_front();
-                self.queue_read = 0;
+            *queue_read += n;
+            *out_bytes -= n;
+            if *queue_read == head.len() {
+                out_queue.pop_front();
+                *queue_read = 0;
             }
         }
         taken
@@ -3668,6 +3819,27 @@ impl MtEncoderCore {
         let old_base = self.buf_base;
         let old_len = self.buf.len();
         let covered = self.frozen_coverage(old_base, old_len as u64);
+        // A pending job whose view starts below `keep` loses the absolute
+        // span its deferred payloads point at once the generation retires:
+        // materialize what it already published (the old buffer is still in
+        // place) and ask the rest to materialize before publishing.
+        for job in &self.pending {
+            if let JobKind::Encode { view_base, out, .. } = &job.kind
+                && *view_base < keep
+            {
+                let mut slot = out.lock().unwrap();
+                match slot.seg.take() {
+                    Some(seg) => {
+                        #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+                        let mut owned = seg.into_owned(&self.buf, old_base);
+                        #[cfg(debug_assertions)]
+                        vec_poison::fill(&mut owned);
+                        slot.seg = Some(OutSeg::Owned(owned));
+                    },
+                    None => slot.materialize = true,
+                }
+            }
+        }
         let mut next = self.spare.take().unwrap_or_default();
         // The spare's length is its ever-initialized extent (see
         // `prepare_spare`); the copy below leaves every one of those bytes
@@ -4451,7 +4623,7 @@ impl MtEncoderCore {
                 self.job_ldm,
                 self.ldm_mode,
             );
-            self.push_out_segment(bytes);
+            self.push_out_segment(OutSeg::Owned(bytes));
             self.job_start = hi;
             return;
         }
@@ -4533,7 +4705,7 @@ impl MtEncoderCore {
             strip_lo,
         );
         return_pooled_state(state);
-        self.push_out_segment(bytes);
+        self.push_out_segment(OutSeg::Owned(bytes));
         self.job_start = hi;
     }
 
@@ -4650,7 +4822,7 @@ impl MtEncoderCore {
                 spf: Mutex::new(spf),
                 donation: Mutex::new(donation),
                 view_base: strip_lo,
-                out: Mutex::new(None),
+                out: Mutex::new(EncodedSeg::default()),
                 done: core::sync::atomic::AtomicBool::new(false),
             },
         });
@@ -4677,7 +4849,7 @@ impl MtEncoderCore {
         while self.pending.front().is_some_and(|j| j.is_done()) {
             let job = self.pending.pop_front().unwrap();
             let bytes = match &job.kind {
-                JobKind::Encode { out, .. } => out.lock().unwrap().take().unwrap(),
+                JobKind::Encode { out, .. } => out.lock().unwrap().seg.take().unwrap(),
                 JobKind::DonateKeep { .. } | JobKind::DonateShrink { .. } => {
                     unreachable!("donations never pend assembly")
                 },
@@ -4686,7 +4858,7 @@ impl MtEncoderCore {
             // `run_claimed_job`); the mutex/atomic handoff orders the fill
             // before this read.
             #[cfg(debug_assertions)]
-            vec_poison::assert(&bytes, "mt job out (assembly)");
+            vec_poison::assert(bytes.inline_wall(), "mt job out (assembly)");
             #[cfg(feature = "job_trace")]
             timeline::tl!(
                 "TL ASM bytes {} pending {} segs {}",
@@ -4904,10 +5076,17 @@ impl MtEncoderCore {
         debug_assert!(self.buf_base <= keep);
         let drop_n = (keep - self.buf_base) as usize;
         if drop_n > 0 {
+            // A compact or wrap rebases the buffer, so every byte a queued
+            // segment still defers must move into place first.
+            self.materialize_out_segments();
             if !self.quiescent() {
                 self.await_retirements();
             }
             if self.quiescent() {
+                // The wait can retire the last jobs without an assembly
+                // pass, and the compact then drops the span below `keep`.
+                self.assemble_ready();
+                self.materialize_out_segments();
                 #[cfg(feature = "job_trace")]
                 let r_t0 = std::time::Instant::now();
                 self.buf.copy_within(drop_n.., 0);
@@ -4944,6 +5123,33 @@ impl MtEncoderCore {
             // A realloc copies only the live bytes: the new tail starts
             // uninitialized.
             self.init_len = self.buf.len();
+        }
+    }
+
+    /// Materialize every queued segment whose raw payloads still live in the
+    /// input buffer (the recycle precondition: the bytes are about to move).
+    fn materialize_out_segments(&mut self) {
+        if !self.out_queue.iter().any(OutSeg::is_deferred) {
+            return;
+        }
+        let Self {
+            out_queue,
+            buf,
+            owned,
+            buf_base,
+            ..
+        } = self;
+        let (src, src_base) = input_parts(buf, owned, *buf_base);
+        for seg in out_queue.iter_mut() {
+            if !seg.is_deferred() {
+                continue;
+            }
+            let taken = core::mem::replace(seg, OutSeg::Owned(Vec::new()));
+            #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+            let mut owned = taken.into_owned(src, src_base);
+            #[cfg(debug_assertions)]
+            vec_poison::fill(&mut owned);
+            *seg = OutSeg::Owned(owned);
         }
     }
 
@@ -5047,7 +5253,7 @@ impl MtEncoderCore {
             // first post runs this before anything can assemble, and the
             // flush/finish paths emit it ahead of their own posts.
             let header = self.header.clone();
-            self.push_out_segment(header);
+            self.push_out_segment(OutSeg::Owned(header));
             self.header_emitted = true;
         }
     }
@@ -5508,12 +5714,16 @@ mod tests {
     /// undelivered core holds (the tests read finished cores).
     fn undelivered(core: &MtEncoderCore) -> Vec<u8> {
         let mut out = Vec::with_capacity(core.pending_output());
+        let (src, src_base) = input_parts(&core.buf, &core.owned, core.buf_base);
         for (i, seg) in core.out_queue.iter().enumerate() {
-            out.extend_from_slice(if i == 0 {
-                &seg[core.queue_read..]
+            let from = if i == 0 {
+                core.queue_read
             } else {
-                seg
-            });
+                0
+            };
+            let at = out.len();
+            out.resize(at + seg.len() - from, 0);
+            seg.copy_range(from, seg.len(), &mut out[at..], src, src_base);
         }
         out
     }
@@ -6229,7 +6439,7 @@ mod tests {
                     spf: Mutex::new(JobSpfStream::None),
                     donation: Mutex::new(None),
                     view_base: base,
-                    out: Mutex::new(None),
+                    out: Mutex::new(EncodedSeg::default()),
                     done: core::sync::atomic::AtomicBool::new(done),
                 },
             })
@@ -6425,7 +6635,7 @@ mod tests {
                 spf: Mutex::new(JobSpfStream::None),
                 donation: Mutex::new(None),
                 view_base: 0,
-                out: Mutex::new(None),
+                out: Mutex::new(EncodedSeg::default()),
                 done: core::sync::atomic::AtomicBool::new(false),
             },
         });
@@ -6476,7 +6686,7 @@ mod tests {
                     spf: Mutex::new(JobSpfStream::None),
                     donation: Mutex::new(None),
                     view_base: 0,
-                    out: Mutex::new(None),
+                    out: Mutex::new(EncodedSeg::default()),
                     done: core::sync::atomic::AtomicBool::new(false),
                 },
             })
@@ -6569,7 +6779,7 @@ mod tests {
                 spf: Mutex::new(JobSpfStream::None),
                 donation: Mutex::new(None),
                 view_base: 0,
-                out: Mutex::new(None),
+                out: Mutex::new(EncodedSeg::default()),
                 done: core::sync::atomic::AtomicBool::new(false),
             },
         });

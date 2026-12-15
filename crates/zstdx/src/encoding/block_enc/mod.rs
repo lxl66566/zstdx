@@ -8,6 +8,6 @@ mod raw_out;
 pub(crate) mod split;
 
 pub(super) use compressed::*;
-pub(super) use raw_out::BlockSink;
+pub(crate) use raw_out::BlockSink;
 #[cfg(feature = "std")]
-pub(super) use raw_out::JobOut;
+pub(crate) use raw_out::JobOut;

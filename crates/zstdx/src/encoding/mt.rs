@@ -2598,7 +2598,7 @@ pub(crate) fn prepare_job_state(
 /// strip base for the stream's strip views; see
 /// `windowed_ldm_prefill`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_job_with(
+pub(crate) fn run_job_with<S: BlockSink>(
     state: &mut CompressState<MatchGeneratorDriver>,
     src: &[u8],
     job: Range<usize>,
@@ -2614,7 +2614,7 @@ pub(crate) fn run_job_with(
     bt_domain: BtDomain,
     opt_fill: OptStripFill,
     origin: u64,
-) -> Vec<u8> {
+) -> S {
     run_job_sink(
         state,
         src,

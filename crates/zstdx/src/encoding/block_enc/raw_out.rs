@@ -83,8 +83,12 @@ mod job_out {
         pub(crate) inline: Vec<u8>,
         raw: Vec<RawRun>,
         raw_len: usize,
-        src_base: usize,
+        src_ptr: usize,
         src_len: usize,
+        /// Coordinate origin of `RawRun::src` when a consumer resolves the
+        /// runs later: the job slice's address for the bulk assembly, the
+        /// job view's absolute stream offset for the stream queue.
+        run_origin: u64,
         job_len: usize,
         block_floor: usize,
         reserved: bool,
@@ -98,8 +102,9 @@ mod job_out {
                 inline,
                 raw: Vec::new(),
                 raw_len: 0,
-                src_base: 0,
+                src_ptr: 0,
                 src_len: 0,
+                run_origin: 0,
                 job_len: 0,
                 block_floor: 1,
                 reserved: true,
@@ -111,8 +116,73 @@ mod job_out {
             self.inline.len() + self.raw_len
         }
 
-        /// Append this job's output to `dst`, copying the raw payloads from the
-        /// same source slice the job was emitted from.
+        /// Raw payload bytes left in the job source.
+        pub(crate) fn deferred(&self) -> usize {
+            self.raw_len
+        }
+
+        /// The inline bytes (every emitted byte that is not a raw payload).
+        #[cfg(debug_assertions)]
+        pub(crate) fn inline(&self) -> &Vec<u8> {
+            &self.inline
+        }
+
+        #[cfg(debug_assertions)]
+        pub(crate) fn inline_mut(&mut self) -> &mut Vec<u8> {
+            &mut self.inline
+        }
+
+        /// Express `RawRun::src` as an absolute stream offset from `origin`
+        /// (the job view's offset in the stream).
+        pub(crate) fn set_run_origin(&mut self, origin: u64) {
+            self.run_origin = origin;
+        }
+
+        /// Visit each contiguous piece of the virtual bytes `[from, to)`
+        /// with its virtual start offset, resolving raw runs from `src`
+        /// whose index 0 sits at `src_base` in `run_origin`'s coordinates.
+        pub(crate) fn for_each_piece(
+            &self,
+            from: usize,
+            to: usize,
+            src: &[u8],
+            src_base: u64,
+            f: &mut impl FnMut(usize, &[u8]),
+        ) {
+            let mut vpos = 0usize;
+            let mut ipos = 0usize;
+            for run in &self.raw {
+                if vpos >= to {
+                    break;
+                }
+                let inline_end = vpos + (run.at - ipos);
+                if inline_end > from && vpos < to {
+                    let lo = from.max(vpos) - vpos;
+                    let hi = to.min(inline_end) - vpos;
+                    f(from.max(vpos), &self.inline[ipos + lo..ipos + hi]);
+                }
+                let raw_end = inline_end + run.len;
+                if raw_end > from && inline_end < to {
+                    let lo = from.max(inline_end) - inline_end;
+                    let hi = to.min(raw_end) - inline_end;
+                    let abs = self.run_origin + run.src as u64 + lo as u64;
+                    debug_assert!(abs >= src_base, "deferred run below the source base");
+                    let off = (abs - src_base) as usize;
+                    f(from.max(inline_end), &src[off..off + (hi - lo)]);
+                }
+                ipos = run.at;
+                vpos = raw_end;
+            }
+            let inline_end = vpos + (self.inline.len() - ipos);
+            if inline_end > from && vpos < to {
+                let lo = from.max(vpos) - vpos;
+                let hi = to.min(inline_end) - vpos;
+                f(from.max(vpos), &self.inline[ipos + lo..ipos + hi]);
+            }
+        }
+
+        /// Append this job's output to `dst`, copying the raw payloads from
+        /// the same source slice the job was emitted from.
         pub(crate) fn append_to(&self, src: &[u8], dst: &mut Vec<u8>) {
             let mut at = 0;
             for run in &self.raw {
@@ -121,6 +191,41 @@ mod job_out {
                 at = run.at;
             }
             dst.extend_from_slice(&self.inline[at..]);
+        }
+
+        /// Copy the virtual bytes `[from, to)` into `dst`, resolving raw runs
+        /// from the input slice `src` whose index 0 is absolute `src_base`.
+        pub(crate) fn copy_range(
+            &self,
+            from: usize,
+            to: usize,
+            dst: &mut [u8],
+            src: &[u8],
+            src_base: u64,
+        ) {
+            let mut off = 0;
+            self.for_each_piece(from, to, src, src_base, &mut |_, piece| {
+                dst[off..off + piece.len()].copy_from_slice(piece);
+                off += piece.len();
+            });
+            debug_assert_eq!(off, to - from);
+        }
+
+        /// Materialize the job's whole output, resolving raw runs against the
+        /// input slice `src` (`src_base` in absolute stream coordinates).
+        pub(crate) fn into_owned(self, src: &[u8], src_base: u64) -> Vec<u8> {
+            if self.raw_len == 0 {
+                return self.inline;
+            }
+            let mut out = Vec::with_capacity(self.emitted());
+            self.append_abs(src, src_base, &mut out);
+            out
+        }
+
+        fn append_abs(&self, src: &[u8], src_base: u64, dst: &mut Vec<u8>) {
+            self.for_each_piece(0, self.emitted(), src, src_base, &mut |_, piece| {
+                dst.extend_from_slice(piece);
+            });
         }
     }
 
@@ -132,8 +237,9 @@ mod job_out {
                 inline,
                 raw: Vec::new(),
                 raw_len: 0,
-                src_base: src.as_ptr() as usize,
+                src_ptr: src.as_ptr() as usize,
                 src_len: src.len(),
+                run_origin: src.as_ptr() as u64,
                 job_len,
                 block_floor,
                 reserved: false,
@@ -159,7 +265,7 @@ mod job_out {
         }
 
         fn push_raw(&mut self, hasher: &mut impl BlockChecksum, block: &[u8], hashed: usize) {
-            let src = (block.as_ptr() as usize).wrapping_sub(self.src_base);
+            let src = (block.as_ptr() as usize).wrapping_sub(self.src_ptr);
             debug_assert!(
                 src <= self.src_len && block.len() <= self.src_len - src,
                 "raw block outside the job source"
