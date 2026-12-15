@@ -146,11 +146,14 @@ fn ramp_frames_decode_byte_exact() {
 }
 
 /// dll-class payload at the mid-size capture band (the dll32 shape): a
-/// pseudo-random 256 KiB base block repeated to fill 32 MiB, each copy
-/// re-seeding a 64 KiB region with fresh bytes at a varying offset. The
-/// recurring unmutated spans give the far screen its twin density (what
-/// pins the level-3 capture grid at 4 MiB jobs, worker-independent), and
-/// the base's wide alphabet clears the screen's symbol bar. The re-seeded
+/// pseudo-random 256 KiB base block repeated from 1 MiB on to fill 32 MiB,
+/// each copy re-seeding a 64 KiB region with fresh bytes at a varying
+/// offset. The first four copies stay unique and a 4 KiB pair sits inside
+/// the head, so the twin bar fills past the screen's near span rather than
+/// before it (dll32 fills it at 3.56 MiB); the recurring unmutated spans
+/// are what pins the level-3 capture grid at 4 MiB jobs,
+/// worker-independent, and the base's wide alphabet clears the screen's
+/// symbol bar. The re-seeded
 /// bytes mix one hot byte value into the random stream at two depths: the
 /// copies opening a job (every 16th, one per 4 MiB grid cell) hold their
 /// literals near 7.9 bits/byte — the literals gate's sampled reject raws
@@ -169,7 +172,14 @@ fn dll_class_head() -> Vec<u8> {
     let base = (0..BLOCK).map(|_| step(&mut state)).collect::<Vec<u8>>();
     let mut head = Vec::with_capacity(128 * BLOCK);
     for copy in 0..128 {
-        head.extend_from_slice(&base);
+        if copy < 4 {
+            // The screen's cheap-reject bar reads [0, 1 MiB), so the near
+            // span stays novel up to the 4 KiB pair below.
+            let novel: Vec<u8> = (0..BLOCK).map(|_| step(&mut state)).collect();
+            head.extend_from_slice(&novel);
+        } else {
+            head.extend_from_slice(&base);
+        }
         // One in 64 bytes hot on the job-opening copies, one in 8 on the
         // mid-job ones.
         let hot = copy % 16 == 0;
@@ -183,6 +193,7 @@ fn dll_class_head() -> Vec<u8> {
             };
         }
     }
+    head.copy_within(4096..8192, (128 << 10) + 4096);
     head
 }
 

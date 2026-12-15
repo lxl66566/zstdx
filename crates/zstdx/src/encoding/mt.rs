@@ -3164,20 +3164,24 @@ mod tests {
     fn fast_row_midband_capture_arms_and_random_stays_stock() {
         let _mem = heavy_mem(HeavyMem::Mid);
         let mib = 1024 * 1024;
-        let head = lcg(256 * 1024);
+        // One 4 KiB pair in the head keeps the screen's cheap-reject bar
+        // open and stays far under its twin bar; the unit copies carry the
+        // far class past the screen's near span (the dll class's 3.56 MiB
+        // fill).
+        let head = lcg(4 * 256 * 1024);
         let unit = lcg(3 * mib);
-        let mut data = Vec::with_capacity(4 * head.len() + 11 * unit.len());
-        for (src, copies) in [(&head, 4u32), (&unit, 11u32)] {
-            for copy in 0..copies {
-                for (i, &b) in src.iter().enumerate() {
-                    data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                        b ^ 0x5a
-                    } else {
-                        b
-                    });
-                }
+        let mut data = Vec::with_capacity(head.len() + 11 * unit.len());
+        data.extend_from_slice(&head);
+        for copy in 0..11u32 {
+            for (i, &b) in unit.iter().enumerate() {
+                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+                    b ^ 0x5a
+                } else {
+                    b
+                });
             }
         }
+        data.copy_within(..4096, 128 << 10);
         let random = lcg(data.len());
         for level in [Level::Fastest, Level::Fast] {
             let st = compress_slice_mt(

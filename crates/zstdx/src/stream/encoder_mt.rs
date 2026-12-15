@@ -6130,11 +6130,12 @@ mod tests {
         assert_eq!(((34 * mib) + size).min(edge), 36 * mib);
     }
 
-    /// dll-shaped synthetic: wide-alphabet fragments with immediate near
-    /// repeats (the far screen's head evidence — twins inside the first
-    /// MiB and a dense count by the 4 MiB span) plus a whole-sequence
-    /// repeat at a distance past every fast row's stock window (the far
-    /// class only the armed capture serves).
+    /// dll-shaped synthetic: wide-alphabet fragments, one 4 KiB near pair
+    /// (the screen's cheap-reject bar) and a 1.5 MiB fragment-pool cycle,
+    /// so the twin bar fills past the screen's near span the way dll100's
+    /// 3.56 MiB fill does, plus a whole-sequence repeat at a distance past
+    /// every fast row's stock window (the far class only the armed capture
+    /// serves).
     fn dllish(len: usize) -> Vec<u8> {
         let frag = 64 * 1024;
         let pool = 24usize;
@@ -6150,21 +6151,21 @@ mod tests {
         }
         let half = len / 2;
         let mut base = Vec::with_capacity(half);
-        let mut pick = 0xdead_beef_cafeu64;
+        let mut k = 0usize;
         while base.len() < half {
-            pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let f = &frags[((pick >> 33) as usize) % pool];
-            // The immediate double seeds the near-field twins; the pool
-            // reuse spreads 64-byte windows across multi-MiB distances.
+            let f = &frags[k % pool];
             let take = f.len().min(half - base.len());
             base.extend_from_slice(&f[..take]);
-            let take2 = f.len().min(half - base.len());
-            base.extend_from_slice(&f[f.len() - take2..]);
+            k += 1;
         }
         let mut out = Vec::with_capacity(len);
         out.extend_from_slice(&base);
         out.extend_from_slice(&base);
         out.truncate(len);
+        // The near pair: the cheap-reject bar needs one twin inside the
+        // near span, which the 1.5 MiB pool cycle leaves empty. It reads
+        // past the first page, where `spfish` overwrites.
+        out.copy_within(4096..8192, (128 << 10) + 4096);
         out
     }
 

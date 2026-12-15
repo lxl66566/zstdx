@@ -40,22 +40,23 @@ pub(crate) const SCREEN_SPAN: usize = 4 << 20;
 /// Twins (duplicate window fingerprints) an accepted head must show, the
 /// far-repeat density class. Measured over 4 MiB head samples of the
 /// encode cells: textreal carries 879 twins, text, json, skewed, random
-/// and zeros 0, dll100 13,865 and jsonreal 21,045. The bar sits 4.7x
-/// over the prose head and 3.4x under the nearest paying one, and the
-/// prose class pays no far candidates at all (its frames read byte-equal
-/// with the far machinery disarmed). jsonreal accepts at about 0.7 MiB
-/// and dll100 at about 3.25, where the prose head pays the sample scan
-/// and rejects at its end: no earlier reject separates them, dll100
-/// carrying 796 twins at 3 MiB against the 13.9K at 4.
+/// and zeros 0, dll100 13,865 and jsonreal 21,045. The count alone does
+/// not separate jsonreal from the paying classes (21,045 against 13,865),
+/// so the fill's lag carries the verdict: jsonreal fills the bar at
+/// 0.89 MiB, dll32 and dll100 at 3.56 MiB. The prose head rejects at the
+/// sample's end, paying the whole scan (dll100 carries 796 twins at
+/// 3 MiB against its 13.9K at 4).
 const TWIN_ACCEPT: usize = 4096;
 
-/// Cheap rejection: a head whose first [`REJECT_SPAN`] bytes show fewer
-/// than [`REJECT_TWINS`] twins is sparse — the rejected class pays the
-/// span scan, not the whole sample (a random 32 MiB head at the fastest
-/// row measured −19% wall before it). dll32's first MiB carries ~100
-/// twins (the near-field class is dense from byte zero); the miss-class
-/// is a far-class source whose head opens with a novel run this long —
-/// it stays stock (a missed arming, never a broken one).
+/// The near span, both early rejects' boundary. A head whose first
+/// [`REJECT_SPAN`] bytes show fewer than [`REJECT_TWINS`] twins is sparse:
+/// the rejected class pays the span scan, not the whole sample (a random
+/// 32 MiB head at the fastest row measured −19% wall before it). dll32's
+/// first MiB carries ~100 twins (its twin mass sits past 2 MiB); the
+/// miss-class is a far-class source whose head opens with a novel run this
+/// long — it stays stock (a missed arming, never a broken one). A head
+/// that fills [`TWIN_ACCEPT`] inside the span is the near-repeat class,
+/// which the far capture cannot pay for (see [`BarLag::Far`]).
 const REJECT_SPAN: usize = 1 << 20;
 const REJECT_TWINS: usize = 8;
 
@@ -253,7 +254,7 @@ pub(crate) fn screen(head: &[u8]) -> FarHead {
     if head.len() < WIN || strided_distinct(head) < LDM_SYMS_MIN {
         return FarHead::Sparse;
     }
-    if twin_scan(head) {
+    if twin_scan(head, BarLag::Far) {
         FarHead::FarRepeats
     } else {
         FarHead::Sparse
@@ -268,14 +269,31 @@ pub(crate) fn screen(head: &[u8]) -> FarHead {
 /// fill bound, see `MatchGeneratorDriver::opt_strip_fill`) reads this.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) fn far_twin_density(head: &[u8]) -> bool {
-    head.len() >= WIN && twin_scan(head)
+    head.len() >= WIN && twin_scan(head, BarLag::Any)
 }
 
-/// The content-aligned twin count: `true` at [`TWIN_ACCEPT`] twins, `false`
-/// at the sample's end, and `false` at [`REJECT_SPAN`] for a twinless
-/// opening so a sparse head stops the scan early. A trigger that fires
-/// accepts only a window fingerprint already in the table.
-fn twin_scan(head: &[u8]) -> bool {
+/// Where the twin bar must fill: the lag the counted twins sit at decides
+/// the head's class.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BarLag {
+    /// Anywhere in the sample: [`far_twin_density`], the opt rows'
+    /// strip-fill bound, reads repeat distance alone.
+    Any,
+    /// Past [`REJECT_SPAN`] only. A head that fills the bar inside the near
+    /// span repeats at near distance, where the far capture pays wall for
+    /// little density: a 4 MiB jsonreal head fills it at 0.89 MiB and the
+    /// armed capture reads +2.2 percent at stream level 1 for 3.0x the
+    /// open stream-mt wall (see docs/src/dev/perf/matchers.md). dll32 and
+    /// dll100 fill it at 3.56 MiB, and their frames read 43 to 214
+    /// percent sparser with the capture demoted.
+    Far,
+}
+
+/// The content-aligned twin count: `true` when the bar fills at the [`BarLag`]
+/// rule, `false` at the sample's end, and `false` at [`REJECT_SPAN`] for a
+/// twinless opening so a sparse head stops the scan early. A trigger that
+/// fires accepts only a window fingerprint already in the table.
+fn twin_scan(head: &[u8], lag: BarLag) -> bool {
     // One slot per ~48 bytes of head (expected inserts: one per ~64
     // bytes) keeps the load factor under two thirds; 4 MiB heads land at
     // 128 Ki slots — 1 MiB, L2-resident.
@@ -302,7 +320,7 @@ fn twin_scan(head: &[u8]) -> bool {
         }
         i += 4;
         if twins >= TWIN_ACCEPT {
-            return true;
+            return lag == BarLag::Any || i > REJECT_SPAN;
         }
         if i == REJECT_SPAN && twins < REJECT_TWINS {
             return false;
@@ -415,11 +433,13 @@ mod tests {
         assert!(!far_twin_density(&wide));
     }
 
-    /// The bar's own three classes, on the sample's span: a twinless head
-    /// rejects at [`REJECT_SPAN`], a head carrying the prose class's twin
-    /// mass (48 1 KiB pairs, the textreal cell's scale on a 4 MiB
-    /// sample) rejects, and a duplicated-block head (one 768 KiB pair in
-    /// the sample's opening, the far-class fixture's shape) arms.
+    /// The bar's classes on the sample's span: a twinless head rejects at
+    /// [`REJECT_SPAN`], a head carrying the prose class's twin mass (48
+    /// 1 KiB pairs, the textreal cell's scale on a 4 MiB sample) rejects,
+    /// a duplicated block inside the near span rejects (the jsonreal
+    /// class, whose bar fills at 0.89 MiB), and a head that keeps the
+    /// twinless opening open and then fills the bar past the span arms
+    /// (the dll class, whose bar fills at 3.56 MiB).
     #[test]
     fn twin_accept_bar_separates_prose_from_duplicated_blocks() {
         let base: Vec<u8> = (0..SCREEN_SPAN)
@@ -432,8 +452,15 @@ mod tests {
         }
         assert_eq!(screen(&base), FarHead::Sparse);
         assert_eq!(screen(&prose), FarHead::Sparse);
-        let mut blocks = base.clone();
-        blocks.copy_within(..768 << 10, 768 << 10);
-        assert_eq!(screen(&blocks), FarHead::FarRepeats);
+        let mut near = base.clone();
+        near.copy_within(..512 << 10, 128 << 10);
+        assert_eq!(screen(&near), FarHead::Sparse);
+        let mut far = base.clone();
+        far.copy_within(..64 << 10, 512 << 10);
+        far.copy_within(
+            1280 << 10..(1280 << 10) + (512 << 10),
+            (1280 << 10) + (512 << 10),
+        );
+        assert_eq!(screen(&far), FarHead::FarRepeats);
     }
 }

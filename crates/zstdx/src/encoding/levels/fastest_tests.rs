@@ -103,27 +103,28 @@ fn fast_rows_far_repeats_ride_ldm_at_full_window() {
 #[test]
 fn fast_rows_midband_screen_arms_and_random_stays_stock() {
     let _mem = heavy_mem(HeavyMem::Mid);
-    // The head block repeats from byte zero (the dll class's near-field
-    // twins clear the screen's cheap-reject bar inside the first MiB),
-    // and the 3 MiB units put the copy distance past both rows' stock
-    // windows (768 KiB-2 MiB) while the copies stay visible inside the
-    // 4 MiB head sample — the dll class's own dominant 2-4 MiB range.
+    // The head carries one 4 KiB repeat pair: enough to keep the screen's
+    // cheap-reject bar open, far under the twin bar's near-span fill. The
+    // 3 MiB units put the copy distance past both rows' stock windows
+    // (768 KiB-2 MiB) while the copies stay visible inside the 4 MiB head
+    // sample — the dll class's own dominant 2-4 MiB range, whose twin bar
+    // fills at 3.56 MiB.
     let head_unit = 256 * 1024;
-    let head = xorshift(head_unit);
+    let head = xorshift(4 * head_unit);
     let unit_len = 3 * 1024 * 1024;
     let unit = xorshift(unit_len);
     let mut data = Vec::with_capacity(4 * head_unit + 11 * unit_len + 17);
-    for (src, copies) in [(&head, 4u32), (&unit, 11u32)] {
-        for copy in 0..copies {
-            for (i, &b) in src.iter().enumerate() {
-                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                    b ^ 0x5a
-                } else {
-                    b
-                });
-            }
+    data.extend_from_slice(&head);
+    for copy in 0..11u32 {
+        for (i, &b) in unit.iter().enumerate() {
+            data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+                b ^ 0x5a
+            } else {
+                b
+            });
         }
     }
+    data.copy_within(..4096, 128 << 10);
     // A 17-byte tail keeps the total off the block grid, so the unpledged
     // stream's finish encodes its final partial block as the last block
     // (an eagerly drained stream ending exactly on the grid would emit the
@@ -234,27 +235,27 @@ fn fast_rows_midband_screen_arms_and_random_stays_stock() {
 #[cfg(feature = "std")]
 #[test]
 fn fast_rows_unpledged_stream_screen_arms_and_gate_edges_stay_stock() {
-    // The dll-class head recipe (see the mid-band test): a 1 MiB head of
-    // 256 KiB-period mutated copies clears the screen's cheap-reject bar,
-    // then 3 MiB units put the copy distance past both rows' stock scan
+    // The dll-class head recipe (see the mid-band test): one 4 KiB pair
+    // keeps the screen's cheap-reject bar open, then 3 MiB units carry the
+    // far mass past the screen's near span and both rows' stock scan
     // windows — 13 MiB total, below the mid band everywhere: no pledged
     // or bulk entry arms on this data, the unpledged screen alone does.
     let head_unit = 256 * 1024;
-    let head = xorshift(head_unit);
+    let head = xorshift(4 * head_unit);
     let unit_len = 3 * 1024 * 1024;
     let unit = xorshift(unit_len);
     let mut data = Vec::with_capacity(4 * head_unit + 4 * unit_len + 17);
-    for (src, copies) in [(&head, 4u32), (&unit, 4u32)] {
-        for copy in 0..copies {
-            for (i, &b) in src.iter().enumerate() {
-                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                    b ^ 0x5a
-                } else {
-                    b
-                });
-            }
+    data.extend_from_slice(&head);
+    for copy in 0..4u32 {
+        for (i, &b) in unit.iter().enumerate() {
+            data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+                b ^ 0x5a
+            } else {
+                b
+            });
         }
     }
+    data.copy_within(..4096, 128 << 10);
     // Off the block grid (see the mid-band test's tail note).
     data.extend_from_slice(&[0xa5; 17]);
     for level in [Level::Fastest, Level::Fast] {

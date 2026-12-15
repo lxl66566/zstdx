@@ -1219,26 +1219,27 @@ mod mt {
         assert_eq!(decoded, data, "{label}");
     }
 
-    /// The mid-band far-class fixture (this module's capture subject: the
-    /// near-field head twins clear the screen's cheap-reject bar, the
-    /// 3 MiB unit copies carry the paying far class) plus a same-size
-    /// random twin (the screen-rejecting never-arms control).
+    /// The mid-band far-class fixture (this module's capture subject: a
+    /// 4 KiB pair in the head keeps the screen's cheap-reject bar open,
+    /// the 3 MiB unit copies carry the paying far class past the screen's
+    /// near span) plus a same-size random twin (the screen-rejecting
+    /// never-arms control).
     fn midband_fixture_with_random_twin() -> (Vec<u8>, Vec<u8>) {
         let mib = 1024 * 1024;
-        let head = lcg(256 * 1024);
+        let head = lcg(4 * 256 * 1024);
         let unit = lcg(3 * mib);
-        let mut data = Vec::with_capacity(4 * head.len() + 11 * unit.len());
-        for (src, copies) in [(&head, 4u32), (&unit, 11u32)] {
-            for copy in 0..copies {
-                for (i, &b) in src.iter().enumerate() {
-                    data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                        b ^ 0x5a
-                    } else {
-                        b
-                    });
-                }
+        let mut data = Vec::with_capacity(head.len() + 11 * unit.len());
+        data.extend_from_slice(&head);
+        for copy in 0..11u32 {
+            for (i, &b) in unit.iter().enumerate() {
+                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+                    b ^ 0x5a
+                } else {
+                    b
+                });
             }
         }
+        data.copy_within(..4096, 128 << 10);
         let random = lcg(data.len());
         (data, random)
     }
@@ -1969,9 +1970,9 @@ mod mt {
 
     /// The fast rows' far-class capture on the pledged stream (the R23
     /// port of the R21/R22 bulk capture): a mid-band far-class frame —
-    /// the `encoding::mt` fixture class, near-field head twins clearing
-    /// the screen's cheap-reject bar and 3 MiB unit copies carrying the
-    /// paying 2-4 MiB class — arms exactly as the bulk planner arms it,
+    /// the `encoding::mt` fixture class, a 4 KiB head pair keeping the
+    /// screen's cheap-reject bar and 3 MiB unit copies carrying the paying
+    /// 2-4 MiB class — arms exactly as the bulk planner arms it,
     /// so the pledged stream is byte-identical to the bulk mt frame at
     /// every worker count and write pattern, and lands far under the
     /// stock unpledged stream. A same-size random pledge stays stock
@@ -1981,20 +1982,20 @@ mod mt {
     fn fast_row_midband_stream_capture_arms_and_random_stays_stock() {
         let _mem = heavy_mem(HeavyMem::CapScale);
         let mib = 1024 * 1024;
-        let head = lcg(256 * 1024);
+        let head = lcg(4 * 256 * 1024);
         let unit = lcg(3 * mib);
-        let mut data = Vec::with_capacity(4 * head.len() + 11 * unit.len());
-        for (src, copies) in [(&head, 4u32), (&unit, 11u32)] {
-            for copy in 0..copies {
-                for (i, &b) in src.iter().enumerate() {
-                    data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
-                        b ^ 0x5a
-                    } else {
-                        b
-                    });
-                }
+        let mut data = Vec::with_capacity(head.len() + 11 * unit.len());
+        data.extend_from_slice(&head);
+        for copy in 0..11u32 {
+            for (i, &b) in unit.iter().enumerate() {
+                data.push(if i % 4096 == (copy as usize * 1024) % 4096 {
+                    b ^ 0x5a
+                } else {
+                    b
+                });
             }
         }
+        data.copy_within(..4096, 128 << 10);
         for level in [Level::Fastest, Level::Fast] {
             let bulk_mt4 = encoding::mt::compress_slice_mt(
                 &data,

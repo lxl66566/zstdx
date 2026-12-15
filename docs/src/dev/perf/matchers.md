@@ -1204,6 +1204,27 @@ The same pass keys the opt rows' MT strip fill bound with the alphabet bar skipp
 
 The paying classes' tax is the accept-side scan span: jsonreal's accept moved from about 0.2 to 0.7 MiB and dll32's from about 1.3 to 3.25, an added 0.3 to 1.3 ms per frame at the measured 1.6 GB/s scan. dll100 pays it on a 180 to 235 ms frame and reads flat inside the box's spread. The prose class pays 2.0 ms more than the old bar's early accept, 2.67 against 0.6 ms for the 4 MiB sample, which is the -2 percent its bulk cells carry.
 
+### The accept bar's fill lag (R138)
+
+R137's bar counted twins. R138 keys the same count on where it fills: the count must reach `TWIN_ACCEPT` past `REJECT_SPAN`, the 1 MiB near span the twinless-opening reject already uses. The fill lag separates the classes where the count does not. Measured on the 4 MiB samples: jsonreal fills the bar at 0.89 MiB, dll32 and dll100 at 3.56 MiB, textreal carries 879 twins over the whole sample, and the twins at 1 MiB read 108 for dll32 and dll100 against 260 for textreal.
+
+The frontier, measured 2026-12-11 with the screen forced to reject in one binary, position-rotating rounds, walls in MiB/s of raw (two rounds each):
+
+| cell | armed | demoted | bytes armed → demoted | demoted wall |
+|---|---:|---:|---:|---:|
+| jsonreal.fastest.bulk-st l1 / l3 | 911 / 733 | 932 / 747 | equal size | +2.4 / +1.9 percent |
+| jsonreal.fastest.stream-st l1 / l3 | 857 / 732 | 905 / 741 | +1.882 / equal | +5.5 / +1.2 percent |
+| jsonreal.fastest.stream-mt8 l1 / l3 | 1390 / 1169 | 4221 / 2822 | +2.202 / -0.420 | 3.04x / 2.41x |
+| jsonreal.balanced, every cell | identical | identical | 0 | flat |
+| dll32.fastest.bulk-st l1 / l3 | 779 / 580 | 448 / 554 | +201.4 / +49.8 | |
+| dll32.fastest.stream-mt8 l1 / l3 | 1023 / 875 | 2631 / 2063 | +214.2 / +45.7 | |
+| dll100.fastest.stream-st l1 / l3 | 558 / 438 | 448 / 406 | +104.2 / +43.4 | |
+| dll100.fastest.stream-mt8 l1 / l3 | 1003 / 855 | 2538 / 1901 | +105.8 / +42.5 | |
+
+The dll rows price the loss: those classes keep the capture at every size, so a key that demotes them trades 43 to 214 percent bytes for the wall. jsonreal pays 2.2 percent of its l1 frame for 3.0x the open stream-mt wall, and its l3 frames read denser demoted at 2.4x the wall there.
+
+The landed rule: [`screen`](../../../../crates/zstdx/src/encoding/far_screen.rs) reads the count with `BarLag::Far`, the opt rows' strip-fill key keeps `BarLag::Any`. The moved set is jsonreal alone: its bulk frame and the four stream cells at levels 1 through 4, twenty frames under `dump` rows 1 through 9. Every other shape keeps its bytes at every row, and rows 5 through 22 keep theirs because only the fast and dfast rows reach the screen. The landed frames are byte-identical to the forced-demotion arm's on every dumped cell. The bulk frame keeps its size while the window descriptor and the matches move. The demoted l1 stream-mt frame sits 1.3 percent under libzstd, 4,332,623 against 4,276,812 B, where the armed frame read 1.0 percent over.
+
 ### Chain-row MT capture
 
 Dll32-class frames run their MT jobs on whole-frame-prefix strips. The class is a chain row with a Keep verdict, a clamped window in [32, 64) MiB, and a wide-alphabet head that parses, screened by `ldm_head_parses` as the gate-probe evidence class. `LdmArming::JobPrefix` with a shared prefix fill keeps a capture-class job size through the pinned lattice while each job's strip covers the clamped window, which is exactly the history the frame-continuous path holds at the same position, so the mid-size bar arms for the jobs and the far class survives the job split. Windows of 64 MiB and above run the windowed variant instead. The per-job whole-prefix fill tax is paid once: the calling thread builds the median prefix boundary's fill while the below-median jobs encode, segmented at LDM batch-freeze points through `build_prefix_snapshot` in `encoding/mt.rs`, and tail jobs wait on the build and adopt its snapshot through `adopt_strip_snapshot` plus a remainder fill on the r8-strip rules. A build that overshoots a job's start leaves it stock. Dll32 bulk MT moved 5,474,537 to 4,390,255 (-19.84%), with mt4 equal to mt8 and within 5.3 KB of the stream-MT figure at 4,391,708 and of bulk single-thread. Wall gained 7% on the engaged class from the split pass over the prefix strips, with single-thread parity at 121 against 120 MiB/s, and no tax elsewhere because dll100 w4 and w8 and text-MT walls stayed in band. The 120-cell sweep and full-ladder dump stayed byte-identical. The gate-probe strip seeding is load-bearing: without it a fresh worker's incompressibility gate kills the far class before LDM sees the block, which a synthetic far-repeat test caught as an mt4 and mt8 byte split.
