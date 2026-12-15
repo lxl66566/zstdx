@@ -234,13 +234,18 @@ pub fn report() {
     );
     std::println!(
         "census per-pair: tail={:.3} repgate={:.3} repfold={:.3} rephit0={:.3} reparm1={:.3} \
-         hashprobe0={:.3} hashbar0={:.3} hashemit0={:.3} hashprobe1={:.3} hashbar1={:.3} \
-         hashemit1={:.3} extend0={:.3} extend1={:.3} back={:.3} ins={:.3} miss2={:.3}",
+         repext1={:.3} repemit1={:.3} seedprobe={:.3} seedemit={:.3} hashprobe0={:.3} \
+         hashbar0={:.3} hashemit0={:.3} hashprobe1={:.3} hashbar1={:.3} hashemit1={:.3} \
+         extend0={:.3} extend1={:.3} back={:.3} ins={:.3} miss2={:.3}",
         get(Ev::TailPairs) as f64 / pairs as f64,
         get(Ev::RepGate) as f64 / pairs as f64,
         get(Ev::RepFold) as f64 / pairs as f64,
         get(Ev::RepHit0) as f64 / pairs as f64,
         get(Ev::RepArm1) as f64 / pairs as f64,
+        get(Ev::RepExt1) as f64 / pairs as f64,
+        get(Ev::RepEmit1) as f64 / pairs as f64,
+        get(Ev::SeedProbe) as f64 / pairs as f64,
+        get(Ev::SeedEmit) as f64 / pairs as f64,
         get(Ev::HashProbe0) as f64 / pairs as f64,
         get(Ev::HashBar0) as f64 / pairs as f64,
         get(Ev::HashEmit0) as f64 / pairs as f64,

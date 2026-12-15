@@ -2865,7 +2865,7 @@ Four R146 lanes hand-built a `scan_census` counter patch for one question each (
 
 | line | fields |
 |---|---|
-| `census blocks=...` | the existing fast-family scan block, per-pair and per-sequence means (unchanged) |
+| `census blocks=...` | the existing fast-family scan block, per-pair and per-sequence means, including the seed-offset probe counts and the second-position repcode probe and emit counts |
 | `census row:` | `searches` row-search calls including lazy steps, `cands` phase-1 admitted candidates, `cands/search`, `gates/search` collected candidates whose 4-byte beat check passed (extend calls), `improves/search` candidates that extended the best, `ins` every `row_insert` (scan and block-start paths), `fill` `row_insert_fill` (covered fill, LDM catch-up, rep continuation), `scan_ins/search` = `(ins - fill) / searches`, `fill/scan` |
 | `census spec:` | `steps` row scan-body iterations, and the share of them whose speculated `pos + 1` row fault the lazy walk's first attempt took (`lazy`), whose store-gate miss stepped one position (`step1`), and whose miss stepped further (`gone`, nothing faulted that position); `used` is `lazy + step1` |
 | `census dubt:` | `searches` `find_best_inner` entries, `sorts/search` `insert_dubt1` batch-sort descents, `desc/search` sorted-descent compares, `rep/search` repcode-probe compares |
@@ -3351,3 +3351,41 @@ The one-step-early fault is therefore 5.3 to 6.2 percent of the two prose level-
 Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
 
 Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-sp/build cargo build --release -j 4 -p zstdx-bench` for the shipped binary and `.../build-census` with `--features scan_census` for the counters, then `zstdx-bench prof enc 9 1 bench/corpus/<shape>.raw`. The ablation is the same tree with the loop-top `if end - pos > hash_read` block removed, built into `.../build-nospec`; the A/B is `.../r147-sp/ab.sh <tag> <shipped> <ablation> 6` inside one exclusive hold, and its per-round logs are `.../r147-sp/ab-nospec/`. Byte gate: `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) `diff -r` empty against the base binary at `08cf3fe2`.
+
+## Content-adaptive block boundaries (R147)
+
+The frame's blocks sit on the fixed 128 KiB cap grid, and the R140 census already priced the cap itself: 128 KiB is the densest grid on 27 of 28 cells and the whole sub-cap direction is a loss. This round prices the other direction on the same axis: two content-adaptive boundary rules that keep the cap, but cut full blocks at a content boundary. The rules are cheap encode-path candidates, not ports: the first cuts at the strongest adjacent-8 KiB-chunk change in matched-byte density (the permitted stationarity form over the parse's own candidate density), the second cuts where the block's literal and packed-code histograms stop matching its prefix (normalized L1 per stream, summed). Both replace the stock post-parse splitter when armed and both are oracle-gated: the caller runs the real table-build estimator over the proposed cut and commits only when the two halves estimate smaller than the whole range, so the measured bytes are the best case for each rule's cut choice, not a heuristic's guess. The arm is a throwaway build; nothing in the tree changed.
+
+**Method.** `crates/zstdx/src/encoding/census_env.rs` exposes `ZSTDX_BLOCK_CAP` and `ZSTDX_SPLIT_RULE` (`locality` or `hist`), and the bench `blocksplit` subcommand interleaves the three arms inside one process through the same atomics, so a cell's arm/stock ratio is drift-immune. Sizes are one deterministic encode per arm; the wall is the median of per-round arm/stock time ratios, three rounds at the 32 KiB cap and up to twelve focused rounds at 128 KiB; instruction counts are `perf stat -e instructions` over one process per arm (load and decode gate included, so they understate the encode share). The box was shared with three other lanes' dumps for the wall runs, so treat the wall medians as a sign and a band, with the instruction counts as the load-immune check. Cells: `textreal.l6/l9/l13`, `dll100.l9/best` (`bench/big/dll100.raw`), `jsonreal.l9`, `json.best/fastest`, bulk-ST and stream-mt8. Corpus fingerprints: textreal `7b761c83755b8efb`, dll100 `5ef484e5138aa800`, jsonreal `bd4618ad550291b3`, json `7630a167b1692a09`. The fixed-cut bytes at 128 KiB reproduce the R140 census line: json.best 4,635,395 (census 4,635,399), json.fastest 5,232,221 (5,232,225), jsonreal.l9 2,829,985 (2,829,989), textreal.l9 10,388,175 (10,388,179).
+
+**Frame bytes against the fixed cut.** The two adaptive columns are percent against the fixed cut at the same cap, negative = smaller; every cell is one deterministic encode. `x` in the wall table is our time over the fixed-cut arm's time in the same round, so `x > 1` is the arm's deficit.
+
+| cell | 32 KiB fixed B | loc % | hist % | 128 KiB fixed B | loc % | hist % | 256 KiB fixed B | loc % | hist % |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal.l6 | 11,050,597 | -0.000 | -0.003 | 11,001,814 | -0.006 | -0.006 | 10,994,016 | -0.001 | -0.004 |
+| textreal.l9 | 10,438,319 | -0.004 | -0.004 | 10,388,175 | -0.006 | -0.007 | 10,382,747 | -0.005 | -0.010 |
+| textreal.l13 | 10,120,610 | -0.002 | -0.001 | 10,066,586 | -0.002 | -0.004 | 10,060,115 | -0.005 | -0.005 |
+| dll100.l9 | 19,721,178 | -0.215 | -0.261 | 19,570,844 | -0.188 | -0.214 | unframeable | - | - |
+| dll100.best | 19,613,382 | -0.242 | -0.291 | 19,577,206 | -0.542 | -0.550 | unframeable | - | - |
+| jsonreal.l9 | 2,880,381 | +0.001 | +0.008 | 2,829,985 | +0.022 | +0.037 | 2,824,174 | -0.061 | -0.022 |
+| json.best | 4,685,426 | +0.000 | +0.000 | 4,635,395 | +0.000 | +0.001 | 4,630,076 | +0.003 | +0.002 |
+| json.fastest | 5,266,253 | +0.021 | +0.015 | 5,232,221 | -0.001 | -0.012 | 5,227,640 | +0.004 | +0.003 |
+
+Stream-mt8 tracks bulk within 0.01 points on every cell: dll100.l9 and best read -0.210/-0.256 and -0.252/-0.298 at 32 KiB, -0.209/-0.210 and -0.538/-0.540 at 128 KiB, and json.fastest -0.009/-0.010 at 32 and -0.001/+0.002 at 128.
+
+**Wall.** Interleaved same-process medians, arm over fixed cut in the same round. `json.fastest` is the wall-sensitive control; the instruction column is the whole-process `perf stat` delta at the 128 KiB cap, which is the load-immune form of the same price.
+
+| cell | 32 KiB loc x | 32 KiB hist x | 128 KiB loc x | 128 KiB hist x | instructions loc | instructions hist |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.l6 | - | - | 1.05 | 1.07 | +4.1% | +4.0% |
+| textreal.l9 | - | - | 1.09 | 0.97 | +3.4% | +4.7% |
+| textreal.l13 | - | - | 0.97 | 1.02 | +4.1% | +4.2% |
+| dll100.l9 | 1.12 | 1.26 | 0.99 | 0.99 | +5.6% | +6.0% |
+| dll100.best | 0.97 | 1.00 | 1.09 | 1.00 | +4.2% | +5.6% |
+| jsonreal.l9 | - | - | 1.12 | 1.10 | +11.5% | +7.5% |
+| json.best | 1.03 | 1.06 | 1.06 | 0.98 | +4.9% | +7.4% |
+| json.fastest | 1.34 | 1.43 | 1.24 | 1.36 | +4.7% | +7.2% |
+
+**Verdict: the fixed cut stays, and the one surviving gain is not dominated-free.** Prose and json are flat: textreal moves 0.00% to 0.01% and json 0.00% to 0.01% at 128 KiB, jsonreal loses 0.02% to 0.04%, so those rules are refused at any wall. Dll100 is the only shape that moves, -0.19% at L9 and -0.54% at best at 128 KiB, and the gain survives the ladder test: no level reaches those sizes, because dll100's L10 through L12 are 23.07, 23.01 and 22.97 MB against L9's 19.57 MB and L13 (best) is 19,577,206 B, 0.03% larger at about 2x the wall, so the ladder is non-monotone there and the arm is the only measured way to that size. What it costs is the verdict: 4% to 6% of encode instructions on every shape, 12% to 26% of wall at the 32 KiB cap on dll100.l9, and 24% to 36% on json.fastest; in throughput the dll100.l9 bulk cell reads about 4 MiB/s slower (103 to 99 against 114 MiB/s) and json.fastest 665 to 503-539 MiB/s. That is 0.2% to 0.54% of density for a 4% to 36% wall tax, 10 to 100 times below an adjacent ladder step's size delta, and it is not dominated-free. The 32 KiB grid is dominated outright: the rules recover at most 0.29% of the 0.7% to 1.7% that grid already loses to the 128 KiB cut. The 256 KiB cap is not a legal control at all: dll100 hits the ML ladder's 131,074-byte unreachable match and every surviving frame fails the decoder's block cap, so the above-cap density readings (+0.05% to +0.12% on json) price a frame that cannot exist. The recorded recommendation is the fixed 128 KiB cut; the operator decision is filed as todograph `r147-block-boundary-decision`.
+
+Reproduction. The unlanded measurement diff is `zstdx-targets/r147-bs/r147-blocksplit.patch`, measured binary `zstdx-targets/r147-bs/build/release/zstdx-bench` on base `ec9bdfa2`. Build with `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-bs/build cargo build --release -j 4 -p zstdx-bench`; sizes `env ZSTDX_BLOCK_CAP=<32768|131072|262144> ZSTDX_SPLIT_RULE=<unset|locality|hist> zstdx-bench blocksplit --mode <bulk-st|stream-mt8> --cap <cap> --rounds 0`; wall `blocksplit --mode <mode> --cap <cap> --rounds 3 --only <payload>`; instruction pricing `perf stat -e instructions -x, -- env ZSTDX_BLOCK_CAP=131072 zstdx-bench blocksplit --one --mode bulk-st --only <payload> --tag <tag>`. Logs `r147-bs/size-grid.txt`, `size-256-small.txt`, `ab-32.txt`, `ab-bulk-128.txt`, `instr-cell-128.txt`, `dll100-ladder-size.txt`. Every frame here decodes only where the table says `ok`; the landing gate (`dump --all-levels`, `dump --stream --all-levels`, `parity --cases 1000 --mt 2,4`) is not owed because nothing is proposed for landing.

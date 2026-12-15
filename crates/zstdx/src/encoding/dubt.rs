@@ -125,8 +125,10 @@ const POS_BIAS: u64 = 0;
 /// 1.192 to 1.048, levels 14 and 15 to 0.831 and 0.805; `jsonreal.best` 1.000 to
 /// 0.931. Size costs +0.058 percent on `dll100` bulk and +0.060 on both MT
 /// cells, +0.35 on `textreal` (the prose tree orders differently), +0.38 on
-/// `jsonreal` and +0.03 on `text`. `json.best` and `text.best` stay inside two
-/// percent of their wall on both sides.
+/// `jsonreal` and +0.03 on `text`. `json.best` and `text.best` move only inside
+/// their cell spread; the five-point sweep of the cap re-read those two
+/// non-binding arms as the descent prologue's extra `min` plus noise, not the
+/// cap, and it prices 1 MiB as the density point against the shipped 2 MiB.
 const SORT_AGE_CAP: usize = 2 << 20;
 
 /// A window position in its stored u32 form — the type of every value the

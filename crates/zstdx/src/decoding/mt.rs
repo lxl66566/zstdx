@@ -1965,8 +1965,8 @@ pub fn decode_to_vec_mt(
                 // segment, so growth between segments is fine, and set_len
                 // below publishes the writes segment by segment so an error
                 // leaves the tail unobserved. The wildcopy slack may write up
-                // to 16 bytes past `end` inside the capacity (raw writes;
-                // never read past `end`).
+                // to 32 bytes past a sequence end inside the capacity (raw
+                // writes; never read past `end`).
                 Ok((
                     // SAFETY: in-bounds pointer one past the existing
                     // contents, inside the vector's allocation.
@@ -3316,7 +3316,7 @@ mod tests {
             let mut hist = seed;
             let result = {
                 // SAFETY: the region spans the whole buffer (every write
-                // plus the 16-byte wildcopy slack), and the reference above
+                // plus the 32-byte wildcopy slack), and the reference above
                 // proved every offset and budget inside the frame; the
                 // input slice is never read (no Raw blocks).
                 unsafe {

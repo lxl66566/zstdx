@@ -121,7 +121,7 @@ pub fn execute_sequences(
 /// plus wildcopy slack beyond the cursor (the flat streaming/MT buffers
 /// guarantee this per block, see `FlatOut::ensure_block_space`), so the
 /// HEADROOM instantiation wildcopies up to the target end. Without it the
-/// hot path stops 16 bytes short of the end. The budget check runs in both
+/// hot path stops `WILDCOPY_SLACK` (32 bytes) short of the end. The budget check runs in both
 /// instantiations: a corrupt sequence section may claim more output than the
 /// block maximum, and only that check keeps the cursor inside the allocation
 /// (libzstd's `op + ll + ml > oend` rejection).

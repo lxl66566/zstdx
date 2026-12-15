@@ -12,7 +12,7 @@ Past the ring fix, the other paths still accepted out-of-spec blocks. The flat e
 
 `common::max_block_output` now feeds the literals-section size in `parse_sections` before `decode_literals` sizes from it, since RLE literals can claim 1 MiB from one payload byte. It also feeds the Raw and RLE headers in `decode_block_content` and the frame-decoder loops, the flat executor's target clamped to `written + cap`, and MT stage A per block.
 
-Clamping the flat target turns `TargetTooSmall` into the cap's signal, so a cap hit with target room left is reclassified to `BlockOutputTooLarge`. Otherwise the `decode_all_to_vec` retry loop doubles forever chasing an unbounded claim. The HEADROOM instantiation stays sound under the clamp because the wildcopy overshoot of at most 16 B past a sequence end still lands inside `ensure_block_space`'s `window + 2*MAX_BLOCK + slack` allocation. Legal frames never trip any of this, because encoders cap blocks by the declared window per RFC 8878 Block_Maximum_Size and the window formulas match libzstd bit for bit.
+Clamping the flat target turns `TargetTooSmall` into the cap's signal, so a cap hit with target room left is reclassified to `BlockOutputTooLarge`. Otherwise the `decode_all_to_vec` retry loop doubles forever chasing an unbounded claim. The HEADROOM instantiation stays sound under the clamp because the wildcopy overshoot of at most 31 B past a sequence end still lands inside `ensure_block_space`'s `window + 2*MAX_BLOCK + slack` allocation. Legal frames never trip any of this, because encoders cap blocks by the declared window per RFC 8878 Block_Maximum_Size and the window formulas match libzstd bit for bit.
 ## Bound-check arithmetic
 
 
