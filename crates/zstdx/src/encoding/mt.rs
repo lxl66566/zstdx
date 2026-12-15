@@ -96,13 +96,68 @@ pub(crate) fn btlazy_job_size(strip: usize) -> usize {
     (strip * 4).clamp(MIN_JOB_SIZE, MAX_JOB_SIZE)
 }
 
+/// The btlazy rows' MT job size once the frame head is resolved, R147:
+/// one equal segment per worker unless the frame's job strips carry the
+/// tile class the pinned grid's amortization serves. Equal segments fill
+/// the prose, json and real-JSON Best pool (mt8: textreal 19 to 34 MiB/s,
+/// jsonreal 48 to 132, json 78 to 373), but a twin-dense `Dense` head's
+/// 441 KiB tile period sits inside every segment, so each job pays the
+/// DUBT tree's cold sort over its own strip: `text.l13` reads 196 to 127
+/// MiB/s on its 620 KB frame, and the far screen reads 6,107 twins over
+/// its 4 MiB head sample against textreal's 277. The pin therefore stands
+/// on heads whose 4 MiB sample fills the far screen's twin bar, on the
+/// deep-LDM class whose jobs cold-fill the 64 MiB row window, and below
+/// the screen's sample span where no density verdict exists.
+///
+/// `head` is a frame prefix at least the far screen's sample span (the
+/// screen clamps inside); `deep_ldm` is [`deep_ldm_band`]'s verdict for
+/// the frame.
+pub(crate) fn btlazy_job_size_for(
+    len: u64,
+    workers: u32,
+    strip: usize,
+    domain: BtDomain,
+    head: &[u8],
+    deep_ldm: bool,
+) -> usize {
+    debug_assert!(workers >= 2);
+    let pin = btlazy_job_size(strip);
+    let head = &head[..head.len().min(far_screen::SCREEN_SPAN)];
+    if deep_ldm
+        || len < far_screen::SCREEN_SPAN as u64
+        || (domain == BtDomain::Dense && far_screen::far_twin_density(head))
+    {
+        return pin;
+    }
+    pin.min(len.div_ceil(workers as u64).max(MIN_JOB_SIZE as u64) as usize)
+}
+
 /// [`job_size_for`] with the btlazy rows' pinned grid (see
-/// [`btlazy_job_size`]): the level-keyed entry every plain job grid
-/// derivation goes through, so the bulk and pledged-stream paths stay
-/// byte-identical.
-pub(crate) fn job_size_for_level(level: Level, len: u64, workers: u32, strip: usize) -> usize {
+/// [`btlazy_job_size`]) before the frame head is resolved: the
+/// constructor's grid, which [`btlazy_job_size_for`] re-cuts once the
+/// head's density verdict is staged. The bulk and pledged-stream paths
+/// agree on the resolved grid, so their frames stay byte-identical.
+pub(crate) fn job_size_for_level_pin(level: Level, len: u64, workers: u32, strip: usize) -> usize {
     if MatchGeneratorDriver::btlazy_row(level) {
         btlazy_job_size(strip)
+    } else {
+        job_size_for(len, workers, strip)
+    }
+}
+
+/// [`job_size_for_level_pin`] at the resolved head: the btlazy rows take
+/// [`btlazy_job_size_for`], every other row keeps the worker-scaled grid.
+pub(crate) fn job_size_for_level(
+    level: Level,
+    len: u64,
+    workers: u32,
+    strip: usize,
+    domain: BtDomain,
+    head: &[u8],
+    deep_ldm: bool,
+) -> usize {
+    if MatchGeneratorDriver::btlazy_row(level) {
+        btlazy_job_size_for(len, workers, strip, domain, head, deep_ldm)
     } else {
         job_size_for(len, workers, strip)
     }
@@ -137,6 +192,7 @@ pub fn mt_job_size_for(
     // its own span).
     let fast_window = far_screen::mt_capture_window(level, shape, head);
     // The analysis tools model the stock (Auto) frame.
+    let deep_ldm = deep_ldm_band(level, shape, choice, head, crate::LdmMode::Auto).is_some();
     capture_grid(
         len,
         level,
@@ -146,7 +202,9 @@ pub fn mt_job_size_for(
         fast_window,
         crate::LdmMode::Auto,
     )
-    .unwrap_or_else(|| job_size_for_level(level, len, workers.max(2), strip))
+    .unwrap_or_else(|| {
+        job_size_for_level(level, len, workers.max(2), strip, bt_domain, head, deep_ldm)
+    })
 }
 
 /// The encoder's exact MT job overlap for an input (the history span below
@@ -173,6 +231,7 @@ pub fn mt_job_overlap_for(
     let bt_domain = bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)]);
     let strip = MatchGeneratorDriver::strip_for_choice(level, shape, choice, bt_domain) as usize;
     let fast_window = far_screen::mt_capture_window(level, shape, head);
+    let deep_ldm = deep_ldm_band(level, shape, choice, head, crate::LdmMode::Auto);
     let job_size = capture_grid(
         len,
         level,
@@ -182,7 +241,17 @@ pub fn mt_job_overlap_for(
         fast_window,
         crate::LdmMode::Auto,
     )
-    .unwrap_or_else(|| job_size_for_level(level, len, workers.max(2), strip));
+    .unwrap_or_else(|| {
+        job_size_for_level(
+            level,
+            len,
+            workers.max(2),
+            strip,
+            bt_domain,
+            head,
+            deep_ldm.is_some(),
+        )
+    });
     let n_jobs = len.div_ceil(job_size as u64) as usize;
     let spf = choice == reach_probe::ReachChoice::Keep
         && plan_prefix_ldm(
@@ -199,7 +268,6 @@ pub fn mt_job_overlap_for(
     let capture_window = spf
         .then(|| MatchGeneratorDriver::prefix_ldm_window(level, shape, choice).or(fast_window))
         .flatten();
-    let deep_ldm = deep_ldm_band(level, shape, choice, head, crate::LdmMode::Auto);
     let opt_feed = if n_jobs > 1 {
         opt_ldm_feed_band(level, shape, choice, head, crate::LdmMode::Auto)
     } else {
@@ -386,8 +454,28 @@ pub fn compress_slice_mt(
         BalancedStore::Chain => &[],
         _ => &head[..head.len().min(BALANCED_STORE_HEAD_SPAN)],
     };
-    let job_size =
-        capture.unwrap_or_else(|| job_size_for_level(level, src.len() as u64, workers, strip));
+    // The deep tree rows' windowed LDM class (see `deep_ldm_band`): each
+    // job's match window widens to the row's own clamped window so the far
+    // candidates stay byte-verifiable, while the tree keeps its reach-tail
+    // strip and every job cold-fills its own LDM window span — the
+    // no-build schedule (nothing shared, nothing waited on; the tier's
+    // parse dwarfs the fill), so the frame bytes stay a pure function of
+    // the input at the pinned grid. Resolved here because the grid's
+    // dense-class guard reads it as well.
+    let deep_ldm = deep_ldm_band(level, shape, choice, head, ldm_mode);
+    // The grid: the capture lattice's pin, or the btlazy rows' resolved
+    // grid (`btlazy_job_size_for`), or the worker-scaled formula.
+    let job_size = capture.unwrap_or_else(|| {
+        job_size_for_level(
+            level,
+            src.len() as u64,
+            workers,
+            strip,
+            bt_domain,
+            src,
+            deep_ldm.is_some(),
+        )
+    });
     let n_jobs = src.len().div_ceil(job_size);
     let threads = (workers as usize).min(n_jobs);
 
@@ -448,14 +536,6 @@ pub fn compress_slice_mt(
         Some(w) if fast_window.is_some() => w.max(window),
         _ => window,
     };
-    // The deep tree rows' windowed LDM class (see `deep_ldm_band`): each
-    // job's match window widens to the row's own clamped window so the far
-    // candidates stay byte-verifiable, while the tree keeps its reach-tail
-    // strip and every job cold-fills its own LDM window span — the
-    // no-build schedule (nothing shared, nothing waited on; the tier's
-    // parse dwarfs the fill), so the frame bytes stay a pure function of
-    // the input at the pinned grid.
-    let deep_ldm = deep_ldm_band(level, shape, choice, head, ldm_mode);
     // The opt family's serial LDM feed (R89 map): the far class moves off
     // every job's critical path — one frame-continuous pass publishes the
     // candidates ahead of any job, so the covered spans never enter a
@@ -2579,10 +2659,10 @@ mod tests {
     use std::sync::Mutex;
 
     use super::{
-        CAPTURE_JOB_CAP, MIN_JOB_SIZE, capture_grid, capture_job_size, compress_slice_mt,
-        dict_job_arming, donation_arming, fast_capture_schedule, head_predicts_keep, job_size_for,
-        plain_job_balanced_store, plan_prefix_ldm, prefix_last_job, shared_row_strip_arms,
-        take_slice_state,
+        CAPTURE_JOB_CAP, MIN_JOB_SIZE, btlazy_job_size, btlazy_job_size_for, capture_grid,
+        capture_job_size, compress_slice_mt, dict_job_arming, donation_arming,
+        fast_capture_schedule, head_predicts_keep, job_size_for, plain_job_balanced_store,
+        plan_prefix_ldm, prefix_last_job, shared_row_strip_arms, take_slice_state,
     };
     use crate::{
         Level,
@@ -3366,6 +3446,59 @@ mod tests {
         assert_eq!(capture_job_size(128 * mib, mib as usize), 16 * mib as usize);
         assert_eq!(capture_job_size(mib, MIN_JOB_SIZE), MIN_JOB_SIZE);
         assert_eq!(capture_job_size(1, 1), MIN_JOB_SIZE);
+    }
+
+    /// The btlazy rows' resolved grid (R147): the pinned four-strip grid or
+    /// one equal segment per worker. The equal segment stands on a sparse
+    /// `Dense` head and on every non-`Dense` class (the far and near rows'
+    /// twins sit in their own reach bands, where the equal grid is the
+    /// measured win), and the pin stands on a `Dense` head whose 4 MiB
+    /// sample fills the far screen's twin bar, on the deep-LDM class and
+    /// below the sample span.
+    #[test]
+    fn btlazy_resolved_grid_reads_the_head_density() {
+        const MIB: usize = 1024 * 1024;
+        let strip = 4 * MIB;
+        let len = 33 * MIB as u64;
+        let equal = 33 * MIB / 8;
+        let pin = btlazy_job_size(strip);
+        let sparse = lcg(super::far_screen::SCREEN_SPAN);
+        // The tiled class: a 441 KiB unit repeated across the whole sample.
+        let tile = lcg(441 * 1024);
+        let tiled = (0..super::far_screen::SCREEN_SPAN)
+            .map(|i| tile[i % tile.len()])
+            .collect::<Vec<u8>>();
+        assert_eq!(
+            btlazy_job_size_for(len, 8, strip, BtDomain::Dense, &sparse, false),
+            equal
+        );
+        assert_eq!(
+            btlazy_job_size_for(len, 8, strip, BtDomain::Dense, &tiled, false),
+            pin
+        );
+        // The far and near classes take the equal grid even on a tiled
+        // head: their job strips are not the Dense row's 4 MiB domain.
+        for domain in [BtDomain::Far, BtDomain::Near] {
+            assert_eq!(
+                btlazy_job_size_for(len, 8, strip, domain, &tiled, false),
+                equal
+            );
+        }
+        // The deep-LDM class cold-fills the 64 MiB row window per job.
+        assert_eq!(
+            btlazy_job_size_for(len, 8, strip, BtDomain::Dense, &sparse, true),
+            pin
+        );
+        // Below the density sample's span the verdict does not exist.
+        assert_eq!(
+            btlazy_job_size_for(2 * MIB as u64, 2, strip, BtDomain::Dense, &sparse, false),
+            pin
+        );
+        // The job floor keeps a many-worker frame above one megabyte.
+        assert_eq!(
+            btlazy_job_size_for(8 * MIB as u64, 32, strip, BtDomain::Dense, &sparse, false),
+            MIN_JOB_SIZE
+        );
     }
 
     /// A declared length of u64 scale (a genuine absurd pledge, or compat's

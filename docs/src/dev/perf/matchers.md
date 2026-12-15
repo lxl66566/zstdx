@@ -3388,9 +3388,55 @@ The 120-cell `ratio` reads the shipped arm +4.03% and the equal arm +4.03%; thre
 
 The prose and real-JSON rows win 1.7x to 4.8x because their matches are sparse and near: an 8 MiB or 4 MiB job carries its own strip and the pool finally fills. `text.l13` is the counterexample the plan did not price: its 441 KB tile period sits inside every 4 MiB strip, so each job pays the DUBT tree's cold sort over a twin-dense strip, and the eight-job grid reads 35 percent slower than the pin's two 16 MiB jobs. `dll100.best` is the same mechanism at the binary head's density, which is why the deep-LDM guard kept its pin: the equal grid read 31 to 32 MiB/s against the pin's 38 to 50 at mt8 (x 1.85 to 2.10 against 1.16 to 1.26, the rates noisy under the shared lock) and 35 against 46 at mt16 (x 1.33 against 1.19 to 1.26) in the one-round sweep that motivated the guard, so that cell stays on the pin and does not win either. Level 9 is untouched and byte-identical (`text.l9` 642,473 B, `textreal.balanced.mt8` 10,442,320 B, `dll100.balanced.mt8` 19,750,021 B on both arms); the seam pass's l9 readings came from its forced 4 MiB overlap standing the row's reach band down, not from the grid, so the plan's dll100.l9 objection is answered by leaving the level-9 schedule alone.
 
-**Verdict.** The payload-size and deep-LDM guards are necessary and measured, but the sweep names a third key the tree does not carry: the row's twin density at the job scale. `text.l13` and `textreal.best` are the same shape, level and domain class (`Dense`), so no existing verdict separates them, and the mid-twin share (text 0.83 to 0.88 percent against textreal's 0.34 to 0.54) is a new content bar rather than a fix to this grid. The change is reverted; the shipped pin stands. Reopen condition: a job-scale twin-density verdict measured on the dense class that separates text from textreal without moving the ladder's bytes, or a per-frame grid decision taken after the first job's compressed size is known.
+**Verdict.** The payload-size and deep-LDM guards are necessary and measured, but the sweep names a third key the tree does not carry: the row's twin density at the job scale. `text.l13` and `textreal.best` are the same shape, level and domain class (`Dense`), so no existing verdict separates them, and the mid-twin share (text 0.83 to 0.88 percent against textreal's 0.34 to 0.54) is a new content bar rather than a fix to this grid. The change is reverted and the shipped pin stands; the reopen condition it names is met by the job-scale twin guard in [the landing below](#the-equal-grid-landing-with-the-job-scale-twin-guard-r147).
 
 Reproduction. `zstdx-targets/r147-gr/zstdx-bench-base` and `zstdx-bench-land` are the two arms (source diff: `btlazy_job_size_for` in `crates/zstdx/src/encoding/mt.rs` plus the pledged re-cut in `resolve_bt_domain`); sizes and wall cells as in the tables; the 120-cell `ratio` per arm; `zstdx-targets/r147-gr/run/wall-final.log` holds the three rounds, `ratio-120-{base,land}.log` the sweeps and `gates.log` the decode gates (98 bulk and 392 stream frames re-decoded by both decoders and the libzstd CLI, `parity --cases 1000 --mt 2,4`, `mtcheck` on both corpora, `cargo test -p zstdx --lib encoding::`).
+
+### The equal-grid landing with the job-scale twin guard (R147)
+
+The [equal-grid sweep](#the-equal-grid-landing-sweep-on-the-best-tier-r147) named the missing key: a job-scale twin-density verdict that separates the tiled `text` row from `textreal` without moving the ladder's bytes. This pass lands the grid change behind that verdict. `btlazy_job_size_for` (`crates/zstdx/src/encoding/mt.rs`) resolves the btlazy rows' (levels 13-15) job size once the frame head is staged: one equal segment per worker (`len.div_ceil(workers)`, floored at `MIN_JOB_SIZE`, capped at the pin) unless the pin stands. The pin (`btlazy_job_size`, four search domains) stands on three classes: the deep-LDM rows whose jobs cold-fill the 64 MiB row window, frames shorter than the far screen's 4 MiB sample, and a `Dense`-class head whose 4 MiB sample fills the far screen's twin bar. The pledged stream re-cuts the same grid at its domain resolve, now waiting for that 4 MiB sample (the btlazy rows' first posting gate is a whole far-overlap job, twice the sample), so bulk and pledged frames stay byte-identical at the same worker count. The open growing grid and every row outside 13-15 are untouched.
+
+**The guard's signal and threshold.** Both prose rows resolve `BtDomain::Dense`, so the domain class cannot separate them; the far screen over the frame's first 4 MiB reads `text` **6,107** content-aligned 64-byte twins against `textreal`'s **277**, with `TWIN_ACCEPT` = 512 (1.85x over the widest measured prose head, per the screen's own calibration). The tiled head fills the bar past `REJECT_SPAN` (its 441 KB tile period does not fit the 1 MiB opening), textreal rejects at the sample's end. The other classes the screen accepts are kept off the density test by the tree's own verdicts: `json` reads 0 twins and resolves `Near`, `jsonreal` fills bar at 0.52 MiB and resolves `Far`, and the binary class resolves `Dense` but takes the pin through the deep-LDM leg (and through the bar: `dll100` 3,627 twins). The resolved grids, read off `twinspect --level 13`: `text` 16 MiB x 2 at both mt8 and mt16 (pinned), `textreal` 4 MiB x 8 / 2 MiB x 16, `json` 4.19 MiB x 8, `jsonreal` 4 MiB x 8, `dll100` 16 MiB x 7.
+
+**Sizes are inside the bound everywhere the grid moved.** Frame bytes, the shipped pin against the landed grid, at mt8 and mt16:
+
+<!-- prettier-ignore -->
+| cell | pin mt8 B | landed mt8 B | Δ% | pin mt16 B | landed mt16 B | Δ% |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.best | 10,073,848 | 10,118,276 | +0.441 | 10,073,848 | 10,167,451 | +0.930 |
+| jsonreal.best | 2,876,060 | 2,882,479 | +0.223 | 2,876,060 | 2,887,182 | +0.386 |
+| json.best | 4,635,401 | 4,636,020 | +0.013 | 4,635,401 | 4,636,347 | +0.020 |
+| text.best | 620,813 | 620,813 | 0.000 | 620,813 | 620,813 | 0.000 |
+| dll100.best | 19,565,947 | 19,565,947 | 0.000 | 19,565,947 | 19,565,947 | 0.000 |
+
+The prose row spends 0.93 points at mt16, where the pinned grid is two jobs and the equal grid sixteen: each seam is one segment boundary with its reset entropy tables and gated repcodes. Levels 9 and 12 are not btlazy rows and stay byte-identical (text.balanced 642,473 B, text.l12 = its ladder rung on both arms), as do `text.l14`/`text.l15` through the twin bar.
+
+**The 120-cell `ratio` reads +4.03% on both arms and moves two cells.** The sweep (corpus fingerprint `5707501d12bb9ec7`, mt-workers 4) differs from the base in `json.best.bulk-mt` (4,635,401 to 4,635,697, +0.0064%) and `skewed.best.bulk-mt` (16,786,739 to 16,786,784, +0.0003%); the other 118 cells are byte-identical, including `text.best.bulk-mt` (620,813) and every `stream-mt` cell (the open streams keep the growing grid). The rejected sweep moved `text.best.bulk-mt` as well (+0.0085%); the guard is what returns it.
+
+**Wall.** Medians of position-alternating interleaved rounds, `matrix --mode enc-mt --mt-grid --level best --shape ... --file bench/big/dll100.raw --mt-workers <8|16> --parallel 1`, `x` is zstdx time over libzstd time:
+
+| cell | width | base MiB/s | base x | landed MiB/s | landed x | scale |
+|---|---|---:|---:|---:|---:|---:|
+| textreal.best | mt8 | 16 | 1.138 | 34.5 | 0.590 | 2.16x |
+| textreal.best | mt16 | 18 | 1.124 | 42.5 | 0.484 | 2.36x |
+| jsonreal.best | mt8 | 43 | 1.619 | 139 | 0.517 | 3.23x |
+| jsonreal.best | mt16 | 45 | 1.582 | 125 | 0.580 | 2.78x |
+| json.best | mt8 | 71 | 0.657 | 377 | 0.129 | 5.30x |
+| json.best | mt16 | 73 | 0.673 | 474 | 0.103 | 6.49x |
+| text.best | mt8 | 125 | 1.309 | 148 | 1.116 | inside the spread (pinned) |
+| text.best | mt16 | 157 | 1.053 | 147 | 1.126 | inside the spread (pinned) |
+| dll100.best | mt8 | 67 | 1.227 | 70 | 1.209 | inside the spread (pinned) |
+| dll100.best | mt16 | 68.5 | 1.186 | 68.5 | 1.230 | inside the spread (pinned) |
+
+Both widths carry the gain: the equal grid fills the pool per width (textreal 4 MiB x 8 at mt8 and 2 MiB x 16 at mt16), so json's 5.3x at mt8 is 6.5x at mt16 and textreal's 2.2x is 2.4x; the pinned cells read their base wall at both widths. The pinned controls move with the box: `text.balanced.mt8` (level 9) reads 633 against 631 MiB/s (x1.019 against 1.040), and the open stream cells are byte-identical at both arms (`text.best.stream-mt8` 620,928 B, 111 against 110 MiB/s; `textreal.best.stream-mt8` 10,118,275 B, 33 against 33), because the open growing grid is not re-cut. Levels 12, 14 and 15 are gated by the same byte-identity: 12 is not a btlazy row and 14/15 take the pin through the same twin bar as `text.best`, so their frames are the base frames (a `dump --levels 12,14,15` diff over all seven shapes is empty, 21 frames) and the guard adds one head scan per frame.
+
+**Verdict.** The guard recovers the whole equal-grid win and keeps the one cell that contradicted it. The pin now stands on a measured content class instead of the level alone: `text`'s tile-dense `Dense` head keeps the two 16 MiB jobs, `textreal`'s sparse `Dense` head, the `Near` json row and the `Far` jsonreal row take one segment per worker, and the deep-LDM dll rows keep the pin. The growth is carried by the rows whose frame is large enough that a segment is more than the per-job cold sort.
+
+**Gates.** `dump --all-levels` (98 frames) and `dump --stream --all-levels` (392 frames), every frame re-decoded by both in-process decoders and the libzstd CLI (`assert_roundtrip`); `parity --cases 1000 --mt 2,4`; `mtcheck bench/corpus` and `mtcheck bench/big` (ALL OK); `cargo test -p zstdx --lib` (642 passed) and its `encoding::` subset (190), including `btlazy_resolved_grid_reads_the_head_density` (the pin and equal legs on synthetic tiled and LCG heads) and `pledged_best_grid_matches_bulk_at_the_head_density` (bulk equals the pledged stream on both classes, and the pinned class stays worker-independent).
+
+Corpus fingerprints (FNV-1a over the stored bytes): `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `json.raw` 33,554,523 B `7630a167b1692a09`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-g2/build cargo build --release -j 4 -p zstdx-bench`; sizes `matrix --mode enc-mt --mt-grid --level best --shape textreal,text,json,jsonreal --file bench/big/dll100.raw --mt-workers <8|16> --parallel 1 --budget-ms 70`; wall the `run/round.sh` driver in `zstdx-targets/r147-g2` (both arms, position-alternating `flock -x` holds); the 120-cell `ratio --parallel 2`; gates `dump <dir> --all-levels`, `dump <dir> --stream --all-levels`, `parity --cases 1000 --mt 2,4`, `mtcheck`, and the encoding suite. `/root/programs/fork/zstdx-targets/r147-g2/run/` holds `sizes-guard.log`, `ratio-120.log`, `wall-final.log`, `gate-*.log` and the driver scripts; the base arm is the same tree at `0d775a2c` built into `build-base`.
 
 ### The literal section's pass count and byte traffic (R147, litpass)
 

@@ -157,8 +157,9 @@ use crate::{
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
             capture_band, capture_job_size, deep_ldm_band, donate_keep_span, fast_capture_schedule,
-            head_predicts_keep, job_size_for, job_size_for_level, opt_ldm_feed_band,
-            plain_job_balanced_store, prepare_job_state, run_job_with, windowed_plan_constants,
+            head_predicts_keep, job_size_for, job_size_for_level, job_size_for_level_pin,
+            opt_ldm_feed_band, plain_job_balanced_store, prepare_job_state, run_job_with,
+            windowed_plan_constants,
         },
         reach_probe::{self, ProbeFeedback, ReachChoice},
     },
@@ -1743,24 +1744,43 @@ impl MtEncoderCore {
     /// (see [`Self::bt_domain`]): the strip each job borrows and the
     /// pledged grid's job size both scale with the class's search domain
     /// (a Dense frame runs the stock 4 MiB domain where the default row
-    /// carries 16 MiB, and the grid with it). Runs before any post — the
-    /// resolution's head span is a fraction of the first posting gate —
-    /// so the re-grid cuts from offset zero and the schedule stays a pure
-    /// function of the input. Default-class frames keep the
-    /// constructor's derivations untouched, and the growing grid needs no
-    /// re-cut: its epochs derive from `overlap` on every read.
+    /// carries 16 MiB, and the grid with it). The btlazy rows' grid also
+    /// reads the far screen's 4 MiB head-density verdict (see
+    /// `mt::btlazy_job_size_for`), so this frames waits for that sample.
+    /// Runs before any post even so — the btlazy rows' first posting gate
+    /// is their strip's far-overlap job, twice the sample span, and every
+    /// other row resolves on the 128 KiB head class alone — so the re-grid
+    /// cuts from offset zero and the schedule stays a pure function of the
+    /// input. Default-class frames keep the constructor's derivations
+    /// untouched (the resolved grid is the pinned one there), and the
+    /// growing grid needs no re-cut: its epochs derive from `overlap` on
+    /// every read.
     fn resolve_bt_domain(&mut self) {
-        let domain = self.frame_bt_domain();
-        if domain == BtDomain::Far {
+        // Every other row's constructor derivation is final: the domain
+        // verdict is `Far` there, whose grid the constructor already cut
+        // at the bulk strip.
+        if !MatchGeneratorDriver::btlazy_row(self.level) {
             return;
         }
+        let domain = self.frame_bt_domain();
         let strip = MatchGeneratorDriver::stream_overlap_domain_for(self.level, self.shape, domain)
             as usize;
         self.overlap = strip;
         if let JobGrid::Fixed(_) = self.grid
             && let Some(n) = self.pledged
         {
-            self.grid = JobGrid::Fixed(job_size_for_level(self.level, n, self.workers, strip));
+            let head = &self.input()[..self.input_len().min(far_screen::SCREEN_SPAN)];
+            let deep_ldm =
+                deep_ldm_band(self.level, self.shape, self.choice, head, self.ldm_mode).is_some();
+            self.grid = JobGrid::Fixed(job_size_for_level(
+                self.level,
+                n,
+                self.workers,
+                strip,
+                domain,
+                head,
+                deep_ldm,
+            ));
         }
     }
 
@@ -1854,7 +1874,12 @@ impl MtEncoderCore {
                 ) as usize;
                 (
                     strip,
-                    JobGrid::Fixed(job_size_for_level(options.level, n, options.workers, strip)),
+                    JobGrid::Fixed(job_size_for_level_pin(
+                        options.level,
+                        n,
+                        options.workers,
+                        strip,
+                    )),
                 )
             },
             None => (
@@ -3778,8 +3803,15 @@ impl MtEncoderCore {
         // before any post can fire — the posting gates below need whole
         // jobs buffered, the head sample a fraction of that — so the
         // domain-keyed schedule re-derives over a frame nothing has
-        // encoded yet (see [`Self::resolve_bt_domain`]).
-        if self.bt_domain.is_none() && self.pos >= BT_DOMAIN_DENSE_SPAN as u64 {
+        // encoded yet (see [`Self::resolve_bt_domain`]). Their grid also
+        // reads the far screen's twin verdict, which samples its own 4 MiB
+        // span; every other row's class verdict reads the 128 KiB head.
+        let span = if MatchGeneratorDriver::btlazy_row(self.level) {
+            far_screen::SCREEN_SPAN
+        } else {
+            BT_DOMAIN_DENSE_SPAN
+        };
+        if self.bt_domain.is_none() && self.pos >= span as u64 {
             self.resolve_bt_domain();
         }
         if self.probe_pending {

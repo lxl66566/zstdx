@@ -1555,6 +1555,57 @@ mod mt {
         }
     }
 
+    /// The btlazy rows' resolved grid reaches both entries (R147): the
+    /// pledged stream re-cuts the bulk grid at its domain resolve, so a
+    /// twin-sparse wide head takes one equal segment per worker and a
+    /// tile-dense one keeps the pinned grid on both, byte for byte at the
+    /// same worker count. The pin is worker-independent; the equal grid
+    /// keys on the worker count by design.
+    #[test]
+    fn pledged_best_grid_matches_bulk_at_the_head_density() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        const MIB: usize = 1024 * 1024;
+        let len = 8 * MIB + 123;
+        let sparse = lcg(len);
+        let unit = lcg(441 * 1024);
+        let tiled = (0..len).map(|i| unit[i % unit.len()]).collect::<Vec<u8>>();
+        let bulk_at = |data: &[u8], workers: u32| {
+            encoding::mt::compress_slice_mt(
+                data,
+                Level::Best,
+                false,
+                workers,
+                None,
+                None,
+                None,
+                crate::LdmMode::Auto,
+            )
+        };
+        for data in [&sparse, &tiled] {
+            let bulk = bulk_at(data, 4);
+            let streamed = encode_write(
+                data,
+                1024 * 1024,
+                Level::Best,
+                4,
+                false,
+                Some(data.len() as u64),
+            );
+            assert_eq!(streamed, bulk, "the pledged grid equals the bulk grid");
+            assert_both_decoders(&streamed, data, "pledged best grid");
+        }
+        assert_eq!(
+            bulk_at(&tiled, 4),
+            bulk_at(&tiled, 8),
+            "the twin-dense head keeps the pinned worker-independent grid"
+        );
+        assert_ne!(
+            bulk_at(&sparse, 4),
+            bulk_at(&sparse, 8),
+            "the equal grid keys on the worker count"
+        );
+    }
+
     /// A stream written exactly to its pledge and the bulk slice entry with
     /// the size declared produce byte-identical frames — the equivalence the
     /// FFI one-shot rides. Covers both header forms (single-segment below
