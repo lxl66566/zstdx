@@ -68,6 +68,8 @@ Ultra and opt keep the stock worker-scaled grid: no sweep cell dominated their b
 
 The remaining dll100 best-tier size gap, about +14% at the landed grid against libzstd's +5.1%, is the per-job LDM restart itself, seven exposures on the landed grid. libzstd's zstdmt runs one frame-continuous LDM in a serial state — `ZSTDMT_serialState_genSequences` feeds each job its span's sequences with `enableLdm` disabled inside the job — which is the structural follow-up. RSS on every swept cell stayed under 1.06 GiB, with bigger jobs lowering it (dll32 best 498 -> 227 MiB).
 
+R147 re-priced this pin against one equal segment per worker on the 32 MiB Best cells and reverted: the prose and real-JSON rows win 1.7x to 4.8x at +0.22 to +0.44 percent bytes, but `text.l13` (an equal grid's 441 KB tile period sits inside every 4 MiB strip, so each job pays a twin-dense cold sort) reads 35 percent slower and `dll100.best` keeps the pin through the deep-LDM guard. The pin stands; the sweep, the size ledger and the reopen condition are in [matchers](matchers.md#the-equal-grid-landing-sweep-on-the-best-tier-r147).
+
 ### R88: deep-row bulk re-attribution against libzstd's jobs
 
 R88 (2026-11-01) re-decomposed dll100 on the landed R85 grid and read the C source against it, closing the geometry question the R84 note left open. On this box the reference binary reads dll100 `-b13 --long=26 -T8` at 86.4-90.3 MB/s and 19,591,710 B, with `-T1` at 34.3 MB/s and 18,638,324 B. Our cells on the same day read best bulk-mt8 at 2558.53 ms mean, 39 MiB/s, 22,334,126 B over seven 16 MiB jobs, and best ST at 3420.17 ms and 19,589,823 B, so the mt-versus-st size defect is +14.0% against libzstd's +5.1% and the wall gap is 2.3x while ST itself sits at 1.12x.

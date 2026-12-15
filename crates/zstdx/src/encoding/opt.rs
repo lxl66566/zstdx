@@ -2415,6 +2415,11 @@ fn run_once<const ULTRA: bool>(
 
     if !seqs.is_empty() && anchor < block_end {
         let tail = (anchor - win_base) as usize..block_end_idx;
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitStageBytes,
+            tail.len() as u64,
+        );
         literals.extend_from_slice(&win[tail]);
     }
     ldm_won

@@ -80,6 +80,23 @@ pub enum Ev {
     CoveredLong,
     /// Block scans entered.
     Blocks,
+    /// Literal bytes copied from the window into the block's staging buffer
+    /// (every emitted run plus the block-closing literal tail).
+    LitStageBytes,
+    /// Literal bytes read by the literal histogram pass.
+    LitHistBytes,
+    /// Literal bytes read by the Huffman encoder.
+    LitEncBytes,
+    /// Literal sections emitted as raw bytes (verbatim, header included).
+    LitSecRaw,
+    /// Literal sections emitted as a fresh Huffman table plus coded streams.
+    LitSecCompressed,
+    /// Literal sections emitted treeless against the previous block's table.
+    LitSecTreeless,
+    /// Literal sections emitted as one byte of uniform content.
+    LitSecRle,
+    /// Literal section bytes on the wire (header, table description and body).
+    LitSecBytes,
     /// Summed forward match length of the repcode probes at the first
     /// position.
     RepHitBytes,
@@ -270,6 +287,27 @@ pub fn report() {
         get(Ev::CoveredLong) as f64 / get(Ev::CoveredCalls).max(1) as f64,
         get(Ev::RepSeqs) as f64 / seqs as f64,
         get(Ev::OffSeqs) as f64 / seqs as f64,
+    );
+    let staged = get(Ev::LitStageBytes);
+    let sections = get(Ev::LitSecRaw)
+        + get(Ev::LitSecCompressed)
+        + get(Ev::LitSecTreeless)
+        + get(Ev::LitSecRle);
+    // Literal sections are the per-block denominator: the fast-row `Blocks`
+    // counter does not run on the row and chain rows.
+    let sections_f = sections.max(1) as f64;
+    std::println!(
+        "census lit: stage/section={:.0} stage/seq={:.2} hist/section={:.0} enc/section={:.0} \
+         bytes/section={:.0} sections raw={} huff={} treeless={} rle={}",
+        staged as f64 / sections_f,
+        staged as f64 / seqs as f64,
+        get(Ev::LitHistBytes) as f64 / sections_f,
+        get(Ev::LitEncBytes) as f64 / sections_f,
+        get(Ev::LitSecBytes) as f64 / sections_f,
+        get(Ev::LitSecRaw),
+        get(Ev::LitSecCompressed),
+        get(Ev::LitSecTreeless),
+        get(Ev::LitSecRle),
     );
     std::println!(
         "census probe: dist0={:.1} dist1={:.1} miss/pair={:.3} step/pair={:.2}",

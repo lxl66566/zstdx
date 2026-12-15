@@ -3352,6 +3352,79 @@ Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 
 
 Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-sp/build cargo build --release -j 4 -p zstdx-bench` for the shipped binary and `.../build-census` with `--features scan_census` for the counters, then `zstdx-bench prof enc 9 1 bench/corpus/<shape>.raw`. The ablation is the same tree with the loop-top `if end - pos > hash_read` block removed, built into `.../build-nospec`; the A/B is `.../r147-sp/ab.sh <tag> <shipped> <ablation> 6` inside one exclusive hold, and its per-round logs are `.../r147-sp/ab-nospec/`. Byte gate: `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) `diff -r` empty against the base binary at `08cf3fe2`.
 
+### The equal-grid landing sweep on the Best tier (R147)
+
+The [seam pricing](#the-seam-parallel-encode-priced-r147) named a grid change as its landing. This pass built that change and swept it: the btlazy rows (levels 13-15) take the 4-strip pin or one equal segment per worker, whichever is finer, with the pin kept where the frame's deep-LDM class arms (its jobs cold-fill the row's 64 MiB window) and where the payload is shorter than one pin per worker. The pledged stream re-cut the same grid at its domain resolve, before any post, so bulk and pledged frames stayed byte-identical. **The sweep contradicts the landing on `text.l13`, so the tree is reverted and nothing lands.** **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.**
+
+**Method.** Sizes are one deterministic pass per cell. Wall is three position-alternating rounds a side of `matrix --mode enc-mt --mt-grid --full-ladder --level <L> --shape <shape> --mt-workers 8 --parallel 1 --budget-ms 100` on the two binaries (the rounds' own cells are two- to three-round medians), medians quoted; the machine lock was shared with four other lanes, so the rounds are fewer than the seam pass's six. The classes are the same probes the encoder runs: `btlazy_job_size` (4 strips), the deep-LDM band over the 128 KiB head, and `len / workers`.
+
+**Sizes are inside the bound everywhere the grid moved.** Frame bytes at mt8 and the delta from the shipped pin:
+
+<!-- prettier-ignore -->
+| cell | shipped B | equal B | Δ% |
+|---|---:|---:|---:|
+| textreal.best | 10,073,848 | 10,118,276 | +0.441 |
+| textreal.l14 | 10,016,307 | 10,057,433 | +0.411 |
+| textreal.l15 | 10,004,519 | 10,033,637 | +0.291 |
+| jsonreal.best | 2,876,060 | 2,882,479 | +0.223 |
+| json.best | 4,635,401 | 4,636,020 | +0.013 |
+| text.best | 620,813 | 620,929 | +0.019 |
+| dll100.best (mt8, mt16) | 19,565,947 | 19,565,947 | 0.000 |
+| textreal.best.stream-mt8 | 10,118,275 | 10,118,275 | 0.000 |
+
+The 120-cell `ratio` reads the shipped arm +4.03% and the equal arm +4.03%; three of the 120 cells moved, all in bulk-mt at mt4: `json.best.bulk-mt` +0.0064%, `text.best.bulk-mt` +0.0085% and `skewed.best.bulk-mt` +0.0003%, with the other 117 byte-identical.
+
+**The wall splits by the row's twin density at the job scale, not by its domain class.** Medians of the three rounds, mt8, MiB/s of raw and the `x`:
+
+<!-- prettier-ignore -->
+| cell | shipped MiB/s | shipped x | equal MiB/s | equal x |
+|---|---:|---:|---:|---:|
+| textreal.best | 19 | 1.106 | 34 | 0.634 |
+| textreal.l14 | 15 | 1.133 | 27 | 0.667 |
+| textreal.l15 | 14 | 0.789 | 24 | 0.467 |
+| jsonreal.best | 48 | 1.535 | 132 | 0.554 |
+| json.best | 78 | 0.669 | 373 | 0.136 |
+| text.l13 | 196 | 0.867 | 127 | 1.353 |
+
+The prose and real-JSON rows win 1.7x to 4.8x because their matches are sparse and near: an 8 MiB or 4 MiB job carries its own strip and the pool finally fills. `text.l13` is the counterexample the plan did not price: its 441 KB tile period sits inside every 4 MiB strip, so each job pays the DUBT tree's cold sort over a twin-dense strip, and the eight-job grid reads 35 percent slower than the pin's two 16 MiB jobs. `dll100.best` is the same mechanism at the binary head's density, which is why the deep-LDM guard kept its pin: the equal grid read 31 to 32 MiB/s against the pin's 38 to 50 at mt8 (x 1.85 to 2.10 against 1.16 to 1.26, the rates noisy under the shared lock) and 35 against 46 at mt16 (x 1.33 against 1.19 to 1.26) in the one-round sweep that motivated the guard, so that cell stays on the pin and does not win either. Level 9 is untouched and byte-identical (`text.l9` 642,473 B, `textreal.balanced.mt8` 10,442,320 B, `dll100.balanced.mt8` 19,750,021 B on both arms); the seam pass's l9 readings came from its forced 4 MiB overlap standing the row's reach band down, not from the grid, so the plan's dll100.l9 objection is answered by leaving the level-9 schedule alone.
+
+**Verdict.** The payload-size and deep-LDM guards are necessary and measured, but the sweep names a third key the tree does not carry: the row's twin density at the job scale. `text.l13` and `textreal.best` are the same shape, level and domain class (`Dense`), so no existing verdict separates them, and the mid-twin share (text 0.83 to 0.88 percent against textreal's 0.34 to 0.54) is a new content bar rather than a fix to this grid. The change is reverted; the shipped pin stands. Reopen condition: a job-scale twin-density verdict measured on the dense class that separates text from textreal without moving the ladder's bytes, or a per-frame grid decision taken after the first job's compressed size is known.
+
+Reproduction. `zstdx-targets/r147-gr/zstdx-bench-base` and `zstdx-bench-land` are the two arms (source diff: `btlazy_job_size_for` in `crates/zstdx/src/encoding/mt.rs` plus the pledged re-cut in `resolve_bt_domain`); sizes and wall cells as in the tables; the 120-cell `ratio` per arm; `zstdx-targets/r147-gr/run/wall-final.log` holds the three rounds, `ratio-120-{base,land}.log` the sweeps and `gates.log` the decode gates (98 bulk and 392 stream frames re-decoded by both decoders and the libzstd CLI, `parity --cases 1000 --mt 2,4`, `mtcheck` on both corpora, `cargo test -p zstdx --lib encoding::`).
+
+### The literal section's pass count and byte traffic (R147, litpass)
+
+R146 read the literal staging's instruction share (23.4M on textreal, 1.5 percent) beside the block encoder's post-pass (199.6M, 12.4) and the [two-pass refusal](../negative/matchers.md#the-level-1-emits-two-pass-fusion-r146) settled the sequence side: that post-pass is `encode_sequences`, 82 instructions per sequence of tANS arithmetic, and it cannot move before the block's histogram. This pass closes the literal side with a counter instead of an argument: how many bytes the staging, the literal histogram and the Huffman writer each touch per literal section, and whether a section's destination bytes are literal bytes at all. **`x` is `AbReport::print`'s zstdx-over-libzstd time ratio, so x > 1 is our deficit.** No encoder branch moved, so this section carries no wall ratio.
+
+**Reading the record's 12.4 percent.** It is `encode_sequences`, the sequence entropy pass, not a literal re-read. The literal re-read is 29.09M of `histogram_literals` plus 80.18M of the four-stream Huffman writer on textreal, 109.3M or 6.8 percent of the cell, and the staging beside it is 23.4M or 1.45 percent. The census table above pairs the two symbols because both sit in the block encoder; they read different buffers.
+
+**The counter.** The `scan_census` feature gains `census lit:`, which prints per literal section: `stage` (`push_seq_packed`'s literal store plus the block-closing tail copy), `hist` (`histogram_literals`' read), `enc` (the Huffman writer's read), `bytes` (the section on the wire, type and size headers, table description and body) and the section's outcome class. One `prof enc <level> 1` pass per cell, 32 MiB bulk single-thread, 256 sections per payload:
+
+<!-- prettier-ignore -->
+| cell | stage B/section | hist | enc | section B | mean run B | raw/huff/treeless/rle |
+|---|---:|---:|---:|---:|---:|---|
+| textreal l1 | 40,093 | 40,093 | 40,093 | 27,314 | 4.22 | 0/256/0/0 |
+| text l1 | 18,002 | 18,002 | 18,002 | 12,094 | 1.91 | 0/228/28/0 |
+| json l1 | 19,456 | 19,456 | 19,456 | 8,452 | 3.03 | 1/166/90/0 |
+| jsonreal l1 | 10,488 | 10,488 | 10,488 | 7,315 | 2.98 | 0/256/0/0 |
+| textreal l6 | 9,011 | 9,011 | 9,011 | 6,896 | - | 0/256/0/0 |
+| textreal l9 | 7,800 | 7,800 | 7,800 | 5,862 | - | 0/256/0/0 |
+
+**Reading.** The three byte counts are equal on every cell by construction: the staging copy is exactly one of the section's three full passes, and each consumer re-reads exactly the staged bytes once. Per literal byte the copy costs 2.28 Ir, the histogram 2.83 and the writer 7.80, so the staging is the cheapest of the three passes and the two it feeds are the entropy code itself. The section owns 68 percent of the staged bytes at level 1 on textreal (27,314 of 40,093) and 75 percent at level 9.
+
+**The outcome column is what closes the form.** 1,024 of the 1,025 literal sections on the four level-1 cells are Huffman-coded, fresh or treeless, and the single raw section is on json. On every measured cell but one the destination bytes are codes, not literal bytes, and each code is a function of the whole section's histogram, so "writing each literal run to its final position as its sequence is decided" has no verbatim body to write. Four grounds forbid the form:
+
+- **The body.** A raw section is the only one whose body is the literal bytes. Measured: 1 of 1,025 sections at level 1, 0 of 512 at levels 6 and 9.
+- **The range.** A section's body offset depends on its header: the raw size ladder spends 1, 2 or 3 bytes by total literal count, and the compressed ladder puts a 10-, 14- or 18-bit count and a 10-, 14- or 18-bit encoded length in front. The total count is only known at the block-closing tail, after the last sequence, so the offset of the first literal byte is unknown while the first run is decided. A reservation can only keep a maximum-width header, which changes the bytes.
+- **The type.** `compress_literals` chooses raw, fresh-table or treeless after the exact histogram and its entropy bound, and `rle_literals` after `is_uniform`. All four decisions read the whole literal set.
+- **The splitter and the runs.** `encode_staged_block` re-slices the staging buffer into several blocks, so a window-resident form would need an `ll` prefix sum to find each sub-block's literal span, and its boundaries are defined on staged literal indices. And the modal run is 4.22 bytes at level 1 on textreal (1.91 on text), so a span-directed histogram and writer would pay a bounds and length step per run in both consumers against a copy that already amortizes the u64 store path.
+
+**The floor.** Deleting the staging copy outright is the whole reachable saving: 23.4M Ir, 1.45 percent of textreal's 1,609.2M cell, 0.6 percent of wall at the recorded 0.4 exchange rate, and the 109.3M of rereads cannot be deleted because the Huffman table is a function of the whole literal set. The 12.4 percent the record named is not part of it.
+
+**The one form the counter leaves, priced not built.** The two consumers each re-read the staged bytes; the histogram's pass is the only one that could be fused into the staging copy, which turns three touches into two. It moves 29.1M out of the post-pass into the spine as one increment per literal byte, 4.22 per emitted sequence, on an emit path that pays 50.4 Ir per sequence: +10.1M Ir back and a wider live set in the loop whose allocation is the recorded saturated one, so the swap is a wash before the placement risk that the R146 fold hoist read as 3.2 percent on json. Refused.
+
+Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r147-lp/census cargo build --release -j 4 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <1|6|9> 1 bench/corpus/<shape>.raw` from the main checkout (the manifest-relative corpus path), which prints the `census lit:` line beside the existing block. The activation build is `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-lp/build cargo build --release -j 4 -p zstdx-bench`; its frames are diff-empty against the base binary on the 98-frame bulk ladder and the 392-frame stream grid. The named cells were read on the base binary in the same session, one invocation each (`--budget-ms 200`, the harness's own per-cell interleaving): textreal.fastest x1.530, text.fastest x1.454, json.fastest x1.207, jsonreal.fastest x1.225, textreal.l6 x1.221, dll100.l6 x1.128 and textreal.l9 x1.218, the record's own band. The position-balanced A/B of the two timing arms did not complete against the machine lock's queue, so this section claims no wall delta; the arms are feature-off builds of the same encoder path, and the byte gates above are the activation's gate. Corpus fingerprints (FNV-1a over the stored bytes, the harness header's own fold): `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
 ## Content-adaptive block boundaries (R147)
 
 The frame's blocks sit on the fixed 128 KiB cap grid, and the R140 census already priced the cap itself: 128 KiB is the densest grid on 27 of 28 cells and the whole sub-cap direction is a loss. This round prices the other direction on the same axis: two content-adaptive boundary rules that keep the cap, but cut full blocks at a content boundary. The rules are cheap encode-path candidates, not ports: the first cuts at the strongest adjacent-8 KiB-chunk change in matched-byte density (the permitted stationarity form over the parse's own candidate density), the second cuts where the block's literal and packed-code histograms stop matching its prefix (normalized L1 per stream, summed). Both replace the stock post-parse splitter when armed and both are oracle-gated: the caller runs the real table-build estimator over the proposed cut and commits only when the two halves estimate smaller than the whole range, so the measured bytes are the best case for each rule's cut choice, not a heuristic's guess. The arm is a throwaway build; nothing in the tree changed.

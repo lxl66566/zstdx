@@ -1055,6 +1055,8 @@ impl MatchGeneratorDriver {
                 // Last segment: the stock literals-only tail rule.
                 if !emit.seqs.is_empty() && anchor < end {
                     let tail = (anchor - win_base) as usize..(end - win_base) as usize;
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::LitStageBytes, tail.len() as u64);
                     emit.literals.extend_from_slice(&win[tail]);
                 }
                 break 'segments;

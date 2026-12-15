@@ -396,7 +396,17 @@ pub(crate) fn encode_staged_block<M: Matcher>(
     // A zero-sequence block's literals are the block itself, whose uniform
     // check already ran before the RLE block decision — never uniform here.
     let mut writer = BitWriter::from(output);
+    // Section-size bookkeeping stays off `literals`: the `ZeroSeq` arm lends
+    // the matcher's window, and a later read would keep that borrow live
+    // across `note_literal_costs`.
+    #[cfg(feature = "scan_census")]
+    let (lit_section_start, lit_section_expected) = (writer.index(), !literals.is_empty());
     if !literals.is_empty() && !zero_seq && crate::encoding::util::is_uniform(literals) {
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitSecRle,
+            1,
+        );
         rle_literals(literals, &mut writer);
     } else if !literals.is_empty() {
         // Any size: small literal runs carry real huffman slope (json-4KiB
@@ -432,6 +442,17 @@ pub(crate) fn encode_staged_block<M: Matcher>(
         }
     } else {
         raw_literals(literals, &mut writer);
+    }
+
+    #[cfg(feature = "scan_census")]
+    {
+        use crate::encoding::match_generator::census::{self, Ev};
+        if lit_section_expected {
+            census::add(
+                Ev::LitSecBytes,
+                ((writer.index() - lit_section_start) / 8) as u64,
+            );
+        }
     }
 
     // sequences section
@@ -1683,6 +1704,11 @@ fn compress_literals(
     let reset_idx = writer.index();
 
     if sampled_gate_rejects(literals, gate_hold, dict_seeded) {
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitSecRaw,
+            1,
+        );
         raw_literals(literals, writer);
         return LitOutcome::Raw;
     }
@@ -1690,6 +1716,11 @@ fn compress_literals(
     // One histogram feeds both the entropy-bound reject and the table build:
     // literals used to be scanned twice, once per consumer.
     let mut counts = [0usize; 256];
+    #[cfg(feature = "scan_census")]
+    crate::encoding::match_generator::census::add(
+        crate::encoding::match_generator::census::Ev::LitHistBytes,
+        literals.len() as u64,
+    );
     let max_symbol = histogram_literals(literals, &mut counts);
 
     // Cheap reject for near-incompressible literals (libzstd's
@@ -1727,6 +1758,11 @@ fn compress_literals(
                 }
             }
             if entropy_bits + description + total * 0.02 >= total * 8.0 {
+                #[cfg(feature = "scan_census")]
+                crate::encoding::match_generator::census::add(
+                    crate::encoding::match_generator::census::Ev::LitSecRaw,
+                    1,
+                );
                 raw_literals(literals, writer);
                 return LitOutcome::Raw;
             }
@@ -1803,6 +1839,11 @@ fn compress_literals(
         writer.append_bytes(&huff.desc);
     }
     let mut encoder = huff0_encoder::HuffmanEncoder::new(encoder_table, writer);
+    #[cfg(feature = "scan_census")]
+    crate::encoding::match_generator::census::add(
+        crate::encoding::match_generator::census::Ev::LitEncBytes,
+        literals.len() as u64,
+    );
     if single_stream {
         encoder.encode_stream_only(literals);
     } else {
@@ -1816,11 +1857,26 @@ fn compress_literals(
     // literals here
     if total_len >= literals.len() {
         writer.reset_to(reset_idx);
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitSecRaw,
+            1,
+        );
         raw_literals(literals, writer);
         LitOutcome::Raw
     } else if new_table {
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitSecCompressed,
+            1,
+        );
         LitOutcome::NewTable(new_encoder_table)
     } else {
+        #[cfg(feature = "scan_census")]
+        crate::encoding::match_generator::census::add(
+            crate::encoding::match_generator::census::Ev::LitSecTreeless,
+            1,
+        );
         LitOutcome::Treeless
     }
 }

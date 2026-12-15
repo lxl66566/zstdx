@@ -3,6 +3,8 @@
 //! through the parent module.
 
 use super::*;
+#[cfg(feature = "scan_census")]
+use crate::encoding::match_generator::census;
 
 impl MatchGeneratorDriver {
     /// The double-hash strategy loop (level [`Level::Fast`], libzstd's
@@ -477,7 +479,11 @@ impl MatchGeneratorDriver {
             let Some(seq) = seq else {
                 // Last segment: the stock literals-only tail rule.
                 if !emit.seqs.is_empty() && anchor_idx < block_len {
-                    emit.literals.extend_from_slice(&win[anchor_idx..block_len]);
+                    let len = block_len - anchor_idx;
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::LitStageBytes, len as u64);
+                    emit.literals
+                        .extend_from_slice(&win[anchor_idx..anchor_idx + len]);
                 }
                 break 'segments;
             };

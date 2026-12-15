@@ -675,6 +675,11 @@ pub(in crate::encoding) fn push_seq_packed(
     // structured data are repcode chains with no literals at all — their
     // copy is skipped outright.
     let lits = &win[anchor_idx..start];
+    #[cfg(feature = "scan_census")]
+    crate::encoding::match_generator::census::add(
+        crate::encoding::match_generator::census::Ev::LitStageBytes,
+        lits.len() as u64,
+    );
     if ll == 0 {
         // The emit path only needs the history update; the resolved
         // offset is the decoder's business.
