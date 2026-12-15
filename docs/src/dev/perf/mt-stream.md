@@ -1212,3 +1212,48 @@ The gate replay's 25 MiB is its early-stopped extent: the backward last-writer-w
 | 16 | 48 | 99.4 to 105.1 | 24.2 to 27.0 | 7.9 to 8.8 | 7.7 to 8.5 | 59.0 to 62.2 |
 
 The two second passes therefore hold 15.7 percent of the prefill at w16 and 15.9 at w8. The prefill is 25.6 percent of the w16 job and 10.3 of the w8 one, so eliminating both passes buys at most 2.8 percent of the w16 wall and 1.1 at w8 at the measured 0.7 follow. The fused forward pass reads them *worse* (seed scan 688 against 421 ms, gate replay 679 against 441 ms over the cell's 48 jobs): a forward walk visits every position, and the gate replay's 1.03M samples against the stock walk's 0.40M already outgrow the lines the fusion saves. Cutting the ingest into 256 KiB spans instead leaves the prefill flat and the wall worse in 5 of 6 pairs. The ingest's 64 MiB and its 1M inserts stay the fill's byte floor, contract-bound by the far window.
+
+## The l9 field cell's grid fill access bill (R143)
+
+Recorded 2026-12-14. The [prefill split](#the-l9-field-cells-strip-prefill-memory-bill-r142) leaves the chain grid fill the largest term after the LDM ingest, 24.2 to 27.0 ms of a 99.4 to 105.1 ms per-job prefill at w16 and 10.4 to 14.0 of 46.5 to 49.3 at w8, so this pass billed its table accesses: which of the fill's three per-position accesses the span actually pays for. Three byte-identical storage forms are refused on the numbers in [negative MT](../negative/mt-stream.md#the-l9-field-cells-grid-fill-access-bill-r143).
+
+The fill hashes the job strip's 4 MiB reach tail at stride 3, 1,398,101 positions, each one head read-modify-write over the 8 MiB head table (`put_linked` loads the slot's old entry and stores the packed position back) plus one link store into the position-keyed 4 MiB link table, both lines prefetched a 64-position block ahead. The vehicle is a temporary env latch on `chain_fill_grid` selecting the access arms, run through `jobdecomp bench/big/dll400.raw --level balanced --modes stream-mt --hint --iters 1` on the counter build, one 400 MiB payload cell at a time under the box lock, six interleaved rounds per arm, medians of the per-iteration `grid_fill` span. The box carried four to five co-tenant lanes at a load average of 12 to 19, so the stock arm itself reads 1316 ms in one probe session and 1612 in the next (48 jobs, 27.4 and 33.6 ms per job) and its six rounds spread 1.46x.
+
+| arm | w16, ms per iteration | verdict |
+|---|---:|---|
+| stock | 1316 to 1612 | 27.4 to 33.6 ms per job |
+| both tables masked to one line each | 1066 to 1122 | -19 to -30 percent |
+| links masked, heads stock | 1030 to 1131 | -22 to -30 percent |
+| heads masked, links stock | 1383 | flat |
+| head table cut to 1 MiB (8x fewer lines) | 1530 | flat to worse |
+| head table cut to 256 KiB (64x fewer lines) | 1450 | flat to worse |
+| empty fill | 0.03 | the span's own floor |
+
+The masks hand both handles a 64-slot span, so every access stays in one line; the head-table cuts keep the stock loop and change only how many distinct lines its slots name. `perf stat` over the whole cell read 3.186e9 cache references and 907.5M and 981.8M cache misses on the stock arm against 936.9M and 947.0M at the 8x smaller head table, so the cut does reach the counters and changes nothing there either.
+
+**The head load is free and the head lines are not the term.** The load precedes the store to the same line, which the store's own write-allocate fetches anyway, so the read-modify-write costs one line touch and not two: masking the heads alone reads at the stock span while masking the links alone reads -22 to -30 percent. An 8x and a 64x cut of the head line set, the traffic a line-ordered fill would dedupe, reads flat to worse in the same window. The fill's whole table interaction is therefore under a third of its span: 8.1 ms of a 27 ms span at w16, 8 percent of the prefill, 2.0 percent of job time and 1.4 percent of the wall at the measured 0.7 follow. No form inside the fill clears the round's 2 percent bar even if it deleted all of it, and the two stores per position are the byte contract's own floor.
+
+The same-session wall, `matrix --mode enc-feed --file bench/big/dll400.raw --level 9 --workers 8,16 --parallel 1` over three invocations, reads 209, 164 and 225 MiB/s at w8 and 226, 263 and 231 at w16 against libzstd's 268, 447 and 432 and 373, 458 and 419, i.e. x1.97 to 2.05 and x1.65 to 1.90 on a box running at 70 to 80 percent of the recorded speeds (the recorded x1.70 to 1.88). The frames are the record's own, 72,541,987 B at w8 and 72,737,377 at w16.
+
+## The MT caller's span and the finish-tail build's stand-down (R143)
+
+Recorded 2026-12-14 (R143). R142 left the per-job strip prefill as the field cell's last measured term, so this pass decomposed the caller thread's own span on the same cell and landed one byte-identical cut: the finish tail's shared prefix fill stands down.
+
+Vehicle: the `job_trace` build over the FFI caller shape (128 KiB continues, the payload length as a `srcSizeHint`, no pledge), `jobdecomp <file> --level balanced --modes stream-mt --hint --iters 2`, with `ZSTDX_TRACE_TIMELINE` for the post, claim, completion and finish marks. The caller's span, milliseconds:
+
+| cell | wall | write | chunk copy | live-tail copy | retirement wait | finish | posts (first / second wave / tail) | first / last completion |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| dll100 l9 w8 | 565 to 634 | 11.3 | 11.2 (100 MiB) | 0 | 0 | 525 to 548 | EOF, all 8 jobs | +148 / +657 |
+| dll100 l9 w16 | 593 to 628 | 12.2 | 12.1 (100 MiB) | 0 | 0 | 575 to 623 | EOF, all 16 jobs | +197 / +571 |
+| dll400 l9 w8 | 1484 to 1536 | 1221 | 237 to 359 (400 MiB) | 39 to 44 (192 MiB, 2 calls) | 943 to 1149 (1 wait) | 227 to 449 | +0 / +169 / +1026 to 1305 | +230 / wall |
+| dll400 l9 w16 | 1462 to 1515 | 1128 to 1275 | 290 to 337 | 64 to 74 (192 MiB, 2 calls) | 772 to 848 (1 wait) | 252 to 307 | +0 / +291 / +1201 to 1252 | +198 / wall |
+
+The write and finish spans account for the wall on every cell: the write loop is the chunk copy plus the two wraps (copy and wait), and the finish span is the finish-tail build or the drain to the last completion. On `dll100` the whole frame is one growing epoch, so the write loop is the chunk copy alone and the whole grid posts at EOF; the caller's post-EOF work is the finish tail's build (`build_spf`) at 70 to 101 ms w8 and 99 to 152 ms w16, a 64 MiB prefix fill plus 5 (w8) or 10 (w16) snapshot clones. On `dll400` nothing posts at EOF past the first epoch, so the build is ineligible (`plan NONE` at 0 us) and the tail jobs stock-fill their own strips.
+
+The retirement wait is the second wrap's lap gate: it ends when the first wave's readers retire, and the tail posts on the freed workers 250 ms before the wall's own straggler. That is the recorded field-cell shape (see [negative MT](../negative/mt-stream.md#the-open-field-cells-caller-terms-after-the-strip-cuts-r141)) and none of the caller's terms reaches the wall's last completion, so the copies and the wait stay as they are.
+
+**The build stands down.** The shared fill's own serial rate is what makes it a caller-side term: 64 MiB in 70 to 152 ms, 0.4 to 0.9 GB/s, against the R142 record's 6.9 ms for the same 64 MiB filled once on an idle box. The nested per-job fills it deletes run on the workers and cost the makespan one job's prefix each, so on the one-epoch shape the build pays 100 ms of caller time to delete about 30 ms of worker makespan, and its adopters' 8 MiB snapshot clones add 26 ms back. The wall A/B is same-binary (`ZSTDX_SPF_BUILD=0` selected the stock per-job fills), eight position-alternating rounds a side over `jobdecomp ... --hint`, medians of each invocation's three-iteration mean wall: `dll100 l9 w16` 597 to 464 ms (-22.3 percent, 168 to 216 MiB/s), the two arms' spreads disjoint (585 to 617 against 441 to 490 ms).
+
+The build is byte-neutral by its own exactness contract (an adoption plus remainder at any LDM freeze point is bit-identical to the stock fill of the same span), so standing it down cannot move a byte, and the dumps confirm it: the stream level-9 ladder at workers 4, 8 and 16 diffs empty, as does the bulk `--all-levels` ladder (98 frames). `mtcheck --workers 2,8` reads ALL OK over the corpus and the big files. The stop is [`SPF_BUILD_ENGAGED`](../../../../crates/zstdx/src/stream/encoder_mt.rs), and the adoption pin is replaced by `spf_finish_tail_build_stands_down`.
+
+The read-pump 32 MiB cells keep their verdict: the build is hidden inside the reach-probe wait there, and a four-round latch A/B reads `json.balanced.stream-mt8` +14 percent, `text` parity and `dll100` +3 percent without it, so no cell loses. The field cell cannot engage the build by construction (any job posted during the write phase makes it ineligible), and its six position-balanced pairs sit inside this window's co-tenant spread (x 1.906 to 1.730 medians at w8, 1.964 to 1.764 at w16, at a load average of 15). The pledged cells stay flat by construction: the pledged grid is `JobGrid::Fixed`, which the build's eligibility rejects.

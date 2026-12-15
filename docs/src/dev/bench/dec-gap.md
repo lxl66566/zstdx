@@ -288,6 +288,54 @@ Three byte-exact forms were built on the loop and refused. Outlining the wrapped
 
 The band stays open as a streaming-path instruction deficit with three priced terms, all recorded classes: the fused loop's multi-generation instantiation at 4 percent of the stream frame, the wrapped match copy at 1 to 3, and the reader entry's compressed-body staging at 2.2. The reopening condition is one of those forms converting outside the placement band: a wrap instantiation whose cold-path state costs the loop nothing without an outlined call per wrapped match, a wrapped-copy kernel that reaches the call's own cost, or a streaming entry that hands the block body over as a slice, which Rust's orphan rules bar for a generic `Read` source and which would take a source-typed constructor. Record in [negative](../negative/decoding.md).
 
+### The R143 re-measurement of the wrap instantiation and the placement band
+
+The 2026-12-14 R143 lane re-ran the R142 arms against one fresh base build in a single session and measured the band they were refused on. The driver is the R141 probe: our bulk cell is `FrameDecoder::decode_all` into one reused buffer, our streaming cell is `StreamingDecoder`'s `io::Read` at 64 KiB pulls, each against libzstd 1.5.7's clang 18.1.8 build (`ZSTD_decompressDCtx`, `ZSTD_decompressStream`). Instruction counts are `perf stat -e cycles:u,instructions:u,branch-misses:u` over five decodes a side plus callgrind `--dump-instr=yes` per-function 3-minus-1 diffs, so every cell below carries the attribution's own events. Walls are six position-alternated rounds of four decodes a side under `flock -x`, medians in MiB/s. Five lanes shared the box, so this session's absolute side reads 2200 to 2880 MiB/s against R142's 2930 to 3360.
+
+The band first, because it decides every verdict. A second checkout of the same commit built in the same session reads 927,860,483 against 927,860,957 instructions over five bulk decodes at zst1 (0.00005 percent) and 982,720,252 against 982,721,594 on stream, so an identical-source rebuild cannot move the instruction count. Its wall per-round ratios run 0.92 to 1.12 with per-cell medians 0.996, 1.000, 1.005, 1.007, 1.018 and 1.021, i.e. the resolvable wall band on this box is about 2 percent on a median and 10 percent on a single round.
+
+The executor per decode, callgrind 3-minus-1 diffs, for the base tree and the three instantiations this round built on it:
+
+<!-- prettier-ignore -->
+| executor per decode | zst1 bulk | zst1 stream | zst3 bulk | zst3 stream | zst9 bulk | zst9 stream |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 115.32M | 123.04M | 121.13M | 128.83M | 106.77M | 112.76M |
+| `prefix_start` loop, exact path from `virt_base` | 115.48M | 120.07M | 121.24M | 125.69M | 106.87M | 110.18M |
+| `prefix_start` loop, exact path rebuilt from it | 117.03M | 118.29M | 122.94M | 124.03M | 108.34M | 108.91M |
+| one instantiation, no never-wrapped copy | 125.57M | 128.50M | 132.32M | 134.97M | 116.56M | 118.54M |
+| stream minus bulk, base | +7.72M | | +7.70M | | +5.99M | |
+| stream minus bulk, `virt_base` form | +4.59M | | +4.45M | | +3.31M | |
+| stream minus bulk, rebuilt form | +1.26M | | +1.09M | | +0.57M | |
+| stream minus bulk, one instantiation | +2.93M | | +2.65M | | +1.98M | |
+
+The whole frame follows the executor, and the arms' own walls, medians of the per-round ratio to base where above 1 is faster:
+
+<!-- prettier-ignore -->
+| arm | zst1 bulk Ir | zst1 stream Ir | zst3 bulk Ir | zst3 stream Ir | zst9 bulk Ir | zst9 stream Ir |
+|---|---:|---:|---:|---:|---:|---:|
+| `virt_base` form | +0.08% | -1.55% | +0.06% | -1.71% | +0.06% | -1.61% |
+| rebuilt form | +0.92% | -2.46% | +1.00% | -2.56% | +0.97% | -2.34% |
+| one instantiation | +5.52% | +2.73% | +6.16% | +3.04% | +6.04% | +3.16% |
+| lazy in-branch mapping | +0.00% | +2.28% | +0.00% | +2.30% | +0.00% | +1.97% |
+| no staging zero fill | +0.00% | -0.01% | +0.00% | -0.01% | +0.00% | -0.02% |
+
+<!-- prettier-ignore -->
+| arm | zst1 bulk wall | zst1 stream wall | zst3 bulk wall | zst3 stream wall | zst9 bulk wall | zst9 stream wall |
+|---|---:|---:|---:|---:|---:|---:|
+| `virt_base` form | 0.967 | 0.998 | 0.980 | 0.989 | 0.985 | 0.985 |
+| rebuilt form | 0.985 | 1.012 | 0.985 | 1.006 | 0.988 | 1.014 |
+| one instantiation | 0.978 | 0.999 | 1.001 | 0.992 | 1.003 | 0.992 |
+| lazy in-branch mapping | 1.005 | 0.946 | 0.996 | 0.953 | 0.992 | 0.953 |
+| no staging zero fill | 0.999 | 1.005 | 0.987 | 1.009 | 0.998 | 1.014 |
+
+The `virt_base` row is R142's form (b), and form (a)'s outlined wrapped step compiles to the same instruction counts on this tree because the loop's wrapped branch is already one call; the rebuilt row differs only in where the exact path rebuilds the generation base. Form (c), the lazy in-branch mapping, reproduces its recorded +2.0 percent instruction class at +2.0 to +2.3 and, unlike its R142 reading, converts to wall: -4.7 to -5.4 percent on the three stream cells at flat bulk, which is the register re-roll tax stated as a wall. Form (d), the staging zero fill, reads 0.01 percent of the frame: `Vec::resize(n, 0)` writes only the blocks whose body grew over the previous block's, about 0.7 MB of stores per frame, not the compressed frame R142 priced. Its wall stays inside the band at +0.5 to +1.4 percent.
+
+None of the three instantiations converts. The `virt_base` form removes 2.97, 3.14 and 2.68M of the executor's 7.72, 7.70 and 5.99M instantiation excess, 2.4 percent of the stream executor, at +0.06 to +0.14 percent bulk, and it reads 0.2 to 1.5 percent slower on the stream cells and 1.5 to 3.3 percent slower on bulk, both signs inside or at the band edge. The rebuilt form removes 4.75, 4.80 and 3.85M of the stream executor and leaves the stream-minus-bulk gap at 1.26, 1.09 and 0.57M, 84 to 90 percent of it closed, at +0.9 to +1.0 percent bulk instructions, and reads 0.6 to 1.4 percent faster on stream at 1.2 to 1.5 percent slower on bulk. The one-instantiation form removes the never-wrapped copy entirely and reads +5.5 to +6.2 percent instructions on bulk, its single loop taking the multi-generation register allocation for both paths. Every arm's bulk-side cost is a placement draw: the same NOWRAP loop text compiles to 115.32M in the base tree, 115.48M with the out-of-line exact path taking `virt_base`, and 117.03M with it rebuilding that base from `prefix_start`, at identical hot-loop source. No form converts, and the lane lands no executor change.
+
+The two remaining terms, priced separately per decode on the base tree. The wrapped match copy reads 2.18, 4.88 and 6.11M instructions, 0.9, 2.1 and 2.9 percent of the stream frame, and carries 27,125, 65,564 and 82,217 wrapped sequences, 3.2, 7.2 and 10.5 percent of each frame's 856,107, 906,934 and 786,000 executed matches, over 1.46, 2.27 and 2.78 MB of match bytes: 80.4, 74.4 and 74.3 instructions per wrapped sequence and 28.0, 27.9 and 27.9 per 16-byte copy trip, where the in-generation wildcopy loop pays about 2. The class is short-match heavy, 2,777 of zst1's 27,125 sequences under 8 match bytes and 12,301 under 16, so the call's own cost and its fast-path classification dominate the copy work and a kernel cannot reach it. The staging copy is the reader entry's one compressed-frame `read_exact` into `block_content_buffer`: the streaming memcpy column reads 38.13, 37.61 and 36.54M against bulk's 0.35, 0.33 and 0.27M, the drain is 33.55M of it at 1.0 Ir/B of the 32 MiB handed out, and the remainder tracks the compressed frame's 4.28, 3.71 and 3.16 MB at the same Ir/B, i.e. 4.3, 3.7 and 3.2M instructions or 1.8, 1.6 and 1.5 percent of the frame.
+
+The band stays open on the R142 terms, with the reopening condition unchanged: a wrap instantiation whose cold-path state costs the loop nothing, which the `virt_base` form reaches at +0.14 percent bulk and 2.4 percent of the stream executor, a wrapped-copy kernel that reaches the call's own 74 to 80 instructions per wrapped sequence, or a streaming entry that hands the block body over as a slice. The refusal is recorded in [negative](../negative/decoding.md).
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

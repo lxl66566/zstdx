@@ -431,6 +431,12 @@ struct KeepOutcome {
     donation: Donation,
 }
 
+/// Whether the finish tail's shared prefix fill engages (see
+/// `MtEncoderCore::build_spf`). Its serial fill prices faster per byte than
+/// the nested per-job fills it deletes, so it stands down; the wall A/B and
+/// the reopening condition are in `docs/src/dev/negative/mt-stream.md`.
+const SPF_BUILD_ENGAGED: bool = false;
+
 /// The finish tail's published prefix snapshot in the frame's storage
 /// form (see `mt::plain_job_balanced_store`): the chain rows'
 /// [`StripSnapshot`], or the row family's [`RowStripSnapshot`] once the
@@ -4076,6 +4082,9 @@ impl MtEncoderCore {
     /// donation wait drained during the write phase the whole build would
     /// otherwise land on the finish tail built-to-be-dropped.
     fn build_spf(&mut self, hi: u64) -> Option<SpfPlan> {
+        if !SPF_BUILD_ENGAGED {
+            return None;
+        }
         // Eligibility: the growing grid with nothing posted yet (every
         // tail strip is then the prefix [0, start)), buffers still at
         // stream offset zero, a grid-plus-LDM-split strip fill (the
@@ -5733,80 +5742,29 @@ mod tests {
         }
     }
 
-    /// The finish tail's shared prefix fill pins its adoption schedule:
-    /// the build's freeze points are content-pure (one serial segmented
-    /// fill), and `SpfPlan::pick` is a pure function of the plan and the
-    /// job start, so every tail job's adopted snapshot is fixed by the
-    /// input alone at a given worker count. What cannot be pinned is
-    /// cross-worker byte equality: the growing grid's job bounds key on
-    /// `burst_jobs`, so which starts exist — and with them which freeze
-    /// serves each — is worker-keyed by construction; the r8/r19
-    /// invariance (an adoption at any freeze at or below the start is
-    /// bit-identical to the stock fill) is what keeps that scheduling
-    /// freedom out of the bytes.
+    /// The finish tail's shared prefix fill stands down (see
+    /// [`SPF_BUILD_ENGAGED`]): an eligible one-epoch stream must not build
+    /// and must still roundtrip through the stock per-job fills. Failing
+    /// here after re-enabling the build means the adoption pin
+    /// (`SpfPlan::pick`'s newest-at-or-below schedule and the run-to-run
+    /// frame equality) has to be restored with it.
     #[test]
-    fn spf_finish_tail_adoption_is_pinned() {
+    fn spf_finish_tail_build_stands_down() {
         let _mem = heavy_mem(HeavyMem::Mid);
         let data = spfish(16 * 1024 * 1024);
-        let mib = 1024 * 1024u64;
-        let mut reference: Option<(Vec<u64>, Vec<u8>)> = None;
-        for _ in 0..2 {
-            let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
-            core.write(&data).unwrap();
-            // The growing grid's first epoch spans far past this stream:
-            // nothing posted, the finish tail owns every job and the
-            // build's eligibility holds.
-            assert_eq!(core.job_start, 0);
-            let plan = core
-                .build_spf(core.pos)
-                .expect("the dll-class finish tail builds");
-            let keys: Vec<u64> = plan.snapshots.iter().map(|(u, _)| *u).collect();
-            // Plan invariants: strictly ascending publishes (the fill's
-            // order), the first strictly past zero (nothing adopts an
-            // empty prefix), the prefix domain bounded at the strip
-            // window — mid-stream strips never adopt.
-            assert!(keys.windows(2).all(|w| w[0] < w[1]));
-            assert!(keys.first().is_some_and(|&u| u > 0));
-            assert_eq!(plan.prefix_end, core.overlap as u64);
-            // The last publish cannot pass the last prefix job's start
-            // (the terminal snapshot rule) and must serve it.
-            let bounds = core.build_bounds(core.pos);
-            let starts: Vec<u64> = bounds[..bounds.len() - 1].to_vec();
-            assert!(keys.last().is_some_and(|&u| u <= *starts.last().unwrap()));
-            // Every job's adopted freeze is the newest publish at or
-            // below its start, checked by snapshot identity — including
-            // job zero, which adopts nothing.
-            for &start in &starts {
-                let adopted = plan.pick(start);
-                let n = keys.partition_point(|&u| u <= start);
-                assert_eq!(adopted.is_some(), n > 0, "start {start}");
-                if let Some(snap) = adopted {
-                    assert!(
-                        Arc::ptr_eq(&snap, &plan.snapshots[n - 1].1),
-                        "start {start}"
-                    );
-                }
-            }
-            // A start past the prefix domain (a mid-stream strip) never
-            // adopts even when a freeze sits at or below it.
-            assert!(plan.pick(plan.prefix_end + mib).is_none());
-            // Run-to-run: identical freeze points and identical frames —
-            // the whole finish (build + adoptions + remainder fills) is
-            // deterministic in the input.
-            core.finish().unwrap();
-            match &reference {
-                Some((prev_keys, prev_frame)) => {
-                    assert_eq!(&keys, prev_keys);
-                    assert_eq!(&undelivered(&core), prev_frame);
-                },
-                None => reference = Some((keys, undelivered(&core))),
-            }
-            let (_, frame) = reference.as_ref().unwrap();
-            let mut out = vec![0u8; data.len()];
-            let mut decoder = FrameDecoder::new();
-            let n = decoder.decode_all(frame, &mut out).unwrap();
-            assert_eq!((n, &out[..n]), (data.len(), &data[..]));
-        }
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        core.write(&data).unwrap();
+        // The growing grid's first epoch spans far past this stream:
+        // nothing posted, the finish tail owns every job and the build's
+        // eligibility holds.
+        assert_eq!(core.job_start, 0);
+        assert!(core.build_spf(core.pos).is_none());
+        core.finish().unwrap();
+        let frame = undelivered(&core);
+        let mut out = vec![0u8; data.len()];
+        let mut decoder = FrameDecoder::new();
+        let n = decoder.decode_all(&frame, &mut out).unwrap();
+        assert_eq!((n, &out[..n]), (data.len(), &data[..]));
     }
 
     /// The pledged-size contract on the mt core itself: a write pushing the
