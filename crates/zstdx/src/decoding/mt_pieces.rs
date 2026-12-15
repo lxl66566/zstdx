@@ -132,7 +132,7 @@ struct Piece {
     start: usize,
     end: usize,
     parts: Vec<PiecePart>,
-    /// Highest external output position (+16 wildcopy read slack) this
+    /// Highest external output position (+32 wildcopy read slack) this
     /// piece reads, measured by validation; 0 when it reads nothing below
     /// its start. Execution waits for the watermark to reach it.
     max_top: usize,
@@ -203,7 +203,7 @@ impl GridState {
 ///
 /// The sentinel history makes every never-written slot resolve to
 /// ~`u32::MAX`, far beyond any legal offset, so such sequences fail the
-/// `off > pos` check instead of silently resolving wrong. The +16 in the
+/// `off > pos` check instead of silently resolving wrong. The +32 in the
 /// measured top covers wildcopy read overshoot on crossing matches.
 fn validate_piece(segs: &[Arc<DecodedSegment>], piece: &Piece) -> Option<usize> {
     let mut hist = if piece.start == 0 {
@@ -230,7 +230,7 @@ fn validate_piece(segs: &[Arc<DecodedSegment>], piece: &Piece) -> Option<usize> 
                         }
                         let src = pos - off.get() as usize;
                         if src < piece.start {
-                            max_top = max_top.max((src + seq.ml as usize + 16).min(piece.start));
+                            max_top = max_top.max((src + seq.ml as usize + 32).min(piece.start));
                         }
                         pos += seq.ml as usize;
                     }
@@ -248,7 +248,7 @@ fn validate_piece(segs: &[Arc<DecodedSegment>], piece: &Piece) -> Option<usize> 
 ///
 /// # Safety
 /// `region.base()` must be valid for writes over `[piece.start, piece.end)`
-/// plus 16 bytes of wildcopy slack below the region's bounds, and for
+/// plus 32 bytes of wildcopy slack below the region's bounds, and for
 /// reads over the final output below `piece.start`.
 unsafe fn execute_piece(
     region: OutRegion,

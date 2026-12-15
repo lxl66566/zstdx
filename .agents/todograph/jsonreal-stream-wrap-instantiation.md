@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, decode, lever]
 created_at: 2026-12-13T14:43:37.608289528Z
-updated_at: 2026-12-14T08:45:00.000000000Z
+updated_at: 2026-12-14T09:28:15.632132856Z
 ---
 The R142 re-measurement reproduces jsonreal's real-axis deficit in the streaming path alone: bulk straddles parity, all six stream cells trail with no round reversing, `perf stat` reads 6.1 to 6.6 percent more instructions on stream at 0.997 to 1.006 on bulk, and the callgrind split puts the excess in the fused executor's multi-generation instantiation (123.04M against its own bulk loop's 115.32M at zst1, 128.83 against 121.13 at zst3, 112.76 against 106.77 at zst9) while the reference's streaming instantiation is flat against its bulk.
 
@@ -39,3 +39,13 @@ The branch split at the same cells: `perf stat` per jsonreal.zst3 stream decode 
 No form lands. The literal decode is bounded at 5 percent of a 1.010 cycle band and its largest term at 0.58 percent of the frame's instructions, and the executor forms are refused with the R142, R143, R145 and R146 records. Tables: docs/src/dev/bench/dec-gap.md '### The R147 literal-loop census: the X2 share is a symbol split'; refusal in docs/src/dev/negative/decoding.md '### The X2 literal term is a symbol split (R147)'.
 
 Reopen condition as before, with one pricing rule added: reference literal loops are priced through their `[unknown]` sample bucket, never through the table-build symbols. The remaining split worth a session is the wrapped copy's hardware branch count against the fused loop's: our wrapped copy reads 6.0 percent of the frame's branch samples against the fused loop's 74.9, while the reference folds the wrapped path into its executor's 77.1 percent.
+
+## R148 outcome: the executor branch excess is the match copy's loop shape, and it lands
+
+The 2026-12-14 R148 lane censused R147's 15.26M-against-12.81M executor branch term per test with a per-instruction callgrind join and found every per-sequence gate at parity: the offset tier, both length gates, the transition gate, the edge path and the reload bodies read identical dynamic counts on the two sides, and the repcode chain's `offset == 0` rejection is worth 117,989 branches, 0.2 percent of the frame's conditional branches. The term is the match copy: our 16-byte-chunk loop covers the whole match length (3,328,489 loop-edge conditionals a decode), while libzstd's `ZSTD_wildcopy` copies the first 16 bytes before the loop, returns on a short length and runs two 16-byte chunks per trip (859,257).
+
+The landed form adopts that shape: `WILDCOPY_SLACK` grows to 32 for the 31-byte overshoot and the executor's non-HEADROOM gate, the MT stage-B `OutRegion` cap and the piece read-top arithmetic move with it. Branch census on jsonreal.zst3: the match-copy loop edge 3,328,489 to 907,886, the new short gate 903,161, the whole frame 57,427,487 to 55,910,355 conditional branches (-1.52M), mispredicts 1,357,069 to 1,190,941 (-166K), the fused executor 15.76M to 14.25M Bc at instruction parity. The box's band is about 3.3M conditional branches at the located 0.35 cycles each, so a form must remove most of a term to convert, which this one does at 2.42M of its own 3.34M trips.
+
+Wall, twelve position-alternated rounds of six a side at 200 ms cells: jsonreal.zst3 stream +2.35, jsonreal.zst13 stream +2.05, jsonreal.zst3 bulk +3.78, jsonreal.zst13 bulk +3.96, textreal.zst3 stream +1.96, textreal.zst13 stream +1.62, dll100.zst3 stream +1.44 and bulk +1.72 percent, with json/text/skewed controls positive except skewed.zst19.bulk at -0.09. Byte identity holds: parity 0 hard divergences, mtcheck on the corpus plus dll100.zst3 and both zst13 axes on every worker count. Tables: docs/src/dev/bench/dec-gap.md '### The R148 executor branch census: the match copy's loop shape'.
+
+Open on this item: the stream cells gain less than the bulk cells on the same copy, the remaining executor Bc gap is the separate 0.50M wrapped-generation copy, and `matrix` has no interleaved A/B for the dec-mt8 cell, so its stream-MT reading is solo-only. Reopen condition keeps the 2 percent wall band plus the placement control.

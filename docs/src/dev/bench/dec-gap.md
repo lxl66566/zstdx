@@ -478,6 +478,73 @@ The whole-process conditional-branch excess is 3.70M per decode and the literal 
 
 Reopening condition: a symbol split that resolves the out-of-line wrapped copy and the fused loop separately on the hardware branch event, then a form that removes executor branches without moving the never-wrapped instantiation's codegen; or a streaming entry that hands the block body over as a slice. The reference's literal loops must be priced through their `[unknown]` sample bucket, never through the table-build symbols.
 
+### The R148 executor branch census: the match copy's loop shape
+
+The 2026-12-14 R148 lane turned R147's fused-executor branch term (15.26M against 12.81M Bc at instruction parity, +2.45M) into a per-test census: `callgrind --dump-instr=yes --branch-sim=yes` on R146's one-side-per-process driver at `/root/programs/fork/zstdx-targets/r146-e/driver`, one jsonreal.zst3 decode a side, the per-instruction Bc joined to the annotated source line (`census.py`, `annotate.py`, `lines.py` in that directory), 271 blocks and 906,934 sequences a decode. x is zstdx over the reference throughout.
+
+Per-test conditional-branch executions per decode, ours against the reference, with the test naming the source gate:
+
+<!-- prettier-ignore -->
+| test | ours | reference |
+|---|---:|---:|
+| loop entry / back edge | 907,205 | 906,934 |
+| offset tier (`of_bits > 1`) | 906,934 | 906,934 |
+| repcode select (`of_bits == 0`) | 117,989 | 117,989 |
+| repcode zero rejection (`offset == 0`) | 117,989 | folded into a cmov |
+| match-length bits (`ml_bits > 0`) | 906,934 | 906,934 |
+| reload gate (31 against 38 accumulator) | 906,934 | 906,934 |
+| literal-length bits (`ll_bits > 0`) | 906,934 | 906,934 |
+| transition gate (`rem != 0` / `!isLastSeq`) | 906,934 | 906,934 |
+| edge path (`lit_end` / `oend_w`, two tests) | 1,813,868 | 1,813,868 |
+| literal wildcopy trip | 66,976 | inside `ZSTD_wildcopy` |
+| short literal (`ll > 16`) | 906,934 | 906,934 |
+| wrapped dispatch | 906,934 | 906,934 |
+| wrapped window / extDict pair | 196,683 | 196,692 |
+| reload bodies (two tests a call) | 1,814,042 | 1,817,719 |
+| match-copy distance (`offset >= 16`) | 906,934 | 841,379 + 1,682 |
+| match-copy loop edge | **3,328,489** + 7,690 | **859,257** + 2,217 |
+
+Every per-sequence test is at parity; the offset tier, the repcode chain and the reload are not the excess. The one term is the match copy: our `wildcopy_match` runs a 16-byte-chunk loop that covers the whole match length, so a short match pays one loop-edge conditional and a long one `ceil(ml/16)`; the reference's `ZSTD_wildcopy` copies the first 16 bytes before the loop, returns on `16 >= length`, and runs two 16-byte chunks per trip, one conditional per 32 bytes. R148 landed that shape. `WILDCOPY_SLACK` grows 16 to 32 for the 31-byte overshoot, the executor's non-HEADROOM gate moves to `out_end - 32` and the MT stage-B `OutRegion` cap and the piece read-top arithmetic follow it; output bytes are unchanged (`parity --cases 1000 --mt 2,4` clean, `mtcheck` on the corpus plus dll100.zst3 and the two zst13 real axes clean on every worker count).
+
+The census of the landed build, same driver and frame:
+
+<!-- prettier-ignore -->
+| quantity | base | landed | delta |
+|---|---:|---:|---:|
+| match-copy loop edge | 3,328,489 | 907,886 | -2,420,603 |
+| match-copy short gate (`ml > 16`) | - | 903,161 | +903,161 |
+| whole-frame conditional branches | 57,427,487 | 55,910,355 | -1,517,132 |
+| whole-frame mispredicts | 1,357,069 | 1,190,941 | -166,128 |
+| fused executor Bc | 15.76M | 14.25M | -1.52M |
+
+The wall, twelve position-alternated rounds of six a side, `flock -x`, `--parallel 1`, 200 ms cells, medians in MiB/s, base against landed:
+
+<!-- prettier-ignore -->
+| cell | base | landed | delta |
+|---|---:|---:|---:|
+| jsonreal.zst3 stream | 2851 | 2918 | +2.35% |
+| jsonreal.zst13 stream | 3142 | 3206 | +2.05% |
+| jsonreal.zst3 bulk | 2926 | 3037 | +3.78% |
+| jsonreal.zst13 bulk | 2915 | 3031 | +3.96% |
+| textreal.zst3 stream | 1479 | 1508 | +1.96% |
+| textreal.zst13 stream | 1455 | 1479 | +1.62% |
+| textreal.zst3 bulk | 1554 | 1600 | +2.96% |
+| textreal.zst13 bulk | 1667 | 1738 | +4.26% |
+| dll100.zst3 stream | 1671 | 1695 | +1.44% |
+| dll100.zst3 bulk | 1746 | 1776 | +1.72% |
+| json.zst3 stream | 1856 | 1895 | +2.13% |
+| json.zst3 bulk | 2069 | 2179 | +5.32% |
+| text.zst3 stream | 1651 | 1706 | +3.33% |
+| text.zst3 bulk | 1710 | 1786 | +4.45% |
+| skewed.zst3 stream | 1572 | 1577 | +0.29% |
+| skewed.zst3 bulk | 1657 | 1679 | +1.30% |
+
+All 44 cells of the session moved with the change except `skewed.zst19.bulk` at -0.09 percent, so the term converts on its own control and not as a placement draw: the cut is 1.52M of the 3.70M whole-frame conditional-branch excess at +1.9 percent instructions, and the bulk cells gain more than the stream cells, which is the same copy running at both ends.
+
+The two other shapes were priced and refused before the edit. An offset or sequence-length tier that the reference folds into a table or an arithmetic bound does not exist: the offset tier, both length gates and the transition gate read identical counts on both sides, so the whole tier class is worth 0 branches. The repcode chain's test order is worth 117,989 branches, the `offset == 0` rejection the reference spells as a cmov, which is 0.2 percent of the frame's conditional branches and under 0.1 percent of its wall. The band's share of the 2.45M executor term is the pricing unit: the located excess costs 1.30M cycles over 3.70M branches, about 0.35 cycles each, so 2 percent of the reference's 59.03M-cycle frame is roughly 3.3M conditional branches, which is more than the executor term could ever recover; only a form that removes most of a term clears the band, which is what the match-copy loop does at 2.42M of its own 3.34M trips.
+
+The session's cells are `/root/programs/fork/zstdx-targets/r146-e/ab-*.log`, the binaries `.../zstdx-bench-base` and `.../zstdx-bench-cand`, the callgrind outputs `.../cg/{zx1,ref1,cand1}.out` with the annotated sources beside them.
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

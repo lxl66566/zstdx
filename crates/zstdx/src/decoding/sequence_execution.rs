@@ -263,13 +263,13 @@ fn execute_decoded_flat_inner<const NOWRAP: bool, const HEADROOM: bool>(
 
     let out_base = out.as_mut_ptr();
     let out_end = out_base as usize + out.len();
-    // Highest sequence end the hot path may reach: its 16-byte wildcopy
+    // Highest sequence end the hot path may reach: its 32-byte wildcopy
     // overshoot must land inside the target, or inside the backing slack
     // HEADROOM guarantees.
     let oend_w = if HEADROOM {
         out_end
     } else {
-        out_end.saturating_sub(16)
+        out_end.saturating_sub(32)
     };
     let lit_base = literals.as_ptr() as usize;
     let lit_end = lit_base + literals.len();
@@ -732,25 +732,34 @@ unsafe fn overlap_copy8(dst: &mut *mut u8, src: &mut *const u8) {
 }
 
 /// Wildcopy `ml` bytes from `src0` to `dst0` in 16/8-byte inline chunks,
-/// overshooting the end by up to 16 bytes. A distance >= 16 uses 16-byte
-/// chunks (the source stays 16 bytes behind the write cursor); below 16 the
-/// offset is first spread to >= 8 and 8-byte chunks follow. The caller
-/// guarantees the overshoot stays inside the output buffer (budget check
-/// `end + 16 <= out_len`); the garbage it leaves beyond the sequence end is
-/// always overwritten in address order by the next sequence's literals or
-/// match before anything can read it.
+/// overshooting the end by up to 31 bytes. A distance >= 16 copies the first
+/// 16 bytes unconditionally and then runs two 16-byte chunks per loop trip,
+/// libzstd's `ZSTD_wildcopy` shape: the pre-copy serves every short match
+/// without a loop entry, and the doubled trip halves the loop-edge
+/// conditional on long ones. Below a distance of 16 the offset is first
+/// spread to >= 8 and 8-byte chunks follow. The caller guarantees the
+/// overshoot stays inside the output buffer (budget check `end + 32 <=
+/// out_len`); the garbage it leaves beyond the sequence end is always
+/// overwritten in address order by the next sequence's literals or match
+/// before anything can read it.
 #[inline(always)]
 pub(crate) unsafe fn wildcopy_match(mut d: *mut u8, mut s: *const u8, ml: usize) {
-    // SAFETY: the caller's budget (`end + 16 <= out_len`) keeps the 16-byte
+    // SAFETY: the caller's budget (`end + 32 <= out_len`) keeps the 16-byte
     // chunk overshoot inside the output buffer, and the source distance
     // contract keeps every load behind the write cursor.
     unsafe {
         let end = d.add(ml);
         if (d as usize).wrapping_sub(s as usize) >= 16 {
-            while d < end {
-                copy16(d, s);
+            copy16(d, s);
+            if ml > 16 {
                 d = d.add(16);
                 s = s.add(16);
+                while d < end {
+                    copy16(d, s);
+                    copy16(d.add(16), s.add(16));
+                    d = d.add(32);
+                    s = s.add(32);
+                }
             }
         } else {
             overlap_copy8(&mut d, &mut s);

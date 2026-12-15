@@ -1033,7 +1033,7 @@ pub(super) fn decode_segment(
 
 /// The output region stage B executes into. Absolute output positions
 /// index from `base`; `write_limit` is the absolute end of the memory the
-/// writes may overshoot into by up to 16 bytes (wildcopy slack: the
+/// writes may overshoot into by up to 32 bytes (wildcopy slack: the
 /// caller's slice end, or the vector's capacity — the slack bytes are
 /// overwritten in address order before anything can read them, same
 /// contract as the flat executor); `wild_cap` additionally bounds how far
@@ -1078,7 +1078,7 @@ impl OutRegion {
 ///
 /// # Safety
 /// `region.base()` must be valid for writes in `[seg_start, seg_start +
-/// out_size)` plus 16 bytes of slack below the region's bounds, and for
+/// out_size)` plus 32 bytes of slack below the region's bounds, and for
 /// reads in `[0, seg_start)`. The caller guarantees both by sizing the
 /// output before each segment and executing in order.
 pub(super) unsafe fn execute_segment(
@@ -1111,7 +1111,7 @@ pub(super) unsafe fn execute_segment(
 ///
 /// # Safety
 /// `region.base()` must be valid for writes over the blocks' combined
-/// output plus 16 bytes of slack below the region's bounds, and for reads
+/// output plus 32 bytes of slack below the region's bounds, and for reads
 /// in `[0, start)`. `offset_hist` must hold the true repcode history at
 /// `start`.
 pub(super) unsafe fn execute_blocks(
@@ -1179,9 +1179,9 @@ pub(super) unsafe fn execute_blocks(
                 let mut rep1 = offset_hist[1] as usize;
                 let mut rep2 = offset_hist[2] as usize;
                 // Both wildcopy bounds (`OutRegion`'s write limit and wild
-                // cap) are loop-invariant, so their min minus the 16-byte
+                // cap) are loop-invariant, so their min minus the 32-byte
                 // overshoot is the hot path's single end check.
-                let oend_w = region.write_limit.min(region.wild_cap).saturating_sub(16);
+                let oend_w = region.write_limit.min(region.wild_cap).saturating_sub(32);
                 // Stage A accounted the exact block budget; the cold path
                 // re-checks it (the hot check against `oend_w` covers the
                 // memory bounds, not the accounting). The entry check proved
@@ -1253,7 +1253,7 @@ pub(super) unsafe fn execute_blocks(
                     let i_lit_end = lit + ll;
                     if i_lit_end > lit_end as usize || o_match_end > oend_w {
                         // SAFETY: the region contract covers writes over
-                        // the block budget plus its 16-byte slack; the cold
+                        // the block budget plus its 32-byte slack; the cold
                         // path re-checks every bound before copying.
                         op = unsafe {
                             exec_staged_end(

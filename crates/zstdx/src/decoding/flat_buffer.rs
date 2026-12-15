@@ -40,8 +40,8 @@ use alloc::vec::Vec;
 use crate::common::{max_block_output, streaming_buffer_cap};
 
 /// Wildcopy overshoot the block target must absorb beyond a full block
-/// (16-byte chunks copying past the sequence end).
-pub(crate) const WILDCOPY_SLACK: usize = 16;
+/// (two 16-byte chunks copying past the sequence end).
+pub(crate) const WILDCOPY_SLACK: usize = 32;
 
 /// Read-only window mapping handed to the sequence executor: virtual
 /// addresses are global frame positions (the dict prefill occupies
