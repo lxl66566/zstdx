@@ -1,6 +1,6 @@
 # Decode Gap Against libzstd
 
-This page answers where the single-thread decode gap against libzstd came from, what closed it, and what remains. The x notation is our time divided by the reference time, so values above 1 mean we are slower. The reference is libzstd 1.5.7, through the zstd crate in the matrix and as a locally built static library in the solo measurements.
+This page answers where the single-thread decode gap against libzstd came from, what closed it, and what remains. The x notation is our time divided by the reference time, so values above 1 mean we are slower. The reference is libzstd, through the zstd crate in the matrix, where zstd-sys 2.2.0 resolves it to 1.6.0 as a gcc build, and as a locally built 1.5.7 static library in the solo measurements, which the compiler differential builds twice.
 
 ## The reference-compiler differential
 
@@ -116,6 +116,61 @@ Gungraun against the pre-change baseline credits text −0.687/−0.350/−0.192
 The X2-direct build (2026-11-26, R126) closed the chain's structural excess. `prepare_section_table` builds only the table the section decodes through, through `HuffmanTable::build_decoder_selected`: an X2-selected description builds the double-symbol table alone, skipping the X1 materialization exactly as `HUF_readDTableX2_wksp` does, and a pairing-rejected or X1-armed description builds the single-symbol table alone. The decode paths that read the X1 table regardless of the selection — the slow 4-stream fallback and the single-stream path, both through `HuffmanDecoder` — re-derive it lazily through `materialize_x1_table`, an idempotent rank fill over the retained `bits` and `bit_ranks`; on textreal every section passes the interleaved fast gate, so the lazy path never runs there. `reinit_from` copies `bit_ranks` so a pooled clone of an X2-built table can still materialize, and `build_decoder` keeps its two-table contract for the dictionary loader and the huff0 round-trips. The per-decode chain reads 7.28M to 3.87M at zst1 and 6.70M to 3.56M at zst3, both −47 percent, with the whole frame −1.50/−1.05/−0.24 percent Ir at zst1/zst3/zst9 bulk; the zst9 control stays near flat because 957 of its 996 sections are X1. Gungraun against the pre-change baseline credits text −0.861/−0.421/−0.235 percent Ir at l1/l3/l9, json −0.19 to −0.31, dll −0.03, skewed −0.02 to −0.07, with every non-text control inside 0.38 percent. The locked interleaved wall A/B moved textreal.zst1 bulk +1.28 percent and zst3 bulk +0.84 percent, and every X2-bearing control improved — text.zst3 stream +2.59, json.zst3 bulk +1.76, jsonreal bulk +1.19 — with the X2-poor cells flat inside overlapping noise bands and no cell regressed. The locked matrix moved every textreal cell again: bulk x0.975 to 0.956, x0.895 to 0.870 and x0.897 to 0.877 at zst1/zst3/zst9, stream x0.982 to 0.977, x0.910 to 0.900 and x0.912 to 0.906, and jsonreal.zst3 bulk crossed to x0.997, with the core controls inside their recorded bands.
 
 The band stays open as a cycle-side lead with one named Ir excess, tracked as todo 44: the widened two-pass FSE residue, 1.4x per table. The R130 diet below re-priced the same ratio on dll100 and cut every per-build rate; the residue that stays is per-slot Rust body volume rather than wide-table geometry.
+
+### The R141 re-measurement and the reference-compiler differential
+
+The 2026-12-13 R141 pass re-read the six textreal cells and priced them against libzstd 1.5.7 built twice from the tag in the reference checkout, gcc 16.2 and clang 18.1.8, both at `-O3`. The driver carries the matrix's two cell shapes in one process, the reused-decoder bulk decode against `ZSTD_decompressDCtx` and the 64 KiB-pull streaming decode against `ZSTD_decompressStream`, and runs six position-alternated rounds of four decodes per side, medians in MiB/s.
+
+<!-- prettier-ignore -->
+| cell | zstdx | 1.5.7 gcc | x | 1.5.7 clang | x |
+|---|---:|---:|---:|---:|---:|
+| textreal.zst1 bulk | 1803 | 1681 | 0.932 | 1719 | 0.954 |
+| textreal.zst1 stream | 1720 | 1643 | 0.955 | 1680 | 0.977 |
+| textreal.zst3 bulk | 1578 | 1368 | 0.867 | 1453 | 0.921 |
+| textreal.zst3 stream | 1495 | 1298 | 0.868 | 1386 | 0.927 |
+| textreal.zst9 bulk | 1644 | 1408 | 0.856 | 1501 | 0.964 |
+| textreal.zst9 stream | 1486 | 1308 | 0.880 | 1448 | 0.974 |
+
+The matrix's own reference is the zstd crate's zstd-sys 2.2.0 at libzstd 1.6.0, which is a gcc build and reproduces the 1.5.7 gcc column on every cell, within 2 percent on five of the six and 3.6 percent on zst9 bulk, so the two reference columns isolate the compiler. Clang costs libzstd 2.3 percent on textreal's zst1 cells, 1681 to 1719 bulk and 1643 to 1680 stream, and 6 to 11 percent on the zst3/zst9 ones, 1368 to 1453 and 1408 to 1501 bulk, 1298 to 1386 and 1308 to 1448 stream. The lead textreal reads against the shipped reference is therefore 14 to 17 percent at zst3/zst9 and 5 to 7 at zst1 on the bulk cells, and its same-backend lead is 3 to 9 percent on those cells and 2 to 5 on zst1. The direction holds on all six cells against both builds.
+
+`perf stat -e cycles:u,instructions:u,branch-instructions:u,branch-misses:u` over five decodes a side, per decode, ours against the clang build:
+
+<!-- prettier-ignore -->
+| cell | cycles | x | instructions | x | IPC | ref IPC | branch misses | x |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal.zst1 bulk | 97.6M | 0.955 | 379.6M | 1.019 | 3.89 | 3.65 | 0.713M | 1.058 |
+| textreal.zst1 stream | 99.8M | 0.983 | 401.6M | 1.073 | 4.02 | 3.68 | 0.750M | 1.039 |
+| textreal.zst3 bulk | 111.1M | 0.899 | 489.1M | 1.007 | 4.40 | 3.93 | 0.386M | 1.046 |
+| textreal.zst3 stream | 114.2M | 0.924 | 530.2M | 1.081 | 4.64 | 3.97 | 0.552M | 0.905 |
+| textreal.zst9 bulk | 113.0M | 0.856 | 440.8M | 1.007 | 3.90 | 3.31 | 0.469M | 1.042 |
+| textreal.zst9 stream | 116.2M | 0.930 | 483.0M | 1.086 | 4.16 | 3.56 | 0.728M | 0.903 |
+
+The cycle win does not come from an instruction cut: we execute 0.7 to 8.6 percent more instructions than the reference on every cell and retire them 1.7 to 14 percent faster, 4.0 to 4.6 IPC against 3.3 to 4.0. Branch misses run above the reference by 4 to 6 percent on the bulk cells and below it by 10 percent on the stream cells, so the class that decided the 2026-11-02 port is no longer the binding one. A textreal instruction diet has nothing to buy on the whole-frame count, and the frame's cycle side already belongs to us.
+
+The callgrind attribution, one and three iterations of the same driver with per-function 3-minus-1 diffs, per decode, names the regions. Shares are of the side's own total:
+
+<!-- prettier-ignore -->
+| region | zst1 bulk | zst1 stream | zst3 bulk | zst3 stream | zst9 bulk | zst9 stream |
+|---|---:|---:|---:|---:|---:|---:|
+| fused executor, ours | 248.0M 65.5% | 266.1M 59.3% | 415.5M 85.1% | 444.5M 77.4% | 373.5M 84.9% | 398.0M 75.4% |
+| fused executor, reference | 245.8M 66.1% | 246.1M 60.6% | 412.9M 85.2% | 414.5M 79.4% | 371.9M 85.1% | 374.3M 78.7% |
+| X2 literal loop, ours | 75.0M | 75.0M | 21.6M | 21.6M | 0.8M | 0.8M |
+| X2 literal loop, reference | 72.7M | 72.7M | 21.9M | 21.9M | - | - |
+| X1 literal loop, ours | - | - | - | - | 17.6M | 17.6M |
+| X1 literal loop, reference | - | - | - | - | 15.9M | 15.9M |
+| checksum absorb, ours | 23.1M | 23.1M | 23.1M | 23.1M | 23.1M | 23.1M |
+| checksum absorb, reference | 32.5M | 32.5M | 32.5M | 32.5M | 32.5M | 32.5M |
+| rebuild chain, ours | 26.0M | 26.0M | 24.1M | 24.1M | 23.7M | 23.7M |
+| rebuild chain, reference | 17.0M | 17.0M | 16.3M | 16.3M | 15.3M | 15.3M |
+| drain `memcpy`, ours | - | 47.8M | - | 45.9M | - | 44.3M |
+| drain `memcpy`, reference | - | 34.0M | - | 35.8M | - | 36.5M |
+| wrapped match copy, ours | - | 2.3M | - | 10.6M | - | 16.2M |
+| per-decode total, ours | 378.7M | 448.8M | 488.2M | 574.2M | 439.9M | 527.5M |
+| per-decode total, reference | 371.7M | 406.0M | 484.6M | 522.2M | 436.9M | 475.9M |
+
+The region is the fused executor, and it sits at instruction parity on the bulk cells, 415.5M against 412.9M at zst3, with the cycle win coming from its issue rate. The two literal loops hold their recorded parities. The checksum absorb is 30 percent below the reference's at the same 0.688 against 0.970 Ir/B. Every our-side excess is per-block setup or the streaming model's own copies: the rebuild chain reads 1.48x per frame at zst3 and 1.53x at zst1, 23.7 to 26.0M against 15.3 to 17.0M instructions, and the streaming cells add 7.8 to 13.8M of drain copy and 2.3 to 16.2M of wrapped-generation match copy that the reference's one-shot loop never pays.
+
+The executor is at parity and outruns the reference on IPC, so no lever there survives its own arithmetic. The rebuild residue is todo 44's fenced class, which the R130, R131 and R133 rounds dieted and whose remaining forms (the single-pass fused build, the entry narrowing, the X2 fill's class-pair form) are falsified at the wall. The drain and wrapped copies are the two-generation streaming model's own cost with the hand-off and kernel families falsified in [negative](../negative/decoding.md). The axis needs no lever, and the refusal is recorded there with its reopening condition.
 
 ## The jsonreal decode band
 

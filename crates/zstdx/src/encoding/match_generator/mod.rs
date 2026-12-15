@@ -2800,16 +2800,37 @@ impl MatchGeneratorDriver {
                 self.row_heads.len(),
             );
             let last = strip_win.len() - HASH_READ;
-            let mut idx = 0usize;
-            while idx < last {
-                let abs = strip_base + idx as u64;
-                let h = row_hash_at(strip_win, idx, hash_log, row_log, width);
-                match row_log {
-                    4 => row_insert_fill::<4>(tables, h, abs),
-                    5 => row_insert_fill::<5>(tables, h, abs),
-                    _ => row_insert_fill::<6>(tables, h, abs),
-                }
-                idx += PREFILL_STRIDE;
+            match row_log {
+                4 => row_fill_grid::<4>(
+                    tables,
+                    strip_win,
+                    hash_log,
+                    width,
+                    0,
+                    last,
+                    PREFILL_STRIDE,
+                    strip_base,
+                ),
+                5 => row_fill_grid::<5>(
+                    tables,
+                    strip_win,
+                    hash_log,
+                    width,
+                    0,
+                    last,
+                    PREFILL_STRIDE,
+                    strip_base,
+                ),
+                _ => row_fill_grid::<6>(
+                    tables,
+                    strip_win,
+                    hash_log,
+                    width,
+                    0,
+                    last,
+                    PREFILL_STRIDE,
+                    strip_base,
+                ),
             }
             self.acquire_seed(strip_win, last);
         }
@@ -3136,19 +3157,41 @@ impl MatchGeneratorDriver {
         // The from-scratch loop runs idx = 0, 3, 6, ... while idx < last;
         // a prefix fill to `from` exited at the first aligned idx >=
         // from - HASH_READ, which is exactly where this resumes.
-        let mut idx = (from as usize)
+        let idx = (from as usize)
             .saturating_sub(HASH_READ)
             .div_ceil(PREFILL_STRIDE)
             * PREFILL_STRIDE;
-        while idx < last {
-            let abs = base + idx as u64;
-            let h = row_hash_at(data, idx, hash_log, row_log, width);
-            match row_log {
-                4 => row_insert_fill::<4>(tables, h, abs),
-                5 => row_insert_fill::<5>(tables, h, abs),
-                _ => row_insert_fill::<6>(tables, h, abs),
-            }
-            idx += PREFILL_STRIDE;
+        match row_log {
+            4 => row_fill_grid::<4>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                PREFILL_STRIDE,
+                base,
+            ),
+            5 => row_fill_grid::<5>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                PREFILL_STRIDE,
+                base,
+            ),
+            _ => row_fill_grid::<6>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                PREFILL_STRIDE,
+                base,
+            ),
         }
     }
 
@@ -3741,16 +3784,16 @@ impl MatchGeneratorDriver {
                     1
                 };
                 if !deferred {
-                    let mut idx = 0;
-                    while idx < last {
-                        let abs = base + idx as u64;
-                        let h = row_hash_at(data, idx, hash_log, row_log, width);
-                        match row_log {
-                            4 => row_insert_fill::<4>(tables, h, abs),
-                            5 => row_insert_fill::<5>(tables, h, abs),
-                            _ => row_insert_fill::<6>(tables, h, abs),
-                        }
-                        idx += stride;
+                    match row_log {
+                        4 => {
+                            row_fill_grid::<4>(tables, data, hash_log, width, 0, last, stride, base)
+                        },
+                        5 => {
+                            row_fill_grid::<5>(tables, data, hash_log, width, 0, last, stride, base)
+                        },
+                        _ => {
+                            row_fill_grid::<6>(tables, data, hash_log, width, 0, last, stride, base)
+                        },
                     }
                 }
                 // The row's candidates evict at 15/31/63 same-bucket
@@ -5863,7 +5906,7 @@ pub(crate) fn same_seeded_state(a: &MatchGeneratorDriver, b: &MatchGeneratorDriv
     scalars && origins && tables && buffers && ldm
 }
 
-use parse_row::{RowHandle, row_hash_at, row_insert, row_insert_fill};
+use parse_row::{RowHandle, row_fill_grid, row_hash_at, row_insert, row_insert_fill};
 pub(in crate::encoding) use price::pays_for_offset_lit;
 use price::*;
 use tables::*;

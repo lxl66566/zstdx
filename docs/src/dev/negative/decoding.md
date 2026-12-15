@@ -532,3 +532,31 @@ AVX2 constant threaded dispatch with 8 instantiations is feasible but regresses.
 The idea was an AVX2 intermediate tier for the three BMI2 gates: the flat executor, the two-pass sequence decode, and the MT segment decode. The premise was that mid-tier AVX2-only CPUs fall to scalar and lose the decode lead. Forced-scalar against BMI2 on Zen4, same binary, position-balanced over 8 rounds through `ZSTDX_DEC_SIMD_TIER`, read json.zst3/19 -6.7/-7.3%, dll100.zst3/9 -5.6/-6.3% and skewed.zst3 -3.9% stream wall, while text.zst3/19 read -1.9/-1.3% and skewed.zst19 -0.4% because the copy-bound cells are flat. Perf stat on json.zst3 read scalar +18.0% instructions at IPC 3.83 against 3.49, or +7.4% cycles, and the gap is pure variable-shift instruction volume. The bmi2 instantiations emit shlx, shrx and bzhi only, with zero pdep or pext, so they are Zen1 and Zen2 microcode-safe. The default-path canary of base against override build read plus or minus 0.0-0.7%, with no codegen interference.
 
 No such CPU exists. The decode wide gate is BMI2, and AVX2 and BMI2 shipped in the same silicon generations, Haswell in 2013 and Zen in 2017. No later x86 part separates them, and Intel's AVX-cut Celeron and Pentium lines drop AVX2 as well. Every AVX2-capable machine already runs the BMI2 tier, and the scalar fallback population of pre-Haswell and pre-Zen parts has no AVX2 to exploit. AVX2 also has no scalar variable-shift instruction, and batching through vpsrlvq and vpsllvq is the falsified batch and packing class above. Even a synthetic AVX2-without-BMI2 CPUID from QEMU surgery has nothing to select. The decode lead on mid-tier CPUs is protected by the existing BMI2 tier, and wide-copy AVX2 kernels for the decode copies were falsified separately. Tiers are forceable through `ZSTDX_DEC_SIMD_TIER=scalar|bmi2`, where unset means detect and an invalid value panics, and the files, mtcheck and corrupt gates pass under both forced tiers.
+
+## Real-corpus decode axes
+
+### The textreal decode lever
+
+The idea was to close the real-corpus decode axis the 2026-11-30 release record carries as `x0.87 to 0.96 on textreal`, read as a deficit. The 2026-12-13 R141 round re-measured the six cells at cell scale with the [dec-gap](../bench/dec-gap.md) method and the x notation turned out to be the matrix's own, our time over the reference time, so those numbers are a lead: textreal decodes 14 to 17 percent faster than the shipped reference at zst3/zst9 and 5 to 7 at zst1, on both paths.
+
+The measurement is a throwaway two-implementation driver carrying the matrix's two cell shapes, the reused-decoder bulk decode against `ZSTD_decompressDCtx` and the 64 KiB-pull streaming decode against `ZSTD_decompressStream`, with libzstd 1.5.7 built twice from the reference checkout, gcc 16.2 and clang 18.1.8 at `-O3`. Six position-alternated rounds of four decodes a side, medians in MiB/s:
+
+<!-- prettier-ignore -->
+| cell | zstdx | 1.5.7 gcc | x | 1.5.7 clang | x |
+|---|---:|---:|---:|---:|---:|
+| textreal.zst1 bulk | 1803 | 1681 | 0.932 | 1719 | 0.954 |
+| textreal.zst1 stream | 1720 | 1643 | 0.955 | 1680 | 0.977 |
+| textreal.zst3 bulk | 1578 | 1368 | 0.867 | 1453 | 0.921 |
+| textreal.zst3 stream | 1495 | 1298 | 0.868 | 1386 | 0.927 |
+| textreal.zst9 bulk | 1644 | 1408 | 0.856 | 1501 | 0.964 |
+| textreal.zst9 stream | 1486 | 1308 | 0.880 | 1448 | 0.974 |
+
+The matrix's reference is a gcc build and reproduces the 1.5.7 gcc column, within 3.6 percent on every cell, so the two columns price the backend. The same-backend lead is 2 to 5 percent at zst1 and 3 to 9 at zst3/zst9, and `perf stat` on the same cells reads 0.856 to 0.983 of the clang build's cycles at 1.007 to 1.086 of its instructions, IPC 4.0 to 4.6 against 3.3 to 4.0. We are ahead on the axis with instructions to spare, and the profile names no region whose measured excess covers a 2 percent landing bar.
+
+The region split, callgrind at one and three iterations with per-function 3-minus-1 diffs, names the fused executor at 65 to 85 percent of the frame and at instruction parity with the reference (415.5M against 412.9M at zst3 bulk), the two literal loops at their recorded parities, the checksum absorb 30 percent below the reference (23.1M against 32.5M, 0.688 against 0.970 Ir/B), and two our-side excesses that are already priced classes: the per-block rebuild chain at 1.48 to 1.53x, 23.7 to 26.0M against 15.3 to 17.0M instructions, and the streaming cells' drain copy at +7.8 to 13.8M and wrapped-generation match copy at +2.3 to 16.2M, both the two-generation model's own cost. The tables are in [dec-gap](../bench/dec-gap.md).
+
+Every candidate the round priced is fenced. A loop change is the register-roll class, and the executor already retires 4.40 IPC against 3.93. The rebuild chain is todo 44's residue, whose whole diet history lands under the placement band: the R107 single-pass fusion reads -0.96 percent Ir on a dll100 decode and fails a control at +4.43, the R131 lane K weights-loop and NCount rewrites cut their sites 25 and 16.6 percent and read -0.4 to -1.1 percent at the matrix, and the X2 class-pair form landed and left the site at 14.2K per build. The drain copy is contractual (`StreamingDecoder` is `io::Read` and the FFI writes a caller buffer), so the slice hand-off is additive surface no timed cell reads, and the copy-kernel family is falsified as a family.
+
+Reopening condition: a corpus or compiler on which a textreal cell trails the same-backend reference, which none of the six does; a per-block rebuild form whose instruction cut converts on the wall rather than only in Ir; or a drain form that removes the copy under the existing `io::Read` contract.
+
+The round's contrast row names the next target. jsonreal measures x0.998 to 1.015 bulk and x1.014 to 1.042 stream against the gcc build, and x1.003 to 1.022 and x1.031 to x1.046 against the clang one, so jsonreal is the only real axis with a deficit, its stream cells the largest at 1.4 to 4.6 percent, and it stays where the [jsonreal band](../bench/dec-gap.md) put it: the per-block entropy rebuild machinery amortized over a 42 percent cheaper frame, with the keyed cache, the description-ahead hoist and the off-thread producer all falsified above.

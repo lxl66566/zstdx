@@ -428,6 +428,53 @@ Pricing the gap. R133's per-symbol ledger on the same textreal payload still hol
 
 Verdict: refuse. No change reaches 3 percent of the cell's wall at neutral or denser bytes. The negative record holds the per-lever prices in [the matcher negative results](../negative/matchers.md#level-1-real-shape-candidates-at-cell-scale-r133) and the R139 refusal that re-derived them.
 
+### The Fastest row's prose spine per site (R141)
+
+R139 priced the row by region share. This pass re-reads the same two cells per source site and per instruction, pinned to the census counts, so a candidate form can be priced against a position instead of a region. The site table is the anchor the R135 fold, the falsified resolve hostings and the pending [reopen conditions](../negative/matchers.md#the-prose-spine-per-site-r141) are all read against.
+
+Method. One `prof enc 1 1` pass per 32 MiB payload on a release build carrying debug info (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench`), `valgrind --tool=callgrind` and `callgrind_annotate --inclusive=no --threshold=40 --auto=yes` for per-line instruction counts; `perf record -F 4000` over `prof enc 1 10` and `perf annotate --stdio` for per-instruction cycle shares; the `scan_census` feature for the event counts. Both cells are level 1 bulk single-thread, released 1,605.9M Ir on textreal and 1,337.6M on text; textreal sits 0.9 percent above R139's 1,592.2M because the two passes ran different trees and flag sets, so read the shares here and the absolutes as this page's own.
+
+Events per encode, unchanged from R139: textreal 5,187,110 pairs, 10,374,220 probed positions, 2,434,333 sequences, 10.27M literal bytes, 12.7M covered inserts; text 3,818,820 pairs, 7,637,640 positions, 2,417,961 sequences, 4.62M literal bytes, 18.7M covered inserts. Every admitted hash probe emits at both positions on both shapes (`hashprobe0 == hashbar0 == hashemit0`, 0.310 of pairs on textreal and 0.453 on text, the second position 0.146 and 0.154), the dense acceptance bar and the ramp decline nothing, the repcode prefilter fires on 1.2 percent of textreal's pairs and 1.4 of text's, and 96 to 97 percent of sequences come from the hash sites.
+
+Instruction census by source region (M Ir, and Ir per probed position over 10.37M and 7.64M positions):
+
+| region | textreal | per position | text | per position |
+|---|---:|---:|---:|---:|
+| scan body (`parse_fast.rs` self) | 444.6 | 42.8 | 325.5 | 42.6 |
+| head-table slots and emit tail (`tables.rs`) | 132.9 | 12.8 | 116.7 | 15.3 |
+| hash and extends (`hash.rs`) | 155.3 | 15.0 | 148.6 | 19.5 |
+| of which the 5-byte hash | 31.1 | 3.0 | 22.9 | 3.0 |
+| core arithmetic (`uint_macros`, `ptr`, `cmp`, `util`, `nonzero`, `mut_ptr`) | 153.1 | 14.8 | 128.4 | 16.8 |
+| sequence pack (`seq_codes.rs`) | 43.1 | 4.2 | 38.5 | 5.0 |
+| rep history (`sequence_execution.rs`) | 16.6 | 1.6 | 14.7 | 1.9 |
+| literal copies (`alloc::vec`) | 18.3 | 1.8 | 17.7 | 2.3 |
+| spine total | 972.0 | 93.7 | 796.0 | 104.2 |
+| covered fill (`insert_covered_fast`) | 195.5 | 18.8 | 225.8 | 29.6 |
+| scan total | 1,167.5 | 112.5 | 1,021.8 | 133.8 |
+
+The scan is 72.7 percent of textreal's and 76.4 percent of text's instructions. Per emitted sequence the two sides read 479.6 and 422.6 scan Ir, and the fill reads 15.4 and 12.1 Ir per covered insert.
+
+Site census inside the pair loop (M Ir over 5.19M pairs on textreal and 3.82M on text, per pair):
+
+| site | textreal | per pair | text | per pair |
+|---|---:|---:|---:|---:|
+| resolve `entry.wrapping_sub(lo) <= idx && entry + max_window > pos` | 41.1 | 7.9 | 30.2 | 7.9 |
+| fold `m0 = (cand0 == idx0) \| ((read8(cand0) ^ v0) << FOLD_SHIFT)` | 41.1 | 7.9 | 30.2 | 7.9 |
+| fold `m1` | 30.8 | 5.9 | 22.6 | 5.9 |
+| repcode prefilter `(a == 0) \| (b == 0)` | 36.2 | 7.0 | 26.6 | 7.0 |
+| repcode `pidx` select (`idx0 == anchor_idx`) | 25.9 | 5.0 | 19.1 | 5.0 |
+| repcode window bound `pidx >= rep[0]` | 25.9 | 5.0 | 19.1 | 5.0 |
+| pair-length bar `end - pos > hash_read` | 25.9 | 5.0 | 19.1 | 5.0 |
+| loop bar `end.saturating_sub(pos) >= hash_read` | 23.2 | 4.5 | 17.7 | 4.6 |
+| fold branch `(m0 == 0) \| (m1 == 0)` | 22.8 | 4.4 | 16.9 | 4.4 |
+| miss step `1 + (miss_count >> 2).min(255)` | 13.8 | 2.7 | 7.2 | 1.9 |
+| lines the compiler cannot map (spill traffic) | 78.8 | 15.2 | 59.2 | 15.5 |
+
+Cycle shares per instruction, `perf annotate` on the scan body (percent of the whole encode; textreal then text): the fold's two zero tests 3.56 and 4.03 with 2.64 and 4.39, the `win.len()` reload immediately behind them 2.76 and 2.69, and the `je` to the first-position probe 1.55 and 1.35, so the fold's decision region alone is 10.5 and 12.5 percent. The region's samples sit on the two zero tests and the branch, so its price is the candidate load's latency on the branch input; the arithmetic around them is already the R135 minimal form, one load, one xor, one shift, one or and one setcc.
+
+Spill traffic is the second owner: 18.55 percent of textreal's and 18.20 percent of text's scan-body samples are instructions with a stack operand, 10.3 and 10.1 percent of the cell. The steady pair reloads five values per iteration: `win.len()` at the forward extend's entry, which is the single hottest reload at 2.76 and 2.69, the window pointer for the fold's candidate read, `lo` and `win_base + max_window` for the resolve's two tests, and `pos`. Four of the five are block constants the loop re-reads because the register file is short, so the fold's decision region pays a reload of `win.len()` on its taken path right behind the two zero tests.
+
+Region cycle shares agree with the instruction split in ordering (percent of the encode): match finder 66.3 and 73.1, of which the fill 11.05 and 17.78, sequence writer 12.3 and 13.6, literal encoder 6.9 and 3.0, far screen 2.35 and 0. The fill's cycle share exceeds its instruction share on text because its rolled loops' trip counts are the shape's own entropy.
 ## Fast
 
 ### Tier choice and skeleton

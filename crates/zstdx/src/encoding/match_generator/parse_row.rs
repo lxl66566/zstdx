@@ -413,6 +413,57 @@ pub(super) fn row_insert_fill<const ROW_LOG: u32>(t: RowHandle, hash: u32, abs: 
     row_insert::<ROW_LOG>(t, hash, abs);
 }
 
+/// Prefetch the row line [`row_insert`] will write for `hash`: the slot the
+/// head names (one 64-byte line of the row, not the search's four).
+#[inline(always)]
+pub(super) fn row_fill_prefetch<const ROW_LOG: u32>(t: RowHandle, hash: u32) {
+    let head = t.head(hash) as usize;
+    let slot = head.wrapping_sub(1) & ((1usize << ROW_LOG) - 1);
+    let line = slot & !15;
+    // SAFETY: the slot stays inside the row (row_insert's mask), so the
+    // line starts inside the row's entry span; prefetch tolerates any
+    // address regardless.
+    unsafe { prefetch_l1(t.row_base::<ROW_LOG>(hash).add(line).cast()) };
+}
+
+/// [`row_insert_fill`] over the grid `[from, last)` at `stride`, with the
+/// insert's line prefetched a block ahead: the store is a random row line
+/// of the multi-MiB entry table, so the loop retires on its
+/// write-allocate misses. The hashes of a 64-position block are computed
+/// and prefetched first, then inserted in order — the same insert stream,
+/// one line fetch earlier.
+#[inline(always)]
+pub(super) fn row_fill_grid<const ROW_LOG: u32>(
+    t: RowHandle,
+    win: &[u8],
+    hash_log: u32,
+    width: ChainHashWidth,
+    from: usize,
+    last: usize,
+    stride: usize,
+    base: u64,
+) {
+    const BLOCK: usize = 64;
+    let mut hashes = [0u32; BLOCK];
+    let mut idx = from;
+    while idx < last {
+        let end = last.min(idx + BLOCK * stride);
+        let mut n = 0;
+        let mut i = idx;
+        while i < end {
+            let hash = row_hash_at(win, i, hash_log, ROW_LOG, width);
+            row_fill_prefetch::<ROW_LOG>(t, hash);
+            hashes[n] = hash;
+            n += 1;
+            i += stride;
+        }
+        for k in 0..n {
+            row_insert_fill::<ROW_LOG>(t, hashes[k], base + (idx + k * stride) as u64);
+        }
+        idx = end;
+    }
+}
+
 /// Shared mutable state of the row scan's emit path: the row tables as
 /// one Copy handle (the scan loop's SROA discipline — the driver's slice
 /// borrows must not be re-derived per call; the handle SROAs into the

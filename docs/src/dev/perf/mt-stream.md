@@ -891,3 +891,15 @@ The instructions follow the work: 122.2M to 65.9M per 32 MiB frame on `prof enc-
 The gate replay stays eager, and the refusal is recorded with its mechanism in [negative](../negative/mt-stream.md). The arming predicate is unchanged (the row strategy only, which only level 9's storage verdict produces), so no other ladder row can reach the flush.
 
 Gates: the stream dump over levels 1, 3, 9, 13, 16, 19 and 22 (196 frames, the st and mt cells, pledged and open, over the five core shapes plus jsonreal and textreal) diffs empty against the base build, the bulk `--all-levels` dump (98 frames) diffs empty, and the bulk `--workers 8` dump at levels 9, 16 and 19 (21 frames) diffs empty. `mtcheck` reads ALL OK over the corpus and the big files, and the suites read 881 workspace tests and 651 paranoid. `cargo test -p zstdx --no-default-features` does not compile, from a defect `312a4c59` left on main before this round (todograph `nostd-ldm-fill-cfg-break`).
+
+## The row fill's lookahead prefetch (R141)
+
+Recorded 2026-12-13. The shared strip build and each adopter's replay run the row grid fill, whose insert is one head-byte read-modify-write plus one 4-byte store into the multi-MiB entry table. The store lands on a random row line, so the loop retires on its own write-allocate misses. `row_fill_grid` now hashes a 64-position block first and prefetches every position's line, then inserts the block in order. `row_fill_prefetch` derives the line from the strongly-typed head byte, which is one 64-byte line per insert against the four the search's `row_prefetch` fetches. The insert stream is unchanged, so the table is bit-identical.
+
+`jobdecomp --features job_trace` on text at w8 bulk-mt, three iterations per side: the caller-side `row build` span reads 24.0 to 32.6 ms before against 19.9 to 21.3 after, and the adopters' summed `row adopt: replay` reads 46.4 to 56.7 against 30.5 to 37.7 over seven adopters, the replay being the same loop on seven workers.
+
+The locked six-round position-balanced `matrix --mode enc-mt --shape text --parallel 1` A/B, alternating binaries, medians of each run's x (zstd over us): text.balanced.mt8 1.069 to 1.043, text.balanced.mt4 1.022 to 1.018 and text.balanced.mt16 1.048 to 1.046. The mt8 pair separates on five of six rounds; mt4 and mt16 sit inside the cell's 2 percent spread, so only the mt8 cell carries a verdict.
+
+Bytes: the bulk `--all-levels` dump (98 frames) and the stream `--all-levels` dump (392 frames) both diff empty against main, the level-9 bulk grid diffing empty at `--workers` 3, 4, 8 and 16. Every frame is identical, so the 120-cell ratio sweep is unchanged by construction. Suites: 635 debug, 336 no-default-features and 635 paranoid; `mtcheck` over the corpus reads ALL OK.
+
+The build's parallel partition and a survivors-only fill are refused with their mechanisms and numbers in [negative MT](../negative/mt-stream.md#the-reach-band-builds-row-block-partition-r141).
