@@ -1392,7 +1392,59 @@ fn emits_repcode_sequences() {
     assert_eq!(match_and_reconstruct(&data, 128 * 1024), data);
 }
 
-/// A multithreaded job's first parsed block runs with adopted history
+/// The Fastest row's hash probes admit only candidates that clear the accept
+/// bar (`ml >= MIN_ML`), so a literal-offset sequence may never be shorter
+/// than 6 bytes: a 4-byte candidate compare whose forward run stops at byte
+/// five cannot emit. The fixture mixes a repeating tile (hash matches that
+/// emit) with records that share the tile's first five bytes and diverge on
+/// the sixth, which is the whole reject band; the narrow alphabet keeps the
+/// block on the stock (non-small-wide, non-dense) scan.
+#[test]
+fn fastest_hash_probes_clear_the_accept_bar() {
+    const BLOCK: usize = 96 * 1024;
+    let tile: &[u8] = &[
+        0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x41, 0x42, 0x43, 0x44,
+    ];
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut rng = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut data: Vec<u8> = Vec::with_capacity(BLOCK + 64);
+    while data.len() + 2 * tile.len() + 9 < BLOCK {
+        data.extend_from_slice(tile);
+        data.extend_from_slice(tile);
+        data.extend_from_slice(&tile[..5]);
+        data.push(0x41 + (rng() % 7) as u8);
+        for _ in 0..3 {
+            data.push(0x41 + (rng() % 8) as u8);
+        }
+    }
+    let mut driver = MatchGeneratorDriver::new(BLOCK + 1024);
+    driver.reset(crate::Level::Fastest);
+    driver.block_tail()[..data.len()].copy_from_slice(&data);
+    driver.commit_block(data.len());
+    let mut literal_matches = 0usize;
+    let mut shortest = usize::MAX;
+    driver.start_matching(|seq| {
+        if let Sequence::Triple {
+            offset, match_len, ..
+        } = seq
+            && offset > 3
+        {
+            literal_matches += 1;
+            shortest = shortest.min(match_len);
+        }
+    });
+    assert!(literal_matches > 0, "fixture must emit hash matches");
+    assert!(
+        shortest >= 6,
+        "literal-offset match shorter than the accept bar: {shortest}"
+    );
+    assert_eq!(match_and_reconstruct(&data, BLOCK + 1024), data);
+}
 /// below it (`prefill_window` + `adopt_window` + `set_block`) and the
 /// repcode gate armed; Ultra's strip-tail statistics seeding must not
 /// corrupt the emitted stream or the offset history.

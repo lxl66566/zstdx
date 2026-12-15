@@ -251,11 +251,18 @@ impl MatchGeneratorDriver {
         // KiB: +171 B under the dense policy), while text-class short
         // matches are payload.
         #[allow(non_snake_case)]
-        let MIN_ML: usize = if SMALL_WIDE {
+        let MIN_ML: u32 = if SMALL_WIDE {
             4
         } else {
             6
         };
+        // The probe fold admits only candidates that carry the accept bar's
+        // bytes (`ml >= MIN_ML`): a shorter forward run fails the bar whatever
+        // the extend would report, so admitting it cannot change the emission
+        // set while skipping its extend call. The compare is one multiply, one
+        // shift and one zero test per position.
+        #[allow(non_snake_case)]
+        let FOLD_SHIFT: u32 = 64 - 8 * MIN_ML;
         #[allow(non_snake_case)]
         let RAMP_SHIFT: u32 = if SMALL_WIDE {
             7
@@ -276,21 +283,19 @@ impl MatchGeneratorDriver {
                 let v0 = read8(win, idx0);
                 let h0 = hash5_log(v0, hash_log);
                 let prev0 = heads.get(h0);
-                let cur0 = v0 as u32;
                 #[cfg(feature = "scan_census")]
                 census::add(census::Ev::Pairs, 1);
                 let mut pair_len = 1u64;
                 let mut idx1 = idx0;
                 let mut h1 = h0;
                 let mut prev1 = prev0;
-                let mut cur1 = cur0;
+                let mut v1 = v0;
                 if end - pos > hash_read {
                     pair_len = 2;
                     idx1 = idx0 + 1;
-                    let v1 = read8(win, idx1);
+                    v1 = read8(win, idx1);
                     h1 = hash5_log(v1, hash_log);
                     prev1 = heads.get(h1);
-                    cur1 = v1 as u32;
                 }
                 // Store after both lookups so each probe sees the pre-store
                 // entry (newest-wins).
@@ -338,7 +343,7 @@ impl MatchGeneratorDriver {
                     // second position's full probe — its compare is then
                     // known good. Probe and emission order are unchanged,
                     // so the output is byte-identical to the two-compare
-                    // form. `cur1` reuses the already-loaded second position
+                    // form. `v1` reuses the already-loaded second position
                     // (read4(idx1) is its low half); 1 = never hit, covering
                     // both the tail pair (idx1 falls back to idx0) and the
                     // second position sitting below the window bound.
@@ -348,7 +353,7 @@ impl MatchGeneratorDriver {
                         let r = rep[0] as usize;
                         let a = read4(win, pidx - r) ^ read4(win, pidx);
                         let b = if pair_len == 2 && idx1 >= r {
-                            read4(win, idx1 - r) ^ cur1
+                            read4(win, idx1 - r) ^ v1 as u32
                         } else {
                             1
                         };
@@ -434,7 +439,7 @@ impl MatchGeneratorDriver {
                     // pays gate's ilog2(0)).
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::SeedProbe, 1);
-                    if ci < idx0 && read4(win, ci) == cur0 {
+                    if ci < idx0 && read4(win, ci) == v0 as u32 {
                         // Gap bound folded into the extend, as above.
                         let mut ml = if $ldm {
                             extend_match_gap(win, idx0, ci, (end - pos) as usize)
@@ -494,7 +499,8 @@ impl MatchGeneratorDriver {
                 // every probe here — and probe/emission order is untouched,
                 // so the output is byte-identical to the two-compare form.
                 // An `m` is 0 iff the candidate is not the scanning position
-                // itself and its first 4 bytes agree; the tail pair
+                // itself and its first `MIN_ML` bytes agree, i.e. iff the
+                // extend is guaranteed to clear the accept bar; the tail pair
                 // (pair_len 1) aliases the first position's values, so its
                 // `m1` can only re-fire the already-tried `m0` probe. The
                 // fold consumes only the two register-resident `m`s —
@@ -503,31 +509,17 @@ impl MatchGeneratorDriver {
                 // json-64K regression), so the armed-but-no-hash-hit case
                 // enters through its own rarely-taken branch instead.
                 let mut cand0 = resolve(prev0, pos, idx0, idx0);
-                let m0 = (cand0 == idx0) as u32 | (read4(win, cand0) ^ cur0);
+                let m0 = (cand0 == idx0) as u64 | ((read8(win, cand0) ^ v0) << FOLD_SHIFT);
                 let pos1 = win_base + idx1 as u64;
                 let mut cand1 = resolve(prev1, pos1, idx1, idx1);
-                let m1 = (cand1 == idx1) as u32 | (read4(win, cand1) ^ cur1);
+                let m1 = (cand1 == idx1) as u64 | ((read8(win, cand1) ^ v1) << FOLD_SHIFT);
                 'probes: {
                 if (m0 == 0) | (m1 == 0) {
                     if m0 == 0 {
-                        // A hash match already spans 5 bytes; below 6 the
-                        // sequence overhead roughly equals the literals
-                        // it covers, and rejecting it lets the scan try
-                        // the next position where a longer match may
-                        // start.
-                        // Dense bodies pre-validate the 6th byte: a differing
-                        // byte 5 caps the extend at ml < 6 whatever byte 4
-                        // does (hash5 collisions included), so the gate
-                        // below would reject the outcome anyway and the
-                        // extend call is skipped outright — the ml-5 band
-                        // is the whole reject population there (counters:
-                        // ml 4 never occurs). Byte-identical by
-                        // construction; folds to the unguarded body when
-                        // DENSE is false. Dense dispatch always pairs with
-                        // MIN_ML 6 (SMALL_WIDE never arms dense), pinned by
-                        // the assert.
-                        debug_assert!(!DENSE || MIN_ML == 6);
-                        if !DENSE || win[cand0 + 5] == win[idx0 + 5] {
+                        // The fold admitted this candidate, so its forward
+                        // run already carries the accept bar's bytes; the
+                        // extend can only grow it, and the site needs no
+                        // bar test.
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::HashProbe0, 1);
                         // Gap bound folded into the extend (the match
@@ -539,9 +531,10 @@ impl MatchGeneratorDriver {
                         } else {
                             extend_match(win, idx0, cand0)
                         };
+                        debug_assert!(ml >= MIN_ML as usize);
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::Extend0Bytes, ml as u64);
-                        if ml >= MIN_ML && !ramp_blocks::<RAMPED>(ramp, pos, win_base + cand0 as u64) {
+                        if !ramp_blocks::<RAMPED>(ramp, pos, win_base + cand0 as u64) {
                             #[cfg(feature = "scan_census")]
                             census::add(census::Ev::HashBar0, 1);
                             let anchor_idx = (anchor - win_base) as usize;
@@ -603,7 +596,6 @@ impl MatchGeneratorDriver {
                                 continue $restart;
                             }
                         }
-                        }
                     }
                 } else if !rep1_armed {
                     break 'probes;
@@ -659,10 +651,8 @@ impl MatchGeneratorDriver {
                 }
 
                 if m1 == 0 {
-                    // Dense 6th-byte pre-validation, as at the first
-                    // position above.
-                    debug_assert!(!DENSE || MIN_ML == 6);
-                    if !DENSE || win[cand1 + 5] == win[idx1 + 5] {
+                    // As at the first position: the fold admitted this
+                    // candidate, so its forward run clears the bar.
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::HashProbe1, 1);
                     // Gap bound folded into the extend (the match starts
@@ -674,9 +664,10 @@ impl MatchGeneratorDriver {
                     } else {
                         extend_match(win, idx1, cand1)
                     };
+                    debug_assert!(ml >= MIN_ML as usize);
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::Extend1Bytes, ml as u64);
-                    if ml >= MIN_ML && !ramp_blocks::<RAMPED>(ramp, pos1, win_base + cand1 as u64) {
+                    if !ramp_blocks::<RAMPED>(ramp, pos1, win_base + cand1 as u64) {
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::HashBar1, 1);
                         let anchor_idx = (anchor - win_base) as usize;
@@ -721,7 +712,6 @@ impl MatchGeneratorDriver {
                             miss_count = 0;
                             continue $restart;
                         }
-                    }
                     }
                 }
                 }
