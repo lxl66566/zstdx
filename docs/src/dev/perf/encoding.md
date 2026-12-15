@@ -132,6 +132,50 @@ Raw literals gained a size-format ladder on 2026-09-16. `raw_literals` had hardc
 
 The fix moved text opt and ultra bulk single-thread from 82,092 to 81,832 and 81,333 to 81,073 bytes against the zstd CLI's 81,844 and 81,079, so we sit ahead of the CLI and at -0.011% and -0.019% against the crate reference whose straight-128K grid is the matching pairing. MT moved -218 and -184 bytes, text.best -178, text.fast -2, json.opt -6, and dll100 opt and ultra -327 and -368. The 120-cell sweep has no worse cell, and speeds stay in band with text.opt at x0.632 and text.ultra at x0.716. The remaining text opt and ultra single-thread residue of about 13 to 19 bytes sits in a few big Huffman literal blocks at +2 or +3 bytes each at the same regenerated size, a small Huffman stream and table gap shared with text.best's residue.
 
+## Block partition geometry
+
+The frame's blocks sit on a fixed 128 KiB grid. RFC 8878 caps a block's decompressed output at `Block_Maximum_Size = min(window, 128K)`, and `Matcher::block_size` is that form, so the cap is also the largest legal block: every partition shape must stay on or below it, and a forced window below 128 KiB silently carries the grid down with it, so a `--memlimit`-shaped window log pays the sub-cap prices below on every shape. The cap had never been measured as a ratio knob; the census below (2026-12-10, single-thread bulk encode of the 32 MiB shapes, one encode per cell) overrides only the block cap and holds the level ladder's geometry fixed. The same throwaway build carries one-line overrides at `Matcher::block_size`, `Matcher::pre_split_level`, `Matcher::block_splitting_enabled` and `pre_split::wide_alphabet`, so every form in this section is one rebuild away.
+
+<!-- prettier-ignore -->
+| cell | 128 KiB B | 32 KiB | 64 KiB | 128 KiB MiB/s | 32 KiB x | 64 KiB x |
+|---|---:|---:|---:|---:|---:|---:|
+| json.l1 | 5,232,225 | +0.650% | +0.269% | 675.6 | 1.081 | 1.031 |
+| json.l3 | 6,336,107 | +0.478% | +0.157% | 463.7 | 1.054 | 1.024 |
+| json.l9 | 4,661,012 | +0.763% | +0.169% | 155.3 | 1.020 | 1.005 |
+| json.l13 | 4,635,399 | +1.079% | +0.280% | 79.6 | 1.017 | 1.006 |
+| text.l1 | 9,329,936 | +0.576% | +0.186% | 312.2 | 1.047 | 1.015 |
+| text.l3 | 8,379,691 | +0.543% | +0.187% | 342.6 | 1.067 | 1.025 |
+| text.l9 | 642,452 | +1.735% | +0.610% | 876.4 | 1.043 | 1.011 |
+| text.l13 | 620,505 | +1.871% | +0.605% | 194.4 | 1.093 | 1.019 |
+| skewed.l1 | 16,782,189 | +0.087% | +0.029% | 3013.1 | 1.298 | 1.075 |
+| skewed.l3 | 17,467,514 | +0.170% | +0.052% | 207.0 | 1.046 | 1.013 |
+| skewed.l9 | 16,782,206 | +0.087% | +0.029% | 2062.4 | 1.230 | 1.095 |
+| skewed.l13 | 16,786,739 | +0.097% | +0.033% | 587.5 | 1.151 | 1.060 |
+| random.l1 | 33,555,210 | +0.007% | +0.002% | 2650.5 | 1.087 | 1.055 |
+| random.l3 | 33,555,210 | +0.007% | +0.002% | 2627.2 | 1.079 | 1.047 |
+| random.l9 | 33,555,210 | +0.007% | +0.002% | 2732.4 | 1.057 | 1.017 |
+| random.l13 | 33,555,210 | +0.007% | +0.002% | 2759.8 | 1.072 | 1.019 |
+| zeros.l1 | 1,034 | +297.099% | +99.033% | 19124.2 | 1.006 | 0.998 |
+| zeros.l3 | 1,034 | +297.099% | +99.033% | 19197.3 | 1.005 | 1.002 |
+| zeros.l9 | 1,034 | +297.099% | +99.033% | 17264.0 | 1.018 | 1.008 |
+| zeros.l13 | 1,034 | +297.099% | +99.033% | 17806.2 | 1.009 | 1.003 |
+| jsonreal.l1 | 4,224,166 | +1.142% | +0.346% | 889.8 | 1.135 | 1.047 |
+| jsonreal.l3 | 3,684,508 | +1.213% | +0.376% | 775.0 | 1.116 | 1.047 |
+| jsonreal.l9 | 2,829,989 | +1.781% | +0.652% | 226.4 | 1.036 | 1.019 |
+| jsonreal.l13 | 2,749,269 | +1.924% | +0.692% | 38.0 | 0.990 | 0.984 |
+| textreal.l1 | 13,561,076 | +0.051% | -0.016% | 258.9 | 1.044 | 1.015 |
+| textreal.l3 | 11,896,933 | +0.401% | +0.113% | 250.9 | 1.060 | 1.020 |
+| textreal.l9 | 10,388,179 | +0.483% | +0.145% | 61.7 | 1.016 | 1.003 |
+| textreal.l13 | 10,031,685 | +0.537% | +0.166% | 11.3 | 1.000 | 0.991 |
+
+The two sub-cap columns are the output-size delta against the 128 KiB cell, positive meaning larger output; x is our time against the 128 KiB cell, so above 1 is slower. The cap is the densest choice on 27 of the 28 cells, so the whole legal direction of the knob is a loss: -0.5% to -1.9% per halving on json and text, -0.1% to -1.9% on the real axes, -0.09% to -0.17% on skewed and -0.007% on random. `textreal.l1` is the one non-monotone cell, 2,113 B (0.016%) denser at 64 KiB, and the only cell where the 32 KiB delta (+0.051%) is smaller than the 64 KiB one. The marginal 128 KiB block costs 4 B on zeros (an RLE literals section, no tables), 14 to 19 B on text and skewed, 39 to 44 B on json and 65 B on jsonreal.l9, which is the per-block entropy description that a sub-128 KiB grid pays per cut and that any future partition scheme has to beat per cut. The cap is also the wall optimum outside noise: the 32 KiB grid costs 0.6% to 30% of throughput (`skewed.l1`) and the 64 KiB grid -1.6% to 9.5% (`skewed.l9`), with `jsonreal.l13`, `textreal.l13` and `zeros.l1` the only cells that read faster below the cap. The geometry census therefore answers both block-size seed questions at once: the uniform cap is the per-level optimum at every level, and it had been inherited from the format rather than measured on any shape.
+
+The above-cap direction is closed three ways, which is why the census stops at 128 KiB for the verdict. A block over 128 KiB is not decodable (the decode side's `max_block_output` rejects it and libzstd rejects a block over `fParams.blockSizeMax`), and the emitter cannot build one: `seq_codes`'s match-length ladder ends at ML code 52, a 131,074-byte match, which text reaches on a 256 KiB block (`unreachable!`), `compress_literals`'s size-format ladder ends at 262,143 literals, which a full 256 KiB skewed block reaches (`unimplemented!`), and a 512 KiB text frame falls back to raw blocks outright at 33,554,634 B. The density the surviving json cells read is the direction's whole ceiling: +0.038% at 256 KiB and +0.040% at 512 KiB at l3, +0.087% and +0.064% at l1, and +0.115% and +0.145% at l13. json.l9 reads 4,717,548 B at 256 KiB against 4,661,012 B at the cap, -1.20%, a reading that no per-block description cost explains; the direction is not frameable, so the mechanism was not pursued.
+
+Two engines choose boundaries inside the grid, and the same census build prices both at their gates and beyond (see [negative/entropy](../negative/entropy.md) for the refusals). The pre-splitter cuts nothing on any of the seven shapes at levels 1, 3, 9 and 13: lifting its per-row exemption is byte-identical on every cell of that grid, and disabling it outright is byte-identical too, because the throughput screen never arms it there. Its probes read 16 distinct symbols on skewed, 39 on json and 91 on text against the 128 bar, and the real payloads' first four eligible blocks stay under the bar although later blocks reach 136 and 149. Opening the screen as well moves bytes only where the detector then fires, and it loses on the shapes a boundary at a content shift would have to help: jsonreal.l9 +0.284% larger, text.l1 +0.020% and l3 +0.041% smaller, jsonreal.l1 +0.128% and l3 +0.035% smaller, textreal.l1 +0.067%, l9 +0.007%, jsonreal.l13 +0.278% larger, text.l13 +0.051% larger. The wall for that form reads json.l1 675.6 to 593.0 MiB/s, json.l3 464.9 to 422.7, jsonreal.l1 889.8 to 721.7, jsonreal.l3 775.0 to 660.4, text.l1 312.5 to 291.0, text.l3 340.8 to 316.7, textreal.l1 258.0 to 242.8 and textreal.l3 250.7 to 236.5, so it trades 6% to 19% of wall for a real-axis geo-mean that stays at zero.
+
+The post-parse splitter is worth what its gate says and no more. Disarming it at the opt rows costs json.l17 0.066% and l19 0.026%, text.l17 0.039% and l19 0.044%, jsonreal.l17 0.028% and l19 0.024%, and textreal.l17 and l19 0.003%, so the gate pays. Widening it above its window bar instead reads json.l9 0.107%, text.l9 0.073% and text.l13 0.088% denser against jsonreal.l9 0.031% and jsonreal.l13 0.005% sparser and textreal.l9 and l13 0.006% denser, and costs json.l9 154.8 to 147.7 MiB/s, text.l9 812.2 to 780.5 and jsonreal.l9 221.5 to 203.8. The only cell family that would gain is the synthetic low-lazy band, the real axis moves against it, and 4% to 8% of wall is the price: the widening is refused, recorded in [negative/entropy](../negative/entropy.md) with this round's numbers against the C-side switch measurement that first closed it.
+
 ## Block splitting
 
 ### Post-parse splitter

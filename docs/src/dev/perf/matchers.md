@@ -984,6 +984,58 @@ The gain gate acts as a replacement gate. C's +7 threshold assumes C's table den
 
 W4M is a double loss on the 32 MiB corpus shape, though the W21 and W22-23 landings superseded it as a blanket rule. A window only finds more distant matches, not longer ones, so bare widening wins exactly when the corpus's redundancy sits inside the added reach, as with dll's 1-8 MiB and json's 1-2 MiB tiles. Farther distance classes need LDM as the carrier.
 
+## Deep ladder rows 14-22 (R135)
+
+The deep rows' effort curve was censused before anything was retuned. One `prof enc <level> <iters> <file>` pass per cell, release build, single thread, checksums off, 32 MiB payloads, exact sizes from the one-iteration `xor` field and wall as elapsed over the iteration count (1 to 12 iterations, more on the cheap rows); the machine lock was held exclusively, the runs serial. The result is that the curve is not monotone in density on two shapes and is a pure inversion on a third.
+
+| row | skewed | json | text | jsonreal | textreal | dll100 |
+|---|---|---|---|---|---|---|
+| 9 | 16,782,193 / 0.016 s | 4,661,008 / 0.204 s | 642,448 / 0.037 s | 2,829,985 / 0.142 s | 10,388,175 / 0.525 s | 19,570,844 / 0.655 s |
+| 11 | 16,782,193 / 0.016 s | 4,629,213 / 0.563 s | 629,459 / 0.071 s | 3,051,540 / 0.252 s | 10,265,054 / 0.893 s | 22,966,531 / 1.287 s |
+| 13 | 16,786,735 / 0.065 s | 4,635,395 / 0.401 s | 620,501 / 0.168 s | 2,865,174 / 0.762 s | 10,031,681 / 2.911 s | 19,565,854 / 2.967 s |
+| 14 | 16,786,735 / 0.132 s | 4,635,541 / 0.423 s | 614,659 / 0.225 s | 2,855,405 / 1.072 s | 9,962,693 / 3.644 s | 19,509,291 / 3.632 s |
+| 15 | 16,786,735 / 0.126 s | 4,635,258 / 0.433 s | 612,347 / 0.245 s | 2,856,757 / 1.421 s | 9,950,553 / 3.831 s | 19,490,771 / 4.058 s |
+| 16 | 16,810,627 / 7.315 s | 4,594,108 / 3.286 s | 576,617 / 0.268 s | 2,966,556 / 1.831 s | 9,491,264 / 4.819 s | 17,411,922 / 6.369 s |
+| 17 | 16,812,178 / 8.253 s | 4,487,001 / 3.785 s | 575,765 / 0.271 s | 2,758,683 / 1.954 s | 9,410,389 / 5.167 s | 17,398,450 / 6.418 s |
+| 18 | 16,814,561 / 14.366 s | 4,519,168 / 8.139 s | 567,429 / 0.419 s | 2,722,465 / 3.277 s | 9,117,516 / 9.213 s | 16,611,509 / 10.174 s |
+| 19 | 16,814,561 / 14.372 s | 4,519,442 / 9.774 s | 566,477 / 0.442 s | 2,631,253 / 3.835 s | 9,111,221 / 9.211 s | 16,584,145 / 10.779 s |
+| 22 | 16,814,347 / 19.976 s | 4,527,481 / 18.658 s | 566,477 / 0.531 s | 2,474,485 / 5.032 s | 8,904,903 / 11.528 s | 16,585,226 / 12.056 s |
+
+The Pareto frontier over (bytes, wall) per shape, with every dominated row and its dominator at the exact size cost:
+
+| shape | dominated rows | dominator and the size cost it pays |
+|---|---|---|
+| skewed | 11, 13, 14, 15, 16, 17, 18, 19, 22 | row 9 is denser in every case: 11 at equal bytes, 13-15 at +4,542 B, 16 at +28,434 B, 17 at +29,985, 18 at +32,368, 22 at +32,154, for 4x to 1,249x the wall. Rows 13-15 also dominate 16-22 (+23,892 to +27,826 B) at a tenth of the wall. |
+| json | 14, 16, 18, 19, 22 | 14 by 13 (+146 B, marginal); 16 by 17 (row 17 is 107,107 B denser for 0.5 s); 18, 19 and 22 by 17 (+32,167, +32,441 and +40,480 B) at 2.1x to 4.9x the wall. |
+| text | 22 | 19 at equal bytes for 20 percent more wall. Row 17 is 852 B denser than 16 for 0.003 s, inside the drift band. |
+| jsonreal | 11, 13, 14, 15, 16 | row 9: 11 at +221,555 B, 13 at +35,189, 14 at +25,420, 15 at +26,772 and 16 at +136,571 B for 5x to 13x the wall; 13 also dominates 16 (+101,382 B) at 2.4x. |
+| textreal | 18 | 19, at 6,295 B for equal wall. |
+| dll100 | 11, 22 | row 9 dominates 11 by 3,395,687 B (17 percent) at half the wall; 19 dominates 22 by 1,081 B at 12 percent less wall. |
+
+Two readings follow. Rows 18-22 sitting sparser than row 17 on json is the reference's own ladder, not this tree's: libzstd reads json.l17 at 7.49 and json.l18 at 7.42, so ours mirrors a reference inversion (4,487,001 against 4,521,676 B for libzstd at the same levels). Rows 14 and 22 duplicating a cheaper row's bytes are the ladder's per-rung geometry saturating: l14 against l13 on json (+146 B) and l22 against l19 on text (equal bytes) are inside the trade band, and dll100's 12 percent wall at 1,081 B is the row's own measured niche.
+
+Skewed is the ledger's class rather than a trade: every deep row is both sparser and hundreds of times slower than a row nine rungs below it, and 23,169 B sparser than libzstd's own 16,805,362 B at level 16. The phases say why. A `perf record` pass on `skewed` level 16 puts 96.1 percent of cycles in the opt finder (`get_all_matches` 66.1 self, `start_matching_codes_inner` 18.3, `count_from` 12.2, `update_tree` 2.2), so the wall is the per-position ring search and its match counts, not the DP, the emit or the entropy builds. `seqstats` at level 9 against level 16 on the same file reads 34 sequences with a 47,580-byte mean literal length against 12,927 sequences whose match-length mass sits at 4 to 6 bytes at offset logs up to 21: the chain row hops the whole 2.00-ratio stream in 34 long matches, while the opt rows re-descend at all 33.5M positions and emit a short-match storm whose 50,728-byte sequence overhead is the size loss. Both are properties of the strategy on a 16-symbol alphabet, not of any knob: libzstd runs its own btopt on skewed at 8 s for the same bytes.
+
+### The narrow-alphabet deep-row verdict (R135)
+
+The verdict is the level ladder's content screen applied to the deep rows: `DeepEffort` in `params.rs` resolves per state from the same 8 KiB `sampled_distinct` head sample the row-band and domain verdicts read, and a narrow head runs the balanced tier's chain row (`deep_narrow_row` returns row 9's `LevelParams`, so H21, C20, depth 8, lazy2, the gated DUBT head and a 4 MiB walk domain) at the deep level's own window. The head's own 48-symbol gate and LDM's 128-symbol mid-size screen both stand down on such content, so the row is the dense chain scan alone. Resolution follows `resolve_row_attempts` exactly: armed at reset, taken at the frame's first matching entry, a multithreaded job samples its own strip head (the rows 5-12 discipline, so the verdict is deterministic per job grid), dictionary frames cancel it, and every pure `(level, shape)` query keeps the level's row.
+
+The bar was swept over the corpus heads at that span before any build: skewed 16, json 39, jsonreal 63, text 69, textreal 77, dll100 145 and random 255 sampled distinct, with the raw-block class at 1. `DEEP_NARROW_SYMS` is 24, which fires on exactly the skewed class (1.5x below), keeps the nearest shape the deep rows win on (json, 1.6x above) and stays clear of every other measurement. Zeros fires and is byte-invariant: its frames are raw blocks, which the matcher never parses, so the row swap moves 1,030 B to itself.
+
+Before and after on the cells the verdict moves, same binary pair, one measurement each:
+
+| cell | before | after | delta |
+|---|---|---|---|
+| skewed.l16 | 16,810,627 B / 7.315 s | 16,782,193 B / 0.019 s | -28,434 B, -7.296 s |
+| skewed.l17 | 16,812,178 B / 8.253 s | 16,782,193 B / 0.016 s | -29,985 B, -8.237 s |
+| skewed.l18 | 16,814,561 B / 14.366 s | 16,782,193 B / 0.016 s | -32,368 B, -14.350 s |
+| skewed.l19 | 16,814,561 B / 14.372 s | 16,782,193 B / 0.018 s | -32,368 B, -14.354 s |
+| skewed.l22 | 16,814,347 B / 19.976 s | 16,782,193 B / 0.018 s | -32,154 B, -19.958 s |
+
+Rows 9, 11 and 13-15 on that shape and every row on json, text, jsonreal, textreal, dll100, random and zeros are byte-identical. The dump gates move exactly the cells the screen names: `dump --all-levels` moves `skewed.raw.l17` and `skewed.raw.l19` out of 42, `dump --all-levels --stream` moves the same two levels in all four stream grid variants (open and pledged, single-threaded and mt4) out of 168, and the bulk mt4 grid moves the same two out of 42. Both moved cells are denser, and the wall gap they carry is 5,440 ms of the pass's 9,194.6 ms summed encode gap.
+
+Two divergence classes come with the verdict. A multithreaded job samples its own strip head, so a frame whose strips disagree in alphabet can take the chain row in some jobs and the level's row in others; the ST frame takes the head's verdict for all of it. And the screen reads the frame's first 8 KiB only, so a frame whose head is narrow and whose body is wide takes the chain row throughout. Both are filed as todograph items, and both keep the frame a pure function of its input at a fixed worker count.
+
 ## Long distance matching
 
 ### Far-class model

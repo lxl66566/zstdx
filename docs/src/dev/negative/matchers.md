@@ -784,6 +784,26 @@ Falsified: the per-block measured price table as a ratio lever, and with it the 
 
 Reopening needs the opposite structure: the accumulated table as the prior for unemitted codes and a bounded block weight on the emitted ones, since this measurement says the carry's smoothing is worth more than the block's own sample.
 
+## The deep ladder rows' effort curve (R135)
+
+The census behind these entries is in [matchers](../perf/matchers.md) `## Deep ladder rows 14-22 (R135)`: six shapes at rows 9, 11, 13, 14, 15, 16, 17, 18, 19 and 22, exact bytes and single-threaded wall. On `skewed` every one of rows 14-22 is dominated by row 9 on both axes, by 4,542 to 32,368 B and by 112x to 1,249x the wall; on `jsonreal` rows 11 and 13-16 are dominated by row 9 by 25,420 to 221,555 B; on `dll100` row 11 is 3,395,687 B sparser than row 9 at twice its wall. The rows that hold their rung are the wide-alphabet ones: level 16 is 1.4 percent denser than row 9 on json, 10.2 on text, 8.6 on textreal and 11.0 on dll100.
+
+### Deep-row retunes
+
+The static retunes were priced on the census before any of them was built, and each fails on a different cell.
+
+Row 16's tree domain sits at 4 MiB where rows 17-19 carry 8 MiB: jsonreal level 16 reads 2,966,556 B against level 17's 2,758,683 (7.03 percent denser) and json reads 4,594,108 against 4,487,001 (2.33 percent). The wall moves with it, 1.831 to 1.954 s on jsonreal and 3.286 to 3.785 s on json, and both cells sit at or ahead of the reference today (json.l16 x1.032). Refused: a 15 percent wall regression on a cell that is not a deficit to buy density a rung above it already sells, where the reference ladder inverts the same way (libzstd json l17 7.49 against l18 7.42).
+
+Collapsing rows 18-22 onto row 17's knobs (searchLength 4, integer prices, S5) would read json.l18 at 4,487,001 B in 3.785 s against 4,519,168 B in 8.139 s, 32,167 B denser and 4.35 s faster, and it is still refused: the same collapse costs text 1.4 percent (567,429 to 575,765), dll100 4.5 percent (16,611,509 to 17,398,450), textreal 3.1 and jsonreal 1.4 to 10.0, so the ultra rung is a real ladder step on five of six shapes and json's inversion is the reference's own. Rows 16 at mls 5 and 22 at search_log 9 were priced and refused on 2026-10-24 above.
+
+### The monotone effort grid
+
+A compile-time grid asserting that each ladder row's effort parameters are monotone in the level was refused because the shipped ladder is not monotone by design: `min_match` is 4 at rows 16-17 and 3 at 18-22 (libzstd's btultra switch, with hash3 armed), the window is W26 at 16-19 and W24/W25 at 20-21 with LDM dropped there, and `sufficient_len` runs 48, 64, 64, 256, 512, 999. The assert would fail the build on today's rows, and bending the rows to satisfy it is a bytes-for-assertion trade with no measurement behind it. The geometry relations the const grid does prove stay the ones the table sizing needs; effort monotonicity is a measurement, and the census table is its record.
+
+### The frame-level two-row escalation
+
+The cheap-row-first escalation's ceiling is real and large: `skewed.l16` and `skewed.l18` carry 7.315 s and 14.366 s against the cheap row's 0.016 s, which is 5,440 ms of the pass's 9,194.6 ms summed encode gap. It is refused as a mechanism. The escalation it asks for decides on the cheap row's emission whether the deep row gains at least 0.5 percent, and that quantity can only be read by running the deep row, so there is no observable to escalate on and the form is exactly as expensive as running both parses. The cheap pass's own statistics do not substitute: R79 measured every live search statistic at 0.01-0.41 correlation with the per-block profitable budget and a six-feature model at out-of-sample R2 of 0.001-0.146. The implementable residue is the reopen condition's own collapse clause, a static content verdict, which landed as `DeepEffort`.
+
 ## LDM integration
 
 ### Distance-keyed extension memoization

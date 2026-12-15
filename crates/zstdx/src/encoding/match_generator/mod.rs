@@ -335,6 +335,15 @@ pub struct MatchGeneratorDriver {
     /// the level's strategy is a row row; taken by the frame's first
     /// matching entry.
     row_attempts_pending: Option<Level>,
+    /// The deep ladder rows' effort verdict (levels 16-22, see
+    /// [`DeepEffort`]): every frame starts at [`DeepEffort::Stock`], and
+    /// the first matching entry's head sample may flip it to
+    /// [`DeepEffort::Narrow`] (see [`Self::resolve_deep_effort`]).
+    deep_effort: DeepEffort,
+    /// The pending deep-row verdict, armed by [`Self::apply_level`] when
+    /// the level is a deep ladder row; taken by the frame's first
+    /// matching entry.
+    deep_effort_pending: Option<Level>,
     /// The balanced row's storage verdict (row 9, see [`BalancedStore`]):
     /// every frame starts at [`BalancedStore::Chain`], and a
     /// frame-continuous entry point whose head sample reads wide may flip
@@ -682,6 +691,7 @@ pub struct DriverSeedImage {
     reach_choice: ReachChoice,
     small_src_row: SmallSrcRow,
     row_attempts: RowAttempts,
+    deep_effort: DeepEffort,
     ldm_arming: LdmArming,
     ldm_mode: crate::LdmMode,
     dubt_head: HeadPhase,
@@ -795,6 +805,7 @@ pub(crate) fn dict_seed_key(
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     match ldm {
         crate::LdmMode::Auto => {},
@@ -820,6 +831,7 @@ pub(crate) fn dict_seed_key(
                     RowAttempts::Stock,
                     BalancedStore::Chain,
                     BtDomain::Far,
+                    DeepEffort::Stock,
                 )
                 .window
                 .next_power_of_two();
@@ -975,6 +987,7 @@ impl MatchGeneratorDriver {
             RowAttempts::Stock,
             BalancedStore::Chain,
             Self::strip_domain(bt_domain),
+            DeepEffort::Stock,
         );
         match p.strategy {
             Strategy::Opt(_) | Strategy::BtLazy(_) => p.chain_reach.unwrap_or(p.window) as u64,
@@ -1112,6 +1125,7 @@ impl MatchGeneratorDriver {
             RowAttempts::Stock,
             BalancedStore::Chain,
             Self::strip_domain(bt_domain),
+            DeepEffort::Stock,
         );
         if choice == ReachChoice::Shrink && p.chain_reach == Some(KEEP_REACH) {
             SHRINK_REACH as u64
@@ -1351,10 +1365,12 @@ impl MatchGeneratorDriver {
             small_src_row: SmallSrcRow::Btlazy,
             small_src_pending: None,
             row_attempts: RowAttempts::Stock,
+            deep_effort: DeepEffort::Stock,
             bal_store: BalancedStore::Chain,
             bt_domain: BtDomain::Far,
             bt_domain_pending: None,
             row_attempts_pending: None,
+            deep_effort_pending: None,
             slice_size,
             ramp: RampGate::OFF,
             chain_filled: u64::MAX,
@@ -1433,10 +1449,12 @@ impl MatchGeneratorDriver {
             small_src_row: SmallSrcRow::Btlazy,
             small_src_pending: None,
             row_attempts: RowAttempts::Stock,
+            deep_effort: DeepEffort::Stock,
             bal_store: BalancedStore::Chain,
             bt_domain: BtDomain::Far,
             bt_domain_pending: None,
             row_attempts_pending: None,
+            deep_effort_pending: None,
             slice_size: 0,
             ramp: RampGate::OFF,
             chain_filled: u64::MAX,
@@ -1620,6 +1638,7 @@ impl MatchGeneratorDriver {
             self.row_attempts,
             self.bal_store,
             self.bt_domain,
+            self.deep_effort,
         );
         // The frame's reach probe result: only a probe-subject row's
         // stock reach is replaceable — never a shape-clamped one, and
@@ -1708,6 +1727,7 @@ impl MatchGeneratorDriver {
                         self.row_attempts,
                         self.bal_store,
                         self.bt_domain,
+                        DeepEffort::Stock,
                     )
                     .window
                     .next_power_of_two();
@@ -1853,6 +1873,15 @@ impl MatchGeneratorDriver {
         self.row_attempts_pending = (self.row_attempts == RowAttempts::Stock
             && matches!(self.params.strategy, Strategy::Row(_)))
         .then_some(level);
+        // A deep ladder row arms the effort verdict — resolved at the
+        // frame's first matching entry from the same head sample the
+        // row-band verdicts read (see [`DeepEffort`]). Stock-only arming
+        // keeps a resolved Narrow frame from re-arming across the
+        // resolve's own re-apply and the reach probe's flips; the level
+        // guard is the same band the row substitution serves.
+        self.deep_effort_pending = (self.deep_effort == DeepEffort::Stock
+            && (16..=22).contains(&level.as_i32()))
+        .then_some(level);
         // A btlazy2 ladder row (13-15) arms the domain verdict — resolved
         // at the frame's first matching entry from the same head sample
         // the row-band verdicts read (see [`Self::resolve_bt_domain`]).
@@ -1914,6 +1943,7 @@ impl MatchGeneratorDriver {
             min_match: self.params.min_match,
             small_src: self.params.small_src,
             row_attempts_light: self.row_attempts == RowAttempts::Light,
+            deep_effort_narrow: self.deep_effort == DeepEffort::Narrow,
             store: match self.bal_store {
                 BalancedStore::Chain => StoreTag::Chain,
                 BalancedStore::Row => StoreTag::Row,
@@ -1960,6 +1990,7 @@ impl MatchGeneratorDriver {
                 // sample decides it now (the frame is already inside its
                 // first matching entry).
                 self.resolve_row_attempts();
+                self.resolve_deep_effort();
             }
         }
     }
@@ -1981,6 +2012,29 @@ impl MatchGeneratorDriver {
                 self.apply_level(level);
                 #[cfg(feature = "cfg_dump")]
                 self.cfg_flip("row_attempts_light");
+            }
+        }
+    }
+
+    /// Resolve the pending deep-row effort verdict from the frame's head
+    /// (see [`DeepEffort`]): a narrow sampled alphabet runs the balanced
+    /// tier's chain row at the deep level. Like
+    /// [`Self::resolve_row_attempts`], this runs at the frame's first
+    /// matching entry, where the head sits in the window; a multithreaded
+    /// job samples its own strip head, so the verdict is deterministic per
+    /// job grid (the rows 5-12 discipline). Dictionary frames never
+    /// resolve (the head a resolution would sample is dictionary content —
+    /// `load_dictionary` cancels the pending verdict).
+    fn resolve_deep_effort(&mut self) {
+        if let Some(level) = self.deep_effort_pending.take() {
+            let head = window_slice(&self.win, self.ext.as_ref());
+            let span = head.len().min(DEEP_EFFORT_HEAD_SPAN);
+            if span > 0 && deep_narrow_head(&head[..span]) {
+                self.deep_effort = DeepEffort::Narrow;
+                self.apply_level(level);
+                self.strategy_phase_reset();
+                #[cfg(feature = "cfg_dump")]
+                self.cfg_flip("deep_effort_narrow");
             }
         }
     }
@@ -2117,6 +2171,7 @@ impl MatchGeneratorDriver {
         // content, and the small-dict rows own levels 13-15 there anyway.
         self.small_src_pending = None;
         self.row_attempts_pending = None;
+        self.deep_effort_pending = None;
         self.bt_domain_pending = None;
         self.bal_store = BalancedStore::Chain;
         // The extended class-swap band (5-8, 11-17) stands down here:
@@ -2129,6 +2184,7 @@ impl MatchGeneratorDriver {
             self.strategy_phase_reset();
             self.small_src_pending = None;
             self.row_attempts_pending = None;
+            self.deep_effort_pending = None;
             self.bt_domain_pending = None;
         }
         let dict_len = content.len() as u64;
@@ -3614,6 +3670,7 @@ impl MatchGeneratorDriver {
             reach_choice: self.reach_choice,
             small_src_row: self.small_src_row,
             row_attempts: self.row_attempts,
+            deep_effort: self.deep_effort,
             ldm_arming: self.ldm_arming,
             ldm_mode: self.ldm_mode,
             dubt_head: self.dubt_head,
@@ -3831,6 +3888,7 @@ impl MatchGeneratorDriver {
         self.reach_choice = image.reach_choice;
         self.small_src_row = image.small_src_row;
         self.row_attempts = image.row_attempts;
+        self.deep_effort = image.deep_effort;
         self.ldm_arming = image.ldm_arming;
         self.ldm_mode = image.ldm_mode;
         self.dubt_head = image.dubt_head;
@@ -3860,6 +3918,7 @@ impl MatchGeneratorDriver {
         self.ldm_seqs.clear();
         self.small_src_pending = None;
         self.row_attempts_pending = None;
+        self.deep_effort_pending = None;
         // Canonical fresh domain (see [`BtDomain`]): dictionary frames
         // never resolve a domain verdict (`load_dictionary` cancels the
         // pending, and the small-dict rows own levels 13-15 there).
@@ -4018,6 +4077,9 @@ impl Matcher for MatchGeneratorDriver {
         // Every frame starts at the stock attempts: the verdict is
         // per-frame state, resolved at the first matching entry.
         self.row_attempts = RowAttempts::Stock;
+        // Every frame starts at the stock deep-row effort: the verdict is
+        // per-frame state, resolved at the first matching entry.
+        self.deep_effort = DeepEffort::Stock;
         // Every frame starts at the stock chain storage: the verdict is
         // per-frame state, resolved by the frame-continuous entry points
         // (see `consider_balanced_store`). MT jobs and entries without a
@@ -4218,6 +4280,7 @@ impl Matcher for MatchGeneratorDriver {
     fn start_matching(&mut self, mut handle_sequence: impl for<'a> FnMut(Sequence<'a>)) {
         self.resolve_small_src_row();
         self.resolve_row_attempts();
+        self.resolve_deep_effort();
         self.resolve_bt_domain();
         let mut literals = Vec::new();
         let mut seqs: Vec<SeqWord> = Vec::new();
@@ -4404,6 +4467,7 @@ impl Matcher for MatchGeneratorDriver {
     fn skip_matching(&mut self) {
         self.resolve_small_src_row();
         self.resolve_row_attempts();
+        self.resolve_deep_effort();
         self.resolve_bt_domain();
         // Only called for RLE blocks so far: every 5-byte window in a
         // uniform run hashes to the same slot, so indexing each byte just
@@ -4556,6 +4620,7 @@ impl MatchGeneratorDriver {
     fn start_matching_codes_inner(&mut self, literals: &mut Vec<u8>, seqs: &mut Vec<SeqWord>) {
         self.resolve_small_src_row();
         self.resolve_row_attempts();
+        self.resolve_deep_effort();
         self.resolve_bt_domain();
         if self.head_block() {
             // The head parses through the btlazy2 driver; its bytes stay
@@ -5221,11 +5286,12 @@ pub(crate) use params::{
     LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, balanced_store, bt_domain_class,
 };
 use params::{
-    BT_DENSE_LIMIT, BtStepPhase, HEAD_HASH_LOG, HEAD_KNOBS, HEAD_LIMIT, HEAD_MIN_TOTAL,
-    HEAD_SYMS_MIN, HeadPhase, LDM_CANARY, LDM_QUIET, LEVEL_PARAMS, LdmFill, LevelParams,
-    ROW_ATTEMPTS_HEAD_SPAN, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow, SmallSrcRow, Strategy,
-    ldm_min_window, params_for, params_for_row, row_attempts_light, sampled_distinct,
-    small_dict_row, small_src_btlazy_head, small_src_class_plain_only, small_src_class_swapped,
+    BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,
+    HEAD_LIMIT, HEAD_MIN_TOTAL, HEAD_SYMS_MIN, HeadPhase, LDM_CANARY, LDM_QUIET, LEVEL_PARAMS,
+    LdmFill, LevelParams, ROW_ATTEMPTS_HEAD_SPAN, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow,
+    SmallSrcRow, Strategy, deep_narrow_head, ldm_min_window, params_for, params_for_row,
+    row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
+    small_src_class_plain_only, small_src_class_swapped,
 };
 #[cfg(feature = "std")]
 pub(crate) use params::{far_repeat_dominant, ldm_head_parses};
@@ -5306,6 +5372,7 @@ pub(crate) fn same_seeded_state(a: &MatchGeneratorDriver, b: &MatchGeneratorDriv
         && a.reach_choice == b.reach_choice
         && a.small_src_row == b.small_src_row
         && a.row_attempts == b.row_attempts
+        && a.deep_effort == b.deep_effort
         && a.bt_domain == b.bt_domain
         && a.ldm_arming == b.ldm_arming
         && a.ldm_mode == b.ldm_mode
@@ -5333,6 +5400,8 @@ pub(crate) fn same_seeded_state(a: &MatchGeneratorDriver, b: &MatchGeneratorDriv
         && b.small_src_pending.is_none()
         && a.row_attempts_pending.is_none()
         && b.row_attempts_pending.is_none()
+        && a.deep_effort_pending.is_none()
+        && b.deep_effort_pending.is_none()
         && a.bt_domain_pending.is_none()
         && b.bt_domain_pending.is_none()
         && a.small_wide.is_none()

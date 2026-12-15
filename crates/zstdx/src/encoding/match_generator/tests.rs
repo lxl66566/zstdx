@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    BtDomain, LdmArming, MatchGeneratorDriver, RowAttempts, ScanDensity, SmallSrcRow,
-    ldm_min_window, pack_pos, params::BalancedStore, params_for_row, unpack_pos,
+    BtDomain, DeepEffort, LdmArming, MatchGeneratorDriver, RowAttempts, ScanDensity, SmallSrcRow,
+    deep_narrow_head, ldm_min_window, pack_pos, params::BalancedStore, params_for_row, unpack_pos,
 };
 use crate::{
     encoding::{Matcher, Sequence, reach_probe::ReachChoice},
@@ -647,6 +647,7 @@ fn bt_row_domain_geometry_pins_the_ring() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             domain,
+            DeepEffort::Stock,
         )
     };
     let knobs = |p: &LevelParams, which: &str| match p.strategy {
@@ -688,6 +689,7 @@ fn bt_row_domain_geometry_pins_the_ring() {
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Dense,
+        DeepEffort::Stock,
     );
     assert_eq!(knobs(&opt, "l16").bt_log, 22, "l16 keeps its own ring");
     // The near bar stays the sampled-alphabet bar over the verdict's own
@@ -2147,6 +2149,7 @@ fn balanced_row_diet_state_is_per_frame() {
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     let light_chain = params_for_row(
         level,
@@ -2155,6 +2158,7 @@ fn balanced_row_diet_state_is_per_frame() {
         RowAttempts::Light,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     assert_eq!(
         light_chain.search_depth, stock_chain.search_depth,
@@ -2167,6 +2171,7 @@ fn balanced_row_diet_state_is_per_frame() {
         RowAttempts::Light,
         BalancedStore::Row,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     assert_eq!(
         light_twin.search_depth,
@@ -2298,6 +2303,156 @@ fn row_attempts_verdict_tracks_head_alphabet() {
             },
             "attempts verdict for a {} head",
             if light {
+                "narrow"
+            } else {
+                "wide"
+            }
+        );
+    }
+}
+
+/// The deep ladder rows' effort verdict (levels 16-22): a narrow-alphabet
+/// frame head runs the balanced tier's chain row, a wide head keeps the
+/// level's opt row. The bar separates the corpus's skewed class (16 sampled
+/// distinct) from its nearest shape the deep rows win on (json, 39); the
+/// verdict resolves once per frame at the first matching entry, and both
+/// classes must reconstruct their input.
+#[test]
+fn deep_effort_verdict_takes_the_chain_row() {
+    // One block and one byte past the small-src band: the emit's match
+    // cap (131,074) bounds a single-block parse, and the deep verdict owns
+    // frames above 128 KiB only.
+    const DEEP_SPAN: usize = 128 * 1024 + 1;
+    let mut state = 0x2468_ace0_1357_9bdfu64;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // A 16-symbol alphabet with repeated words: the skewed class, where
+    // every tree candidate's run count reaches the block end and the opt
+    // parse's per-position visit buys nothing.
+    let narrow_words = [
+        &b"abcdefghijklmnop"[..],
+        &b"ponmlkjihgfedcba"[..],
+        &b"abcabcabcabcabca"[..],
+        &b"lmnolmnolmnolmno"[..],
+    ];
+    let mut narrow = Vec::with_capacity(DEEP_SPAN);
+    while narrow.len() < DEEP_SPAN {
+        narrow.extend_from_slice(narrow_words[(rand() as usize) % narrow_words.len()]);
+    }
+    // The json class sits just above the bar and must keep its row; the
+    // wide class sits at the top of the alphabet. Both stay periodic so the
+    // parse's literal runs stay inside the format.
+    let json_words = [
+        &b"{\"id\": 42, \"ok\": true}; "[..],
+        &b"[1, 2, 3], \"k\": null;  "[..],
+        &b"\"name\": \"abcdef\", n=7 "[..],
+        &b"{a: 0x9f, b: 13};       "[..],
+    ];
+    let mut json_class = Vec::with_capacity(DEEP_SPAN);
+    while json_class.len() < DEEP_SPAN {
+        json_class.extend_from_slice(json_words[(rand() as usize) % json_words.len()]);
+    }
+    let wide: Vec<u8> = (0..DEEP_SPAN).map(|i| (i * 97 % 256) as u8).collect();
+    assert!(deep_narrow_head(&narrow), "16 sampled symbols take the row");
+    assert!(
+        !deep_narrow_head(&json_class),
+        "39 sampled symbols keep theirs"
+    );
+    assert!(!deep_narrow_head(&wide), "255 sampled symbols keep theirs");
+
+    // The pure query never resolves a verdict: headers and strip geometry
+    // keep the level's own row.
+    let shape = crate::InputShape {
+        len: Some(narrow.len() as u64),
+        window_log: None,
+    };
+    assert!(matches!(
+        super::params_for(crate::Level::from_zstd(16), shape).strategy,
+        super::Strategy::Opt(_)
+    ));
+    // The unknown-length shape carries row 9's own geometry: H21, C20, a
+    // 4 MiB walk domain and the chain row's 5-byte accept bar.
+    let unknown = crate::InputShape {
+        len: None,
+        window_log: None,
+    };
+    for lvl in 16..=22i32 {
+        let level = crate::Level::from_zstd(lvl);
+        let row = |shape: crate::InputShape, deep: DeepEffort| {
+            params_for_row(
+                level,
+                shape,
+                SmallSrcRow::Btlazy,
+                RowAttempts::Stock,
+                BalancedStore::Chain,
+                BtDomain::Far,
+                deep,
+            )
+        };
+        let cheap = row(unknown, DeepEffort::Narrow);
+        assert!(
+            matches!(cheap.strategy, super::Strategy::Chain(20)),
+            "l{lvl}: the narrow arm is the balanced tier's chain row"
+        );
+        assert_eq!(cheap.hash_log, 21, "l{lvl}: row 9's head table");
+        assert_eq!(cheap.chain_reach, Some(1 << 22), "l{lvl}: 4 MiB domain");
+        assert_eq!(cheap.min_match, 5, "l{lvl}: the chain row's accept bar");
+        assert!(
+            matches!(
+                row(unknown, DeepEffort::Stock).strategy,
+                super::Strategy::Opt(_)
+            ),
+            "l{lvl}: the stock verdict keeps the opt row"
+        );
+    }
+    // Levels outside the deep band are verdict-invariant.
+    let shallow = params_for_row(
+        crate::Level::from_zstd(15),
+        unknown,
+        SmallSrcRow::Btlazy,
+        RowAttempts::Stock,
+        BalancedStore::Chain,
+        BtDomain::Far,
+        DeepEffort::Narrow,
+    );
+    assert!(matches!(shallow.strategy, super::Strategy::BtLazy(_)));
+
+    for (data, cheap) in [(&narrow, true), (&json_class, false), (&wide, false)] {
+        let mut driver = MatchGeneratorDriver::new_direct();
+        driver.reset(crate::Level::from_zstd(16));
+        driver.adopt_window(data, 0);
+        driver.set_block(0, data.len() as u64);
+        let mut reconstructed = Vec::new();
+        let mut rep = [1u32, 4, 8];
+        driver.start_matching(|seq| match seq {
+            Sequence::Literals { literals } => reconstructed.extend_from_slice(literals),
+            Sequence::Triple {
+                literals,
+                offset,
+                match_len,
+            } => {
+                reconstructed.extend_from_slice(literals);
+                let actual = crate::decoding::sequence_execution::do_offset_history(
+                    offset as u32,
+                    literals.len() as u32,
+                    &mut rep,
+                );
+                let from = reconstructed.len() - actual.unwrap().get() as usize;
+                for i in 0..match_len {
+                    let b = reconstructed[from + i];
+                    reconstructed.push(b);
+                }
+            },
+        });
+        assert_eq!(&reconstructed, data, "l16 parse must reconstruct");
+        assert!(
+            matches!(driver.params.strategy, super::Strategy::Chain(_)) == cheap,
+            "effort verdict for a {} head",
+            if cheap {
                 "narrow"
             } else {
                 "wide"
@@ -2530,7 +2685,7 @@ fn greedy_dict_rep_advance_inserts_the_searched_position() {
 /// outside the band are verdict-invariant.
 #[test]
 fn small_src_class_swap_band_rows() {
-    use super::{BtDomain, RowAttempts, SmallSrcRow, Strategy, params_for_row};
+    use super::{BtDomain, DeepEffort, RowAttempts, SmallSrcRow, Strategy, params_for_row};
     let shape = crate::InputShape {
         len: Some(40 * 1024),
         window_log: None,
@@ -2546,6 +2701,7 @@ fn small_src_class_swap_band_rows() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         assert!(
             matches!(swapped.strategy, Strategy::BtLazy(_)),
@@ -2560,6 +2716,7 @@ fn small_src_class_swap_band_rows() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         assert!(
             matches!(&swapped.strategy, Strategy::Opt(k) if k.ultra),
@@ -2581,6 +2738,7 @@ fn small_src_class_swap_band_rows() {
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     assert!(
         matches!(swapped.strategy, Strategy::BtLazy(_)),
@@ -2593,6 +2751,7 @@ fn small_src_class_swap_band_rows() {
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     );
     assert!(
         matches!(stock.strategy, Strategy::Dfast(_)),
@@ -2609,6 +2768,7 @@ fn small_src_class_swap_band_rows() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         let default = params_for_row(
             crate::Level::from_zstd(level),
@@ -2617,6 +2777,7 @@ fn small_src_class_swap_band_rows() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         let differs = stock.strategy != default.strategy;
         assert_eq!(
@@ -2659,6 +2820,7 @@ fn dict_frames_keep_ladder_rows_in_the_class_band() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         )
         .strategy
     };
@@ -2715,7 +2877,7 @@ fn win_poison_wall_fires_on_a_past_tail_touch() {
 /// declaring 1<<17 under a forced w10.
 #[test]
 fn small_src_swap_honors_a_forced_window() {
-    use super::{BtDomain, RowAttempts, SmallSrcRow, Strategy, params_for_row};
+    use super::{BtDomain, DeepEffort, RowAttempts, SmallSrcRow, Strategy, params_for_row};
     let len = 100 * 1024u64;
     for level in [9i32, 10] {
         let forced = params_for_row(
@@ -2728,6 +2890,7 @@ fn small_src_swap_honors_a_forced_window() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         assert_eq!(forced.window, 1 << 10, "l{level}: declared window");
         let wlog = 10u32;
@@ -2754,6 +2917,7 @@ fn small_src_swap_honors_a_forced_window() {
             RowAttempts::Stock,
             BalancedStore::Chain,
             BtDomain::Far,
+            DeepEffort::Stock,
         );
         assert_eq!(stock.window, 1 << 17, "l{level}: stock swap window");
     }

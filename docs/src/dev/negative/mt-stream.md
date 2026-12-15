@@ -276,6 +276,29 @@ Segmenting the LDM strip fill at arbitrary call boundaries, in the shared prefix
 
 Admitting the opt and btlazy rows into the shared prefix fill in a release build on unpledged streams of at least 16 MiB at l17 to l19 segfaulted with a core dump. `chain_grid_fill` ran on an opt driver whose `chain` table is empty, so `len - 1` underflowed and the unchecked chain store wrote wild memory. The strategy `debug_assert` is compiled out in release, and `emitframe text.l17 --stream` found the core dump. The fix is an eligibility gate at the entry, `MatchGeneratorDriver::spf_strip_fill`, for chain rows only, plus the adopter prefix bound of `start <= overlap`, since a larger start's strip is mid-stream and adopting diverges. Release builds have no `debug_assert` tripwires, so caller-side gates carry release safety and callee assertions only debug it.
 
+### The open deep rows' tail slice at the epoch job size
+
+Recorded 2026-12-10 (R135). The deep rows' open streaming cells are crossing-bound: `opt::Finder::update_tree_strip` holds 74.0 percent of `text.ultra.stream-mt8`'s cycles in the clean perf profile, and the unpledged core's `JobGrid::Growing` slices a 32 MiB stream's whole finish tail into `ceil(tail / burst_jobs)` jobs capped at the epoch job size, so at w8 every 4 MiB job crosses the row's full 8 MiB strip (52 MiB of crossing over 32 MiB of input) and at w16 the same input pays 108 MiB. The candidate was to floor that slice at the epoch job size, which is the bulk and pledged grid: one strip-sized job per wave in place of the worker-filling slice.
+
+Measured same-binary env-switched, three to four position-rotating rounds per cell, medians (`prof enc-stream-read <level> 5 <file> <workers>`):
+
+| cell | stock slice | epoch-size slice | wall | bytes |
+|---|---|---:|---:|---:|
+| text.ultra w8 | 566,531 B at 47 MiB/s | 566,499 at 57 | +21% | -32 |
+| text.ultra w16 | 571,045 at 40 | 566,499 at 52 | +30% | -4,546 |
+| text.opt w8 | 575,856 at 88 | 575,803 at 100 | +14% | -53 |
+| text.best w16 | 623,059 at 115 | 620,725 at 133 | +16% | -2,334 |
+| text.best w8 | 620,728 at 157 | 620,728 at 155 | flat | 0 |
+| json.best w8 | 4,635,764 at 355 | 4,635,766 at 261 | -24% | +2 |
+| json.opt w8 | 4,473,206 at 32 | 4,476,519 at 24 | -25% | +3,313 |
+| json.ultra w8 | 4,526,397 at 11 | 4,524,877 at 9 | -18% | -1,520 |
+| dll100.best w8 | 19,554,291 at 51 | 19,554,291 at 51 | flat | 0 |
+| dll100.ultra w8 | 19,371,298 at 28 | 19,352,234 at 27 | flat | -19,064 |
+
+The trade is content-dependent and content-blind. Text's parse is crossing-dominated, so amortizing one crossing over an 8 MiB body wins 14 to 30 percent and lands denser; json's is parse-dominated (the crossing is 29 percent of its job at w8 against 78 on text.ultra), so the worker-filling slice's parallelism is worth more than the amortization and the same change loses 18 to 25 percent. `dll100` is flat because the epoch job size governs its 100 MB tail slice already. The two deterministic verdicts this tree computes before the grid is built do not separate the winning cells from the losing ones: `json.best` and `text.best` both read `ldm` 0.00 ms with zero strip fills, and `json.ultra` and `text.ultra` both read seven strip fills with `ldm` 0.00, so the far-machinery arming is identical on both sides. The change also moves frame bytes at w8 and w16: the open MT stream cells' grid keys on the worker count by design, and the standard `dump --stream` gate at `--workers 4` cannot see it because every w4 cell already slices at the epoch job size (text.ultra w4 reads 566,502 B on both arms).
+
+Reopening needs a tail policy keyed on a statistic cheaper than the publisher's own verdict, such as the job's own fill-to-parse ratio measured on the first wave, and a size bar that prices the moved w8/w16 cells. The landing form would be `build_bounds`'s growing tail rule, the same site the stock worker-filling slice lives at.
+
 ## Open capture lattice
 
 ### Fast-row LDM prefix chain

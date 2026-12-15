@@ -83,6 +83,8 @@ pub struct DriverCfg {
     pub small_src: bool,
     /// The row-band attempts verdict resolved so far.
     pub row_attempts_light: bool,
+    /// The deep ladder rows' effort verdict resolved so far.
+    pub deep_effort_narrow: bool,
     pub store: StoreTag,
     /// The small-src 9/10 row verdict (`false` keeps the btlazy swap).
     pub small_src_row_stock: bool,

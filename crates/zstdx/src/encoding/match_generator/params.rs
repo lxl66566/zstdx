@@ -842,6 +842,61 @@ pub(crate) fn row_attempts_light(head: &[u8]) -> bool {
     sampled_distinct(head, 0, head.len()) < ROW_ATTEMPTS_LIGHT_SYMS
 }
 
+/// The deep ladder rows' (16-22) narrow-alphabet effort class, decided by
+/// the frame head's sampled alphabet (see [`deep_narrow_head`]).
+///
+/// The opt family's parse visits every position with its ring search, and
+/// its DP prices each candidate against the block's own tables. On a
+/// narrow alphabet that per-position work buys nothing: measured
+/// single-threaded on 32 MiB, `skewed` (16 sampled symbols) reads 16,810,627
+/// B at level 16 in 7.32 s and 16,814,561 B at level 18 in 14.37 s, where
+/// the balanced chain row 9 reaches 16,782,193 B in 0.016 s — every deep
+/// row is sparser and 450x slower than a row nine rungs below it, and 5 KB
+/// sparser than libzstd's own 16,805,362 B at level 16. The same rows win
+/// on every other corpus shape (level 16 against row 9: json 1.4, text 10.2,
+/// jsonreal 2.5 at row 17, textreal 8.6 and dll100 11.0 percent denser), so
+/// the verdict is the head alphabet rather than the level.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) enum DeepEffort {
+    /// The level's own row — the default of every frame and of every pure
+    /// `(level, shape)` query (headers, strip geometry).
+    #[default]
+    Stock,
+    /// The balanced tier's chain row 9 at the deep level (see
+    /// [`deep_narrow_row`]).
+    Narrow,
+}
+
+/// Head sample the deep-row verdict reads (see [`DeepEffort`]): the same
+/// 8 KiB span the row-band verdicts sample.
+pub(crate) const DEEP_EFFORT_HEAD_SPAN: usize = 8 * 1024;
+
+/// The deep-row verdict's sampled-alphabet bar (see [`DeepEffort`]): the
+/// corpus head sweep at that span reads skewed 16, json 39, jsonreal 63,
+/// text 69, textreal 77, dll 145 and random 255, so 24 separates the class
+/// whose deep rows are dominated (skewed, 1.5x below) from the nearest
+/// shape whose deep rows win (json, 1.6x above).
+const DEEP_NARROW_SYMS: u32 = 24;
+
+/// Whether a frame head's sampled alphabet takes [`DeepEffort::Narrow`]
+/// (see [`DeepEffort`]). A pure function of the head bytes.
+pub(crate) fn deep_narrow_head(head: &[u8]) -> bool {
+    sampled_distinct(head, 0, head.len()) < DEEP_NARROW_SYMS
+}
+
+/// The narrow arm's row (see [`DeepEffort`]): the balanced tier's chain row
+/// 9 — H21, C20, depth 8, lazy2, the cold-start DUBT head and a 4 MiB walk
+/// domain — at the deep level's own window. The head it carries stands
+/// down on these heads through its own 48-symbol alphabet gate, and LDM's
+/// mid-size screen stands the far class down, so the row's parse is the
+/// dense chain scan alone.
+const fn deep_narrow_row(level: i32) -> Option<LevelParams> {
+    match level {
+        16..=22 => Some(LEVEL_PARAMS[9]),
+        _ => None,
+    }
+}
+
 /// The Light candidate budget per row-band level (see [`RowAttempts`]):
 /// 2/3/5/8 at rows 5-8 and 12/32/32 at rows 10-12, calibrated against
 /// the stock 8/8/16/16 and 32/64/64 — json -13..-23% time per halving
@@ -1225,6 +1280,7 @@ pub(super) fn params_for(level: Level, shape: InputShape) -> LevelParams {
         RowAttempts::Stock,
         BalancedStore::Chain,
         BtDomain::Far,
+        DeepEffort::Stock,
     )
 }
 
@@ -1235,6 +1291,7 @@ pub(super) const fn params_for_row(
     attempts: RowAttempts,
     store: BalancedStore,
     bt_domain: BtDomain,
+    deep: DeepEffort,
 ) -> LevelParams {
     let mut p = params_for_level(level);
     if let Some(wl) = shape.window_log {
@@ -1274,6 +1331,20 @@ pub(super) const fn params_for_row(
         // adopted row, not from this branch.
         p.small_src = true;
         return p;
+    }
+    // The deep ladder rows' narrow-alphabet effort class (see
+    // [`DeepEffort`]): a narrow head runs the balanced tier's chain row.
+    // Only the opt rows reach here (the small-src swap returned above), and
+    // the level guard keeps a future deep row out of the substitution until
+    // its class is measured.
+    if matches!(deep, DeepEffort::Narrow)
+        && let Some(cheap) = deep_narrow_row(level.as_i32())
+    {
+        let mut swapped = cheap;
+        if let Some(wl) = shape.window_log {
+            swapped.window = 1usize << clamp_u32(wl, 10, 27);
+        }
+        return adjust_params(swapped, shape.len);
     }
     // The balanced row's storage substitution (see [`BalancedStore`]):
     // only the stock chain row 9 qualifies — the small-src swap above
@@ -1776,6 +1847,7 @@ const fn prove_ladder_geometry() -> usize {
                         attempts,
                         store,
                         bt_domain,
+                        DeepEffort::Stock,
                     );
                     assert!(p.hash_log >= 10 && p.hash_log <= 30, "hash_log out of span");
                     // The todo-26 domain/geometry relations: everything a
