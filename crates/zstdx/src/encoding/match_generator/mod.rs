@@ -3377,6 +3377,18 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// The fast open capture's incremental prefix fill (see `LdmPrefixWalk`
+    /// in the stream core): index every split of `[from, to)` from `data`,
+    /// which starts at `win_base`. The state is fresh at the frame start
+    /// and advances contiguously, so the span's insert order is the one a
+    /// cold job fill over `[0, to)` runs.
+    #[cfg(feature = "std")]
+    pub(crate) fn ldm_fill_prefix(&mut self, data: &[u8], win_base: u64, from: u64, to: u64) {
+        if let Some(ldm) = self.ldm.as_mut() {
+            ldm.fill(data, win_base, from, to);
+        }
+    }
+
     /// Capture the LDM fill state for [`Self::windowed_ldm_prefill`];
     /// valid right after `ldm_fill_segment` (or the empty-strip restart
     /// of `prefill_window`).

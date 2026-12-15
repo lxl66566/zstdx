@@ -616,6 +616,22 @@ struct LdmChain {
     staged: Vec<u64>,
 }
 
+/// The fast rows' open capture prefix walk (see [`FastCapture`] and
+/// `JobSpfStream::WindowedSnap`): one pooled LDM fill advanced over the
+/// frame prefix as the pump buffers it, publishing a snapshot at each job
+/// whose window base is the frame start. Those jobs adopt the publish and
+/// fill nothing, while a job past the window keeps its own cold fill. The
+/// prefix fills nest (`[0, start)` each), and one continuous fill banked at
+/// `start` holds exactly what a fresh restart over that prefix leaves, so
+/// the adopters' state and bytes are the cold fill's.
+struct LdmPrefixWalk {
+    /// The fill state, pooled for the frame's lifetime (the bulk build's
+    /// `take_slice_state` + reset + `prefill_window(&[], 0)` start).
+    state: alloc::boxed::Box<CompressState<MatchGeneratorDriver>>,
+    /// The fill's resume point: the last published job start.
+    upto: u64,
+}
+
 /// One posted job: the frozen source view (see the recycling rules in
 /// [`MtEncoderCore`]'s docs — the backing bytes cannot move before this job
 /// completes) plus its payload.
@@ -1441,6 +1457,9 @@ pub(crate) struct MtEncoderCore {
     /// chain rows' full-window band's shared LDM build, advanced on this
     /// thread ahead of the posts it gates.
     ldm_chain: Option<LdmChain>,
+    /// The fast rows' open capture prefix walk (see [`LdmPrefixWalk`]):
+    /// advanced on this thread ahead of the posts it serves.
+    fast_prefix: Option<LdmPrefixWalk>,
     /// The fast rows' far-class capture (see [`FastCapture`]): the
     /// pledged fast row's staging state, then its engaged schedule.
     fast_capture: FastCapture,
@@ -1971,6 +1990,7 @@ impl MtEncoderCore {
             opt_feed: OptFeed::Pending,
             feed: None,
             ldm_chain: None,
+            fast_prefix: None,
             burst_jobs: (options.workers as usize).max(2),
             probe_pending,
             // Pledged dictionary frames alone: the open-ended twin keeps
@@ -2343,6 +2363,7 @@ impl MtEncoderCore {
         }
         self.push_out_segment(tail);
         self.retire_ldm_chain();
+        self.retire_fast_prefix();
         self.finished = true;
         #[cfg(feature = "job_trace")]
         {
@@ -2368,6 +2389,16 @@ impl MtEncoderCore {
             && !std::thread::panicking()
         {
             return_pooled_state(chain.state);
+        }
+    }
+
+    /// Return the fast open capture's prefix walk state to the pool (see
+    /// [`LdmPrefixWalk`]); the frame's prefix jobs are long since adopted.
+    fn retire_fast_prefix(&mut self) {
+        if let Some(walk) = self.fast_prefix.take()
+            && !std::thread::panicking()
+        {
+            return_pooled_state(walk.state);
         }
     }
 
@@ -2916,6 +2947,13 @@ impl MtEncoderCore {
         self.grid = grid;
         self.job_ldm = LdmArming::JobPrefix;
         self.fast_capture = FastCapture::Engaged { med };
+        // The open band's jobs start at absolute offsets inside the window,
+        // so each fills the whole frame prefix and the nested fills share
+        // one continuous walk (see [`LdmPrefixWalk`]). The pledged lattice
+        // keeps its plan's own publishes.
+        if self.pledged.is_none() {
+            self.fast_prefix = Some(self.build_fast_prefix());
+        }
         // The header re-serializes with the far window before any byte of
         // it left (the staging gate held every emit): the bulk mt form —
         // windowed, W26 — with the FCS exactly when a pledge declared it,
@@ -3302,6 +3340,28 @@ impl MtEncoderCore {
     /// caller runs immediately — takes the fallback at whatever the
     /// walk reached, a cadence-keyed pick on the flush-keyed bytes a
     /// flush already re-grids.
+    /// The engaged fast capture's job share (see [`FastCapture`]): a job
+    /// above the median adopts the prefix walk's snapshot when its window
+    /// base is the frame start (see [`LdmPrefixWalk`]) and cold-fills
+    /// otherwise; the deep rows' engaged schedule keeps its own arm.
+    fn fast_share(&mut self, start: u64) -> JobSpfStream {
+        if matches!(self.deep_ldm, DeepLdm::Engaged) {
+            return JobSpfStream::Windowed;
+        }
+        match &self.fast_capture {
+            FastCapture::Engaged { med }
+                if start > *med && self.fast_prefix.is_some() && start <= self.overlap as u64 =>
+            {
+                match self.fast_prefix_snapshot(start) {
+                    Some(snap) => JobSpfStream::WindowedSnap(snap),
+                    None => JobSpfStream::Windowed,
+                }
+            },
+            FastCapture::Engaged { med } if start > *med => JobSpfStream::Windowed,
+            _ => JobSpfStream::None,
+        }
+    }
+
     fn chain_snapshot(&self, start: u64) -> JobSpfStream {
         let Some(chain) = &self.ldm_chain else {
             unreachable!("the caller checked the engagement");
@@ -3314,6 +3374,56 @@ impl MtEncoderCore {
             Some(snap) => JobSpfStream::WindowedSnap(snap.clone()),
             None => JobSpfStream::Windowed,
         }
+    }
+
+    /// Start the fast open capture's prefix walk (see [`LdmPrefixWalk`]):
+    /// the jobs' own reset and stock LDM start, so the walk indexes exactly
+    /// the prefix a cold job fill would.
+    fn build_fast_prefix(&mut self) -> LdmPrefixWalk {
+        let mut state = take_pooled_state();
+        // The take reset clears the LDM switch to Auto; re-reset with the
+        // frame's so the walk fills as every job of the frame does.
+        reset_slice_state_mode(
+            &mut state,
+            self.level,
+            self.shape,
+            self.choice,
+            LdmArming::JobPrefix,
+            self.ldm_mode,
+        );
+        state.matcher.prefill_window(&[], 0);
+        LdmPrefixWalk { state, upto: 0 }
+    }
+
+    /// Publish the prefix walk's state at `start` for the job posting there
+    /// (see [`LdmPrefixWalk`]): advance the fill over the newly buffered
+    /// `[upto, start)` and snapshot it. `None` without a walk.
+    fn fast_prefix_snapshot(&mut self, start: u64) -> Option<Arc<LdmPrefixSnapshot>> {
+        // Disjoint field borrows: the walk mutates while the input reads.
+        let Self {
+            fast_prefix,
+            owned,
+            buf,
+            buf_base,
+            ..
+        } = self;
+        let Some(walk) = fast_prefix.as_mut() else {
+            return None;
+        };
+        debug_assert!(start >= walk.upto);
+        debug_assert!(*buf_base <= walk.upto);
+        if start > walk.upto {
+            let input = match owned {
+                Some(view) => Self::view_bytes(view),
+                None => buf.as_slice(),
+            };
+            let data = &input[..(start - *buf_base) as usize];
+            walk.state
+                .matcher
+                .ldm_fill_prefix(data, *buf_base, walk.upto, start);
+            walk.upto = start;
+        }
+        Some(Arc::new(walk.state.matcher.ldm_snapshot(start)))
     }
 
     /// The far-class screens over the live buffer: the head engagement
@@ -4260,6 +4370,13 @@ impl MtEncoderCore {
         } else {
             None
         };
+        // The engaged fast capture's share (see `fast_share`): the prefix
+        // walk's publish for a job whose window base is the frame start.
+        let fast_snap = if feed_span.is_none() && chain_snap.is_none() {
+            self.fast_share(self.job_start)
+        } else {
+            JobSpfStream::None
+        };
         let spf = if let Some((span, window)) = &feed_span {
             JobSpf::Feed(span, *window)
         } else if matches!(self.deep_ldm, DeepLdm::Engaged) {
@@ -4270,8 +4387,9 @@ impl MtEncoderCore {
                 _ => JobSpf::Windowed(None),
             }
         } else {
-            match &self.fast_capture {
-                FastCapture::Engaged { med } if self.job_start > *med => JobSpf::Windowed(None),
+            match &fast_snap {
+                JobSpfStream::WindowedSnap(snap) => JobSpf::Windowed(Some(snap.as_ref())),
+                JobSpfStream::Windowed => JobSpf::Windowed(None),
                 _ => JobSpf::None,
             }
         };
@@ -4399,10 +4517,7 @@ impl MtEncoderCore {
                 // its whole-window LDM fill (job zero's empty span folds
                 // to the stock job-start state).
                 None if matches!(self.deep_ldm, DeepLdm::Engaged) => JobSpfStream::Windowed,
-                None => match &self.fast_capture {
-                    FastCapture::Engaged { med } if start > *med => JobSpfStream::Windowed,
-                    _ => JobSpfStream::None,
-                },
+                None => self.fast_share(start),
             }
         };
         let job = Arc::new(Job {
@@ -4846,6 +4961,7 @@ impl Drop for MtEncoderCore {
         // extent to the buffer's next encoder.
         let mut buf = core::mem::take(&mut self.buf);
         self.retire_ldm_chain();
+        self.retire_fast_prefix();
         // SAFETY: [0, init_len) is initialized (the pump's zero-fill and
         // reads); the extent never exceeds the capacity.
         unsafe { buf.set_len(self.init_len.min(buf.capacity())) };
