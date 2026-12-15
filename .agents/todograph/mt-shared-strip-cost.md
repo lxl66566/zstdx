@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-13T07:21:36.912092995Z
+updated_at: 2026-12-13T10:46:45.007846734Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -60,3 +60,11 @@ The row-block partition with the merge spread over the participants is refused: 
 ## Next slice
 
 The build is still the cell's largest term, and its cost is the fill's own 9.78M random row stores; the remaining candidates are a cheaper row-fill store path (the aggregate-property bound of R133 stands) and the downstream per-adopter clone and LDM ingest, which the pre-wait split already overlaps. The stream cores still never arm this build (item 42).
+
+## Gate re-measure 2026-12-13 (R141): the prefetch reads flat
+
+Two six-round position-balanced `matrix --mode enc-mt --shape text --level balanced --mt-workers 8 --parallel 1` sessions on a quiet box read `text.balanced.mt8` flat between the R140 base build and HEAD. At a 2000 ms budget with 40 rounds per invocation: base x1.065 at 627.5 MiB/s against head x1.0645 at 629. At the stock 500 ms budget: base x1.0675 at 627.5 against head x1.061 at 629. The paired per-round throughput median is -0.35 percent, and the per-round x ranges overlap on every round.
+
+The landing's `jobdecomp` spans do not reproduce either. Under `--features job_trace` at `--level balanced --workers 8 --modes bulk-mt --iters 2`, the base build's `row build` reads 20.75 and 23.33 ms against head's 20.19 to 25.88, and the adopters' summed `row adopt: replay` 35.15 and 51.22 against 34.22 and 46.77, so the recorded 24.0 to 32.6 ms base span is not reproducible here and every pair overlaps.
+
+The frames are byte-identical, so the form stays landed; what it does not carry is a measured wall gain. The cell also wanders between sessions without code changes (R136's gate read the same cell x1.085 to x1.052 on the snapshot-only landing), so a re-price wants a placement-controlled form (one binary with an env latch) instead of a cross-binary A/B.

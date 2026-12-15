@@ -113,8 +113,10 @@ enum StripFill {
 /// [`MatchGeneratorDriver::flush_deferred_strip`]. `data` is borrowed under
 /// the job view's own lifetime contract (the caller's buffer outlives the
 /// job, exactly like [`ExtWindow`]), so the fill here reads the strip span
-/// without waiting on a re-adopted window.
+/// without waiting on a re-adopted window. The arming method is `std`-only
+/// (the MT job path is), so the state is dead on the no_std surface.
 #[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 struct DeferredStrip {
     data: *const u8,
     len: usize,
@@ -3732,17 +3734,23 @@ impl MatchGeneratorDriver {
                     } else {
                         0
                     };
-                    while idx < last {
-                        insert_linked_at(
-                            data,
-                            heads,
-                            links,
-                            WinPos::new(base, base + idx as u64),
-                            hash_log,
-                            width,
-                            origin,
+                    if grid == FillGrid::Strip {
+                        chain_fill_grid(
+                            data, heads, links, base, hash_log, width, origin, idx, last, stride,
                         );
-                        idx += stride;
+                    } else {
+                        while idx < last {
+                            insert_linked_at(
+                                data,
+                                heads,
+                                links,
+                                WinPos::new(base, base + idx as u64),
+                                hash_log,
+                                width,
+                                origin,
+                            );
+                            idx += stride;
+                        }
                     }
                 }
                 #[cfg(feature = "job_trace")]
@@ -3786,13 +3794,19 @@ impl MatchGeneratorDriver {
                 if !deferred {
                     match row_log {
                         4 => {
-                            row_fill_grid::<4>(tables, data, hash_log, width, 0, last, stride, base)
+                            row_fill_grid::<4>(
+                                tables, data, hash_log, width, 0, last, stride, base,
+                            );
                         },
                         5 => {
-                            row_fill_grid::<5>(tables, data, hash_log, width, 0, last, stride, base)
+                            row_fill_grid::<5>(
+                                tables, data, hash_log, width, 0, last, stride, base,
+                            );
                         },
                         _ => {
-                            row_fill_grid::<6>(tables, data, hash_log, width, 0, last, stride, base)
+                            row_fill_grid::<6>(
+                                tables, data, hash_log, width, 0, last, stride, base,
+                            );
                         },
                     }
                 }

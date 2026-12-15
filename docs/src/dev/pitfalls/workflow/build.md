@@ -12,6 +12,12 @@ Before popping, verify the top entry's content with `git stash show --stat`. On 
 
 
 `AGENTS.md` is ignored and untracked, so a worktree checked out for the first time carries no copy. An agent session that starts with reading it dies on the first step. Copy the main checkout's file into a new worktree before handing it over; the ignore rule keeps the worktree clean.
+## The todograph MCP writes the main worktree
+
+The todograph server holds one repository root, the main worktree, so an item update issued from a lane's worktree lands in the main tree's `.agents/todograph/` instead of the lane's. The lane's own commit then carries no item change and the update arrives at whoever next writes in the main worktree, which in a parallel round is the manager.
+
+A lane files and folds its items through the MCP and leaves them to the manager's fold commits; it does not re-file them by hand in its own commit, because that would produce two copies of the same item text. Confirm an item's landed state by reading the file in the main worktree, not in the lane's.
+
 ## Per-package cargo binaries
 
 
@@ -58,6 +64,8 @@ This host's `/tmp` is tmpfs, so every dump directory, base-tree copy and bench b
 Three lanes on a 13 GB box OOM-killed one runner on 2026-12-11 while a dump grid grew three 1.2 GB directories in the tmpfs `/tmp` and two cargo builds ran unbounded. Cap each lane's cargo at `-j 4`, pass `dump --parallel 1` or `2`, delete a dump directory with its literal path as soon as its diff is recorded, and keep two lanes as the concurrency limit.
 
 Run the round gate with no lane building or measuring, and keep the footprint one dump pair: dump the base side, dump the new side, `diff -r`, then `rm -rf` both with literal paths before the next pair. `dump --stream --all-levels` alone is 1.4 to 1.7 GB per side. Three lanes were also each building a release, a debug and a paranoid profile in separate target directories at the same time, which is the other half of the ceiling; two concurrent lanes is the useful limit on this box, and each one should build with `CARGO_BUILD_JOBS` bounded and run its suites at `-j 1`.
+
+The R141 gate lost two runners to the output channel rather than to its own buffers. The harness spills any command output past about 50 KB into a `/tmp` file, so a dump whose progress lines stream to stdout leaves a 925 MB spill per side in the same tmpfs that holds the dump, and five such files OOM-killed every runner while `free -g` still showed headroom. Write artifacts and logs into a real-disk directory (`/root/programs/fork/zstdx-targets/<round>-out/`), redirect every heavy command's output there, and print the verdict with `tail`; a command whose output is a progress line per frame must never reach the tool's stdout at all.
 
 ## kache's held floor makes its size cap unenforceable
 

@@ -1,6 +1,6 @@
 ---
 id: nostd-ldm-fill-cfg-break
-description: The no_std gate broke on the R140 gated LDM fill deferral: the fed getter was std-gated, the split-fill test was not
+description: "The no_std gate broke on the R140 gated LDM fill deferral: the fed getter was std-gated, the split-fill test was not"
 status: done
 priority: 3
 done_at: 2026-12-13T06:40:10.607995Z

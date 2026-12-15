@@ -62,7 +62,7 @@ pub(super) fn row_hash_at(
 
 /// L1 prefetch hint (no-op off x86_64).
 #[inline(always)]
-unsafe fn prefetch_l1(p: *const u8) {
+pub(super) unsafe fn prefetch_l1(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: prefetch is a hint, legal on any addressable pointer.
@@ -457,8 +457,8 @@ pub(super) fn row_fill_grid<const ROW_LOG: u32>(
             n += 1;
             i += stride;
         }
-        for k in 0..n {
-            row_insert_fill::<ROW_LOG>(t, hashes[k], base + (idx + k * stride) as u64);
+        for (k, &hash) in hashes[..n].iter().enumerate() {
+            row_insert_fill::<ROW_LOG>(t, hash, base + (idx + k * stride) as u64);
         }
         idx = end;
     }

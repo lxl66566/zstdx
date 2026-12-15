@@ -1925,3 +1925,45 @@ The cheapest sound field. A `u32` per ring position holds the subtree's prefix l
 | field bytes | +16 MiB on the 32 MiB ring | +32 MiB on the 64 MiB ring |
 
 Price. R140 lane I put the compare's first-word `cmp` at 27.0 percent of textreal's 14.95G cycles over 145.5M count calls, 27.8 cycles per call, and textreal's whole compare class at 32.3 percent. The perfect bound's 5.50M pruned calls therefore price at 153M cycles, 1.02 percent of the cell (1.22 percent on the compare class), and jsonreal's 2.77M of 33.0M calls at the same per-call price read 1.77 percent of its 4.36G cycles. The field path costs one load and one compare per count call, about 3 instructions over 145.5M and 33.0M steps: 437M and 99M instructions, 163M and 86M cycles at R136's 0.373 and jsonreal's 0.87 cycles per instruction, i.e. 1.09 and 1.98 percent of the two cells. Both numbers are under the round's 2 percent bar before any implementation risk, so no form was built; the rule's derivation, the acquisition-init warning and the refusal are in the [matcher negative results](../negative/matchers.md#common-prefix-bounded-pruning-at-the-cells-scale-r141).
+
+### The Best tier's narrow candidate signature (R141)
+
+The `best-descent-candidate-signature` item prices the compare's candidate-side load at 27.0 percent of `textreal.best`'s cycles and its own `## Expected gain` at up to 168 ms per 32 MiB, with the node layout as the price. R140 lane L built the wide form, the candidate's leading 8 window bytes beside the two links, and refused it at +20.3 percent of the wall for the doubled ring. This lane prices the narrow forms that refusal left open (one `u32` slot, the `u8` and `u16` subsets of it, and the two alternative placements) on the cell's own scale, and lands nothing.
+
+Method. Two `--profile bench` builds of this tree. The base build is stock. The probe carries a third `u32` slot per ring position, 12 B per position instead of 8, holding the candidate's leading little-endian window word, written at all three insert sites (the fill's range, the rep early exit and the descent's own-node write). The read path answers the compare and its ordering byte from that word whenever it differs inside the four bytes and falls back to the stock count otherwise; a freshness guard (`next_update - cand <= ring positions`, one subtract and one compare per step) rejects a slot that a newer congruent position has overwritten, which is the item's stale-signature hazard. `ZSTDX_BT_SIG_READ` selects the read path, so one build measures the layout alone and the layout plus the read path against the same binary. Neither mode moves a byte: `dump --all-levels` over the seven corpus shapes is identical in all 98 cells and `dump --stream --all-levels` in all 392, so the form is sound and its price is the only question.
+
+Census, from a throwaway stat block in `dubt.rs` over both walks, one `prof enc 13 1` pass per payload. The rows are the compare's resolved length per count call, i.e. the item's 145.5M calls on textreal and 33.0M on jsonreal. A `w`-byte signature answers a call iff `ml < w`, because the ordering byte must come out of the same word.
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | calls | ml 0 | 1 | 2 | 3 | 4-7 | 8+ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| textreal, descent | 54,239,488 | 525,416 (0.97%) | 17,915 | 2,398 | 0 | 33,148,698 (61.1%) | 20,545,061 (37.9%) |
+| textreal, batch sort | 91,290,110 | 593,801 (0.65%) | 26,986 | 2,645 | 0 | 58,983,340 (64.6%) | 31,683,338 (34.7%) |
+| jsonreal, descent | 9,693,119 | 186,196 (1.92%) | 3,052 | 13 | 0 | 2,915,240 (30.1%) | 6,588,618 (68.0%) |
+| jsonreal, batch sort | 23,352,285 | 144,134 (0.62%) | 2,988 | 74 | 0 | 6,934,417 (29.7%) | 16,270,672 (69.7%) |
+
+The distribution follows the bucket key: the head table and the chain are keyed on the 5-byte tree hash, so a candidate in the walk's bucket agrees with the read position for at least the five hashed bytes in almost every case, and the compare resolves at 4 to 7 or past 8. The `{0, 1, 2}` tail is the hash-collision class, decaying about 30-fold per byte and reaching zero at 3 by the sample size. Over both walks a signature narrower than eight bytes therefore answers 0.80 percent of the calls on textreal and 1.02 percent on jsonreal, an 8-byte word 63.3 and 29.8 percent.
+
+Wall. Three-position interleaved A/B in one exclusively locked batch, one `prof enc 13 1` pass per side, order rotated per round, six rounds on textreal and ten on jsonreal. Per-round ratios against the base build, medians:
+
+<!-- prettier-ignore -->
+| cell | base median | layout only | layout + read | ratio layout/base | ratio read/base | ratio read/layout |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.best (13) | 2.6425 s | 3.1095 s | 3.1365 s | 1.186 | 1.191 | 1.002 |
+| jsonreal.best (13) | 0.7365 s | 0.7760 s | 0.7820 s | 1.054 | 1.062 | 1.009 |
+
+The narrow form pays 18.6 and 5.4 percent of the wall for four ring bytes per position, and the read path is 0.2 and 0.9 percent slower than the layout alone, i.e. inside the per-round spread of the same binary. The recorded 16 B point is R140's +20.3 percent on textreal, so the frontier is flat between 12 and 16 B per position and the first four bytes carry almost all of the price: the ring crosses 32 to 48 MiB beside the 16 MiB head table.
+
+Counters, one `prof enc 13 1` pass per side under `perf stat -e cycles:u,instructions:u,ls_dmnd_fills_from_sys.all`, shared machine lock so the fill and instruction columns are the readings:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | base | layout only | layout + read |
+|---|---:|---:|---:|
+| textreal cycles | 14.198G | 16.950G | 17.487G |
+| textreal instructions | 13.666G | 15.858G | 16.286G |
+| textreal demand fills | 208.55M | 210.61M | 218.55M |
+| jsonreal cycles | 3.957G | 3.993G | 4.162G |
+| jsonreal instructions | 4.834G | 5.383G | 5.481G |
+| jsonreal demand fills | 99.34M | 100.34M | 101.30M |
+
+The read path adds 7.9M demand fills on textreal (3.8 percent): a 12-byte stride puts one node in eight across a cache-line boundary, and the signature load is the access that demands the second line. `l1-dcache-loads` and `l1-dcache-load-misses` read 8.349G and 222.2M on the base build against 9.372G and 239.6M on the read path, so the signature costs a load and a compare on every step and repays them on 0.8 percent of them. R140's 8-byte form answers 63 percent of the calls and keeps the 16-byte stride line-aligned; it removed 3.6M fills net. This width answers 1 percent of the calls and costs fills. The refusal and the frontier are in [negative/matchers.md](../negative/matchers.md#the-best-tiers-narrow-candidate-signature-r141).

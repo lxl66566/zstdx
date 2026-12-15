@@ -12,6 +12,7 @@ use super::{
         ChainHashWidth, extend_match, extend_match_gap, hash_at_log, hash_at_width, hash8_at_log,
         read4, read8,
     },
+    parse_row::prefetch_l1,
 };
 use crate::{
     common::overrun,
@@ -286,6 +287,23 @@ impl TableHandle {
     #[inline(always)]
     pub(super) fn put_abs(self, abs: u64, v: u32) {
         self.put(abs as usize & self.mask, v);
+    }
+
+    /// Pointer to the slot `h` names: the fill prefetches the line it is
+    /// about to write. [`get`]'s index contract.
+    #[inline(always)]
+    pub(super) fn slot_ptr(self, h: usize) -> *const u32 {
+        debug_assert!(h <= self.mask);
+        // SAFETY: h names a slot (the assert), and the allocation covers
+        // `mask + 1` slots (the constructors' contract).
+        unsafe { self.ptr.add(h) }
+    }
+
+    /// [`Self::slot_ptr`] keyed by an absolute position, the key
+    /// [`Self::put_abs`] writes under.
+    #[inline(always)]
+    pub(super) fn abs_slot_ptr(self, abs: u64) -> *const u32 {
+        self.slot_ptr(abs as usize & self.mask)
     }
 
     /// The linked head insert (the chain strategies' newest-wins form):
@@ -581,6 +599,54 @@ pub(super) fn insert_linked_at(
 ) {
     let h = hash_at_width(win, pos.idx(), log, width);
     heads.put_linked(links, h, pos.abs(), origin);
+}
+
+/// [`insert_linked_at`] over the grid `[from, last)` at `stride`, with both
+/// lines of every insert prefetched a block ahead: the head slot is a random
+/// slot of the multi-MiB head table and the link slot a random key of the
+/// position-keyed link table, so the loop retires on its own write-allocate
+/// misses. A 64-position block's hashes are computed and both lines
+/// prefetched first, then the block is inserted in order — the same insert
+/// stream, one line fetch earlier.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn chain_fill_grid(
+    win: &[u8],
+    heads: TableHandle,
+    links: TableHandle,
+    base: u64,
+    log: u32,
+    width: ChainHashWidth,
+    origin: u64,
+    from: usize,
+    last: usize,
+    stride: usize,
+) {
+    const BLOCK: usize = 64;
+    let mut hashes = [0usize; BLOCK];
+    let mut idx = from;
+    while idx < last {
+        let end = last.min(idx + BLOCK * stride);
+        let mut n = 0;
+        let mut i = idx;
+        while i < end {
+            let h = hash_at_width(win, i, log, width);
+            // SAFETY: both indices are masked into their tables
+            // (`hash_at_width` masks the head slot, `abs_slot_ptr` the link
+            // slot); prefetch tolerates any address regardless.
+            unsafe {
+                prefetch_l1(heads.slot_ptr(h).cast());
+                prefetch_l1(links.abs_slot_ptr(base + i as u64).cast());
+            }
+            hashes[n] = h;
+            n += 1;
+            i += stride;
+        }
+        for (k, &h) in hashes[..n].iter().enumerate() {
+            heads.put_linked(links, h, base + (idx + k * stride) as u64, origin);
+        }
+        idx = end;
+    }
 }
 
 /// Push one sequence's literals and packed code/add-bits streams, and

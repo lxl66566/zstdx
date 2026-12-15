@@ -53,6 +53,8 @@ Builds and tests take `-s` one command at a time. Every timed or CPU-bound measu
 
 When an exclusive wait looks stuck, its `flock` line has no child and elapsed time keeps growing. List the actual holders with `ls -l /proc/<pid>/fd` over every process, then kill the offending holder by pid. Only your own lanes' holders are yours to kill; a co-tenant's test run is not.
 
+Linux's `flock` grants a fresh shared request while an exclusive waiter is queued, so the waiter only wins when the shared set happens to drain. A timed A/B therefore starves behind any long `-s` holder, and R141's lanes lost hours to that shape: a dump, a suite run or a co-tenant's build each refilled the shared set, and the exclusive wait did not end when the blocking command did. Timed cells are what `-x` protects, so they take `-x` with a `timeout` each, dumps and suites and builds keep `-s`, a long gate checks `ps -eo args | rg 'flock -x'` before it takes any `-s`, and an exploratory sweep runs bounded and batched so it never parks a timed session behind it.
+
 ## Tier-only gates hide off-tier rows
 
 

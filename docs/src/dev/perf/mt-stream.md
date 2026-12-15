@@ -1036,3 +1036,110 @@ The A/B form is six position-balanced interleaved rounds per side at `--parallel
 The guard is load-bearing and measured. The tail's slice is 1.4 to 6.5 strips wide at l3 w16 and l1, where the prefill amortizes; at l9 w8 the slice is 2 MiB against a 64 MiB strip, and an unguarded four-way split reads 47 percent slower (job sum 11.3 to 22.6 s) because it fills the whole window four more times. The guard keeps every cell byte-identical where the slice is under 8 strips: l3 w16 (11 MiB slices), l9 and l19 at both worker counts, and the 32 MiB corpus, whose tails are strip-scale everywhere, so the `ratio` sweep, `dump --all-levels` and `dump --stream --all-levels` all come back diff-empty while the field payload's own frames carry the deltas above.
 
 Item 33's and lane H's records stand: the caller terms are not this cell's wall, and the epoch gate is a byte contract (see [negative MT](../negative/mt-stream.md#posting-an-incomplete-growing-epoch) and [the open field cell's caller terms](../negative/mt-stream.md#the-open-field-cells-caller-terms-after-the-strip-cuts-r141)).
+
+### The epoch width at the field shape (R141)
+
+The epoch width is the job count the Growing grid stages before any of its jobs post, `burst_jobs` jobs, the worker count by default. A same-binary latch multiplied it and `growing_job_cap` divides the accumulate buffer by the wider width, so the staged epoch stays at the buffer's scale and the job-size cap falls with it: the 2x epoch at w8 is 16 jobs with a 15.9 MiB cap and at w16 32 with 7.98, the 4x epoch 32 with 7.98 and 64 with 3.99. The finish tail's re-slice reads `burst_jobs` alone, so the landed tail rule stays. The stock l1 w8 lattice under the landed tail split reads 8 x 1, 2, 4, 8, 16 MiB plus 32 x 4.8, the 2x one 16 x 1, 2, 4, 8 plus 44 x 3.6, the 4x one 32 x 1, 2, 4 plus 23 x 7.7. At l1 w16 the three read 16 x 1, 2, 4, 8 plus 64 x 2.5, 32 x 1, 2, 4 plus 23 x 7.7 and 64 x 1, 2 plus 53 x 3.9.
+
+Six position-balanced interleaved rounds a side, medians of `jobdecomp bench/big/dll400.raw --level fastest,fast --workers 8,16 --modes stream-mt --hint --iters 2`'s encode wall in ms, two sessions with the second in parentheses:
+
+| cell | stock | 2x epoch | 4x epoch | frame bytes stock / 2x / 4x |
+|---|---:|---:|---:|---|
+| l1 w8 | 203.0 (205.3) | 196.7 (198.8) | 202.8 (207.1) | 195,866,804 / 196,104,547 / 196,396,027 |
+| l1 w16 | 166.2 (168.4) | 178.1 (178.8) | 182.1 (185.3) | 196,140,353 / 196,396,027 / 196,540,764 |
+| l3 w8 | 215.6 (217.8) | 230.1 (235.6) | 216.5 (221.2) | 120,272,216 / 121,552,474 / 119,957,181 |
+| l3 w16 | 162.7 (168.9) | 172.5 (176.3) | 163.4 (168.2) | 120,330,316 / 119,957,181 / 119,676,408 |
+
+Job count and occupancy, which is the summed job time over the wall times the worker count, first session:
+
+| cell | jobs stock / 2x / 4x | job sum stock / 2x / 4x, ms | occupancy stock / 2x / 4x |
+|---|---:|---:|---:|
+| l1 w8 | 72 / 108 / 119 | 1028 / 1034 / 1021 | 63.3 / 65.7 / 62.9% |
+| l1 w16 | 128 / 119 / 181 | 1123 / 1122 / 1100 | 42.2 / 39.4 / 37.8% |
+| l3 w8 | 64 / 60 / 91 | 1225 / 1218 / 1205 | 71.0 / 66.2 / 69.6% |
+| l3 w16 | 64 / 91 / 144 | 1380 / 1416 / 1378 | 53.0 / 51.3 / 52.7% |
+
+The per-job fixed cost, stock / 2x / 4x in ms and as its share of the job time: l1 w8 0.218 / 0.246 / 0.254 at 1.5 / 2.6 / 2.9 percent, l1 w16 0.513 / 0.500 / 0.352 at 6.0 / 5.5 / 5.7, l3 w8 1.232 / 1.498 / 1.191 at 6.4 / 7.2 / 8.9, l3 w16 2.572 / 2.295 / 1.604 at 12.1 / 14.5 / 16.1. A split job prefills its own strip, so the per-job span falls with the slice while the summed prefill rises at l3 (79 to 108 ms at w8, 164 to 232 at w16) and stays flat at l1 w16 (66 to 64 ms).
+
+The premise does not hold. The wider epoch leaves the summed job time flat and the occupancy falls at the cells it was meant to fill, 42.2 to 39.4 and 37.8 percent at l1 w16. The whole-epoch staging gate is the reason: an epoch posts only once its whole span is buffered, so the 4x epoch at w16 stages 256 MiB before its first job runs, and the pass then works through one post's span in four waves whose last straggler closes the span. The idle lap that already reads 42 percent is the tail's late post, and the wider lattice lengthens the tail: at l1 w16 it covers 40 percent of the payload at stock, 44 at 2x and 52 at 4x, because the furthest epoch floor lands at 240, 224 and 192 MiB.
+
+The one cell the finer lattice reads faster is l1 w8 at 2x, 203.0 to 196.7 and 205.3 to 198.8 ms across the two sessions; its tail lands finer than the stock rule allows (44 jobs of 3.6 MiB against 32 of 4.8). l1 w16 at 2x pays 7.2 percent, l3 w8 at 2x 6.7, and the 4x arm is flat at both w8 cells and at l3 w16 and 9.6 percent slower at l1 w16. No arm clears the bar on more than one cell, so the latch stays out of the tree; the byte trade and the corpus classes are in [negative MT](../negative/mt-stream.md#the-light-rows-epoch-width-at-the-field-shape-r141).
+
+The job grid's own directions stay closed with [the four signals and the posting rule](../negative/mt-stream.md#the-light-rows-finish-tail-at-the-field-shape-r141): the restart lattice, the CDC chunk grid, the transport superblock splitters, the shared strip build's row-lane partition and an incomplete Growing epoch's early post. The epoch width joins them.
+
+## The fastest row's open capture lattice (R141)
+
+Recorded 2026-12-13 (R141). The R139 grid left `dll100.fastest.stream-mt8` as the fast tier's widest deficit (x1.852 [1.64..2.04]). This tree reads the cell at 1031 MiB/s against libzstd's 1757 (x1.726) at eight workers, and the section's own bulk-mt8 reference line reads 1099, so the streaming schedule is at 94 percent of the row's bulk-mt8 ceiling before any cut.
+
+The cell does not run the bulk job size. `matrix --mode enc-stream` feeds the Read pump with no declared length, so `fast_row_screen_pending` accepts the open length, `resolve_fast_capture` stages the far screen's 4 MiB sample, and a `FrameScreened` verdict sets `JobGrid::Capture`: bands of `CAPTURE_BAND_JOBS` = 3 equal jobs doubling from the staging span (`far_screen::SCREEN_SPAN`, 4 MiB) to the 16 MiB bulk capture cap, offset-keyed like `Fixed`. On `bench/big/dll100.raw` (md5 `153849be1a1a8863bd59683835330fd9`) the lattice cuts ten jobs of 4, 4, 4, 8, 8, 8, 16, 16, 16 and 16 MiB at both worker counts. `emitframe`'s `job_size 13107200` echo is `mt_job_size_for`'s pledged and bulk grid, eight 12.5 MiB jobs, and not this schedule.
+
+Per-job decomposition (`jobdecomp bench/big/dll100.raw --level fastest --workers 8` and `--workers 4`, `--modes stream-mt`, `ZSTDX_TRACE_TIMELINE` post-to-done on the posting thread, two-iteration means):
+
+<!-- prettier-ignore -->
+| workers | wall | job sum | per-job fixed | LDM fill | ldm insert run | gate | seed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| w8 | 103.11 ms (970 MiB/s) | 411.51 ms | 14.11 ms (34.3%) | 28.5% | 42.4% of LDM | 3.1% | 2.4% |
+| w4 | 105.27 ms (950 MiB/s) | 334.68 ms | 10.49 ms (31.4%) | 25.5% | 32.9% of LDM | 2.9% | 2.6% |
+
+Per-job walls, claim to done, w8: [0,4) 16.2 ms, [4,8) 5.2, [8,12) 10.6, [12,20) 40.2, [20,28) 33.4, [28,36) 25.9, [36,52) 65.4, [52,68) 78.8, [68,84) 64.2, [84,100) 59.8. At w4: 16.4, 4.9, 8.6, 27.8, 24.3, 14.7, 54.0, 73.8, 51.8, 57.2. All ten jobs claim inside the first 27 ms at w8, the two jobs past the worker count picking up the first freed workers, and one body job sets both walls: `[52,68)` is 78.8 of 103.1 ms at w8 and 73.8 of 105.3 ms at w4, and the tail is 20 ms cheaper than it. The two worker counts read nearly the same wall because the w8 cell is bounded by that straggler, not by the 50 ms job-sum mean.
+
+The unarmed growing grid shows the fixed cost's origin. The FFI caller shape declares the length as a hint and no pledge, which never arms the far screen: `jobdecomp --hint` cuts 32 jobs of 1, 2, 4 and 5.75 MiB (eight each), reads a 67.17 ms wall (1489 MiB/s) at a 273.81 ms job sum and a 0.229 ms per-job fixed cost (2.7%), and emits 49,205,693 B. The armed capture pays 59x that per-job fixed cost because every job cold-fills its clamped W26 window's LDM strip, and the same frame under the arm is 24,088,252 B.
+
+zstdmt's own level-1 geometry (`lib/compress/clevels.h` row 1: W19 C13 H14 S1 L7 `fast`; `ZSTDMT_computeTargetJobLog` = max(20, W+2) = 21, `ZSTDMT_computeOverlapSize` = 2^(19-3) = 64 KiB): fifty 2 MiB jobs with a 64 KiB overlap. `perf stat` over one 100 MB frame at eight workers reads ours at 6.34e9 instructions and 3.21e9 cycles against zstdmt's 3.22e9 and 1.27e9, i.e. 1.97x the instructions and 2.53x the cycles. A 57 ms wall, zstdmt's reading, needs 6.3e9 of our cycles per 100 MB / 57 ms = 56 Gcycles/s over eight workers, so no schedule reaches it from this work volume; the schedule term is bounded by the row's own 1099 MiB/s bulk ceiling.
+
+The lattice sweep uses a same-binary environment latch on the band count and the cap (reverted, not landed), three in-process iterations per round, position-alternating rounds, medians. Bytes are the deterministic open-frame sizes. Sessions A and B are separate quiet windows, and every row carries its own session's base:
+
+<!-- prettier-ignore -->
+| bands, cap | jobs | spans, MiB | w8 A / B, MiB/s | w4 A / B, MiB/s | frame B | dll32 B |
+|---|---:|---|---|---|---:|---:|
+| 3, 16 (stock) | 10 | 4 4 4 8 8 8 16 16 16 16 | 996 / 1035 | 953 / 930 | 24,088,252 | 5,433,772 |
+| 3, 12 | 12 | 4 4 4 8 8 8 12 12 12 12 12 4 | 1016 / 1003 | 821 / - | +13,077 | 0 |
+| 2, 12 | 11 | 4 4 8 8 12 12 12 12 12 12 4 | 1014.5 / 1026 | 841.5 / 851 | +25,100 | +12,023 |
+| 1, 12 | 10 | 4 8 12 12 12 12 12 12 12 4 | 1006.5 / 1011 | 856 / 868 | +11,194 | - |
+| 1, 16 | 8 | 4 8 16 16 16 16 16 8 | - / 996 | 988.5 / 985 | +28,662 | -287 |
+| 2, 16 | 9 | 4 4 8 8 16 16 16 16 12 | - / 1048 | 959.5 / 1010 | +31,033 | - |
+| 1, 20 | 7 | 4 8 16 20 20 20 12 | - / - | 949 / 996 | +13,232 | - |
+| 2, 20 | 9 | 4 4 8 8 16 16 20 20 4 | - / 910 | - / 879 | +21,777 | - |
+| 1, 24 | 6 | 4 8 16 24 24 24 | 898 / - | 923.5 / - | -12,415 | - |
+| 2, 24 | 8 | 4 4 8 8 16 16 24 20 | 893 / - | - / - | +7,907 | - |
+| 1, 28 | 6 | 4 8 16 28 28 16 | 911 / - | - / - | -3,770 | - |
+| 1, 32 | 6 | 4 8 16 32 32 8 | 872 / - | - / - | +21,718 | - |
+| 4, 16 | 12 | 4 4 4 4 8 8 8 8 16 16 16 4 | 906 / - | 907.5 / - | +19,203 | - |
+| 1, 8 | 13 | 4 then 8 x 12 | 973 / - | 790 / - | +28,690 | - |
+| 2, 8 | 14 | 4 4 then 8 x 11, 4 | - / - | 791.5 / - | +39,761 | - |
+| 3, 8 | 14 | 4 4 4 then 8 x 11 | - / - | 733 / - | +28,654 | - |
+
+The two worker counts want opposite granularities. At four workers the 16 and 20 MiB caps with one or two bands per size win, `1,16` +3.7 and +5.9 percent across the two sessions and `2,16` +0.6 and +8.6; at eight workers `1,16` reads -3.8 percent and the 12 MiB caps read +1 to +2 percent in one session and -1 to -3 percent in the other. The dll32 class separates the arms the same way: `1,16` costs it 22 percent of its wall while `3,12` leaves its 5,433,772 B untouched because the cap only binds past 36 MiB. Nothing wins both: the w4 winners read flat to -4 percent at w8, the w8 winners cost the w4 cell 7 to 14 percent, and no arm gains more than 2 percent on w8 in any session, which is inside the cell's round-to-round spread (R139 records x [1.64..2.04]). The refusal and its reopening condition are in [negative MT](../negative/mt-stream.md#the-fastest-rows-open-capture-lattice-r141).
+
+## The l9 field cell's prefill and the chain fill's lookahead (R141)
+
+Recorded 2026-12-13. R141's lane G left the FFI write-feed cell's wall to the worker parse, so this pass decomposed the l9 cell's per-job work on the R141 tree, measured how much of a job-time cut the wall follows, and landed the chain strip fill's lookahead prefetch.
+
+The cell is `matrix --mode enc-feed --file bench/big/dll400.raw --level 9 --workers 8,16 --parallel 1` on the 419,430,400 B payload at fingerprint `8a69a56fa017a9d5`: ours 278 to 290 MiB/s at w16 against libzstd's 509 to 523 (x1.74 to 1.88) and 250 to 254 at w8 against 425 to 441 (x1.70 to 1.76), at 72,737,377 B (w16) and 72,541,987 B (w8).
+
+`jobdecomp bench/big/dll400.raw --level balanced --modes stream-mt --hint --iters 2` reads the per-job split (per iteration; the mean wall and the summed job time in milliseconds):
+
+| term | w16, 48 jobs of 12 MiB | w8, 24 jobs of 24 MiB |
+|---|---:|---:|
+| wall / job sum | 1416 to 1455 / 18,772 | 1583 to 1646 / 10,958 to 11,483 |
+| job time | 391.1 | 456.6 to 478.4 |
+| fixed total | 96.0 (24.5%) | 48.3 (10.6%) |
+| LDM ingest | 50.2 (12.8%) | 24.6 (5.4%) |
+| of which the insert run | 19.0 (4.9%) | 10.6 (2.3%) |
+| chain grid fill | 30.3 (7.7%) | 16.8 (3.7%) |
+| gate replay | 7.9 (2.0%) | 3.0 (0.7%) |
+| seed scan | 7.4 (1.9%) | 3.8 (0.8%) |
+| match (parse+emit) | 288.5 (73.8%) | 398 (87.2%) |
+| entropy | 4.2 (1.1%) | 6.1 to 6.6 (1.3%) |
+
+The caller's spans sit under the wall as lane G recorded: at w16 a 1124 to 1353 ms write loop (96 to 171 ms of chunk copies over 400.0 MiB, 28 to 67 ms of the two live-tail copies over 192.0 MiB, 884 to 1222 ms in one `await_retirements` wait) and a 199 to 301 ms finish span. `ZSTDX_TRACE_TIMELINE` places the waves: the first 16 jobs post at +210 ms once the first 192 MiB epoch is buffered, the second 16 at +557, and the 16 tail jobs of 1 MiB at +1244, and the wall ends with a job completion (the last completion lands 0.4 ms before the finish boundary). The per-job fixed cost is the job-independent 64 MiB strip, so the 1 MiB tail jobs pay the same 96 ms as a 12 MiB body job: 16 tail jobs cost about 2 s of summed job time for 16 MiB of payload, and at both worker counts the tail wave and the second wave's straggler end within 10 ms of each other.
+
+**The wall follows job time.** A same-binary probe made each job prefill sleep `ZSTDX_FIELD_PROBE_SLEEP_US` before its own work, which adds worker time without moving a byte: six rounds an arm, medians of the `jobdecomp` mean wall read 1416 ms at 0, 1465 at +20 ms per job (+3.5%) and 1486 at +40 (+5.0%). A 2 percent job-time cut therefore reaches the wall at about 0.7 of its size, so a landing on this cell's fixed cost needs roughly 12 ms per job to clear the round's 2 percent bar. The sleep probe and its latch are out of the tree.
+
+**The chain fill's lookahead.** The chain strip fill indexes the job strip's reach tail (4 MiB at l9) at `PREFILL_STRIDE` = 3, one head read-modify-write plus one link store per position, and each insert names a random slot of the multi-MiB head table and a random key of the position-keyed link table. `chain_fill_grid` computes a 64-position block's hashes and prefetches both lines before inserting the block in order — the same insert stream as the stock `insert_linked_at` loop, so the table state is bit-identical. The 64-position block is the one the row family's `row_fill_grid` uses, and the prefetch is its `prefetch_l1` (now `pub(super)` in `parse_row.rs`). A one-block-lookahead staging form (prefetch block k+1 while block k inserts) read the same span and stays out.
+
+The span follows at both worker counts: the chain grid fill reads 1455 to 1460 ms of `jobdecomp`'s two-iteration prefill at w16 before against 1037 to 1320 after, i.e. 30.3 to 22 to 24 ms per job (-25 percent), and at w8 403 to 406 against 265 to 303 (16.8 to 11 to 13 ms per job, -30 percent). The per-job fixed total reads 24.5 percent of job time before against 22.5 to 25.3 after at w16 and 10.6 against 9.3 to 10.7 at w8.
+
+The wall A/B is a same-binary latch (`ZSTDX_CHAIN_FILL_PREFETCH=0` selects the stock loop; the prefetch cannot move a byte, so the arms are byte-identical by construction), eight position-alternating rounds a side at `--parallel 1`, medians of each invocation's three-round median: `dll400.balanced.feed-mt16` 285 to 290 MiB/s (+1.75 percent, the prefetch arm ahead in 8 of 8 rounds) and `feed-mt8` 250 to 254 (+1.6 percent, 6 of 8). A cross-binary six-round A/B against a build of `a653e6d4` corroborates the direction and reads +1.4 percent at w16 and flat at w8. The frames are unchanged: 72,737,377 and 72,541,987 B on both arms.
+
+Gates: the bulk `dump --all-levels` (98 frames), the stream `dump --stream --all-levels` (392 frames) and the bulk `dump --levels 9 --workers 8` grid (7 frames) all diff empty against a build of `a653e6d4`, so the ratio sweep is unchanged by construction. 886 workspace tests at `-j 2`, 338 no-default-features tests, 639 paranoid tests and 25 doctests pass, `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`, and `cargo clippy --workspace --all-targets` and `cargo fmt --check` are clean.
