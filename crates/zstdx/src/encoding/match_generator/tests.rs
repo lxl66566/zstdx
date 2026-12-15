@@ -189,6 +189,9 @@ fn row_strip_snapshot_adopt_is_exact() {
     };
     let mut stock = fresh();
     stock.prefill_job_strip(&data, 0);
+    // The job entry defers the row strip's table half to the first
+    // table-touching block; the comparison below is about the tables.
+    stock.flush_deferred_strip();
 
     let mut builder = fresh();
     builder.prefill_window(&data[..0], 0);
@@ -269,6 +272,9 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
     };
     let mut stock = fresh();
     stock.prefill_job_strip(&data, 0);
+    // The job entry defers the row strip's table half to the first
+    // table-touching block; the comparison below is about the tables.
+    stock.flush_deferred_strip();
 
     let mut build = fresh();
     build.fill_row_strip_shared_build(&data, 0);

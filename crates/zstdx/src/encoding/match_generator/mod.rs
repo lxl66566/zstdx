@@ -105,6 +105,21 @@ enum StripFill {
     Snapshot,
 }
 
+/// The postponed table half of a job strip prefill: a job whose blocks all
+/// gate never touches the search tables, so the per-job clear and the grid
+/// inserts the prefill would run are discarded work there. The first
+/// table-touching block runs [`MatchGeneratorDriver::flush_deferred_strip`].
+/// `data` is borrowed under the job view's own lifetime contract (the
+/// caller's buffer outlives the job, exactly like [`ExtWindow`]), so the
+/// fill here reads the strip span without waiting on a re-adopted window.
+#[derive(Clone, Copy)]
+struct DeferredStrip {
+    data: *const u8,
+    len: usize,
+    /// Absolute position of `data[0]`.
+    base: u64,
+}
+
 /// History kept for matching; also the window size declared in the frame header.
 const MAX_WINDOW: usize = 0xc0000;
 
@@ -464,6 +479,10 @@ pub struct MatchGeneratorDriver {
     /// frame-continuous parses only (a job-restart parse measurably used
     /// the lagged region's candidates).
     strip_parse: bool,
+    /// A job strip prefill whose table half waits for the job's first
+    /// table-touching block (see [`DeferredStrip`]): set by
+    /// [`Self::prefill_job_strip`], consumed by [`Self::flush_deferred_strip`].
+    deferred_strip: Option<DeferredStrip>,
     /// Dictionary frame on a chain or dfast row ([`Self::load_dictionary`]):
     /// the parse switches to libzstd's small-table dict-row semantics — chain
     /// rows take the 4-byte hash width, accept bar 4, no offset-pays gate,
@@ -1434,6 +1453,7 @@ impl MatchGeneratorDriver {
             ldm_checked: false,
             ldm_deferred: false,
             strip_parse: false,
+            deferred_strip: None,
             dict_row: false,
             dict_prefix: false,
             dict_frame: false,
@@ -1521,6 +1541,7 @@ impl MatchGeneratorDriver {
             ldm_checked: false,
             ldm_deferred: false,
             strip_parse: false,
+            deferred_strip: None,
             dict_row: false,
             dict_prefix: false,
             dict_frame: false,
@@ -2592,6 +2613,7 @@ impl MatchGeneratorDriver {
     /// dll100-gated, see dev/negative).
     #[cfg(feature = "std")]
     pub(crate) fn prefill_job_strip(&mut self, data: &[u8], base: u64) {
+        self.defer_strip_table_fill(data, base);
         self.prefill_window(data, base);
         if matches!(self.params.strategy, Strategy::Opt(_)) {
             let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
@@ -2601,6 +2623,45 @@ impl MatchGeneratorDriver {
             // floor. An empty strip (job zero) leaves both at zero.
             self.opt_strip_base = self.next_update;
             self.opt_strip_top = base + data.len() as u64;
+        }
+    }
+
+    /// Arm the table half of the prefill [`Self::prefill_job_strip`] runs
+    /// for the job's first table-touching block instead (see
+    /// [`DeferredStrip`]). The chain rows keep the eager fill: their grid is
+    /// reach-tailed ([`Self::chain_strip_floor`]) and their per-job epoch
+    /// advance rides it. The row family's grid spans the whole strip, and an
+    /// incompressibility-gated job reads none of it.
+    #[cfg(feature = "std")]
+    fn defer_strip_table_fill(&mut self, data: &[u8], base: u64) {
+        self.deferred_strip = match self.params.strategy {
+            Strategy::Row(_) => Some(DeferredStrip {
+                data: data.as_ptr(),
+                len: data.len(),
+                base,
+            }),
+            _ => None,
+        };
+    }
+
+    /// Run a deferred strip's table half (see [`DeferredStrip`]): the
+    /// per-job clear plus the grid inserts over the strip, in the order the
+    /// eager prefill ran them.
+    #[cfg(feature = "std")]
+    fn flush_deferred_strip(&mut self) {
+        let Some(p) = self.deferred_strip.take() else {
+            return;
+        };
+        #[cfg(feature = "job_trace")]
+        let trace_clear = std::time::Instant::now();
+        clear_table(self.tables.heads_mut());
+        #[cfg(feature = "job_trace")]
+        super::job_trace::add_clear(trace_clear);
+        // SAFETY: the job view outlives the job (the `adopt_window`
+        // contract), and the prefill handed this driver that view's strip.
+        let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
+        if data.len() >= HASH_READ {
+            self.row_grid_fill(data, p.base, 0, data.len() - HASH_READ);
         }
     }
 
@@ -3322,6 +3383,11 @@ impl MatchGeneratorDriver {
     /// `fill` names which of the state-writing phases this caller's
     /// consumer reads (see [`StripFill`]).
     fn fill_window_grid(&mut self, data: &[u8], base: u64, grid: FillGrid, fill: StripFill) {
+        // A job strip's table half waits for the first table-touching block
+        // (see [`DeferredStrip`]); every other caller fills here.
+        let deferred =
+            fill == StripFill::Job && grid == FillGrid::Strip && self.deferred_strip.is_some();
+        debug_assert!(!deferred || matches!(self.params.strategy, Strategy::Row(_)));
         // The head applies only to a genuinely cold start: a non-empty
         // strip (mt jobs with history, dictionary content) is warm, while
         // the empty strip is mt job zero — a frame start, so the head
@@ -3369,11 +3435,15 @@ impl MatchGeneratorDriver {
             }
             self.strip_mark = 0;
         } else {
-            #[cfg(feature = "job_trace")]
-            let trace_clear = std::time::Instant::now();
-            clear_table(self.tables.heads_mut());
-            #[cfg(feature = "job_trace")]
-            super::job_trace::add_clear(trace_clear);
+            // The row family's deferred table half (see [`DeferredStrip`]):
+            // the first table-touching block clears instead.
+            if !deferred {
+                #[cfg(feature = "job_trace")]
+                let trace_clear = std::time::Instant::now();
+                clear_table(self.tables.heads_mut());
+                #[cfg(feature = "job_trace")]
+                super::job_trace::add_clear(trace_clear);
+            }
             // The clear restarts the fast/dfast tables' coordinate epoch
             // at the fill's base — except the windowed capture band
             // (`DeferredLdm`): its jobs adopt a window reaching below the
@@ -3404,7 +3474,7 @@ impl MatchGeneratorDriver {
         if matches!(self.params.strategy, Strategy::BtLazy(_)) {
             self.dubt_stale = true;
         }
-        if !matches!(self.params.strategy, Strategy::Chain(_)) {
+        if !deferred && !matches!(self.params.strategy, Strategy::Chain(_)) {
             self.tables.second_mut().fill(0);
         }
         // The strip (grid fill below, or nothing for opt) is the tables'
@@ -3665,16 +3735,18 @@ impl MatchGeneratorDriver {
                 } else {
                     1
                 };
-                let mut idx = 0;
-                while idx < last {
-                    let abs = base + idx as u64;
-                    let h = row_hash_at(data, idx, hash_log, row_log, width);
-                    match row_log {
-                        4 => row_insert_fill::<4>(tables, h, abs),
-                        5 => row_insert_fill::<5>(tables, h, abs),
-                        _ => row_insert_fill::<6>(tables, h, abs),
+                if !deferred {
+                    let mut idx = 0;
+                    while idx < last {
+                        let abs = base + idx as u64;
+                        let h = row_hash_at(data, idx, hash_log, row_log, width);
+                        match row_log {
+                            4 => row_insert_fill::<4>(tables, h, abs),
+                            5 => row_insert_fill::<5>(tables, h, abs),
+                            _ => row_insert_fill::<6>(tables, h, abs),
+                        }
+                        idx += stride;
                     }
-                    idx += stride;
                 }
                 // The row's candidates evict at 15/31/63 same-bucket
                 // inserts: a period-long repeat riding the strip survives
@@ -4409,6 +4481,8 @@ impl Matcher for MatchGeneratorDriver {
         self.ldm_canary = 0;
         self.ldm_checked = false;
         self.strip_parse = false;
+        // A pending job strip dies with the frame: its bytes' owner is gone.
+        self.deferred_strip = None;
         self.dict_row = false;
         self.chain_filled = u64::MAX;
         self.opt_state.reset();
@@ -4716,6 +4790,10 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn skip_matching(&mut self) {
+        // An RLE block inserts into the strip's tables (see
+        // [`Self::flush_deferred_strip`]).
+        #[cfg(feature = "std")]
+        self.flush_deferred_strip();
         self.resolve_small_src_row();
         self.resolve_row_attempts();
         self.resolve_deep_effort();
@@ -4869,6 +4947,11 @@ impl MatchGeneratorDriver {
     /// [`Self::start_matching_codes`]'s body, split so the poison wall
     /// check above runs on every return path.
     fn start_matching_codes_inner(&mut self, literals: &mut Vec<u8>, seqs: &mut Vec<SeqWord>) {
+        // The first table-touching block runs a job strip's deferred table
+        // half (see [`DeferredStrip`]), ahead of the catch-up fill and of
+        // this scan's own inserts.
+        #[cfg(feature = "std")]
+        self.flush_deferred_strip();
         self.resolve_small_src_row();
         self.resolve_row_attempts();
         self.resolve_deep_effort();
@@ -5690,6 +5773,8 @@ pub(crate) fn same_seeded_state(a: &MatchGeneratorDriver, b: &MatchGeneratorDriv
         && a.ldm_canary == b.ldm_canary
         && a.ldm_checked == b.ldm_checked
         && a.strip_parse == b.strip_parse
+        && a.deferred_strip.is_none()
+        && b.deferred_strip.is_none()
         && a.dict_row == b.dict_row
         && a.gate_hold == b.gate_hold
         && a.ramp == b.ramp
