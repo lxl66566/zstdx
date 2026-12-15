@@ -85,13 +85,23 @@ enum FillGrid {
     /// tree rows keep the lazy whole-content fill.
     Dictionary,
 }
-/// Whether [`MatchGeneratorDriver::fill_window_grid`] ingests the strip
-/// into the LDM state itself or leaves it to the caller (the windowed
-/// capture band's split prefill — see `prefill_job_strip_chain`).
+/// Which of [`MatchGeneratorDriver::fill_window_grid`]'s state-writing
+/// phases this caller's consumer reads. The grid fill itself (the tables)
+/// runs on every arm; the LDM ingest, the gate replay and the seed scan
+/// each write state only a searching job reads.
 #[derive(Clone, Copy, PartialEq)]
-enum LdmStripFill {
-    Ingest,
-    Defer,
+enum StripFill {
+    /// The job path: every phase.
+    Job,
+    /// The windowed capture band's split prefill (see
+    /// `prefill_job_strip_chain`) ingests the LDM state itself
+    /// (`windowed_ldm_prefill`); the gate replay and the seed scan stay.
+    DeferredLdm,
+    /// The reach-band shared build (`fill_row_strip_shared_build`): its
+    /// consumer is a [`RowSharedStrip`], which carries the tables and the
+    /// cycling row heads alone, so the LDM ingest, the gate replay and the
+    /// seed scan are discarded work there.
+    Snapshot,
 }
 
 /// History kept for matching; also the window size declared in the frame header.
@@ -2346,7 +2356,7 @@ impl MatchGeneratorDriver {
         // libzstd fills dictionary content more densely than an mt strip
         // (see FillGrid::Dictionary) — small payloads parse against this
         // window, so candidate coverage dominates.
-        self.fill_window_grid(content, 0, FillGrid::Dictionary, LdmStripFill::Ingest);
+        self.fill_window_grid(content, 0, FillGrid::Dictionary, StripFill::Job);
         self.dict_prefix = true;
     }
 
@@ -2496,13 +2506,12 @@ impl MatchGeneratorDriver {
     }
 
     /// The shared strip's builder half: the strip grid fill over the shared
-    /// span with the LDM ingest deferred — the adopters run their own
-    /// stock strip-span LDM state, so the builder's would be discarded
-    /// work (the wasted gate replay and seed scan over the build span
-    /// ride the build-span reading conservatively).
+    /// span and nothing else — the adopters run their own stock-span LDM
+    /// state, gate replay and seed scan, so the builder's copies of all
+    /// three are discarded work (see [`RowSharedStrip`]'s fields).
     #[cfg(feature = "std")]
     pub(crate) fn fill_row_strip_shared_build(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, LdmStripFill::Defer);
+        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Snapshot);
     }
 
     /// The shared strip's build capture: the row family's whole entry
@@ -2886,7 +2895,7 @@ impl MatchGeneratorDriver {
     }
 
     pub fn prefill_window(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, LdmStripFill::Ingest);
+        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Job);
     }
 
     /// The windowed capture band's job prefill, chain side only: exactly
@@ -2896,7 +2905,7 @@ impl MatchGeneratorDriver {
     /// it, filling the whole window span instead of the strip.
     #[cfg(feature = "std")]
     pub(crate) fn prefill_job_strip_chain(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, LdmStripFill::Defer);
+        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::DeferredLdm);
     }
 
     /// The windowed capture band's LDM half (see
@@ -3081,9 +3090,9 @@ impl MatchGeneratorDriver {
     /// Index a history window into the search tables under one of the two
     /// fill geometries (see [`FillGrid`]): the shared prologue and strategy
     /// dispatch of [`Self::prefill_window`] and the dictionary load.
-    /// `ldm_fill` defers the strip's LDM ingestion to the caller (the
-    /// windowed capture band's split prefill).
-    fn fill_window_grid(&mut self, data: &[u8], base: u64, grid: FillGrid, ldm_fill: LdmStripFill) {
+    /// `fill` names which of the state-writing phases this caller's
+    /// consumer reads (see [`StripFill`]).
+    fn fill_window_grid(&mut self, data: &[u8], base: u64, grid: FillGrid, fill: StripFill) {
         // The head applies only to a genuinely cold start: a non-empty
         // strip (mt jobs with history, dictionary content) is warm, while
         // the empty strip is mt job zero — a frame start, so the head
@@ -3138,7 +3147,7 @@ impl MatchGeneratorDriver {
             super::job_trace::add_clear(trace_clear);
             // The clear restarts the fast/dfast tables' coordinate epoch
             // at the fill's base — except the windowed capture band
-            // (`Defer`): its jobs adopt a window reaching below the
+            // (`DeferredLdm`): its jobs adopt a window reaching below the
             // strip base, so no fill-time floor is slice-free there and
             // the scan-side epoch trigger re-anchors instead (first
             // block past the span, at the adopted window floor). Plain
@@ -3146,7 +3155,7 @@ impl MatchGeneratorDriver {
             // (`chain_overlap == overlap`), the dictionary grid carries
             // base 0, and empty frame-start strips keep 0.
             if matches!(self.params.strategy, Strategy::Fast | Strategy::Dfast(_))
-                && ldm_fill == LdmStripFill::Ingest
+                && fill == StripFill::Job
             {
                 self.fast_shift = base;
             }
@@ -3185,9 +3194,10 @@ impl MatchGeneratorDriver {
         // ungated flow.
         self.strip_parse = true;
         // (the opt rows' tree-fill bound lives in `prefill_job_strip`)
-        if ldm_fill == LdmStripFill::Defer {
+        if fill != StripFill::Job {
             // The windowed capture band: `windowed_ldm_prefill` owns the
-            // LDM state (whole-window span, snapshot adoption).
+            // LDM state (whole-window span, snapshot adoption). The shared
+            // build's snapshot carries no LDM state at all.
         } else if let Some(ldm) = &mut self.ldm {
             ldm.restart(base);
             self.ldm_quiet = 0;
@@ -3213,7 +3223,9 @@ impl MatchGeneratorDriver {
         let uniform = grid == FillGrid::Strip && strip_is_uniform(data);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_uniform(trace_uniform);
-        self.seed_gate_probe(data, uniform);
+        if fill != StripFill::Snapshot {
+            self.seed_gate_probe(data, uniform);
+        }
         if data.len() < HASH_READ {
             return;
         }
@@ -3395,7 +3407,7 @@ impl MatchGeneratorDriver {
                 // strategy's single probe; seed the walk-independent path.
                 // (The dictionary grid's dense links make every position a
                 // walkable candidate, so the seed is strip-only there.)
-                if grid == FillGrid::Strip {
+                if grid == FillGrid::Strip && fill != StripFill::Snapshot {
                     self.acquire_seed(data, last);
                 }
                 // The catch-up cursor for dictionary-row scans starts at
@@ -3438,7 +3450,7 @@ impl MatchGeneratorDriver {
                 // inserts: a period-long repeat riding the strip survives
                 // in its row only when the bucket stays quiet, so the
                 // strip keeps the seed path (dictionary fills are dense).
-                if grid == FillGrid::Strip {
+                if grid == FillGrid::Strip && fill != StripFill::Snapshot {
                     self.acquire_seed(data, last);
                 }
             },

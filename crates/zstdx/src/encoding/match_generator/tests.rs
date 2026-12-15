@@ -140,6 +140,62 @@ fn strip_snapshot_adopt_is_exact() {
     );
 }
 
+/// The shared row-strip build fills the snapshot's two fields and nothing
+/// else: its consumer is a [`RowSharedStrip`] (the packed row table plus
+/// the cycling heads), and each adopter runs its own stock-span LDM
+/// ingest, gate replay and seed scan. The grid fill must therefore land the
+/// exact tables a stock job's strip fill lands, while the build leaves the
+/// per-job state (the seed offset and the gate probe) untouched.
+#[cfg(feature = "std")]
+#[test]
+fn row_strip_build_fills_the_snapshot_tables_only() {
+    // A wide alphabet resolves the storage verdict's row class (see
+    // `balanced_store`'s 96-symbol bar).
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let data: Vec<u8> = (0..4 << 20).map(|_| (rand() >> 24) as u8).collect();
+
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::Job);
+        d.reset(crate::Level::Balanced);
+        d.consider_balanced_store(&data[..8192], crate::Level::Balanced);
+        assert!(
+            matches!(d.params.strategy, super::Strategy::Row(_)),
+            "the fixture must resolve the row class"
+        );
+        d
+    };
+    let mut stock = fresh();
+    stock.prefill_job_strip(&data, 0);
+
+    let mut build = fresh();
+    build.fill_row_strip_shared_build(&data, 0);
+
+    assert_eq!(
+        stock.tables.buf(),
+        build.tables.buf(),
+        "the build's row grid diverges from a stock fill"
+    );
+    assert_eq!(
+        stock.row_heads, build.row_heads,
+        "the build's cycling heads diverge from a stock fill"
+    );
+    assert_eq!(
+        build.seed_offset, 0,
+        "the build seeds a state nothing reads"
+    );
+    assert!(
+        build.probe.is_empty() || build.probe.iter().all(|&v| v == 0),
+        "the build replays a gate nothing reads"
+    );
+}
+
 /// The armed ramp's depth guarantee holds on the prefix-LDM path: a
 /// long-distance candidate whose source sits inside the band below the job
 /// start must drop at its split (its wholesale emission would be a shallow
