@@ -2236,6 +2236,61 @@ fn balanced_store_pooled_reuse_is_output_neutral() {
     );
 }
 
+/// The deep ladder rows' effort verdict is per-frame state: a narrow-alphabet
+/// level-16 frame after a wide one parses on the chain row exactly as it
+/// does alone, and the wide frame reproduces its own bytes across repeats
+/// (the verdict is cleared at the frame reset, before the level re-applies).
+#[cfg(feature = "std")]
+#[test]
+fn deep_effort_pooled_reuse_is_output_neutral() {
+    use crate::encoding::frame_compressor::compress_slice_shaped_ldm;
+    const SPAN: usize = 1 << 20;
+    let mut state = 0x0bad_c0de_1234_5678u64;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let words = [
+        &b"abcdefghijklmnop"[..],
+        &b"ponmlkjihgfedcba"[..],
+        &b"abcabcabcabcabca"[..],
+    ];
+    let mut narrow = Vec::with_capacity(SPAN);
+    while narrow.len() < SPAN {
+        narrow.extend_from_slice(words[(rand() as usize) % words.len()]);
+    }
+    let wide: Vec<u8> = (0..SPAN).map(|_| (rand() & 0xff) as u8).collect();
+    let level = crate::Level::from_zstd(16);
+    let shape = crate::InputShape::default();
+    let enc = |data: &[u8]| {
+        compress_slice_shaped_ldm(data, level, false, shape, crate::LdmMode::Auto, None)
+    };
+    let narrow_alone = enc(&narrow);
+    let wide_a = enc(&wide);
+    let narrow_after = enc(&narrow);
+    let wide_b = enc(&wide);
+    assert_eq!(
+        narrow_alone, narrow_after,
+        "a pooled wide frame's effort verdict must not leak into a later narrow frame"
+    );
+    assert_eq!(
+        wide_a, wide_b,
+        "the wide frame's bytes are content-deterministic"
+    );
+    assert_eq!(
+        crate::bulk::decompress(&narrow_alone, 0).unwrap(),
+        narrow,
+        "the chain frame must roundtrip"
+    );
+    assert_eq!(
+        crate::bulk::decompress(&wide_a, 0).unwrap(),
+        wide,
+        "the opt frame must roundtrip"
+    );
+}
+
 /// The row band's attempts verdict (R33): a narrow-alphabet frame head
 /// halves the row matcher's candidate budget (json-class heads read
 /// 38-39 sampled distinct against the bar of 48), a wide head keeps the

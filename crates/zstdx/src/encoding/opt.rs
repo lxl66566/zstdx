@@ -2999,9 +2999,8 @@ mod tests {
         let mut scratch = OptScratch::new();
         let mut rep = [1, 4, 8];
         let mut rep_pending = 0u8;
-        let mut literals = Vec::new();
         // The real block's reserve, as `start_matching_codes` establishes it.
-        literals.reserve(block_len + 8);
+        let mut literals = Vec::with_capacity(block_len + 8);
         let mut seqs = Vec::new();
         let mut origin = 0u64;
         let _ = run_block::<true>(

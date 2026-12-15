@@ -840,21 +840,29 @@ impl LdmState {
         }
         #[cfg(feature = "std")]
         if end - base >= PARALLEL_FILL_MIN {
-            // The registration spans the fill, so a concurrently starting fill
-            // sees it and both size their splits from one core budget.
-            // Released on every exit, panic included.
-            let _inflight = FillInFlight::new();
-            let lanes = parallel_fill_lanes();
-            if lanes > 1 {
-                self.fill_parallel(win, win_base, base, end, lanes);
-                return;
-            }
+            // The registration spans the whole dispatch, both arms: a fill
+            // starting concurrently reads it and sizes its lanes from the same
+            // core budget. Released on every exit, panic included.
+            with_fill_in_flight(|| {
+                let lanes = parallel_fill_lanes();
+                if lanes > 1 {
+                    self.fill_parallel(win, win_base, base, end, lanes);
+                } else {
+                    self.fill_serial(win, win_base, base, end);
+                }
+            });
+            return;
         }
         self.fill_serial(win, win_base, base, end);
     }
 
     /// [`Self::fill`]'s stock one-lane scan-and-insert loop.
     fn fill_serial(&mut self, win: &[u8], win_base: u64, base: u64, end: u64) {
+        #[cfg(feature = "std")]
+        debug_assert!(
+            end - base < PARALLEL_FILL_MIN || FILLS_IN_FLIGHT.load(Ordering::Relaxed) > 0,
+            "a gated fill runs under its in-flight registration"
+        );
         self.ensure_fresh();
         let mut splits = [0u64; BATCH_SIZE];
         let mut pos = base;
@@ -892,6 +900,10 @@ impl LdmState {
     #[cfg(feature = "std")]
     fn fill_parallel(&mut self, win: &[u8], win_base: u64, base: u64, end: u64, lanes: usize) {
         debug_assert!(end - base >= MIN_MATCH_LENGTH as u64);
+        debug_assert!(
+            end - base < PARALLEL_FILL_MIN || FILLS_IN_FLIGHT.load(Ordering::Relaxed) > 0,
+            "a gated fill runs under its in-flight registration"
+        );
         self.ensure_fresh();
         debug_assert!(lanes > 1);
         let floor = self.arm.max(win_base);
@@ -1364,11 +1376,19 @@ fn scan_lane(
 static FILLS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// One fill's in-flight registration: the count spans the whole fill, so
-/// it must be bound (`let _inflight = ...`) — an unbound temporary would
-/// release at the statement's semicolon, before the fill runs.
+/// it must be bound for as long as `f` runs (see [`with_fill_in_flight`]).
 #[cfg(feature = "std")]
 #[must_use]
 struct FillInFlight;
+
+/// Run one fill's dispatch under its in-flight registration: the count spans
+/// the scan (both the split and the serial arm), so a fill starting
+/// concurrently divides the cores over the fills that are really running.
+#[cfg(feature = "std")]
+fn with_fill_in_flight<T>(f: impl FnOnce() -> T) -> T {
+    let _inflight = FillInFlight::new();
+    f()
+}
 
 #[cfg(feature = "std")]
 impl FillInFlight {
@@ -1780,6 +1800,76 @@ mod tests {
         }
     }
 
+    /// The dispatch's registration spans the whole fill, not only the lane
+    /// decision: a serial-arm fill holds the count for its scan too, so a
+    /// fill starting concurrently divides the cores over the fills that are
+    /// really running. A registration that ended with the decision would make
+    /// the burst read an empty counter and re-open the oversubscription the
+    /// key exists to hold.
+    ///
+    /// The concurrent half holds the counter topped up to the core budget's
+    /// serial arm, so the observed fill resolves one lane: the registration it
+    /// keeps must still cover its scan. The sampling is a tight loop of
+    /// consecutive elevated reads, which the scan's millisecond-long span
+    /// satisfies and a decision-only registration (nanoseconds) cannot.
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_fill_registration_spans_the_scan() {
+        let before = FILLS_IN_FLIGHT.load(Ordering::Relaxed);
+        let inside = with_fill_in_flight(|| FILLS_IN_FLIGHT.load(Ordering::Relaxed));
+        assert_eq!(
+            inside,
+            before + 1,
+            "the registration must cover the fill's body"
+        );
+        assert_eq!(
+            FILLS_IN_FLIGHT.load(Ordering::Relaxed),
+            before,
+            "the registration leaked past the fill"
+        );
+
+        let data = rand_bytes(2 * PARALLEL_FILL_MIN as usize, 0x2f6c_1b93);
+        let end = PARALLEL_FILL_MIN * 2;
+        let mut state = LdmState::new(20, 1 << 20);
+        state.restart(0);
+        let go = std::sync::atomic::AtomicBool::new(false);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut held = Vec::new();
+        while parallel_fill_lanes() > 1 {
+            held.push(FillInFlight::new());
+        }
+        let baseline = FILLS_IN_FLIGHT.load(Ordering::Relaxed);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !go.load(Ordering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                state.fill(&data, 0, 0, end);
+                done.store(true, Ordering::Release);
+            });
+            go.store(true, Ordering::Release);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut run = 0usize;
+            while run < 1 << 12 {
+                if FILLS_IN_FLIGHT.load(Ordering::Relaxed) > baseline {
+                    run += 1;
+                } else {
+                    run = 0;
+                    assert!(
+                        !done.load(Ordering::Acquire),
+                        "the fill finished without holding its registration"
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the fill never held its registration"
+                    );
+                }
+            }
+        });
+        assert_eq!(FILLS_IN_FLIGHT.load(Ordering::Relaxed), baseline);
+        drop(held);
+    }
+
     /// The lane-keyed dispatch of [`LdmState::fill`] (the streaming jobs'
     /// entry) leaves bit-identical tables whatever lane count it resolves:
     /// the split arm (several lanes) and the serial arm (one, the burst
@@ -1824,6 +1914,9 @@ mod tests {
             }
             gated.fill(win, win_base, base, end);
             drop(held);
+            // The reference runs the same entry's serial arm, so it carries
+            // that arm's registration.
+            let _ref_inflight = FillInFlight::new();
             ser.fill_serial(win, win_base, base, end);
             assert!(
                 gated.snapshot().same_as(&ser.snapshot()),
@@ -1841,6 +1934,7 @@ mod tests {
             }
             gated.fill(win, win_base, end, end2);
             drop(held);
+            let _ref_inflight = FillInFlight::new();
             ser.fill_serial(win, win_base, end, end2);
             assert!(
                 gated.snapshot().same_as(&ser.snapshot()),
