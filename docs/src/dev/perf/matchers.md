@@ -2867,7 +2867,7 @@ Four R146 lanes hand-built a `scan_census` counter patch for one question each (
 |---|---|
 | `census blocks=...` | the existing fast-family scan block, per-pair and per-sequence means, including the seed-offset probe counts and the second-position repcode probe and emit counts |
 | `census row:` | `searches` row-search calls including lazy steps, `cands` phase-1 admitted candidates, `cands/search`, `gates/search` collected candidates whose 4-byte beat check passed (extend calls), `improves/search` candidates that extended the best, `ins` every `row_insert` (scan and block-start paths), `fill` `row_insert_fill` (covered fill, LDM catch-up, rep continuation), `scan_ins/search` = `(ins - fill) / searches`, `fill/scan` |
-| `census spec:` | `steps` row scan-body iterations, and the share of them whose speculated `pos + 1` row fault the lazy walk's first attempt took (`lazy`), whose store-gate miss stepped one position (`step1`), and whose miss stepped further (`gone`, nothing faulted that position); `used` is `lazy + step1` |
+| `census spec:` | `steps` row scan-body iterations, and the share of them whose speculated `pos + 1` row fault the lazy walk's first attempt took (`lazy`), whose store-gate miss stepped one position (`step1`), and whose miss stepped further (`gone`, nothing faulted that position under the shipped form); `used` is `lazy + step1`. The second group is the loop-top ramp-step class (`miss_count >= 3`, so a miss would step past one): `ramp` its share of `steps`, `ramp_emit` the share of that class the store gate then passed, i.e. the share a ramp-target fault wastes, and the covered total is `used + gone` |
 | `census dubt:` | `searches` `find_best_inner` entries, `sorts/search` `insert_dubt1` batch-sort descents, `desc/search` sorted-descent compares, `rep/search` repcode-probe compares |
 | `census cmp:` | per-site mean resolved length `ml`, inherited prefix `start`, `verified = ml - start`, `lt4` calls resolving inside four bytes; `sortcmp/search` is the batch sort's compare count per search |
 | `census sort:` | the batch-sort resolved-length histogram in bands [0,4), [4,8), [8,16), [16,32), [32,64), [64,inf) and the summed bytes per band |
@@ -3424,6 +3424,56 @@ R146 read the literal staging's instruction share (23.4M on textreal, 1.5 percen
 **The one form the counter leaves, priced not built.** The two consumers each re-read the staged bytes; the histogram's pass is the only one that could be fused into the staging copy, which turns three touches into two. It moves 29.1M out of the post-pass into the spine as one increment per literal byte, 4.22 per emitted sequence, on an emit path that pays 50.4 Ir per sequence: +10.1M Ir back and a wider live set in the loop whose allocation is the recorded saturated one, so the swap is a wash before the placement risk that the R146 fold hoist read as 3.2 percent on json. Refused.
 
 Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r147-lp/census cargo build --release -j 4 -p zstdx-bench --features scan_census`, then `zstdx-bench prof enc <1|6|9> 1 bench/corpus/<shape>.raw` from the main checkout (the manifest-relative corpus path), which prints the `census lit:` line beside the existing block. The activation build is `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-lp/build cargo build --release -j 4 -p zstdx-bench`; its frames are diff-empty against the base binary on the 98-frame bulk ladder and the 392-frame stream grid. The named cells were read on the base binary in the same session, one invocation each (`--budget-ms 200`, the harness's own per-cell interleaving): textreal.fastest x1.530, text.fastest x1.454, json.fastest x1.207, jsonreal.fastest x1.225, textreal.l6 x1.221, dll100.l6 x1.128 and textreal.l9 x1.218, the record's own band. The position-balanced A/B of the two timing arms did not complete against the machine lock's queue, so this section claims no wall delta; the arms are feature-off builds of the same encoder path, and the byte gates above are the activation's gate. Corpus fingerprints (FNV-1a over the stored bytes, the harness header's own fold): `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
+### The post-ramp row fault: two forms, priced and one lands (R147, ramp)
+
+The [cross-boundary record](#the-cross-boundary-row-fault-is-worth-22-to-62-percent-and-already-ships-r147-spec) refused the ramp-target redirect on its arithmetic, at a ceiling under 0.3 percent of the prose cells and under 0.8 of `jsonreal.l9`, and named the reopening: a store-gate outcome the loop can read before its search issues. It cannot be read, but it does not have to be. The ramp step is `1 + (miss_count >> 2)` and `miss_count` is loop state, so the loop top already knows where a store-gate miss would land before the gate decides, and a hint costs no correctness. This pass extends the loop-top fault to that class, prices the two forms against the shipped one, and lands the one the numbers support. **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit; a wall delta is an arm's `x` over the base arm's `x` in the same round set.**
+
+**The class, re-censused.** The spec pass's `census spec:` line already split the steps whose store gate missed by step (`step1`, `gone`); the ramp class is the `gone` term, and what it needed was the waste side: the iterations that carry a grown ramp into the loop top and then pass the gate, where a ramp-target fault is thrown away. `RowSpecRampEmit` counts exactly those (`miss_count >= 3` at the loop top, so a miss would step two or more positions), and the report gains `ramp` (the class share of all steps), `ramp_emit` (its wasted share) and the covered total `used + gone`:
+
+<!-- prettier-ignore -->
+| cell | steps | used | ramp | ramp_emit | covered |
+|---|---:|---:|---:|---:|---:|
+| textreal.l6 | 4,930,488 | 92.6% | 12.2% | 40.1% | 99.9% |
+| text.l6 | 3,067,770 | 96.1% | 5.7% | 45.8% | 99.2% |
+| jsonreal.l6 | 1,599,335 | 69.4% | 34.7% | 19.8% | 97.2% |
+| json.l6 | 3,466,464 | 63.7% | 44.0% | 17.4% | 100.0% |
+| textreal.l9 | 3,930,753 | 95.1% | 8.3% | 42.5% | 99.9% |
+| text.l9 | 255,315 | 94.0% | 8.6% | 41.3% | 99.0% |
+| jsonreal.l9 | 1,236,529 | 69.6% | 32.7% | 18.4% | 96.3% |
+
+`json.l9` resolves `BalancedStore::Chain` and `textreal.l3` is a chain row, so both run zero row steps and fall outside the class. The uncovered class is therefore 3.5 to 7.7 percent of steps on the level-9 cells and 2.6 to 7.7 on the level-6 ones, and a ramp-target fault would name the next scan position on every one of those steps: coverage goes to 96.3 to 99.9 percent, the level-6 cells to 97.2 and above. The waste rate is the other half of the price: 17.4 to 45.8 percent of the class passes the gate, which is 2.6 to 7.7 percent of all steps.
+
+**The two forms.** Both add one `row_hash_at` and one `row_prefetch` pair to the loop top when the ramp has grown, and neither moves bytes: a hint is not a store, and the insert order is untouched.
+- `A` (ramp target *in place of* the walk's): the loop top's single target becomes `pos + step`, so the class gets its fault and the walk's own `pos + 1` is no longer faulted on the ramp-grown emissions. Its waste is coverage: the 2.6 to 4.9 percent of steps that pass the gate with a grown ramp each lose the one-step-early fault the shipped form gives them.
+- `B` (both): the walk's `pos + 1` fault stays and the ramp target is added when `step > 1`. Its waste is one hint on the same steps, with no coverage removed anywhere.
+
+`A` is the cleaner-looking form and the one the refused arithmetic pointed at; the census says it trades 4.9 percent of `textreal.l6`'s steps for its 7.3, i.e. a 1.5:1 coverage edge that shrinks to 1.2:1 on `jsonreal.l9`. `B` is a strict superset of the shipped coverage and pays only instruction slots.
+
+**What each buys.** Three arms interleaved in one round set, three arms rotated through all three positions twice over six rounds, `--parallel 1`, `--budget-ms 120`, medians of six. No two arms ran in the same position more than twice, so the 4 to 5 percent position bias cancels:
+
+<!-- prettier-ignore -->
+| cell | base `x` | `A` `x` | `A` wall | `B` `x` | `B` wall |
+|---|---:|---:|---:|---:|---:|
+| textreal.l6 bulk | 1.218 | 1.224 | -0.5% | 1.212 | +0.5% |
+| textreal.l6 stream | 1.115 | 1.119 | -0.4% | 1.113 | +0.2% |
+| textreal.l9 bulk | 1.238 | 1.237 | +0.1% | 1.238 | flat |
+| textreal.l9 stream | 1.081 | 1.081 | flat | 1.077 | +0.4% |
+| text.l6 bulk | 1.208 | 1.208 | flat | 1.203 | +0.4% |
+| text.l9 bulk | 0.889 | 0.881 | +0.9% | 0.889 | flat |
+| jsonreal.l9 bulk | 1.007 | 0.998 | +0.9% | 1.015 | -0.8% |
+| json.l6 bulk | 1.070 | 1.053 | +1.6% | 1.052 | +1.7% |
+| dll100.l9 bulk | 0.954 | 0.950 | +0.4% | 0.938 | +1.7% |
+| dll100.l9 mt8 | 1.793 | 1.809 | -0.9% | 1.812 | -1.1% |
+| textreal.l3 bulk (control) | 1.089 | 1.085 | +0.4% | 1.095 | -0.6% |
+
+Round ranges (min..max over the six, base / `A` / `B`): `textreal.l6` bulk 1.202..1.222 / 1.218..1.225 / 1.209..1.218, `json.l6` 1.063..1.076 / 1.051..1.069 / 1.049..1.056, `jsonreal.l9` 0.996..1.022 / 0.985..1.014 / 1.003..1.021, `dll100.l9` bulk 0.947..0.995 / 0.939..0.962 / 0.936..0.950, `dll100.l9` mt8 1.752..1.961 / 1.742..1.878 / 1.744..1.865, control `textreal.l3` 1.082..1.096 / 1.072..1.111 / 1.092..1.097. The reading: `textreal.l3` runs no row scan, so its `-0.6` to `+0.4` percent is the round set's own band on an untouched cell, and no single cell's delta is worth more than that band except `json.l6`'s 1.6 and 1.7. The two movers are the two cells with the largest class: `json.l6` gains 1.7 percent under either form and `dll100.l9` bulk 1.7 under `B`, while `jsonreal.l9` and `dll100.l9` mt8 read inside their recorded spreads, `jsonreal.l9`'s 32.7 percent class included, which matches the ablation's finding that the fault buys nothing measurable on that cell's 8.3-candidate searches. `A`'s only large loss is `textreal.l6` bulk's 0.5 percent, exactly the form's own coverage trade, and `B` is non-negative on that cell. Both forms are inside the band on the two cells where the class is small.
+
+**Verdict: `B` lands.** It is ahead on six named cells and behind on two inside their spreads, sums to `+3.0` percent of the eleven cells' wall against `A`'s `+2.1`, and its worst reading (`dll100.l9` mt8, -1.1 percent) is that cell's makespan placement band, not the hint. `A` is refused on the measurement as well as its arithmetic: it drops the walk's fault on the ramp-grown emissions to buy the ramp fault, which reads out as the only form that loses the level-6 prose cell that owns the deficit. The landed form is one `if step > 1 && pos + step + hash_read <= end` around the added pair, so a disarmed or un-grown ramp pays nothing, and the frames are byte-identical by construction.
+
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-rp/build cargo build --release -j 4 -p zstdx-bench` for the landed tree, `.../build-base`, `.../build-a` and `.../build-b` for the base commit and the two forms (the arms' patches are `state-a.patch` and the landed diff), `.../build-census` with `--features scan_census` for the counters, then `zstdx-bench prof enc 6 1` and `prof enc 9 1` on `bench/corpus/<shape>.raw`. Wall: `.../r147-rp/rot.sh` rotates `base`, `a` and `b` through the three positions over six rounds with one `flock -x` hold per round (`run3.sh`: `matrix --mode enc-st --full-ladder --level 3,6,9 --shape json,text,textreal,jsonreal --file bench/big/dll100.raw --parallel 1 --budget-ms 120`, `matrix --mode enc-stream --no-mt --full-ladder --level 6,9 --shape text,textreal --parallel 1 --budget-ms 120` and `matrix --mode enc-mt --mt-grid --full-ladder --level 9 --file bench/big/dll100.raw --mt-workers 8 --parallel 1 --budget-ms 120`), aggregating with `agg.py base,a,b 6`. Byte gate: `dump <dir> --all-levels --parallel 2` (98 frames) and `dump <dir> --stream --all-levels --parallel 2` (392 frames) `diff -r` empty against the base binary at `c0328c74`.
+
+Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
 
 ## Content-adaptive block boundaries (R147)
 

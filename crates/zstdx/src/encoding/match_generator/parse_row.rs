@@ -727,6 +727,16 @@ impl MatchGeneratorDriver {
             if end - pos > hash_read {
                 let hn = row_hash_at(win, idx + 1, hash_log, ROW_LOG, width);
                 row_prefetch::<ROW_LOG>(tables, hn);
+                // A store-gate miss steps `1 + miss>>2` positions, so once
+                // the ramp has grown the next scan position is `pos + step`
+                // and the walk's `pos + 1` is not its only consumer. The
+                // gate's outcome is unknown here, so both rows are faulted;
+                // an emit leaves the ramp target wasted.
+                let step = 1 + ((miss_count + 1) >> 2).min(255);
+                if step > 1 && pos + step as u64 + hash_read <= end {
+                    let hs = row_hash_at(win, idx + step, hash_log, ROW_LOG, width);
+                    row_prefetch::<ROW_LOG>(tables, hs);
+                }
             }
             // Row search from the full hash, called directly at both sites (the
             // chain loop's chain_search discipline: an outlined search pays its
@@ -856,6 +866,8 @@ impl MatchGeneratorDriver {
                 pos += step;
                 continue $restart;
             }
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowSpecRampEmit, (miss_count >= 3) as u64);
             miss_count = 0;
 
             // Lazy evaluation: the chain loop's literal-aware alternating

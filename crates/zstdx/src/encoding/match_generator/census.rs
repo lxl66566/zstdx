@@ -132,9 +132,14 @@ pub enum Ev {
     /// Loop iterations that missed the store gate and stepped one position,
     /// so the speculated `pos + 1` position is the next scan position.
     RowSpecStep1,
-    /// Loop iterations that missed the store gate and stepped further, so no
-    /// row was faulted for the next scan position.
+    /// Loop iterations that missed the store gate and stepped further, so the
+    /// shipped `pos + 1` fault does not name the next scan position; a fault
+    /// aimed at the ramp step (`pos + step`) would.
     RowSpecStepN,
+    /// Loop iterations whose store-gate ramp step is already past one at the
+    /// loop top, i.e. the iterations a ramp-target fault would cover, that
+    /// then passed the store gate: the ramp fault is wasted there.
+    RowSpecRampEmit,
     /// DUBT searches entered.
     DubtSearches,
     /// DUBT batch-sort descents (one per unsorted-chain candidate).
@@ -352,13 +357,17 @@ pub fn report() {
     let spec_lazy = get(Ev::RowSpecLazy);
     let spec_step1 = get(Ev::RowSpecStep1);
     let spec_stepn = get(Ev::RowSpecStepN);
+    let spec_ramp_emit = get(Ev::RowSpecRampEmit);
     std::println!(
-        "census spec: steps={} used={:.3} lazy={:.3} step1={:.3} gone={:.3}",
+        "census spec: steps={} used={:.3} lazy={:.3} step1={:.3} gone={:.3} ramp={:.3} \
+         ramp_emit={:.3}",
         get(Ev::RowSteps),
         (spec_lazy + spec_step1) as f64 / row_steps as f64,
         spec_lazy as f64 / row_steps as f64,
         spec_step1 as f64 / row_steps as f64,
         spec_stepn as f64 / row_steps as f64,
+        (spec_stepn + spec_ramp_emit) as f64 / row_steps as f64,
+        spec_ramp_emit as f64 / (spec_stepn + spec_ramp_emit).max(1) as f64,
     );
     let dubt_searches = get(Ev::DubtSearches).max(1);
     let site_mean = |site: CmpSite| -> (f64, f64) {
