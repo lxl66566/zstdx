@@ -1062,3 +1062,169 @@ The FFI audit landes the `zstd.h`-against-exports inventory per family: 139 expo
 ### Gate (2026-12-08, R134)
 
 All five lanes merged linearly at `312e88a4`; suites read 648 debug, 643 release, 353 no-default-features and 648 paranoid, all zero failures, with `mtcheck` ALL OK over `bench/corpus` and `bench/big`, `corrupt` 64 rounds clean, and `parity --cases 2000 --mt 2,4,8` PARITY OK with 0 hard divergences. Byte identity against `fea68bb5`: `json`, `skewed` and `zeros` read 6/6 bulk frames identical at every ladder level and the two synthetic shapes whose frames move are the landed tree-domain rule's own cells, with the round's moved-frame record carried by lane 1's dumps (textreal.l13 bulk and its four streaming twins, plus the +4 B and +35 B MT text cells). Two corpus facts the gate established and the record now carries: `bench/corpus/text.raw` is built from this repository's own sources, so it changes with every source commit and cannot be compared across builds at all, and `random.raw` also differs across worktrees at the same script; a comparison of text or random frames between two trees is therefore meaningless, and only the same-binary flip and same-corpus sweeps can price them. The ratio sweep on a freshly generated corpus reads +4.02 percent geo-mean in 255.6 s at parallel 2, matching lane 3's reconciled figure.
+
+## R135 structural roadmap
+
+This round converts the recorded wall deficits into absolute seconds per 32 MiB and prices the next three rounds against that ranking. Every cell comes from the 2026-12-09 release pass, `docs/src/dev/bench/matrix.md`, whose `x` column is the precise ratio (`ours_time / zstd_time`) and whose throughput columns are rounded MiB/s. The gap formula is `32 * (x - 1) / zstd_MiB/s`, the exact distance between the two walls at a 32 MiB payload; a positive gap is wall zstdx loses, a negative gap is wall it wins. The precision class keys on the zstd throughput, because that is the rounded column the scale divides by: A at 30 MiB/s or more (at most 3.4 percent from rounding), B at 8 MiB/s or more (at most 13 percent), C below 8 (13 to 50 percent, the full ladder's n=3 cells). Four recorded axes stay out of the seconds ranking and the reason is named per axis. The small-payload table has no 32 MiB cell; its per-call gap would need a fixed-cost extrapolation that the cell does not support. The multi-frame `files` table and the decode MT scaling columns have no libzstd counterpart. The `## Stream ladder` section reports x for its moved cells without a throughput pair, so `textreal.l14` at 1.329 and `dll100.l16` at 1.101 have no denominator; `textreal.l13` is the same cell as the six-tier stream row. Every deficit cell with both throughputs recorded in `docs/src/dev/bench/snapshot.md` and `docs/src/dev/bench/matrix.md` is in the table below, 73 cells.
+
+The three class-C ladder cells own 5,840.0 of the 9,194.6 summed wall gap; the 67 class-A cells own 2,143.2 and the 3 class-B cells 1,211.4. Decode contributes 1.7 ms across its seven deficit cells, so every structural wall left on record is encode-side. The class-A split is best tier 672.9 ms, fast rows 293.3, balanced rows 227.0, opt and ultra rows 141.5, the ladder's class-A cells 806.7 and decode 1.8, and the 3 class-B cells add 1,211.4, all of them textreal.best's two single-thread cells plus dll100.best.stream-st. The best tier owns 1,884.3 of the 9,194.6 once the class-B cells join it, which is 20.5 percent of the summed gap, while the class-A best cells are 31.4 percent of the class-A wall. The ranking's top two entries are one narrow-alphabet shape's rows 16 and 18, and a solo `zstdx-bench prof enc <level> 1 bench/corpus/skewed.raw` run on this worktree, with the frames emitted through `zstdx-bench emitframe --workers 1`, confirms them outside the pass's integer throughputs: `skewed` level 16 reads 7.404 s per 32 MiB at 16,810,627 B, level 18 14.953 s at 16,814,565 B, and level 9 0.019 s at 16,782,193 B. The deep rows on that shape are slower and sparser than row 9, which makes the cell a policy question before it is a codegen question.
+
+### The wall-seconds ranking
+
+| # | cell | section | ours MiB/s | zstd MiB/s | x | gap ms/32 MiB | class |
+|---|---|---|---:|---:|---:|---:|---|
+| 1 | skewed.l16 | ladder | 3 | 4 | 1.5 | 4000.0 | C |
+| 2 | skewed.l18 | ladder | 2 | 2 | 1.09 | 1440.0 | C |
+| 3 | textreal.best stream-st | enc-stream | 9 | 12 | 1.23 | 613.3 | B |
+| 4 | textreal.best | enc-st real | 12 | 15 | 1.27 | 576.0 | B |
+| 5 | json.l18 | ladder | 3 | 4 | 1.05 | 400.0 | C |
+| 6 | dll100.best stream-mt8 | enc-stream | 52 | 83 | 1.59 | 227.5 | A |
+| 7 | jsonreal.best stream-st | enc-stream | 35 | 41 | 1.22 | 171.7 | A |
+| 8 | text.ultra stream-mt8 | enc-stream | 47 | 58 | 1.25 | 137.9 | A |
+| 9 | jsonreal.best | enc-st real | 39 | 46 | 1.16 | 111.3 | A |
+| 10 | dll100.best | enc-st | 34 | 38 | 1.12 | 101.1 | A |
+| 11 | textreal.balanced | enc-st real | 61 | 75 | 1.23 | 98.1 | A |
+| 12 | json.l10 | ladder | 69 | 83 | 1.21 | 81.0 | A |
+| 13 | text.l8 | ladder | 77 | 95 | 1.22 | 74.1 | A |
+| 14 | json.l11 | ladder | 52 | 59 | 1.13 | 70.5 | A |
+| 15 | json.l8 | ladder | 100 | 124 | 1.23 | 59.4 | A |
+| 16 | json.l12 | ladder | 45 | 49 | 1.09 | 58.8 | A |
+| 17 | json.l7 | ladder | 125 | 162 | 1.29 | 57.3 | A |
+| 18 | textreal.fastest | enc-st real | 252 | 453 | 1.79 | 55.8 | A |
+| 19 | text.l7 | ladder | 101 | 122 | 1.2 | 52.5 | A |
+| 20 | textreal.fastest stream-st | enc-stream | 256 | 425 | 1.66 | 49.7 | A |
+| 21 | text.l1 | ladder | 294 | 489 | 1.66 | 43.2 | A |
+| 22 | text.balanced stream-mt8 | enc-stream | 345 | 632 | 1.85 | 43.0 | A |
+| 23 | json.l6 | ladder | 148 | 186 | 1.25 | 43.0 | A |
+| 24 | text.l6 | ladder | 118 | 141 | 1.18 | 40.9 | A |
+| 25 | textreal.balanced stream-st | enc-stream | 60 | 65 | 1.08 | 39.4 | A |
+| 26 | text.fastest | enc-st | 308 | 497 | 1.61 | 39.3 | A |
+| 27 | text.fastest stream-st | enc-stream | 309 | 467 | 1.51 | 34.9 | A |
+| 28 | json.l5 | ladder | 202 | 260 | 1.28 | 34.5 | A |
+| 29 | text.l2 | ladder | 289 | 408 | 1.41 | 32.2 | A |
+| 30 | text.l14 | ladder | 139 | 160 | 1.15 | 30.0 | A |
+| 31 | textreal.balanced stream-mt8 | enc-stream | 117 | 131 | 1.12 | 29.3 | A |
+| 32 | textreal.fastest stream-mt8 | enc-stream | 637 | 1487 | 2.29 | 27.8 | A |
+| 33 | text.best | enc-st | 183 | 212 | 1.16 | 24.2 | A |
+| 34 | text.l13 | ladder | 177 | 204 | 1.15 | 23.5 | A |
+| 35 | dll100.best stream-st | enc-stream | 29 | 29 | 1.02 | 22.1 | B |
+| 36 | text.best stream-st | enc-stream | 169 | 189 | 1.13 | 22.0 | A |
+| 37 | text.l15 | ladder | 123 | 133 | 1.08 | 19.2 | A |
+| 38 | text.l5 | ladder | 174 | 195 | 1.11 | 18.1 | A |
+| 39 | skewed.l4 | ladder | 147 | 161 | 1.09 | 17.9 | A |
+| 40 | dll100.fastest stream-mt8 | enc-stream | 932 | 1825 | 1.96 | 16.8 | A |
+| 41 | text.best stream-mt8 | enc-stream | 156 | 168 | 1.08 | 15.2 | A |
+| 42 | skewed.l3 | ladder | 204 | 220 | 1.07 | 10.2 | A |
+| 43 | jsonreal.fastest stream-mt8 | enc-stream | 1179 | 1857 | 1.58 | 10.0 | A |
+| 44 | dll100.balanced stream-mt8 | enc-stream | 182 | 194 | 1.06 | 9.9 | A |
+| 45 | json.fastest | enc-st | 671 | 830 | 1.23 | 8.9 | A |
+| 46 | json.l1 | ladder | 661 | 807 | 1.22 | 8.7 | A |
+| 47 | json.l2 | ladder | 525 | 613 | 1.16 | 8.4 | A |
+| 48 | jsonreal.fastest | enc-st real | 866 | 1122 | 1.29 | 8.3 | A |
+| 49 | skewed.fast | enc-st | 209 | 220 | 1.05 | 7.3 | A |
+| 50 | jsonreal.fastest stream-st | enc-stream | 822 | 1006 | 1.22 | 7.0 | A |
+| 51 | json.fastest stream-st | enc-stream | 650 | 748 | 1.15 | 6.4 | A |
+| 52 | jsonreal.fast | enc-st real | 751 | 857 | 1.14 | 5.2 | A |
+| 53 | textreal.fast | enc-st real | 247 | 259 | 1.04 | 4.9 | A |
+| 54 | json.l3 | ladder | 432 | 461 | 1.07 | 4.9 | A |
+| 55 | text.l11 | ladder | 449 | 481 | 1.07 | 4.7 | A |
+| 56 | text.fastest | enc-mt | 1917 | 2567 | 1.36 | 4.5 | A |
+| 57 | text.balanced | enc-mt | 608 | 661 | 1.09 | 4.4 | A |
+| 58 | text.l3 | ladder | 325 | 340 | 1.04 | 3.8 | A |
+| 59 | json.l4 | ladder | 403 | 425 | 1.05 | 3.8 | A |
+| 60 | text.l10 | ladder | 577 | 618 | 1.07 | 3.6 | A |
+| 61 | text.opt stream-mt8 | enc-stream | 88 | 90 | 1.01 | 3.6 | A |
+| 62 | json.fast | enc-st | 446 | 469 | 1.05 | 3.4 | A |
+| 63 | text.l4 | ladder | 312 | 326 | 1.03 | 2.9 | A |
+| 64 | text.balanced | enc-mt | 623 | 664 | 1.06 | 2.9 | A |
+| 65 | text.fast | enc-st | 335 | 346 | 1.03 | 2.8 | A |
+| 66 | dll100.zst1 stream | dec-st | 1437 | 1469 | 1.02 | 0.4 | A |
+| 67 | skewed.zst19 bulk | dec-st | 2857 | 2972 | 1.04 | 0.4 | A |
+| 68 | json.fastest | enc-mt | 3873 | 3955 | 1.04 | 0.3 | A |
+| 69 | jsonreal.zst1 stream | dec-st real | 2841 | 2897 | 1.02 | 0.2 | A |
+| 70 | dll100.zst1 stream | dec-st real | 1445 | 1459 | 1.01 | 0.2 | A |
+| 71 | dll100.zst1 bulk | dec-st real | 1500 | 1523 | 1.01 | 0.2 | A |
+| 72 | jsonreal.zst1 bulk | dec-st real | 2936 | 2964 | 1.01 | 0.1 | A |
+| 73 | jsonreal.zst9 stream | dec-st real | 3109 | 3142 | 1.01 | 0.1 | A |
+
+The wins use the same axis and show what the ranking protects. The largest class-A wins are `skewed.l11` at 1,689 against 32 MiB/s (-990 ms), `skewed.l10` at 1,560 against 55 (-564), `json.best.stream-mt8` at 363 against 52 (-523), `json.best` at 78 against 36 (-480), `skewed.l9` at 1,745 against 71 (-433), `skewed.balanced` at 1,826 against 73 (-421), `random.l14` at 2,059 against 79 (-393) and `skewed.l8` at 1,714 against 80 (-384), all `docs/src/dev/bench/matrix.md`. The full ladder's class-C rows carry the largest signed gaps in both directions; among the class-A and class-B cells the list above is the largest set of wins. One ladder row either wins or loses by seconds on 32 MiB, and the level mapping, not the per-step body, sets the sign.
+
+### The two named unwalked areas
+
+An encode-side content-adaptive effort budget has been walked in three forms and the registry is specific. R79's per-block adaptive attempts budget measured a real oracle headroom inside the row search and then failed every observable statistic as a predictor (correlations 0.01 to 0.41, six-feature out-of-sample R2 0.001 to 0.146), `docs/src/dev/negative/matchers.md` `### Per-block adaptive attempts budgets`. Per-block measured price seeding failed the opt rows at the size gate (+0.07 to +3.96 percent on the cells it was meant to improve), `docs/src/dev/negative/matchers.md` `### Per-block measured price seeding`, and the parse-statistic gates for the dense body failed because no parse statistic separates text from json, `docs/src/dev/negative/matchers.md` `### Parse-statistic gates for dense mode`. The form that remains unpriced is the two-row escalation below: a cheap row runs first and its own emission decides whether the deep row runs. It does not predict the deep winner from a head statistic, so R79's predictor wall does not bind it. The block-level variant is closed by this lane's own no-per-block-row-mixing rule regardless of its price.
+
+The decode-side instruction-stream prefetch is already priced, and the record carries two measurements beyond the R129 program-order rejection. The same-thread description-ahead form was built on the one-shot flat slice path and reads jsonreal.zst3 3091 to 3014.5 MiB/s, json.zst3 2071 to 2017 and textreal.zst3 1646.5 to 1618, -1.7 to -2.6 percent with no cell gaining, `docs/src/dev/bench/dec-gap.md` `### The description-ahead prototype` and `docs/src/dev/negative/decoding.md` `### Description-ahead block table prefetch`. The whole-block pipeline was then priced as `### Cross-block software-pipelined rebuild`: the chain's stall share is 4.0 percent of frontend-stall samples and about 10 percent of no-retire-other against 12.6 percent of cycles, so the hideable part is under 1.4 percent of decode cycles; the rest is 24.9M instructions of issue work; the sequence-granularity interleave has to keep the fused loop's register allocation; and an off-thread producer hands 12 KiB of packed slots plus a Huffman table per block across cores, the ownership-transfer class the R130 in-dst zone entry measured negative. The executor owns 69.1 percent of L1-load-miss samples on the jsonreal bulk cell, but the chain is volume-proportional at 0.95 to 1.09 cycles per instruction, so the headroom sits in issue work, `docs/src/dev/bench/dec-gap.md` `## The description-ahead decomposition`. The reopen condition is a form that removes the chain's issue cycles rather than hiding its stalls, or a producer whose tables stay on the consumer's core. No new candidate is filed.
+
+### Candidate census by row
+
+Every mechanism below was checked against `docs/src/dev/negative.md` and its area pages. The closed families named for this lane (whole-structure fastest-scan port, extra tag bits, per-block row mixing, ring widening, sub-block splitting, pooled job outputs, threaded publisher, frame-per-job, batch and ring decode loops, keyed table cache, four-symbol Huffman tier, entropy rebuild fusion, smaller max block size) are absent.
+
+Row 1, the deep ladder rows 16-18. The pass cells are `skewed.l16` 4,000.0 ms and `skewed.l18` 1,440.0 ms, class C, and `json.l18` 400.0 ms. Mechanisms:
+
+1. Two-row effort budget. Run the cheap row first and escalate on its own emission: sequence count, mean match length and literal share are already produced by that pass, and the deep row runs only when the cheap row's coverage leaves at least the bar reachable. Not in the registry; R79 closed the inside-row budget and named the missing content screen, which this form replaces with a measured cheap pass. Beyond libzstd: `ZSTD_getCParams_internal` maps the level to one clevel row and `ZSTD_compressBlock_opt_generic` runs that row for every block, with no second row and no content-adaptive effort class, `/root/programs/fork/zstd/lib/compress/zstd_compress.c` and `lib/compress/zstd_opt.c`. The cheapest measurement is one size table at rows 9, 13 and 16 over the six shapes plus `seqstats` on the row-9 frame of each shape, which prices the selector before any build. The ceiling is the measured wall of the clamped cells: 7,385 ms recovered on `skewed.l16` (7.404 s to 0.019 s) and 14,934 ms on `skewed.l18` (14.953 s to 0.019 s), against 28,434 B and 32,372 B denser at row 9; the pass's two cells close 5,440 ms of the libzstd gap. The escalation cost is the cheap pass, 0.019 s on this shape; the deep cells pay it as a fraction of their own wall. The first form is the bulk entry, where the frame is a returned buffer and the cheaper result can be selected; the stream cores cannot rewind a source, so they need a bounded head pre-pass or stay out of the first build.
+
+2. Head-verdict effort class. Resolve an effort class beside `BtDomain` from the 8 KiB alphabet sample the far screens and the storage verdict already read, and send narrow-alphabet frames to the cheap row without the first pass. This is the R79 predictor shape and the registry does not carry a passing statistic for it; the head sample is microseconds, so the measurement is the same six-shape table with the head's distinct count and zero-run share as the candidate predictors. The ceiling is the same 22.319 s per 32 MiB. Zeros is the counterexample that keeps this form honest: its row 16 reads 44,622 MiB/s against row 9's 31,422, so an alphabet-only verdict would regress the cell. Risk high.
+
+3. Level remap for the deep rows. The compat level anchor already exists as an open decision, `todograph show 37`, and libzstd's own ladder inverts on several shapes, so mapping numeric levels 16-22 onto the cheap row on a narrow-alphabet frame is a compat decision with zero new machinery. The ceiling is 22.319 s per 32 MiB on the two cells and the denser row-9 bytes. This is the operator's, not a lane's.
+
+Row 2, the best tier's real single-thread cells: `textreal.best` 576.0 ms bulk and 613.3 ms stream, `jsonreal.best` 111.3 and 171.7, `dll100.best` 101.1 and 22.1. Mechanisms:
+
+1. The descent body, owned by lane r135-b and `todograph show tree-row-descent-codegen`. R133 priced the body at 0.637 s of textreal's 2.162 s pre-R134 gap and R134 removed the domain's 1.525 s, so the remaining 0.644 s cell gap matches the body term. The accounted units are 15.60G against 10.94G whole-encode instructions on textreal, 94.7 percent of cycles in the two finders, 349.3M compare-primitive instructions and 1,348.5M `dubt.rs` instructions after the R132 landing, `docs/src/dev/perf/matchers.md` `### The Best tier's cell-scale gap: the tree domain, not the body (R133)` and `### The tree descent's entry-domain admission (R132)`. The form is a step body that removes issue cycles at pinned events; R133 read the cell as a miss-latency domain over a volume-parity body, and jsonreal's body already runs 13 percent ahead at matched geometry. The cheapest measurement is the cell-scale `perf stat` plus callgrind split the R133 lane used, then a wall A/B at 32 MiB. The ceiling is 637 ms per 32 MiB on textreal and 0 on jsonreal.
+
+2. The jsonreal tree-domain trade, filed as `r135-jsonreal-tree-domain-trade`. R134 kept jsonreal on `Far` by design; the 4 MiB class reads 0.752 and 3,011,620 B against 1.000 and 2,749,265 B, so 171.7 ms and 111.3 ms of wall for 9.93 density points, `docs/src/dev/perf/matchers.md` `### The Best tier's tree domain as a per-frame decision (R134)`. Beyond libzstd: the 128 MiB ring is this tree's extension over libzstd's 16 MiB `chainTable`, so the trade has no C counterpart. The cheapest measurement is the existing head statistic; it already reads jsonreal 10.65 percent against textreal 0.34 and text 0.88, so the class is resolvable today. The ceiling is 283.0 ms per 32 MiB on jsonreal.best and the cost is 9.93 percent.
+
+3. The Best stream-ST copy chain. The streaming cells trail the bulk cells by the same 3 MiB/s on both sides (textreal 12 to 9 and libzstd 15 to 12), so the larger seconds come from the slower denominator, and every copy deletion is bounded at stock. The copy chain at L13 reads 3.01 bytes per input byte and 9.1 percent memmove share, and every deletion form is bounded at stock, `docs/src/dev/perf/mt-stream.md` `## Later stream scheduling`. No candidate.
+
+Row 3, the deep streaming-MT cells: `dll100.best.stream-mt8` 227.5 ms, `text.ultra.stream-mt8` 137.9 ms and `text.best.stream-mt8` 15.2. Mechanisms:
+
+1. Per-job span decomposition, filed as `r135-deep-stream-mt-decomposition`. The pass has no per-job split for these rows; `jobdecomp --pledge` and `--hint` exist and the field shape's split is the template. The ceiling is the cell gap in wall share, 227.5 and 137.9 ms, until the split says which component owns it. Beyond libzstd: libzstd's job size is level-only (`ZSTDMT_computeTargetJobLog`), so a job-boundary lever here has no C counterpart to port, `/root/programs/fork/zstd/lib/compress/zstdmt_compress.c`.
+
+2. Per-job strip ingest and LDM. The field l9 open grid prices the strip-scale LDM ingest at 69.2 ms of a 338.5 ms job, 37.0 percent of summed job time, and deleting it moves the wall by 1.0 percent because the caller thread is the wall, `docs/src/dev/perf/mt-stream.md` `### The open stream's strip-scale LDM ingest is not a wall lever`, with the row open as `todograph show 33`. The deep-row question is whether their job sum reaches the wall; that is the same decomposition. The ceiling is bounded by the job-time share, unmeasured.
+
+3. Ultra boundary state. `Ultra boundary statistics` landed the per-job `opt_state` reset seed and prices it at about 104 KiB of the 85 KiB mt-versus-st ratio loss at four 8 MiB jobs, `docs/src/dev/perf/mt-stream.md` `### Ultra boundary statistics`. The wall side is unmeasured and the ratio side already landed, so a new round starts from the decomposition.
+
+Row 4, the balanced cells: `textreal.balanced` 98.1 ms bulk, 39.4 stream and 29.3 at mt8, `text.balanced.stream-mt8` 43.0. Mechanisms:
+
+1. The shared strip build, `todograph show mt-shared-strip-cost`. R132 prices the text armed wall at 34.2 ms against 30.3 disarmed, split as a 20.4 ms calling-thread union build (60 percent) plus the adopters' clone, ingest, gate and replay, and the pre-wait split landed text.balanced.mt8 958 to 1024 MiB/s, `docs/src/dev/perf/mt-stream.md` `### The shared strip's adopter decomposition and its pre-wait split`. The row-lane parallel build is falsified: the serial fill's random-row insert stream is an aggregate memory cost, 17.1 ms at one writer against 46.2 at four, `docs/src/dev/negative/mt-stream.md`. The cheapest measurement is `jobdecomp` on the armed and disarmed cells; the ceiling is 43.0 ms on text.balanced.mt8 and the build's 20.4 ms is the upper bound.
+
+2. The stream-side storage substitution, `todograph show 42`. The bulk class substitutes the tagged row twin, the stream-MT class does not: textreal.balanced.stream-mt stays at -2.30 percent and jsonreal at +0.89, `docs/src/dev/bench/snapshot.md` `## Real-corpus record`. The wall cell is 29.3 ms on textreal and 0 ms on jsonreal, and the port is bytes-moving. Beyond libzstd: this is the tree's own row substitution, no C counterpart.
+
+3. The balanced real bulk ST cell. R132's head cut landed and R131's per-symbol split reads the row body at or below C per event (392 against 534 Ir per search and 50 against 88 per verified candidate on jsonreal), with the whole-encode excess the cold head that is now cut, `docs/src/dev/perf/matchers.md` `### The balanced row's per-symbol split` and `### The balanced row's cold-start head: priced and cut`. The whole-strategy lighter-row Pareto is falsified, `docs/src/dev/negative/matchers.md` `### Whole-strategy lighter-row Pareto`. Floor.
+
+Row 5, the fastest cells: `textreal.fastest` 55.8 bulk and 49.7 stream plus 27.8 at mt8, `text.fastest` 39.3, 34.9 and 43.0 at mt8, `jsonreal.fastest` 8.3, 7.0 and 10.0, `json.fastest` 8.9 and 6.4, `dll100.fastest.stream-mt8` 16.8. Mechanisms:
+
+1. The scan spine, owned by lane r135-a. Textreal carries 455.5M spine instructions and 12.66M mispredicts at 10.37M probed positions, `docs/src/dev/research.md` `### Lane C: the fastest row's real cells, event volume at shape-invariant prices`. The whole-structure port is falsified at the census's own price (3.1 to 3.4x libzstd's instructions per position once extends are excluded, the excess spread over the spine, the core arithmetic and the hash and emit blocks), `docs/src/dev/negative/matchers.md` `### The fastest scan whole-structure port`, and the real-text geometry sweep closed the arrangement axis at 2 bytes per wall point on textreal and 4.4 on jsonreal, `research.md` R130.
+
+2. The covered fill. It carries 175.3M of textreal's whole-encode excess, the insert count is the density the ratio buys, and `insert_covered` is uop-volume-bound at 9 to 14 instructions per insert; thinning policies cost size, `docs/src/dev/bench/enc-dll-gap.md` `## Where the gap comes from`. Closed.
+
+3. Event volume. Textreal probes 10.37M positions and inserts 12.71M covered positions against jsonreal's 2.91M and 5.29M for the same bytes, `research.md` R133 Lane C. That is the content's density, and the parser has no lever over it. Floor.
+
+### Ranked candidate set
+
+The score divides the recoverable wall per 32 MiB by a risk weight: 1 for a priced form with a measured selector, 2 for a form whose mechanism is measured but whose selector or share is not, 3 for a form that re-rolls a saturated loop or spends ratio. Ceilings for the undecomposed MT rows are their whole cell gap, so their scores are upper bounds.
+
+| # | candidate | row | registry | cheapest measurement | ceiling | risk | score | owner |
+|---|---|---|---|---|---:|---:|---:|---|
+| 1 | Two-row effort budget | deep ladder 16-18 | new; R79 closed the inside-row budget; the per-block row-mixing form is closed by this lane's rules | six-shape size table at rows 9/13/16 plus `seqstats` on the row-9 frames | 22,319 ms recovered on the two skewed cells, 28,434 and 32,372 B denser, 5,440 ms of the pass gap | 2 | 11,160 | free |
+| 2 | Tree descent body | best tier real ST | open `tree-row-descent-codegen` | cell-scale `perf stat` plus callgrind split, then 32 MiB wall A/B | 637 ms and 15.60G against 10.94G Ir, 349.3M compare and 1,348.5M `dubt.rs` instruction lines at pinned events | 3 | 212 | r135-b |
+| 3 | Deep streaming-MT decomposition | dll100.best, text.ultra MT8 | no split on record | `jobdecomp --pledge` and `--hint` at rows 13/19, w8/w16 | 227.5 and 137.9 ms cell gaps, the per-job fixed share is the verdict | 2 | 114 | free, adjacent r135-d |
+| 4 | Ultra boundary wall split | text.ultra MT8 | ratio landed, wall unmeasured | the same `jobdecomp` run at row 19 | 137.9 ms; 104 KiB of the 85 KiB ratio loss at four 8 MiB jobs | 2 | 69 | free, adjacent r135-d |
+| 5 | jsonreal tree-domain trade | jsonreal.best ST/stream | priced, operator-owned | the landed head statistic, already in the tree | 283.0 ms per 32 MiB for 9.93 density points | 3 | 57 | operator |
+| 6 | Fastest scan spine | fastest rows | open, owned; whole-structure port and geometry sweep falsified | r135-a's `perf stat` and callgrind split | 133.3 ms on the textreal rows, 455.5M spine Ir and 12.66M mispredicts | 3 | 44 | r135-a |
+| 7 | Balanced stream substitution | textreal.balanced stream MT8 | open item 42 | the existing bulk class against the stream class on the same frame | 29.3 ms; -2.30 percent ratio on textreal | 2 | 15 | free |
+| 8 | Shared strip build | text.balanced MT8 | open `mt-shared-strip-cost`; parallel build falsified | `jobdecomp` armed against disarmed | 43.0 ms; the 20.4 ms build is 60 percent of the armed wall | 3 | 14 | free |
+| 9 | text level-16 bulk-MT ratio | enc-mt ladder rows 13-22 | new; `enc-mt` covers rows 1/3/9 only | `emitframe` at workers 4/8/16 over rows 13-22 | 1,695,727 B against 576,621 B on text at level 16; wall unmeasured | 2 | unscored | free |
+
+Reopen conditions, candidate by candidate:
+
+- Two-row effort budget: a shape where the cheap row leaves at least 1 percent of the deep row's reachable bytes and the deep frame is at least 0.5 percent denser arms the deep row; no separating statistic collapses it to a static narrow-alphabet verdict, and a cheap pass above 2 percent of the escalating cell abandons it.
+- Tree descent body: a per-step form that removes issue cycles at pinned events and shows at least 2 percent textreal.best wall at 32 MiB. A form that only cuts instructions closes against the R133 cycle-to-instruction conversion.
+- Deep streaming-MT decomposition: a per-job fixed share at or above 20 percent of summed job time with the job sum at or above 80 percent of the wall opens a job-boundary lever; a caller-bound split closes the row with its attribution.
+- Ultra boundary wall split: a reset or seed span at or above 5 percent of the cell wall at w8 and w16 opens the row; below it the ratio-only record stands.
+- jsonreal tree-domain trade: an operator bar that accepts at most 9.93 points for at least 1.33x lands the flip; a cheap far-twin statistic without a per-byte pass reopens the predictor question.
+- Fastest scan spine: an event-side form that cuts the 2.25x per-event volume without moving the register allocation; the record has no candidate and r135-a owns the row.
+- Shared strip build: a build form that removes the serialization without moving rows; the row-lane partition and survivors-only two-pass forms are falsified.
+- Balanced stream substitution: the substitution's ratio ledger at -2.30 percent on textreal and +0.89 on jsonreal is the bar; a wall cell that follows the bulk conversion opens it.
+- text level-16 bulk-MT ratio: the size gap reproduces at w8 and w16 and the row's single-threaded reach explains it; a strip floor that recovers the reach without re-keying the frame bytes is the lever.
+
+The ledger carries one entry per candidate that needs one: this lane filed `r135-deep-row-effort-budget`, `r135-deep-stream-mt-decomposition`, `r135-jsonreal-tree-domain-trade` and `r135-text-l16-mt-ratio`, and candidates 2, 5, 6, 7 and 8 ride `tree-row-descent-codegen`, the operator decision 37, lane r135-a's scan row, `mt-shared-strip-cost` and item 42. The three lanes' rows are not candidates for this lane: r135-a owns the fastest scan, r135-b owns the tree rows including the descent body, and r135-d owns the streaming-MT light row, which is adjacent to the deep MT decomposition but not the same cells.

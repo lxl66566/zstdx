@@ -839,11 +839,13 @@ impl LdmState {
             }
         }
         #[cfg(feature = "std")]
-        {
+        if end - base >= PARALLEL_FILL_MIN {
+            // The registration spans the fill, so a concurrently starting fill
+            // sees it and both size their splits from one core budget.
+            // Released on every exit, panic included.
+            let _inflight = FillInFlight::new();
             let lanes = parallel_fill_lanes();
-            if end - base >= PARALLEL_FILL_MIN && lanes > 1 && lease_fill_lanes() {
-                // The guard releases the lease on every exit, panic included.
-                let _held = LaneLeaseHeld;
+            if lanes > 1 {
                 self.fill_parallel(win, win_base, base, end, lanes);
                 return;
             }
@@ -885,9 +887,8 @@ impl LdmState {
     /// `fed` are bit-identical to [`Self::fill_serial`]'s. Deterministic
     /// in the input alone: no lane interleaving reaches the table.
     /// `lanes` is the caller's scheduling choice (the lane count cannot
-    /// move the output); only callers past the parallelism threshold
-    /// may pass more than one, and [`Self::fill`] hands them out through
-    /// the capped [`PARALLEL_FILLS`] lease (see its comment).
+    /// move the output); the lane count comes from
+    /// [`parallel_fill_lanes`].
     #[cfg(feature = "std")]
     fn fill_parallel(&mut self, win: &[u8], win_base: u64, base: u64, end: u64, lanes: usize) {
         debug_assert!(end - base >= MIN_MATCH_LENGTH as u64);
@@ -1355,68 +1356,65 @@ fn scan_lane(
     hits
 }
 
-/// Count of multi-lane fills in flight; [`LdmState::fill`] leases the
-/// lanes to at most [`PARALLEL_FILL_CAP`] of them at a time. The
-/// streaming steady state refills a whole-window strip per job with
-/// every pool worker filling at once (w16 l9 on this box: 16 joiners
-/// spawning 2 helpers each = 48 scanners on 32 cores), where the helpers
-/// displace the other jobs' own fills instead of using idle cores.
-/// Scheduling only: the lane count cannot move the output, so the
-/// lease's race picks a lane count, never a byte.
+/// Fills in flight: [`parallel_fill_lanes`] divides the machine's cores
+/// over them, so a job-start burst's scan lanes stay near the core count.
+/// Relaxed both ways: the counter publishes no memory, it only shapes the
+/// lane decision.
 #[cfg(feature = "std")]
-static PARALLEL_FILLS: AtomicUsize = AtomicUsize::new(0);
+static FILLS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Cap on concurrent multi-lane fills: one. Measured same-binary on the
-/// FFI caller shape (dll400 l9 w16, 2026-11-19): the stock always-lane
-/// fill reads 1759.8 ms medians against 1683.8 at this cap, -4.3
-/// percent frame wall, with caps 0 and 2 inside noise of it and bulk w4
-/// and w2 flat across every cap — the win is entirely the burst
-/// oversubscription standing down, while a lone large-span fill (a
-/// dictionary load, a low-concurrency stream) keeps its lanes.
-#[cfg(feature = "std")]
-const PARALLEL_FILL_CAP: usize = 1;
-
-/// Lease the helper lanes for one fill; `false` means the cap is held
-/// and this fill runs serial. Relaxed both ways: the counter publishes
-/// no memory, it only shapes the lane decision, and a racing overshoot
-/// rolls back so the count never leaks.
-#[cfg(feature = "std")]
-fn lease_fill_lanes() -> bool {
-    if PARALLEL_FILLS.fetch_add(1, Ordering::Relaxed) < PARALLEL_FILL_CAP {
-        return true;
-    }
-    PARALLEL_FILLS.fetch_sub(1, Ordering::Relaxed);
-    false
-}
-
-/// The held lane lease: dropping releases it, so an unwind out of
-/// `fill_parallel` cannot leave the lanes leased forever. Must be bound
-/// (`let _held = ...`) — an unbound temporary would release at the
-/// statement's semicolon, before the fill it guards runs.
+/// One fill's in-flight registration: the count spans the whole fill, so
+/// it must be bound (`let _inflight = ...`) — an unbound temporary would
+/// release at the statement's semicolon, before the fill runs.
 #[cfg(feature = "std")]
 #[must_use]
-struct LaneLeaseHeld;
+struct FillInFlight;
 
 #[cfg(feature = "std")]
-impl Drop for LaneLeaseHeld {
-    fn drop(&mut self) {
-        PARALLEL_FILLS.fetch_sub(1, Ordering::Relaxed);
+impl FillInFlight {
+    fn new() -> Self {
+        FILLS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        Self
     }
 }
 
-/// Lanes a parallel fill spreads its scan over: three while the box has
-/// cores to spare (a captured frame's workers fill at job start, leaving
-/// the encode idle — the scan lanes take the idle half), one otherwise.
-/// Purely a scheduling choice: the split set is position-pure, so the
-/// lane count cannot move the output.
+#[cfg(feature = "std")]
+impl Drop for FillInFlight {
+    fn drop(&mut self) {
+        FILLS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Lanes one fill spreads its scan over: the machine's cores over the fills
+/// running concurrently, minus the inline lane, clamped to
+/// [`PARALLEL_FILL_LANES`]. The streaming steady state refills a whole-window
+/// strip per job with every pool worker filling at once, so a flat lane count
+/// scales the burst's scan threads with the pool width (w16 on this box: 16
+/// joiners spawning 2 helpers each is 48 scanners on 32 cores) and displaces
+/// the other jobs' own fills. Keyed on the concurrent fill count instead, the
+/// burst stays at the core count: one lone fill (a dictionary load) keeps
+/// [`PARALLEL_FILL_LANES`], a w16 burst reads one lane each. Purely a
+/// scheduling choice: the split set is position-pure, so the lane count
+/// cannot move the output.
 #[cfg(feature = "std")]
 fn parallel_fill_lanes() -> usize {
-    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 6) {
-        3
-    } else {
-        1
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZero::get));
+    if cores < 6 {
+        return 1;
     }
+    let inflight = FILLS_IN_FLIGHT.load(Ordering::Relaxed).max(1);
+    (cores / inflight)
+        .saturating_sub(1)
+        .clamp(1, PARALLEL_FILL_LANES)
 }
+
+/// Lanes a lone fill spreads its scan over: three (a captured frame's
+/// workers fill at job start, leaving the encode idle — the scan lanes take
+/// the idle half). Capped: the joiner's insert run stays serial, so a wider
+/// split only shortens the scan it divides.
+#[cfg(feature = "std")]
+const PARALLEL_FILL_LANES: usize = 3;
 
 /// Span floor at which [`LdmState::fill`] takes the parallel scan (see
 /// [`LdmState::fill_parallel`]): the windowed capture's job-start spans
@@ -1782,23 +1780,21 @@ mod tests {
         }
     }
 
-    /// The lease-gated dispatch of [`LdmState::fill`] (the streaming
-    /// jobs' entry) leaves bit-identical tables whichever way the lease
-    /// resolves the lane decision: taken by other fills (this one must
-    /// run serial) and free (this one may take the lanes) both equal a
-    /// continuing [`LdmState::fill_serial`] reference. Both the restart
-    /// entry and the continuation entry span past [`PARALLEL_FILL_MIN`],
-    /// so the lease is queried at each; the continuation is a call
-    /// boundary the segmentation falsification already bounds, and both
-    /// sides take the same boundary, so the comparison is
-    /// like-for-like. The lease state is reached and released only
-    /// through `lease_fill_lanes` and the guard's Drop — a raw counter
-    /// write could erase or wrap a concurrently-running test's lease —
-    /// and nothing asserts the counter's value, which those tests move
-    /// freely.
+    /// The lane-keyed dispatch of [`LdmState::fill`] (the streaming jobs'
+    /// entry) leaves bit-identical tables whatever lane count it resolves:
+    /// the split arm (several lanes) and the serial arm (one, the burst
+    /// holding the core budget) both equal a [`LdmState::fill_serial`]
+    /// reference. Both the restart entry and the continuation entry span
+    /// past [`PARALLEL_FILL_MIN`], so the count is resolved at each; the
+    /// continuation is a call boundary the segmentation falsification
+    /// already bounds, and both sides take the same boundary, so the
+    /// comparison is like-for-like. The in-flight count is moved only
+    /// through [`FillInFlight`]'s registration and Drop — a raw counter
+    /// write could erase or wrap a concurrently-running test's fills — and
+    /// nothing asserts the counter's value, which those tests move freely.
     #[cfg(feature = "std")]
     #[test]
-    fn gated_fill_matches_serial_whatever_the_lease() {
+    fn gated_fill_matches_serial_whatever_the_lane_split() {
         // Two gate-passing fills plus the window margins below `base`
         // and an unaligned tail.
         let mut data = rand_bytes(2 * PARALLEL_FILL_MIN as usize + 256 * 1024, 0x1a7e_5eed);
@@ -1811,43 +1807,44 @@ mod tests {
         let win = &data[win_base as usize..];
         let end = base + PARALLEL_FILL_MIN;
         let end2 = end + PARALLEL_FILL_MIN + 123;
-        for held in [true, false] {
+        for serial in [true, false] {
             let mut gated = LdmState::new(20, 1 << 20);
             gated.restart(base);
             let mut ser = LdmState::new(20, 1 << 20);
             ser.restart(base);
-            // Top the lease up to the cap through the sanctioned API:
-            // the loop's terminal `false` is the proof the cap is held,
-            // and every guard below releases exactly what it took.
-            let mut held_guard = Vec::new();
-            if held {
-                while lease_fill_lanes() {
-                    held_guard.push(LaneLeaseHeld);
+            // Top the in-flight count up to the core budget's serial arm:
+            // the loop's terminal one-lane resolution is the proof the
+            // budget is spent, and every registration below releases
+            // exactly what it took.
+            let mut held = Vec::new();
+            if serial {
+                while parallel_fill_lanes() > 1 {
+                    held.push(FillInFlight::new());
                 }
             }
             gated.fill(win, win_base, base, end);
-            drop(held_guard);
+            drop(held);
             ser.fill_serial(win, win_base, base, end);
             assert!(
                 gated.snapshot().same_as(&ser.snapshot()),
-                "restart entry diverged (lease held: {held})"
+                "restart entry diverged (serial arm: {serial})"
             );
             // Continuation entry: `fed == end`, the non-restart path a
             // mid-stream job's second fill takes, spanning past the
             // gate as well. Both states take the same call boundary
             // before the compare.
-            let mut held_guard = Vec::new();
-            if held {
-                while lease_fill_lanes() {
-                    held_guard.push(LaneLeaseHeld);
+            let mut held = Vec::new();
+            if serial {
+                while parallel_fill_lanes() > 1 {
+                    held.push(FillInFlight::new());
                 }
             }
             gated.fill(win, win_base, end, end2);
-            drop(held_guard);
+            drop(held);
             ser.fill_serial(win, win_base, end, end2);
             assert!(
                 gated.snapshot().same_as(&ser.snapshot()),
-                "continuation diverged (lease held: {held})"
+                "continuation diverged (serial arm: {serial})"
             );
             assert_eq!(gated.fed, ser.fed);
             assert_eq!(gated.rolling, ser.rolling);
