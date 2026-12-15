@@ -442,6 +442,42 @@ The stream gains stay inside the 2 percent band, and the bulk cells that carry t
 
 The lane lands no decode change. The branch-stream excess is the one term this round names without a mechanism: it is spread across the executor and the per-block entropy readers in the event samples, and the executor-side part sits in the same fused loop whose every instruction cut has re-rolled placement. Reopening for the band stays the R142/R143 conditions; the added one is a symbol split of the +5.7M branch instructions at a sampling period that resolves the fused loop, then a form that removes branches there without moving the never-wrapped instantiation.
 
+### The R147 literal-loop census: the X2 share is a symbol split
+
+The 2026-12-14 R147 lane read the X2 literal term by shape rather than size, because R146 put the X2 literal loop at 5.88 percent of our cycles against the reference's 1.05, a ratio that would mean a loop-structure difference. The ratio is an attribution artifact. The reference's literal decode is the hand-written amd64 asm pair, `HUF_decompress4X1_usingDTable_internal_fast_asm_loop` and its 4X2 twin, and `perf` leaves those samples in a raw-address bucket (`[unknown]` in `perf script -F ip,sym`): 2.25 percent of cycles resolve into the 4X1 asm loop's range and 2.86 into the 4X2 one's at zst3, 5.1 in total at zst13, against the process's `MMAP2` text base because the `.S` functions carry no line or unwind info at the recorded offsets. R146's 1.05 percent is `HUF_readDTableX2_wksp`, the double-symbol *table build*. Counted whole, the literal decode loops read 6.89 percent of cycles against the reference's 6.68 at zst3, and 5.1 against 5.7 at zst13; the X2 loop alone reads 3.64 percent (2.29 fast plus 1.35 tail) against 3.77 (2.86 asm plus 0.91 wrapper).
+
+The harness is R146's one-side-per-process driver (`dec-driver <zx|ref> <frame> <iters> <pull>`), 64 KiB pulls, no calibration decode, at `/root/programs/fork/zstdx-targets/r146-l/driver`, with the corpus's `jsonreal.zst3` and the generated `jsonreal.zst13`. `perf stat -e cycles:u,instructions:u,branches:u,branch-misses:u` over 20 decodes a side, pinned to one core, per decode (x is zstdx over the reference throughout):
+
+<!-- prettier-ignore -->
+| cell | cycles | x | instructions | x | branches | x | branch misses | x |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 stream | 59.55M | 1.010 | 195.19M | 1.019 | 23.27M | 1.326 | 0.743M | 1.081 |
+
+The reference side reads 58.94M cycles, 191.49M instructions and 17.54M branches, which reproduces R146's own row within a percent. The cycle shares, `perf record -F 6000 -e cycles:u` over 60 decodes a side, ours against the reference: fused executor 57.37 against 62.48 (`ZSTD_decompressSequences_bmi2`), checksum 13.70 against 13.83 (`ZSTD_decompressContinue`), sequence FSE build 5.61 against 4.82, output copy 4.58 against 8.32, wrapped-generation copy 4.48 against none, X1 literal loop 3.25 against 0.51 (`HUF_decompress4X1_usingDTable_internal_fast`), X2 literal loop 2.29 against 0.91, X2 tail 1.35 against none, section table selection 1.81 against none, and the reference's asm loops as the 5.26 `[unknown]` bucket. The literal decode is therefore at parity in cycles and the R146 term is closed.
+
+Branch counts, `callgrind --tool=callgrind --branch-sim=yes` on the same driver at three decodes a side, per decode (the Bc column is executed conditional branches; the hardware event also counts unconditional ones, which is why the whole-process totals differ in scale):
+
+<!-- prettier-ignore -->
+| region | ours Bc | reference Bc | ours Ir | reference Ir |
+|---|---:|---:|---:|---:|
+| fused executor | 15.26M | 12.81M | 128.83M | 128.66M |
+| wrapped match copy | 0.50M | inline in the executor | 4.88M | - |
+| literal X1 loop | 49,800 | 37,461 | 4.99M | 4.26M |
+| literal X2 loop | 44,459 | 83,475 | 7.05M | 7.50M |
+| literal X2 tail | 210,726 | in the X2 wrapper | 1.14M | 0.65M |
+| section table selection | 445,626 | folded into the readers | 2.99M | - |
+| process total excluding libc `memcpy`/`memset` | 19.47M | 15.77M | 193.07M | 188.78M |
+
+The libc `memcpy` loop's simulated branch count (37.6M and 37.3M per decode) sits outside these totals: it is the streaming drain copy and `rep`-style vector decoding inflates its branch simulation.
+
+Per literal block, the literal decode pays 437 branches per X1 section (114 sections) against the reference's 329, and 285 in the X2 fast loop plus 1,351 in the X2 tail against the reference's 535 per X2 section (156 sections). Per long-literal run, the fused executor pays one branch on `ll > 16` and one branch per 16-byte wildcopy trip on both sides, so the literal path inside the executor is symmetric: `copydump` censuses 906,934 literal runs of 1,700,757 bytes, 947,341 literal copy trips and 40,407 wildcopy trips beyond the unconditional first 16 bytes, i.e. the gate is taken on under 4.5 percent of runs and the literal copy reads 947K branches in both loops.
+
+The loop assembly holds the same shape. Our X1 loop decodes 20 symbols per round, five per stream, with four reloads and one conditional back-edge (`jb` from `0x9ae2d` into the unrolled body at `0x9ab60`, 189 instructions per round, with no branch inside a lookup); the reference's `4X1_loop_body` runs about 200 instructions per round with the identical `ja` bottom. Our X2 stretch is the ported `4X2_loop_body` shape, 20 lookups and four reloads behind one `cmp`/`jb`. Both sides branch once per 20 symbols, roughly once per 30 bytes of literals; no branch sits inside a lookup or inside the copy. The literals' end test is the per-sequence gate `i_lit_end > lit_end || o_match_end > oend_w`, two conditional branches, the same position as the reference's `UNLIKELY` trip, and the RLE literal case is one match on the section type per block: `decode_literals` reads 4,961 branches and 48,122 instructions per decode, 0.02 and 0.03 percent of the frame.
+
+The whole-process conditional-branch excess is 3.70M per decode and the literal decode contributes 0.18M of it, 5.0 percent: 49,800 plus 44,459 plus 210,726 against 37,461 plus 83,475. The rest is the fused executor's per-sequence edges (+2.45M, at instruction parity: 128.83M against 128.66M), the streaming-only wrapped copy (+0.50M) and the per-block entropy readers (+1.2M). No form lands: a literal-loop edit is bounded by 5 percent of a 1.010 cycle band, the X2 tail is the largest literal term at 210,726 branches and 1.14M instructions, 0.58 percent of the frame's instructions, so it cannot reach the 2 percent wall band either, and the executor forms stay refused with their records.
+
+Reopening condition: a symbol split that resolves the out-of-line wrapped copy and the fused loop separately on the hardware branch event, then a form that removes executor branches without moving the never-wrapped instantiation's codegen; or a streaming entry that hands the block body over as a slice. The reference's literal loops must be priced through their `[unknown]` sample bucket, never through the table-build symbols.
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

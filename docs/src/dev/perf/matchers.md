@@ -504,7 +504,7 @@ The two prose cells are the row's worst and the record's named reopening target 
 | json | 2,436,815 | 4,873,373 | 1,652,431 | 17.28 | 5,396 B | 14,392 B | 37.5% | 5.41 | 37.7% |
 | text | 3,818,820 | 7,637,640 | 2,417,961 | 11.97 | 23,674 B | 51,612 B | 37.9% | 3.30 | 41.5% |
 
-Probe distance. The admitted candidate sits 26 KiB behind the cursor on textreal and 32 KiB on jsonreal, three times the 32 KiB L1d capacity on the record class and 0.8 of it on prose, and its second position reaches 43 and 93 KiB. The fold's `read8(win, cand)` is therefore the scan's one demand miss stream, one line per admitted probe, and the extend that follows re-reads the same line: R141's 10.5 percent fold-decision cycle share is that latency on the branch input.
+Probe distance. The admitted candidate sits 26 KiB behind the cursor on textreal and 32 KiB on jsonreal, three times the 32 KiB L1d capacity on the record class and 0.8 of it on prose, and its second position reaches 43 and 93 KiB. The fold's `read8(win, cand)` is therefore the scan's one demand miss stream, one line per admitted probe, and the extend that follows re-reads the same line: R141's 10.5 percent fold-decision cycle share is that latency on the branch input. The line is an L1 fill that hits L2 at both positions on both payloads, measured below in [the fold's candidate read](#the-level-1-folds-candidate-read-is-an-l2-hit-r146), so the share is L2 latency and issue pressure rather than a DRAM stall.
 
 Positions with no emit. 76.5 percent of textreal's probed positions and 52.5 percent of jsonreal's produce no sequence, and half the pair iterations (53.3 percent) find nothing at either position. The miss ramp buys almost nothing there: the pair advances 3.81 positions per null pair on textreal, i.e. a mean step of 1.9, because a match-dense parse resets `miss_count` every few positions. The multi-probe geometry sweep's ramp lever (`miss ramp shift 1`: +12.5 percent textreal wall for -5.37 points of level-1 ratio) remains the only knob on that volume and remains a ratio trade.
 
@@ -522,6 +522,70 @@ Literal collection and sequence emission are two passes. `TableEmit::emit` copie
 The per-round base ranges are 672-677 on json and 293-296 on textreal against the form's 636-660 and 287-291, so json and textreal are disjoint in the wrong direction. The mechanism is register pressure: `cand0`, `cand1` and the two `m` words stay live across the repcode block, which holds `pidx`, the two rep words and the seed pointer, and this loop's allocation is the recorded saturated one. The refusal and its reopen condition are in [the matcher negative results](../negative/matchers.md#the-level-1-scans-fold-hoist-r146).
 
 Reproduction. `cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints the census block, whose new line is `census probe: dist0=… dist1=… miss/pair=… step/pair=…` (the step is over all pairs; divide by the null fraction for the null-pair step). The A/B is `matrix --mode enc-st --parallel 1 --budget-ms 200 --shape json,text,jsonreal,textreal --level 1` on the two binaries under the exclusive machine lock, alternating which binary runs first. The hoisted form is `zstdx-targets/r146-f/r146-fastest-fold-hoist.patch` beside `zstdx-bench-hoist`.
+
+### The level-1 emit's two-pass staging (R146)
+
+The census above left the row's emit as the largest named non-scan term: `push_seq_packed` copies every literal run into a staging `Vec<u8>` and pushes one 16-byte `SeqWord`, and `encode_sequences` re-reads both to build the literals section and the bitstream. This pass priced fusing the emission into the scan. The fusion is blocked by the table order and the staging it can delete is 1.8 percent, so it is refused; the mechanism and the refused reshaping are in [the matcher negative results](../negative/matchers.md#the-level-1-emits-two-pass-fusion-r146).
+
+Callgrind self cost per 32 MiB level-1 bulk single-thread encode, `prof enc 1 1` on a release build with debug info (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`):
+
+<!-- prettier-ignore -->
+| 32 MiB level 1 | textreal | text | json | jsonreal |
+|---|---:|---:|---:|---:|
+| cell Ir | 1,605.90M | 1,337.58M | 948.85M | 539.49M |
+| sequences | 2,434,333 | 2,417,961 | 1,652,431 | 901,183 |
+| `encode_sequences` | 199.61M (12.43%) | 198.27M (14.82%) | 135.50M (14.28%) | 73.89M (13.70%) |
+| its Ir per sequence | 82.0 | 82.0 | 82.0 | 82.0 |
+| `pack_seq` in the scan | 43.12M (2.69%) | 38.48M (2.88%) | 30.45M (3.21%) | 16.90M (3.13%) |
+| `choose_tables_fast` | 23.87M (1.49%) | 23.72M (1.77%) | 16.25M (1.71%) | 8.93M (1.65%) |
+| literal and sequence staging | 29.11M (1.81%) | 24.27M (1.81%) | 17.97M (1.89%) | 9.37M (1.74%) |
+
+The post-pass reads 82 instructions per sequence on every payload, i.e. the same body at four different sequence densities, and the staging is the same 1.8 percent of each cell. `perf record` over a twelve-iteration level-1 pass on textreal puts `encode_sequences` at 11.68 percent of cycles and the staging's `memmove` at 0.87, and `perf annotate` inside the symbol reads 19.2 percent of its samples on an instruction with a stack operand, 2.2 percent of the cell.
+
+**The order constraint.** `encode_sequences` seeds the three tANS states from the last sequence and walks backwards, one transition per channel per sequence, and every emitted value is a function of the block's ll, ml and of tables. `choose_tables_fast` selects those tables from the histogram of all of the block's codes, so no per-sequence transition exists before the block's last sequence has been emitted. A scan-time emit would have to fix a table ahead of the block's close and would rewrite the bitstream of every block whose selected mode differs from the guess.
+
+**The code fusion is already landed.** The other form the census named, staging only what the emitter cannot reconstruct, is this tree's current shape: `seq_codes::pack_seq` computes the three wire codes and the merged add-bit payload inside the emit path (2.7 to 3.2 percent of the cells), and the block encoder reads no (ll, ml, of) triples. What it still reads is the packed word, two loads per sequence, 2.4 percent of the post-pass and 0.2 to 0.4 percent of the cell.
+
+**The refused reshaping.** The pass's own stack traffic was the one remaining candidate inside the term: the three epilogue-only `table_size.ilog2()` results sat beside the states in the preheader and stayed live across the loop. Computing them after the loop drops the symbol's stack-operand instructions from 81 to 76 and costs 0.76 percent more instructions per encode (32,343,713,603 against 32,100,332,604 over twenty textreal encodes), because the loop's allocation re-rolls into a larger frame. Refused, patch and binary at `zstdx-targets/r146-s/r146-seqpass-loghoist.patch` and `zstdx-bench-hoistlog`.
+
+Reproduction. The census is `valgrind --tool=callgrind` over `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` with `callgrind_annotate --inclusive=no --threshold=99 --show=Ir`; the symbol rows quote self cost. The cycle and per-instruction shares are `perf record -F 2000` and `perf annotate` over `prof enc 1 12`; instruction counts are `perf stat -e instructions:u` over `prof enc 1 20`, reproducible to 0.01 percent on one binary.
+
+### The level-1 fold's candidate read is an L2 hit (R146)
+
+The census above leaves the candidate load's memory class open: the admitted candidate sits 26,451 B behind the cursor on textreal and 32,350 B on jsonreal, near the 32 KiB L1d, so the distance funds a structural form (a resident near-field slice of the table, a candidate in the head slot, a consumed word) only if the read is a fill. The fold-hoist refusal in [the matcher negative results](../negative/matchers.md#the-level-1-scans-fold-hoist-r146) infers from its loss that both loads are L2 hits; this pass measured it instead. The x axis is the one stated in the census section above: `AbReport::print`'s x is zstdx time over libzstd time, so the row's worst cells, textreal.fastest at x1.541 and text.fastest at x1.478, are deficits, and this pass asks whether memory can move them.
+
+**Method.** `valgrind --tool=cachegrind` over `prof enc 1 1 bench/corpus/<shape>.raw` on the release build with debug info (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`), with the hierarchy set to this box's L1d (`--D1=32768,8,64 --I1=32768,8,64`) and two last levels, `--LL=1048576,16,64` for the 1 MiB L2 and `--LL=33554432,16,64` for the 32 MiB L3, then `cg_annotate --show=Ir,Dr,D1mr,DLmr` for per-source-line attribution. The hardware cross-check is the Zen4 `ls_dmnd_fills_from_sys` group plus `cycles` and `instructions` on the timing binary over `prof enc 1 20` of each payload.
+
+Per-line counts. `m0`/`m1` are the two `(cand == idx) | ((read8(win, cand) ^ v) << FOLD_SHIFT)` lines, one candidate load each per pair iteration; `DLmr` is the last-level read-miss count under the named model.
+
+| 32 MiB level 1 | textreal | jsonreal |
+|---|---:|---:|
+| pairs, positions | 5,187,110, 10,374,220 | 1,453,779, 2,907,302 |
+| `m0` load: Ir / D1mr / L2-model DLmr / L3-model DLmr | 41.08M / 3,625,016 / 91,803 / 0 | 11.20M / 777,043 / 32,582 / 0 |
+| `m1` load: Ir / D1mr / L2-model DLmr / L3-model DLmr | 30.81M / 3,294,327 / 86,091 / 0 | 8.40M / 650,670 / 29,319 / 0 |
+| candidate L1 misses per pair | 1.33 | 0.98 |
+| admitted probes per pair (`hashprobe0` + `hashprobe1`) | 0.456 | 0.535 |
+| `back_extend_len`'s `read8(start-8) ^ read8(cand-8)` | 2.42M reads, D1mr 0, DLmr 0 | 0.84M reads, D1mr 13, DLmr 0 |
+| head-table read `unsafe { *self.ptr.add(h) }` | 10.37M Ir, D1mr 7.73M, DLmr 364 | 2.91M Ir, D1mr 1.81M, DLmr 309 |
+| cell D1 misses per encode, read + write | 25.33M | 7.62M |
+| hardware `ls_dmnd_fills_from_sys` per encode | 25.01M | 7.04M |
+| of which `local_l2` | 24.25M, 97.0% | 6.61M, 93.8% |
+| of which `local_ccx` (L3) | 554K, 2.2% | 275K, 3.9% |
+| of which `dram_io_near` | 213K, 0.85% | 98K, 1.4% |
+
+The model is consistent with the counters: its D1 misses per encode, read plus write, are 25.33M on textreal against 25.01M demand fills and 7.62M on jsonreal against 7.04M.
+
+**Reading.** The candidate read is an L1 miss that hits L2 at both positions on both payloads. Under a 1 MiB last level, 2.5 percent of the position-0 and 2.6 percent of the position-1 misses leave it on textreal and 4.2 and 4.5 percent on jsonreal; under a 32 MiB last level the two candidate lines read **zero** last-level read misses on both payloads, so no candidate load at 26 or 32 KiB reaches DRAM. The hardware split agrees at the whole-cell scale: 94 to 97 percent of all demand fills are served by the local L2 and 0.85 to 1.4 percent by DRAM.
+
+Two structural facts fall out of the per-line counts. The candidate L1-miss stream is larger than the admitted set, 1.33 misses per pair against 0.456 admitted probes on textreal, because `resolve` admits most head entries as in-range and the 6-byte compare then rejects them; the probe distance the census reported is the admitted subset's. And the scan's other random stream, the head-table read, is also an L2 stream, 7.73M L1 misses and 364 last-level misses on textreal.
+
+**The extension behind the candidate re-reads that line and pays nothing.** `back_extend_len`'s word pair ending at the candidate is `read8(win, cand-8)`, which lands in the fold's own line or the line directly before it, and it reads 0 and 13 L1 misses over 2.42M and 0.84M reads with zero last-level misses. The forward `extend_match`'s first word pair is exactly the fold's two loads on the same line, so its misses are line crossings past the candidate's line; its last-level misses, 147,561 on textreal and 368,560 on jsonreal (27.3 and 69.5 percent of the two cells' read misses), cannot come from the hash arm, whose candidate sits 26 to 32 KiB back, so they are the repcode arm's arbitrary offsets and long tails. That is the row's DRAM stream and it has an offset geometry, not a probe-distance one.
+
+**Consume.** The candidate line cannot be consumed rather than reloaded, because nothing behind it reloads the line from memory: the fold's load is the only fill on it and every later read of it is an L1 hit, which is the register-side twin of R143's finding that a second hint on a line the first already has in flight is an L1 access rather than a fill. What is left is the word: `extend_match`'s first comparison is exactly the xor the fold already computed, so an extend seeded with it would skip two L1 loads and its first iteration for 0.456 admitted probes per pair, 2.37M calls on textreal. Its ceiling is the extend asm line's own volume, 46.84M Ir of 1,609.0M, of which the first iteration's two loads and compare, about seven instructions on each of the 2.37M calls, are 1.0 percent of the cell, against the round's 2 percent of wall at the cell's 0.4 exchange rate and the saturated allocation every live-range change re-rolls. No form is built.
+
+**Close.** The distance is not a DRAM miss stream, so the row's memory story on this site is closed: the fold's 10.5 percent cycle share is L2-hit latency and issue pressure that the out-of-order window already covers, which is the fold-hoist loss read from the memory side, and textreal.fastest x1.541 and text.fastest x1.478 keep their deficit in the spine's per-event issue volume. The row's DRAM sits in the repcode extend arm, filed as `r146-fastest-repcode-extend-fill`.
+
+Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-c/dbg RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none" cargo build --release -p zstdx-bench`, then `valgrind --tool=cachegrind --cache-sim=yes --branch-sim=no --D1=32768,8,64 --I1=32768,8,64 --LL=<1048576|33554432>,16,64 --cachegrind-out-file=<out> <bin> prof enc 1 1 bench/corpus/<shape>.raw` and `cg_annotate --show=Ir,Dr,D1mr,DLmr <out>`. The counters are `perf stat -e ls_dmnd_fills_from_sys.all,ls_dmnd_fills_from_sys.local_l2,ls_dmnd_fills_from_sys.local_ccx,ls_dmnd_fills_from_sys.dram_io_near,cycles,instructions <bin> prof enc 1 20 bench/corpus/<shape>.raw`. Outputs are `zstdx-targets/r146-c/cg-l2-<shape>.out` and `cg-l3-<shape>.out` with their `.ann.txt` annotations beside the `build`, `dbg` and `census` target directories.
 ## Fast
 
 ### Tier choice and skeleton
@@ -857,6 +921,42 @@ The ceiling is the read stream, not the compare. The portable body reads 59,812 
 `match_generator::gates::strip_is_uniform` was the same predicate with a second copy of the same AVX-512 body, used by the strategy grid's strip prefill and span gate. Its five call sites and the adopters now call `util::is_uniform`, so one kernel serves the block encoder, the checksum backend and the strip prefill, and the strip's portable fallback moves from a byte-at-a-time loop to the same word batching.
 
 Gates: `dump --all-levels` and `dump --stream --all-levels` at `--parallel 2` from the base binary and the patched one, 70 bulk and 280 streaming frames over the five synthetic shapes and every covered row, both `diff -r` empty.
+
+### The RLE gate's block loop (R146)
+
+R145 left the gate's kernel at six instructions and two branches per 64-byte block, a mask compare plus `kortestw` plus the loop branch, and named the 32 MiB stream as the remaining term: the kernel reads 61,687 MiB/s there against 58,674 at 4 MiB and 59,812 at 256 KiB through the portable body. This lane cut the loop's branch density and priced the round's three memory-side forms on the same cell.
+
+The loop now folds four blocks into one branch. Four 64-byte loads feed four `vpcmpneqd` byte compares, three `kand`s keep the masks in k-registers, and one `ktest`/branch per 256 bytes resolves the group, so the body is about 3.25 instructions per 64 bytes against six, with four independent loads in flight ahead of the branch. The verdict is exact and identical to the portable body's: a mismatch anywhere in the group returns false, and the early exit resolves one 512-byte round late instead of at the first block. A new unit test, `uniform_gate_matches_portable_reference`, plants a mismatch at every 64-byte boundary, group boundary and frame tail across 15 lengths and requires the vector verdict to equal `is_uniform_portable`'s.
+
+Cell medians, six interleaved position-balanced rounds a side of `matrix --mode enc-st --parallel 1 --budget-ms 200`. The table is a throughput ratio, candidate over base, so values above one are faster; the harness's own `x` is the per-round time ratio `a/b` that `AbReport::print` emits, so `x` below one points the same way as a ratio above one, and `matrix`'s `x` is that time ratio against libzstd.
+
+<!-- prettier-ignore -->
+| 32 MiB, cell | base MiB/s | candidate MiB/s | candidate/base |
+|---|---:|---:|---:|
+| zeros.fastest | 57,907 | 61,764 | 1.067 |
+| zeros.fast | 57,521 | 60,960 | 1.060 |
+| zeros.balanced | 33,763 | 35,452 | 1.050 |
+| json.fastest (early-exit control) | 674 | 674 | 1.001 |
+| json.fast | 436 | 439 | 1.008 |
+| json.balanced | 154 | 152 | 0.990 |
+| text.fastest (early-exit control) | 334 | 335 | 1.004 |
+| text.fast | 328 | 329 | 1.002 |
+| text.balanced | 862 | 863 | 1.001 |
+
+Size sweep of the gate path, `prof enc 1 <iters>` over truncated `zeros.raw` payloads pinned to one core, 6 interleaved rounds a side, medians. The gate holds 87.2 percent of a zeros frame's cycles (`perf record -F 3000 -g` over `prof enc 1 300`), so this is the gate's own size response with the frame's other 12.8 percent folded in.
+
+<!-- prettier-ignore -->
+| payload | base MiB/s | candidate MiB/s | candidate/base |
+|---|---:|---:|---:|
+| 256 KiB | 94,414 | 113,440 | 1.202 |
+| 1 MiB | 89,449 | 101,110 | 1.130 |
+| 4 MiB | 95,200 | 111,418 | 1.170 |
+| 16 MiB | 94,198 | 106,598 | 1.132 |
+| 32 MiB | 62,744 | 65,547 | 1.045 |
+
+The scaling loss survives the cut. Between 4 MiB and 32 MiB the candidate loses 41 percent while the in-cache sizes gain 13 to 20 percent, and the residue is the read stream, not the loop. `perf stat` reads one gate pass per 32 MiB frame on both builds: 3.31M instructions, 0.0987 Ir/byte, on the R145 loop and 1.55M, 0.046 Ir/byte, on the landed one, which is each loop's per-byte rate, and the block gate is entered 256 times per frame, one per 128 KiB block, so the per-call prologue is 0.2 percent of the cell. Instructions per byte and L1 load misses per line are identical at 16 and 32 MiB on the same binary, while the 32 MiB frame runs 1.8 times the cycles, so the extra cycles are stalls on the caller's 32 MiB frame buffer and not trip count or pointer arithmetic. An ignored in-crate sweep that scans one reused 32 MiB buffer back to back read the base kernel at 91.5 GiB/s at every size from 256 KiB to 32 MiB, where the base frame path reads 62.7 at 32 MiB: the loop has no size term of its own, and what the frame path adds is the cache state of the frame's own bytes between calls. Three memory-side spellings price that term below.
+
+The refusals are in [negative](../negative/matchers.md#the-rle-gates-memory-side-forms-r146).
 
 ### Frame-start clear and head-load hoist
 

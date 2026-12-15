@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, decode, lever]
 created_at: 2026-12-13T14:43:37.608289528Z
-updated_at: 2026-12-14T08:26:55.177384021Z
+updated_at: 2026-12-14T08:45:00.000000000Z
 ---
 The R142 re-measurement reproduces jsonreal's real-axis deficit in the streaming path alone: bulk straddles parity, all six stream cells trail with no round reversing, `perf stat` reads 6.1 to 6.6 percent more instructions on stream at 0.997 to 1.006 on bulk, and the callgrind split puts the excess in the fused executor's multi-generation instantiation (123.04M against its own bulk loop's 115.32M at zst1, 128.83 against 121.13 at zst3, 112.76 against 106.77 at zst9) while the reference's streaming instantiation is flat against its bulk.
 
@@ -30,3 +30,12 @@ The wrapped-generation copy is reached on 3.2 to 10.5 percent of sequences, so i
 
 Reopen on a symbol split of the +5.7M branch instructions at a period that resolves the fused loop, then a form that removes branches without moving the never-wrapped instantiation's codegen; or on a wall session pricing a wrapped-copy placement whose bulk instructions stay inside the 2 percent band. Tables: docs/src/dev/bench/dec-gap.md '### The R146 streaming attribution: instruction and branch terms'; refusal in docs/src/dev/negative/decoding.md '### The wrapped copy's cold placement is a two-instantiation draw (R146)'.
 The position-balanced `flock -x` session (four alternating rounds a side, 200 ms cells, `--parallel 1`) prices the removal on the wall: stream +0.48, +0.55 and +1.63 percent at jsonreal.zst13, textreal.zst13 and dll100.zst3, all inside the 2 percent band, against bulk +1.59, -2.42 and -4.19 percent, so the form is refused on the wall as well as on the bulk instruction control.
+## R147 outcome: the X2 literal term is a symbol split, the branch excess stays on the executor and the wrapped copy
+
+The 2026-12-14 R147 lane re-read R146's most conspicuous cycle term with matched binaries: the X2 literal loop at 5.88 percent of our frame against the reference's 1.05. The reference's literal decode is the amd64 asm pair, which perf reports as an `[unknown]` raw-address bucket (2.25 percent of cycles in the 4X1 loop's range and 2.86 in the 4X2 one's at zst3, 5.1 in total at zst13), and R146's 1.05 percent is `HUF_readDTableX2_wksp`, the double-symbol table build. Counted whole, the literal decode reads 6.89 percent of our cycles against 6.68 at zst3 and 5.6 against 5.7 at zst13, so the term is at parity and closed.
+
+The branch split at the same cells: `perf stat` per jsonreal.zst3 stream decode reads 23.27M branches against 17.54M (+32.6 percent) at 195.19M against 191.49M instructions (+1.9 percent) and 59.55M against 58.94M cycles (x1.010). Callgrind per decode puts the fused executor at 15.26M against 12.81M Bc at 128.83M against 128.66M Ir, the wrapped copy at 0.50M against inline, the literal X1 loop at 49,800 against 37,461, the X2 loop at 44,459 against 83,475 and the X2 tail at 210,726 against the reference's in-wrapper tail, which is 19.47M against 15.77M for the process once libc `memcpy`'s simulated branches are excluded. The literal paths contribute 0.18M of the 3.70M conditional-branch excess, 5.0 percent; the per-block rates are 437 branches per X1 section against 329 and 1,636 per X2 section against 535, and the executor's literal copy is symmetric at one `ll > 16` branch plus one per 16-byte wildcopy trip over 906,934 runs and 947,341 trips.
+
+No form lands. The literal decode is bounded at 5 percent of a 1.010 cycle band and its largest term at 0.58 percent of the frame's instructions, and the executor forms are refused with the R142, R143, R145 and R146 records. Tables: docs/src/dev/bench/dec-gap.md '### The R147 literal-loop census: the X2 share is a symbol split'; refusal in docs/src/dev/negative/decoding.md '### The X2 literal term is a symbol split (R147)'.
+
+Reopen condition as before, with one pricing rule added: reference literal loops are priced through their `[unknown]` sample bucket, never through the table-build symbols. The remaining split worth a session is the wrapped copy's hardware branch count against the fused loop's: our wrapped copy reads 6.0 percent of the frame's branch samples against the fused loop's 74.9, while the reference folds the wrapped path into its executor's 77.1 percent.

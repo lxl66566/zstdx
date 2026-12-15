@@ -38,7 +38,22 @@ unsafe fn is_uniform_avx512(data: &[u8]) -> bool {
         use core::arch::x86_64::*;
         let pat = _mm512_set1_epi8(data[0] as i8);
         let (blocks, tail) = data.as_chunks::<64>();
-        for b in blocks {
+        // Four blocks per iteration: one branch per 256 bytes and four
+        // independent loads issued before it. AND-ing the masks keeps the
+        // verdict exact; the early exit resolves one 256-byte group late.
+        let (groups, rest) = blocks.as_chunks::<4>();
+        for g in groups {
+            // SAFETY: every `g[i]` is a 64-byte slice of `data`.
+            let m0 = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(g[0].as_ptr().cast()), pat);
+            let m1 = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(g[1].as_ptr().cast()), pat);
+            let m2 = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(g[2].as_ptr().cast()), pat);
+            let m3 = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(g[3].as_ptr().cast()), pat);
+            let m = _kand_mask64(_kand_mask64(m0, m1), _kand_mask64(m2, m3));
+            if m != 0xffff_ffff_ffff_ffff {
+                return false;
+            }
+        }
+        for b in rest {
             // SAFETY: `b` is a 64-byte slice of `data`.
             let v = _mm512_loadu_si512(b.as_ptr().cast());
             if _mm512_cmpeq_epi8_mask(v, pat) != 0xffff_ffff_ffff_ffff {
@@ -148,6 +163,33 @@ mod tests {
         assert_eq!(find_min_size(0xff_ff_ff_ff), 4);
         assert_eq!(find_min_size(0x00ff_ffff_ffff_ffff), 8);
         assert_eq!(find_min_size(0xffff_ffff_ffff_ffff), 8);
+    }
+
+    /// The vector kernel reduces four blocks per iteration and the portable
+    /// body is the semantic reference: every planted mismatch must flip the
+    /// verdict at every length across the group and 64-byte boundaries.
+    #[test]
+    fn uniform_gate_matches_portable_reference() {
+        use super::{is_uniform, is_uniform_portable};
+        for len in [
+            0usize, 1, 2, 63, 64, 65, 127, 128, 191, 192, 255, 256, 257, 320, 513,
+        ] {
+            let mut buf = vec![0xa5u8; len];
+            assert_eq!(
+                is_uniform(&buf),
+                is_uniform_portable(&buf),
+                "uniform at len {len}"
+            );
+            for at in (0..len).filter(|i| *i < 8 || *i % 64 < 4 || len - *i < 4) {
+                buf[at] ^= 1;
+                assert_eq!(
+                    is_uniform(&buf),
+                    is_uniform_portable(&buf),
+                    "len {len} at {at}"
+                );
+                buf[at] ^= 1;
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, st, wall]
 created_at: 2026-12-11T16:44:04.652761878Z
-updated_at: 2026-12-14T08:06:08.682912227Z
+updated_at: 2026-12-14T08:52:39.1545481Z
 ---
 State: target. The prose bodies carry the round's slowest single-threaded cells:
 
@@ -42,4 +42,19 @@ The row's scan now has the three quantities the record lacked ([perf](../docs/sr
 - Literal collection and sequence emission are two passes: 23.4M Ir (1.5 percent of textreal's cell) stages literals and `SeqWord`s, and `encode_sequences` re-reads both at 199.6M Ir (12.4 percent).
 
 Next slice: the priced form, the fold hoisted above the repcode prefilter, reads a loss (json -3.2 percent, textreal -1.7, text -0.7, jsonreal -0.5 over six position-balanced rounds a side) and is refused with its patch and binary at `zstdx-targets/r146-f/r146-fastest-fold-hoist.patch` and `zstdx-bench-hoist`. Reopen the spine with a form that shortens the candidate load's own latency, or with one that removes the second position's probe from a pair whose first position emits.
-R146: census of the probe distance, null positions and the two-pass emit is on the perf page; the fold hoist is refused with numbers. Target unchanged at x1.541 textreal.
+R146: census of the probe distance, null positions and the two-pass emit is on the perf page; the fold hoist is refused with numbers. Target unchanged at x1.541 textreal.## R146 emit-fusion record
+
+Recorded 2026-12-14. The R146 census left the row's two-pass emit as the largest named non-scan term, and this pass closed it: the emission cannot move into the scan (the emitter's tANS states and emitted bits are functions of tables that the block's code histogram selects, so no transition exists before the block's last sequence), the code fusion the census named is already this tree's shape (`pack_seq` runs in the emit path at 2.7 to 3.2 percent of the cells), and the staging the fusion can delete is 1.8 percent of every cell, 0.7 percent of wall at the cell's 0.4 exchange rate. `encode_sequences` reads 12.43 percent of textreal's, 14.82 of text's, 14.28 of json's and 13.70 of jsonreal's instructions, which is 82.0 instructions per sequence on all four payloads.
+
+Refused with numbers: the emission fusion (a format-order constraint), the raw-triple staging (the measured loss direction of the add-bit-packing refusal), the literal streaming (needs a span-consuming literal encoder; the copy it deletes is 23.4M Ir, 1.5 percent), and the post-pass's epilogue-log hoist (drops the symbol's stack-operand instructions 81 to 76 at +0.76 percent instructions, patch `zstdx-targets/r146-s/r146-seqpass-loghoist.patch` beside `zstdx-bench-hoistlog`, base binary `zstdx-bench-base` at 03b99572).
+
+The row's target is unchanged and the emit is closed as a lever: reopening needs a block format whose entropy tables are known before the parse, or a literal encoder that consumes window spans directly. Records: docs/src/dev/perf/matchers.md `### The level-1 emit's two-pass staging (R146)` and docs/src/dev/negative/matchers.md `### The level-1 emit's two-pass fusion (R146)`.
+## R146 candidate-read memory class
+
+Recorded 2026-12-14. The census above called the fold's `read8(win, cand)` the scan's demand-miss stream; this pass measured its memory class, because the distance only arms a structural form if the read is a fill. It is an L2 hit at both positions on both payloads, so the site's memory story is closed and no form is built.
+
+Numbers ([perf](../docs/src/dev/perf/matchers.md#the-level-1-folds-candidate-read-is-an-l2-hit-r146)): cachegrind with this box's hierarchy (D1 32 KiB 8-way, last level at 1 MiB for the L2 and at 32 MiB for the L3) over `prof enc 1 1` reads the two candidate-load lines at 3,625,016 and 3,294,327 L1 misses on textreal and 777,043 and 650,670 on jsonreal, of which only 2.5 to 4.5 percent leave a 1 MiB last level and none leave a 32 MiB one; the hardware `ls_dmnd_fills_from_sys` group reads 97.0 and 93.8 percent of all demand fills from the local L2, 2.2 and 3.9 percent from L3 and 0.85 and 1.4 percent from DRAM. The candidate L1-miss stream is 1.33 and 0.98 per pair against 0.456 and 0.535 admitted probes, because `resolve` admits most head entries and the byte compare then rejects them. The head table, the scan's other random stream, is an L2 stream too at 7.73M L1 misses and 364 last-level misses on textreal.
+
+The extension behind the candidate pays nothing: `back_extend_len`'s word pair at the candidate reads 0 and 13 L1 misses over 2.42M and 0.84M reads and no last-level miss, and `extend_match`'s first word pair is the fold's own line. Consuming the candidate word, i.e. seeding the extend with the fold's xor, has an instruction ceiling of about 1 percent of the cell and is not built.
+
+Refused with numbers, and this prices the reopen arm the fold-hoist entry left open: a resident near-field slice or a head-slot candidate has only L2 latency to remove, which R146's fold-hoist loss already reads as covered by the out-of-order window. Target unchanged at x1.541 textreal and x1.478 text. The row's DRAM read misses sit in the extend loop's repcode arm, 147,561 of 539,130 on textreal and 368,560 of 530,115 on jsonreal under the 32 MiB model, filed as `r146-fastest-repcode-extend-fill`.
