@@ -77,6 +77,15 @@ pub enum Ev {
     CoveredLong,
     /// Block scans entered.
     Blocks,
+    /// Summed window-index distance from the scanning position back to the
+    /// admitted first-position hash candidate.
+    HashDist0,
+    /// Same for the second position.
+    HashDist1,
+    /// Pair iterations that fell through both positions to the miss ramp.
+    MissPairs,
+    /// Summed pair advance in positions (the miss ramp's step included).
+    StepSum,
     /// Marker past the last counted class: `COUNTS` sizes off its
     /// discriminant, so a new variant must land above it and the array
     /// follows at compile time instead of indexing out of bounds at
@@ -140,6 +149,13 @@ pub fn report() {
         get(Ev::CoveredLong) as f64 / get(Ev::CoveredCalls).max(1) as f64,
         get(Ev::RepSeqs) as f64 / seqs as f64,
         get(Ev::OffSeqs) as f64 / seqs as f64,
+    );
+    std::println!(
+        "census probe: dist0={:.1} dist1={:.1} miss/pair={:.3} step/pair={:.2}",
+        get(Ev::HashDist0) as f64 / get(Ev::HashProbe0).max(1) as f64,
+        get(Ev::HashDist1) as f64 / get(Ev::HashProbe1).max(1) as f64,
+        get(Ev::MissPairs) as f64 / pairs as f64,
+        get(Ev::StepSum) as f64 / pairs as f64,
     );
     for c in &COUNTS {
         c.store(0, Ordering::Relaxed);

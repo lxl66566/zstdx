@@ -309,6 +309,7 @@ impl MatchGeneratorDriver {
                 #[cfg(feature = "scan_census")]
                 census::add(census::Ev::InsScan, pair_len);
 
+
                 // Probe the first position. Repcode candidate first (mirrors
                 // zstd's fast strategy: rep[0] only); a repcode match needs
                 // at least one pending literal so of_value 1 stays encodable: with
@@ -522,6 +523,8 @@ impl MatchGeneratorDriver {
                         // bar test.
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::HashProbe0, 1);
+                        #[cfg(feature = "scan_census")]
+                        census::add(census::Ev::HashDist0, (idx0 - cand0) as u64);
                         // Gap bound folded into the extend (the match
                         // starts at `pos`), as above.
                         #[cfg(feature = "scan_census")]
@@ -655,6 +658,8 @@ impl MatchGeneratorDriver {
                     // candidate, so its forward run clears the bar.
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::HashProbe1, 1);
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::HashDist1, (idx1 - cand1) as u64);
                     // Gap bound folded into the extend (the match starts
                     // at `pos1`), as above.
                     #[cfg(feature = "scan_census")]
@@ -727,6 +732,8 @@ impl MatchGeneratorDriver {
             // Fastest +9% size), and skipping is what keeps sparse-match
             // corpora fast.
             miss_count += pair_len as usize;
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::MissPairs, 1);
             let step = 1 + (miss_count >> RAMP_SHIFT).min(255) as u64;
             // Dense-mode miss-run stepping: once a miss run outgrows
             // DENSE_STEP_AFTER bytes, double the pair advance — weak
@@ -740,6 +747,8 @@ impl MatchGeneratorDriver {
                 step
             };
             pos += pair_len * step;
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::StepSum, pair_len * step);
             };
         }
         // One segment per long-distance candidate (plus the final one to

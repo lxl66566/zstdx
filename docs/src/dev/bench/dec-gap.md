@@ -389,6 +389,59 @@ The locked interleaved A/B, twelve position-alternated rounds of six per binary 
 
 Nothing converts. The form removes 48 to 60 percent of the tax, 4.4 instructions per sequence at textreal.zst3 and dll100 and 5.4 at jsonreal.zst1, and cuts 2.2 to 2.9 percent of the streaming frame's instructions, but every bulk instantiation pays 1.9 to 2.8 percent and the wall reads +0.1 to +1.0 percent on nine of the ten stream cells against -0.2 to -2.4 percent on all ten bulk cells, with both sessions agreeing on every sign; the tenth stream cell, dll100.zst3.stream, reads -0.90 then +0.06. The literal-heavy cells' instruction cut does not reach their wall at all: textreal.zst3.stream takes -2.85 percent instructions for +0.13 and +0.27 percent wall, and dll100.zst3.stream -2.22 for -0.90 and +0.06, so the streaming cell on the real axes is not bound by this loop's instruction volume even where the volume is largest. The rebuilt form's bulk-side cost is the same placement draw R143 measured, now with the seven bulk cells of the real axes inside it. The three R142 terms are therefore priced on both real axes and refuse on the same control, and the lane lands no executor change; the diff and the binary it was measured as are `/root/programs/fork/zstdx-targets/r145-d/r145-decstream-rebuilt.patch` and `.../zstdx-bench-cand`, with the base build beside them as `.../zstdx-bench-base`, and the record is in [negative](../negative/decoding.md).
 
+### The R146 streaming attribution: instruction and branch terms
+
+The 2026-12-14 R146 lane priced where jsonreal's 1.3 to 3.6 percent streaming wall sits at instruction and event level, against the same reference the matrix reads: the zstd crate's `stream::read::Decoder` at libzstd 1.6.0 built by zstd-sys with gcc. The harness is a throwaway one-side-per-process driver (`dec-driver <zx|ref> <frame> <iters> <pull>`), no calibration decode on either side, 64 KiB pulls, 20 decodes per process, so `perf stat` counts only the measured decodes. The level-13 frame is generated with `zstd -13` from the same `jsonreal.raw`; the corpus carries only zst1/3/9.
+
+`perf stat -e cycles:u,instructions:u,branches,branch-misses`, per decode:
+
+<!-- prettier-ignore -->
+| cell | cycles | x | instructions | x | IPC | ref IPC | branches | x | branch misses | x |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 stream | 60.33M | 1.022 | 195.19M | 1.019 | 3.24 | 3.24 | 23.46M | 1.323 | 0.767M | 1.084 |
+| jsonreal.zst13 stream | 55.58M | 1.021 | 173.88M | 1.023 | 3.13 | 3.12 | 20.58M | 1.333 | 0.643M | 1.127 |
+
+The reference side reads 59.03M cycles, 191.49M instructions and 17.73M branches at zst3 and 54.44M cycles, 170.02M instructions and 15.44M branches at zst13. The band is therefore instruction-side at parity IPC, not a stall or memory residue: `minor-faults` is 2,231 against 2,230 over the 20 decodes, and the whole +3.7M instruction and +1.3M cycle excess is accounted for by a newly named term. We retire 5.7M more branch instructions per decode, +32 to +33 percent, while retiring 2.0M fewer non-branch instructions, so the net +3.7M is a branch-stream excess. The reference's branch count is not a symbol artifact: the branch-event `perf record` attributes 66.9 percent of its 17.73M to `ZSTD_decompressSequences_bmi2`, where ours splits the same class over the executor (61.0), the FSE build (11.0), the two NCount/weights readers (6.6), the wrapped copy (4.3) and the X2 fill (2.1), consistent with the reference folding those bodies into two symbols. The branch-miss excess, +0.06 and +0.07M, prices at under 1 percent of the frame at the box's miss cost and is not the term.
+
+The cycle shares, `perf record -F 8000 -e cycles:u` over 100 decodes of jsonreal.zst3, ours against the reference:
+
+<!-- prettier-ignore -->
+| region | ours | reference |
+|---|---:|---:|
+| fused executor | 55.79 | 60.00 (`ZSTD_decompressSequences_bmi2`) |
+| checksum absorb | 16.28 | 15.81 (`ZSTD_decompressContinue`) |
+| sequence FSE build | 6.37 | 5.31 |
+| output copy (`__memmove`) | 5.38 | 7.33 |
+| X2 literal loop | 5.88 | 1.05 (`HUF_readDTableX2`) |
+| wrapped-generation match copy | 2.34 | - |
+| section/table readers | 3.88 | 0.72 |
+
+We hold the smaller executor share and pay 2 points less in the output copy, which is the flat-buffer drain against the reference's in-`Continue` hand-off; the rebuild-chain and X2 regions run above the reference's symbol shares, the recorded per-block setup excesses. The `perf record -e instructions:u` shares repeat the split (`execute_decoded_flat_bmi2` 54.45, checksum 15.08, FSE build 5.92, wrapped copy 4.82, X2 loops 7.36, memmove 3.05 against the reference's executor 61.84, `Continue` 13.77, memmove 7.17, FSE build 5.25).
+
+The largest streaming-only instruction term after the executor is the wrapped-generation copy, whose call site is not rare on this shape: it is reached on 3.2 to 10.5 percent of sequences. `copy_wrapped_match` carried `#[cold]`, so the call is placed in `.text.unlikely` and the caller's whole branch is treated as unlikely. Removing the attribute is byte-identical and moves the instruction counts by more than the wall band, but in opposite directions on the two instantiations of the same generic loop:
+
+<!-- prettier-ignore -->
+| frame | stream base | stream form | x | bulk base | bulk form | x |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 | 195.19M | 189.97M | 0.973 | 180.69M | 188.18M | 1.041 |
+| jsonreal.zst13 | 173.88M | 170.31M | 0.980 | 159.70M | 166.21M | 1.041 |
+
+The form removes 5.22M and 3.56M instructions from the stream frame, 2.7 and 2.1 percent, and adds 7.48M and 6.51M to the bulk frame at identical hot-loop source, because the attribute on the out-of-line callee changes the shared generic loop's codegen for both monomorphizations. That is R143's placement draw, not a cheaper copy. A position-balanced `flock -x` session (four alternating rounds a side, 200 ms per cell, `--parallel 1`, the generated zst13 frames plus dll100.zst3; the zst1/3/9 corpus cells were not selected because the driver ran from the target directory) reads the two sides' medians in MiB/s:
+
+<!-- prettier-ignore -->
+| cell | base | form | delta |
+|---|---:|---:|---:|
+| jsonreal.zst13 stream | 3122 | 3137 | +0.48% |
+| textreal.zst13 stream | 1448 | 1456 | +0.55% |
+| dll100.zst3 stream | 1655 | 1682 | +1.63% |
+| jsonreal.zst13 bulk | 2992 | 3040 | +1.59% |
+| textreal.zst13 bulk | 1653 | 1613 | -2.42% |
+| dll100.zst3 bulk | 1729 | 1656 | -4.19% |
+
+The stream gains stay inside the 2 percent band, and the bulk cells that carry the form's +4 percent instruction tax read -2.4 and -4.2 percent, so the form is refused on the wall as well as on its instruction control. The diff and the binary it was measured as are `/root/programs/fork/zstdx-targets/r146-j/r146-j-decwrap-nocold.patch` and `.../zstdx-bench-cand`, with the base build beside them as `.../zstdx-bench-base`.
+
+The lane lands no decode change. The branch-stream excess is the one term this round names without a mechanism: it is spread across the executor and the per-block entropy readers in the event samples, and the executor-side part sits in the same fused loop whose every instruction cut has re-rolled placement. Reopening for the band stays the R142/R143 conditions; the added one is a symbol split of the +5.7M branch instructions at a sampling period that resolves the fused loop, then a form that removes branches there without moving the never-wrapped instantiation.
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

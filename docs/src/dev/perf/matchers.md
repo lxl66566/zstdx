@@ -475,6 +475,53 @@ Cycle shares per instruction, `perf annotate` on the scan body (percent of the w
 Spill traffic is the second owner: 18.55 percent of textreal's and 18.20 percent of text's scan-body samples are instructions with a stack operand, 10.3 and 10.1 percent of the cell. The steady pair reloads five values per iteration: `win.len()` at the forward extend's entry, which is the single hottest reload at 2.76 and 2.69, the window pointer for the fold's candidate read, `lo` and `win_base + max_window` for the resolve's two tests, and `pos`. Four of the five are block constants the loop re-reads because the register file is short, so the fold's decision region pays a reload of `win.len()` on its taken path right behind the two zero tests.
 
 Region cycle shares agree with the instruction split in ordering (percent of the encode): match finder 66.3 and 73.1, of which the fill 11.05 and 17.78, sequence writer 12.3 and 13.6, literal encoder 6.9 and 3.0, far screen 2.35 and 0. The fill's cycle share exceeds its instruction share on text because its rolled loops' trip counts are the shape's own entropy.
+
+### The level-1 scan's null-probe census (R146)
+
+The row's hot path has three closed sides (the probe-fold accept bar, the entry-domain resolve and the word backward extension), and the round before this one closed its region and per-site pricing. R146 asked three questions the record had never answered: how far behind the cursor the probe's candidate sits, how much of the scan hits positions whose probe finds nothing, and whether literal collection and sequence emission are one pass or two. All three are census facts now, and the change they arm was built and priced: the fold hoisted above the repcode prefilter reads a loss.
+
+**Reading the x axis.** `AbReport::print` prints `x = a/b` over the two measured sides and `matrix`'s `enc_st_cell` passes zstdx as A and the zstd crate as B, so every x in this page, in the pass tables and in the todo bodies is zstdx's time divided by libzstd's time: x above 1 is a zstdx deficit and x below 1 a win. The one inverse scale in the docs is the 2026-09-12 CLI curve in `status.md`, which states zstdx throughput as a fraction of libzstd's speed and says so.
+
+Current row, `matrix --mode enc-st --parallel 1 --budget-ms 200 --level 1` at base d1e7bd4d, one lock hold, cell medians:
+
+| Cell | zstdx MiB/s | libzstd MiB/s | x |
+|---|---:|---:|---:|
+| textreal.fastest | 294 | 453 | 1.541 |
+| text.fastest | 337 | 496 | 1.478 |
+| jsonreal.fastest | 914 | 1125 | 1.231 |
+| json.fastest | 678 | 824 | 1.215 |
+| random.fastest | 2317 | 2054 | 0.900 |
+| skewed.fastest | 2779 | 1238 | 0.445 |
+
+The two prose cells are the row's worst and the record's named reopening target (`r139-fastest-prose-st-wall`).
+
+**Census.** Four counter classes (`HashDist0`, `HashDist1`, `MissPairs`, `StepSum`) extend the `scan_census` feature, which no timing build compiles. One `prof enc 1 1` pass per shape, 32 MiB, bulk single-thread, level 1; distances are mean window bytes from the probed position back to the admitted candidate, the null fraction is the share of pair iterations that reach the miss ramp with both positions unemitted, and the step is the pair advance divided by the null pairs.
+
+| Cell | pairs | positions | sequences | mean ML | dist0 | dist1 | null pairs | step per null pair | positions with no emit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| textreal | 5,187,110 | 10,374,220 | 2,434,333 | 9.57 | 26,451 B | 43,072 B | 53.3% | 3.81 | 76.5% |
+| jsonreal | 1,453,779 | 2,907,302 | 901,183 | 34.25 | 32,350 B | 93,369 B | 42.5% | 4.45 | 52.5% |
+| json | 2,436,815 | 4,873,373 | 1,652,431 | 17.28 | 5,396 B | 14,392 B | 37.5% | 5.41 | 37.7% |
+| text | 3,818,820 | 7,637,640 | 2,417,961 | 11.97 | 23,674 B | 51,612 B | 37.9% | 3.30 | 41.5% |
+
+Probe distance. The admitted candidate sits 26 KiB behind the cursor on textreal and 32 KiB on jsonreal, three times the 32 KiB L1d capacity on the record class and 0.8 of it on prose, and its second position reaches 43 and 93 KiB. The fold's `read8(win, cand)` is therefore the scan's one demand miss stream, one line per admitted probe, and the extend that follows re-reads the same line: R141's 10.5 percent fold-decision cycle share is that latency on the branch input.
+
+Positions with no emit. 76.5 percent of textreal's probed positions and 52.5 percent of jsonreal's produce no sequence, and half the pair iterations (53.3 percent) find nothing at either position. The miss ramp buys almost nothing there: the pair advances 3.81 positions per null pair on textreal, i.e. a mean step of 1.9, because a match-dense parse resets `miss_count` every few positions. The multi-probe geometry sweep's ramp lever (`miss ramp shift 1`: +12.5 percent textreal wall for -5.37 points of level-1 ratio) remains the only knob on that volume and remains a ratio trade.
+
+Literal collection and sequence emission are two passes. `TableEmit::emit` copies the pending literal run out of the window into the staging `Vec<u8>` (the `overrun::store_u64` + `publish_len` path for runs of 8 bytes or less, `extend_from_slice` otherwise) and pushes one 16-byte `SeqWord`; `encode_sequences` then re-reads both to build the literals section and the bitstream. The staging half is 23.4M Ir on textreal, 1.5 percent of the cell (18.3M in `alloc::vec`'s literal copy plus 5.1M in libc's `memcpy`), and the reading half is inside `encode_sequences`' 199.6M Ir, 12.4 percent. The row's two-pass literal and sequence staging is 1.5 percent of the cell to delete at best, so it cannot fund the round's bar on its own.
+
+**The change it armed, priced.** The distance row says the fold's two candidate loads are the scan's cache-latency event, so the form resolves and loads both candidates above the repcode prefilter: the ~20 instructions of gate, OR-folded compares and seed probe then execute under the two window loads instead of behind them, at zero instruction count. Byte-identical by construction and by measurement (the four shapes' frame xors equal the base build's), the form reads a loss on every cell: position-balanced interleaved `matrix --mode enc-st --parallel 1 --budget-ms 200 --level 1`, six rounds a side, the two binaries alternating position per round, medians of zstdx MiB/s —
+
+| Cell | base | fold hoisted | delta |
+|---|---:|---:|---:|
+| json.fastest | 676 | 654.5 | -3.2% |
+| text.fastest | 337.5 | 335 | -0.7% |
+| jsonreal.fastest | 906 | 901.5 | -0.5% |
+| textreal.fastest | 295 | 290 | -1.7% |
+
+The per-round base ranges are 672-677 on json and 293-296 on textreal against the form's 636-660 and 287-291, so json and textreal are disjoint in the wrong direction. The mechanism is register pressure: `cand0`, `cand1` and the two `m` words stay live across the repcode block, which holds `pidx`, the two rep words and the seed pointer, and this loop's allocation is the recorded saturated one. The refusal and its reopen condition are in [the matcher negative results](../negative/matchers.md#the-level-1-scans-fold-hoist-r146).
+
+Reproduction. `cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints the census block, whose new line is `census probe: dist0=… dist1=… miss/pair=… step/pair=…` (the step is over all pairs; divide by the null fraction for the null-pair step). The A/B is `matrix --mode enc-st --parallel 1 --budget-ms 200 --shape json,text,jsonreal,textreal --level 1` on the two binaries under the exclusive machine lock, alternating which binary runs first. The hoisted form is `zstdx-targets/r146-f/r146-fastest-fold-hoist.patch` beside `zstdx-bench-hoist`.
 ## Fast
 
 ### Tier choice and skeleton
