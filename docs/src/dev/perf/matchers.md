@@ -4121,3 +4121,36 @@ Callgrind on the 1 MiB `textreal` slice at level 1 reads whole-encode instructio
 The cut converts at about 0.45 percent of wall per percent of instructions on `textreal`. The loop is latency and mispredict bound: its branch misses stay flat at 35.3M on `textreal` while the instruction count falls, and the removed instructions were partly overlapped with the existing stalls.
 
 Bytes are unchanged: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame ladder both diff empty against the pre-change tree.
+
+## Row candidate probe word (R151 lane AA)
+
+The R151 T profile left the row phase-2 beat check at 21.16M Ir. Each candidate compares four bytes at `cand + probe` and `idx + probe`, where `probe = best_len - 3`, so every candidate runs two indexed loads and their address adds.
+
+The candidate loop now carries the probe offset in a window pointer and keeps the incumbent word in a register. Candidate admission is one indexed load at `win + probe + cand` compared against that word. The base and word move only when `extend_match` raises `best_len`: `probe` becomes `best_len - 3`, the base becomes `win + probe`, and the incumbent word reloads at `base + idx`. The block-end break runs before the reload. The compared bytes are unchanged.
+
+The carried word grows `start_matching_row::<4, false, true>` from 0x6914 to 0x6bcf bytes and regresses `dll100.l9` from 0.6052 to 0.6162 s (+1.82 percent) over four pairs. A const `LDM` argument on `row_search` and `row_search_cap` keeps the scalar probe on that instantiation. The other instantiations use the carried word.
+
+Position-balanced interleaved A/B on the final binary, mean seconds per encode:
+
+<!-- prettier-ignore -->
+| cell | pairs | base | candidate | delta |
+|---|---:|---:|---:|---:|
+| textreal.l6 | 4 | 0.3283 | 0.3263 | -0.61% |
+| textreal.l9 | 8 | 0.5254 | 0.5135 | -2.26% |
+| jsonreal.l6 | 2 | 0.1120 | 0.1125 | +0.45% |
+| jsonreal.l9 | 2 | 0.1410 | 0.1380 | -2.13% |
+| text.l6 | 2 | 0.2620 | 0.2605 | -0.57% |
+| text.l9 | 2 | 0.0385 | 0.0355 | -7.79% |
+| skewed.l6 | 2 | 0.0130 | 0.0130 | 0.00% |
+| skewed.l9 | 2 | 0.0265 | 0.0245 | -7.55% |
+| dll100.l6 (100 MiB) | 2 | 0.6045 | 0.6090 | +0.74% |
+| dll100.l9 (100 MiB) | 4 | 0.6242 | 0.6248 | +0.08% |
+| textreal.l1 | 4 | 0.1075 | 0.1072 | -0.23% |
+| textreal.l3 | 4 | 0.1242 | 0.1245 | +0.20% |
+| textreal.l13 | 8 | 2.7076 | 2.6944 | -0.49% |
+
+Level 13 uses eight pairs because the first and second slot of a pair differ by about 3 percent at this encode length. The alternating order cancels that slot effect. The short text and skewed cells quantize to one millisecond, so their percentages carry several percent of timing noise.
+
+`perf stat` on the carried-word build reads instructions 10.4866G to 10.3689G (-1.12 percent) at level 6 and 15.7665G to 15.0094G (-4.80 percent) at level 9 on `textreal`. The final binary keeps the carried-word path for both cells. Branch misses read 40.13M to 40.31M and 66.18M to 66.37M.
+
+Bytes are unchanged: `dump --all-levels --parallel 8` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4 --parallel 8` over the 392-frame stream grid both diff empty against `zstdx-targets/r151-base`. Gates: `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` pass, `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit clean with only the pre-existing warnings, and `cargo fmt --all -- --check` is clean. Reproduction: alternate the two binaries on `prof enc 9 1 bench/corpus/textreal.raw`, `prof enc 6 1 bench/corpus/textreal.raw` and `prof enc 13 1 bench/corpus/textreal.raw`; pin each run to one core.

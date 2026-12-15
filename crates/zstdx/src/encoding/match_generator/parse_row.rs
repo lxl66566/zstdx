@@ -244,7 +244,7 @@ pub(super) fn row_match_mask<const ROW_LOG: u32>(row: *const u32, tag: u8) -> u6
 /// is the insertion head).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn row_search<const ROW_LOG: u32, const RAMPED: bool>(
+pub(super) fn row_search<const ROW_LOG: u32, const RAMPED: bool, const LDM: bool>(
     win: &[u8],
     t: RowHandle,
     pos: WinPos,
@@ -260,15 +260,15 @@ pub(super) fn row_search<const ROW_LOG: u32, const RAMPED: bool>(
     // widths materialize through this compile-time dispatch — each
     // ROW_LOG instantiation carries exactly its row.
     if ROW_LOG >= 6 {
-        row_search_cap::<ROW_LOG, 64, RAMPED>(
+        row_search_cap::<ROW_LOG, 64, RAMPED, LDM>(
             win, t, pos, hash, block_end, attempts, max_window, ramp,
         )
     } else if ROW_LOG >= 5 {
-        row_search_cap::<ROW_LOG, 32, RAMPED>(
+        row_search_cap::<ROW_LOG, 32, RAMPED, LDM>(
             win, t, pos, hash, block_end, attempts, max_window, ramp,
         )
     } else {
-        row_search_cap::<ROW_LOG, 16, RAMPED>(
+        row_search_cap::<ROW_LOG, 16, RAMPED, LDM>(
             win, t, pos, hash, block_end, attempts, max_window, ramp,
         )
     }
@@ -277,7 +277,12 @@ pub(super) fn row_search<const ROW_LOG: u32, const RAMPED: bool>(
 /// [`row_search`]'s body at a fixed candidate-buffer width.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>(
+fn row_search_cap<
+    const ROW_LOG: u32,
+    const CAND_CAP: usize,
+    const RAMPED: bool,
+    const LDM: bool,
+>(
     win: &[u8],
     t: RowHandle,
     pos: WinPos,
@@ -384,37 +389,75 @@ fn row_search_cap<const ROW_LOG: u32, const CAND_CAP: usize, const RAMPED: bool>
     // flight from the phase-1 prefetches).
     let mut best_len = 0usize;
     let mut best_cand = usize::MAX;
-    // The beat-check probe is carried, not recomputed per candidate:
-    // `best_len` only ever jumps from 0 to a first improvement (a
-    // matched read4 at probe 0 guarantees ml >= 4) or between
-    // improvements (ml > best_len >= 4 there), so every probe update is a
-    // plain subtract and the unimproved path keeps the last value.
-    let mut probe = 0usize;
     // SAFETY: phase 1 wrote every slot below `n`, and `MaybeUninit<u32>`
     // shares its layout with `u32`.
     let filled = unsafe { core::slice::from_raw_parts(cands.as_ptr().cast::<u32>(), n) };
-    for &cand in filled {
-        let cand = cand as usize;
-        // Beat-check (the chain walk's "potentially better" read): the 4
-        // bytes ending at best_len+1 reject most tag collisions on one
-        // load. The probe stays inside the block by the same argument as
-        // chain_search (still looping means best_len is short of the
-        // block end).
-        if !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
-            && read4(win, cand + probe) == read4(win, idx + probe)
-        {
-            #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowGates, 1);
-            let ml = extend_match(win, idx, cand);
-            if ml > best_len {
+    // Beat-check (the chain walk's "potentially better" read): the 4 bytes
+    // ending at best_len+1 reject most tag collisions on one load. The probe
+    // stays inside the block by the same argument as chain_search (still
+    // looping means best_len is short of the block end).
+    // The LDM-armed 16-entry row keeps the scalar probe: carrying both the
+    // word and its base extends the live range through phase 1 and measures
+    // slower on the row-heavy cells. The other rows use the carried word.
+    if LDM && ROW_LOG == 4 {
+        let mut probe = 0usize;
+        for &cand in filled {
+            let cand = cand as usize;
+            if !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
+                && read4(win, cand + probe) == read4(win, idx + probe)
+            {
                 #[cfg(feature = "scan_census")]
-                census::add(census::Ev::RowImproves, 1);
-                best_len = ml;
-                best_cand = cand;
-                probe = ml - 3;
-                // Cannot be improved on within this block.
-                if pos_abs + ml as u64 >= block_end {
-                    break;
+                census::add(census::Ev::RowGates, 1);
+                let ml = extend_match(win, idx, cand);
+                if ml > best_len {
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::RowImproves, 1);
+                    best_len = ml;
+                    best_cand = cand;
+                    probe = ml - 3;
+                    // Cannot be improved on within this block.
+                    if pos_abs + ml as u64 >= block_end {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        // The probe's window pointer and the incumbent word at it move only
+        // on an improvement (a matched read4 at probe 0 guarantees ml >= 4,
+        // so every later probe is `best_len - 3`), keeping the hot compare
+        // one indexed candidate load against a register.
+        let win_p = win.as_ptr();
+        // SAFETY: `idx` is the scan position inside the window.
+        let mut probe_word = unsafe { crate::bit_io::load_le32(win_p.add(idx)) };
+        let mut probe_base = win_p;
+        for &cand in filled {
+            let cand = cand as usize;
+            // SAFETY: `probe_base.add(cand)` is the probe's own candidate
+            // word, inside the window by the carried-probe argument.
+            let hit = !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
+                && unsafe { crate::bit_io::load_le32(probe_base.add(cand)) } == probe_word;
+            if hit {
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::RowGates, 1);
+                let ml = extend_match(win, idx, cand);
+                if ml > best_len {
+                    #[cfg(feature = "scan_census")]
+                    census::add(census::Ev::RowImproves, 1);
+                    best_len = ml;
+                    best_cand = cand;
+                    // Cannot be improved on within this block.
+                    if pos_abs + ml as u64 >= block_end {
+                        break;
+                    }
+                    let probe = ml - 3;
+                    // SAFETY: without the break above, `idx + ml` stays short
+                    // of the block end, so `idx + probe + 4` and
+                    // `cand + probe + 4` stay inside the window.
+                    unsafe {
+                        probe_base = win_p.add(probe);
+                        probe_word = crate::bit_io::load_le32(probe_base.add(idx));
+                    }
                 }
             }
         }
@@ -792,7 +835,7 @@ impl MatchGeneratorDriver {
             // chain loop's chain_search discipline: an outlined search pays its
             // calling convention per position, and the closure form was
             // outlined by LLVM).
-            let (mut best_len, mut best_cand) = row_search::<ROW_LOG, RAMPED>(
+            let (mut best_len, mut best_cand) = row_search::<ROW_LOG, RAMPED, LDM>(
                 win,
                 tables,
                 WinPos::new(win_base, pos),
@@ -996,7 +1039,7 @@ impl MatchGeneratorDriver {
                         }
                         // Row search at the stepped position, on the piped
                         // hash above.
-                        let (mut len2, cand2) = row_search::<ROW_LOG, RAMPED>(
+                        let (mut len2, cand2) = row_search::<ROW_LOG, RAMPED, LDM>(
                             win,
                             tables,
                             WinPos::new(win_base, p2),
