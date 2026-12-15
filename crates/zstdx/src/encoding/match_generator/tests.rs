@@ -1,8 +1,9 @@
 use alloc::vec::Vec;
 
 use super::{
-    BtDomain, DeepEffort, LdmArming, MatchGeneratorDriver, RowAttempts, ScanDensity, SmallSrcRow,
-    deep_narrow_head, ldm_min_window, pack_pos, params::BalancedStore, params_for_row, unpack_pos,
+    BtDomain, DeepEffort, LdmArming, MatchGeneratorDriver, OptStripFill, RowAttempts, ScanDensity,
+    SmallSrcRow, deep_narrow_head, ldm_min_window, pack_pos, params::BalancedStore, params_for_row,
+    unpack_pos,
 };
 use crate::{
     encoding::{Matcher, Sequence, reach_probe::ReachChoice},
@@ -675,6 +676,59 @@ fn bt_domain_class_separates_head_classes() {
         short[to..to + 16].copy_from_slice(&twin);
     }
     assert_eq!(bt_domain_class(&short), BtDomain::Dense);
+}
+
+/// The opt rows' MT strip tree-fill bound keys on the frame head's
+/// content-aligned twin density: a tiled head takes the whole ring, a
+/// twinless one keeps the stock half reach. Only row 16 pays the head scan
+/// — the two bounds coincide on row 17 and the ultra rows keep the full
+/// domain — and either verdict resolves to the same fill there.
+#[test]
+#[cfg(feature = "std")]
+fn opt_strip_fill_keys_on_the_head_twin_density() {
+    use super::params::params_for_level;
+
+    let mut state = 0x0123_4567_89ab_cdefu64;
+    let twinless: Vec<u8> = (0..4 << 20)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    // The duplicate sits inside the screen's twinless-opening reject span,
+    // so the verdict reads it the way it reads a tiled frame head.
+    let block = &twinless[..256 << 10];
+    let tiled: Vec<u8> = block.iter().copied().cycle().take(4 << 20).collect();
+
+    let l16 = crate::Level::from_zstd(16);
+    assert_eq!(
+        MatchGeneratorDriver::opt_strip_fill(l16, &twinless),
+        OptStripFill::HalfReach
+    );
+    assert_eq!(
+        MatchGeneratorDriver::opt_strip_fill(l16, &tiled),
+        OptStripFill::Ring
+    );
+    // Rows whose bounds coincide answer the ring without a scan.
+    for lvl in [17, 18, 19, 22] {
+        assert_eq!(
+            MatchGeneratorDriver::opt_strip_fill(crate::Level::from_zstd(lvl), &twinless),
+            OptStripFill::Ring
+        );
+    }
+    // The bounds at the ladder rows: row 16 moves between half its reach
+    // and one ring, row 17's strip is two rings wide so both land on the
+    // ring, and the ultra rows keep the full reach.
+    let tree = |lvl: i32, fill: OptStripFill| {
+        MatchGeneratorDriver::opt_tree_strip(&params_for_level(crate::Level::from_zstd(lvl)), fill)
+    };
+    assert_eq!(tree(16, OptStripFill::Ring), 4 << 20);
+    assert_eq!(tree(16, OptStripFill::HalfReach), 2 << 20);
+    assert_eq!(tree(17, OptStripFill::Ring), 4 << 20);
+    assert_eq!(tree(17, OptStripFill::HalfReach), 4 << 20);
+    assert_eq!(tree(18, OptStripFill::HalfReach), 8 << 20);
 }
 
 /// The domain class's geometry substitution, pinned at the ladder row:

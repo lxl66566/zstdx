@@ -38,8 +38,8 @@ use super::{
     ldm::{LdmSeq, LdmState},
     match_generator::{
         BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
-        LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver, RowSharedStrip, SPF_MIN_PREFIX,
-        SPF_SEG, StripSnapshot, balanced_store, bt_domain_class, ldm_head_parses,
+        LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver, OptStripFill, RowSharedStrip,
+        SPF_MIN_PREFIX, SPF_SEG, StripSnapshot, balanced_store, bt_domain_class, ldm_head_parses,
     },
     reach_probe,
 };
@@ -350,6 +350,11 @@ pub fn compress_slice_mt(
     } else {
         bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)])
     };
+    // The opt rows' MT strip tree-fill bound (see `OptStripFill`): the frame
+    // head's far-twin density, resolved before any job posts so every job
+    // and both entries take the same verdict. Only the rows whose two bounds
+    // differ scan the head, so every other row reads `Ring` for free.
+    let opt_fill = MatchGeneratorDriver::opt_strip_fill(level, src);
     // The stock strip: the search domain the plain jobs prefill, the plain
     // grid's floor and the fallback job history. The banded classes widen
     // the history below (`job_overlap`); the grid stays the strip's or the
@@ -763,6 +768,7 @@ pub fn compress_slice_mt(
                             ldm_mode,
                             bal_head,
                             bt_domain,
+                            opt_fill,
                         )
                     }));
                     #[cfg(feature = "job_trace")]
@@ -813,6 +819,7 @@ pub fn compress_slice_mt(
                     ldm_mode,
                     bal_head,
                     bt_domain,
+                    opt_fill,
                 );
                 bstate
                     .matcher
@@ -2407,6 +2414,7 @@ pub(crate) fn prepare_job_state(
     ldm_mode: crate::LdmMode,
     bal_head: &[u8],
     bt_domain: BtDomain,
+    opt_fill: OptStripFill,
 ) {
     reset_slice_state_mode(state, level, shape, choice, ldm, ldm_mode);
     // The plain jobs' storage verdict (see `plain_job_balanced_store`): a
@@ -2422,6 +2430,9 @@ pub(crate) fn prepare_job_state(
     // job never re-resolves from its strip window — a strip tail samples
     // content the frame head never promised.
     state.matcher.set_bt_domain(bt_domain, level);
+    // The opt rows' strip tree-fill bound: the frame's own head resolved it
+    // (see `opt_strip_fill`), so the job never re-resolves from its strip.
+    state.matcher.set_opt_strip_fill(opt_fill);
     if job_start > 0 {
         state.matcher.gate_repcodes();
         let depth = ramp_depth_from_env();
@@ -2465,6 +2476,7 @@ pub(crate) fn run_job_with(
     ldm_mode: crate::LdmMode,
     bal_head: &[u8],
     bt_domain: BtDomain,
+    opt_fill: OptStripFill,
     origin: u64,
 ) -> Vec<u8> {
     #[cfg(feature = "job_trace")]
@@ -2479,6 +2491,7 @@ pub(crate) fn run_job_with(
         ldm_mode,
         bal_head,
         bt_domain,
+        opt_fill,
     );
     #[cfg(feature = "job_trace")]
     super::job_trace::add_reset(trace_reset);
@@ -2521,6 +2534,7 @@ pub(crate) fn run_job(
     ldm_mode: crate::LdmMode,
     bal_head: &[u8],
     bt_domain: BtDomain,
+    opt_fill: OptStripFill,
 ) -> Vec<u8> {
     let mut state = take_pooled_slice_state(level, shape, choice, ldm);
     let output = run_job_with(
@@ -2537,6 +2551,7 @@ pub(crate) fn run_job(
         ldm_mode,
         bal_head,
         bt_domain,
+        opt_fill,
         0,
     );
     return_pooled_slice_state(state);

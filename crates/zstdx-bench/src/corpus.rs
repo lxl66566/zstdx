@@ -124,6 +124,24 @@ pub const LADDER: [LevelName; 6] = [
     LevelName::Ultra,
 ];
 
+/// Rows `dump --all-levels` covers: the tier ladder plus the rows the tier
+/// pairing never reaches. Levels 16 and 18 sit inside the opt band, 20 to 22
+/// in the ultra band, so a landing on them moves no tier row and no other
+/// byte-identity gate compresses them.
+pub const DUMP_ROWS: [Level; 11] = [
+    Level::Fastest,
+    Level::Fast,
+    Level::Balanced,
+    Level::Best,
+    Level::from_zstd(16),
+    Level::Opt,
+    Level::from_zstd(18),
+    Level::Ultra,
+    Level::from_zstd(20),
+    Level::from_zstd(21),
+    Level::MAX,
+];
+
 /// A `--level` value of the matrix benches: a ladder tier name or a numeric
 /// level (1-22). On tier axes a number must land on a tier; on the numeric
 /// `--full-ladder` axis a tier name selects its own level.
@@ -274,4 +292,22 @@ pub fn assert_roundtrip(comp: &[u8], raw: &[u8], label: &str) {
         .decode_all_to_vec(comp, &mut back2)
         .unwrap();
     assert_eq!(&back2[..], raw, "zstdx roundtrip mismatch for {label}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dump row set is the contract: a row dropped here is a level no
+    /// byte-identity gate compresses.
+    #[test]
+    fn dump_rows_cover_the_ladder_and_the_deep_rows() {
+        let rows: Vec<i32> = DUMP_ROWS.iter().map(|l| l.as_i32()).collect();
+        assert_eq!(rows, [1, 3, 9, 13, 16, 17, 18, 19, 20, 21, 22]);
+        assert!(rows.is_sorted(), "dump rows stay ascending");
+        assert!(
+            LADDER.iter().all(|t| DUMP_ROWS.contains(&t.pair().0)),
+            "every tier row is dumped"
+        );
+    }
 }

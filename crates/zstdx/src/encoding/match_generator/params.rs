@@ -751,7 +751,7 @@ pub(super) const LEVEL_PARAMS: [LevelParams; 23] = [
     opt(22, 1 << 26, knobs(8, 999, 3, 24, true)),
 ];
 
-const fn params_for_level(level: Level) -> LevelParams {
+pub(super) const fn params_for_level(level: Level) -> LevelParams {
     LEVEL_PARAMS[clamp_i32(level.as_i32(), 0, 22) as usize]
 }
 
@@ -918,6 +918,22 @@ const fn row_light_search_depth(level: i32) -> Option<u32> {
         11 | 12 => Some(32),
         _ => None,
     }
+}
+
+/// The opt rows' MT job strip tree-fill bound (see
+/// [`MatchGeneratorDriver::opt_tree_strip`]), decided once per frame from
+/// the frame head's content-aligned twin density.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum OptStripFill {
+    /// One ring of the strip's tail: the non-ultra rows' landed bound. A
+    /// head carrying far twins at megabyte distances needs the strip's
+    /// head region indexed before the parse walks into it.
+    #[default]
+    Ring,
+    /// The stock half reach: a head without far twins repeats inside the
+    /// row's own reach, so the ring's extra fill buys no candidates (row
+    /// 16's json reads 1,238 to 1,407 ms for +454 B under the ring).
+    HalfReach,
 }
 
 /// The btlazy2 ladder rows' (13-15) tree search domain class, decided by

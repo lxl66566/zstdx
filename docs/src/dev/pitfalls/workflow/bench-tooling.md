@@ -56,9 +56,9 @@ When an exclusive wait looks stuck, its `flock` line has no child and elapsed ti
 ## Tier-only gates hide off-tier rows
 
 
-`ratio` and `dump --all-levels` walk levels 1, 3, 9, 13, 17 and 19, so every off-tier row at 16, 18, 20 to 22 and the numeric-only rows generally is invisible to both gates. Row-16 and row-22 knob A/Bs initially looked byte-identical because the grids never compress those levels.
+`ratio` walks levels 1, 3, 9, 13, 17 and 19, and `matrix`'s tier axes walk the same six, so the numeric-only rows are invisible to both. Row-16 and row-22 knob A/Bs initially looked byte-identical because those grids never compressed those levels, and `dump` then shared the blind spot: its ladder was the same six rows, so the opt rows 16 and 18 and the ultra rows 20 to 22 sat outside every byte-identity gate.
 
-Off-tier experiments must gate on `matrix --mode enc-st --full-ladder --level <n>` for sizes and ratio per cell, or on `emitframe` per level. A knob change that reports no cell moved under the standard gates has not been measured.
+`dump --all-levels` now covers the six tiers plus those five deep rows, 11 rows in all, and `--levels` names any subset. Ratio and size claims about an off-tier row still gate on `matrix --mode enc-st --full-ladder --level <n>`, or on `emitframe` per level. A knob change that reports no cell moved under the standard gates has not been measured.
 
 ## Port fidelity against the reference binary
 

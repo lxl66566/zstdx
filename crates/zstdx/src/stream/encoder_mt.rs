@@ -147,8 +147,9 @@ use crate::{
         ldm::LdmSeq,
         match_generator::{
             BT_DOMAIN_DENSE_SPAN, BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming,
-            LdmPrefixSnapshot, MatchGeneratorDriver, SPF_MIN_PREFIX, SPF_SEG, StripSnapshot,
-            bt_domain_class, far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
+            LdmPrefixSnapshot, MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG,
+            StripSnapshot, bt_domain_class, far_repeat_dominant, fast_row_screen_pending,
+            ldm_head_parses,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
@@ -526,6 +527,10 @@ struct Job {
     /// resolves it from its strip window; the donation tasks carry the
     /// default.
     bt_domain: BtDomain,
+    /// The opt rows' strip tree-fill bound (see [`OptStripFill`]), shared
+    /// by every job for the same reason; the donation tests carry the
+    /// default.
+    opt_fill: OptStripFill,
     shape: crate::InputShape,
     /// The frame's explicit LDM switch (see [`crate::LdmMode`]), shared by
     /// every job so the frame's parse states agree: `Auto` keeps the job
@@ -1044,6 +1049,7 @@ fn run_claimed_job(
                             job.ldm_mode,
                             &[],
                             job.bt_domain,
+                            job.opt_fill,
                         );
                         compress_job_blocks_inner(
                             state,
@@ -1078,6 +1084,7 @@ fn run_claimed_job(
                         // (see `plain_job_balanced_store`).
                         &[],
                         job.bt_domain,
+                        job.opt_fill,
                         *view_base,
                     ),
                     // The fast rows' engaged capture: the SelfFill split's
@@ -1104,6 +1111,7 @@ fn run_claimed_job(
                         // the stream-side re-grid and staging port lands.
                         &[],
                         job.bt_domain,
+                        job.opt_fill,
                         0,
                     ),
                     // The serial feed's job (the opt rows' far class): the
@@ -1123,6 +1131,7 @@ fn run_claimed_job(
                         job.ldm_mode,
                         &[],
                         job.bt_domain,
+                        job.opt_fill,
                         0,
                     ),
                 }
@@ -1331,6 +1340,9 @@ pub(crate) struct MtEncoderCore {
     /// window — a strip tail samples content the frame head never
     /// promised. `None` until the first job prepares.
     bt_domain: Option<BtDomain>,
+    /// The opt rows' strip tree-fill bound (see [`OptStripFill`]): resolved
+    /// with [`Self::bt_domain`] and handed to every job alike.
+    opt_fill: Option<OptStripFill>,
     /// The frame's dictionary (see [`Job`]'s `dict`): seeds the frame's
     /// first job and its header's dictID/window; `None` on plain frames.
     dict: Option<Arc<crate::encoding::dictionary::EncDictionary>>,
@@ -1485,6 +1497,22 @@ impl MtEncoderCore {
             bt_domain_class(&self.input()[..span])
         };
         *self.bt_domain.insert(domain)
+    }
+
+    /// The opt rows' MT strip tree-fill bound for this frame (see
+    /// [`OptStripFill`]): resolved once from the same head bytes
+    /// [`Self::frame_bt_domain`] samples. The keyed row's first job is one
+    /// ring wide (the strip floor of `job_size_for`, and the growing grid's
+    /// `MIN_JOB_SIZE.max(overlap)`), so the buffer holds the sample at the
+    /// first job preparation; every other row reads the ring without a
+    /// scan.
+    fn frame_opt_fill(&mut self) -> OptStripFill {
+        if let Some(fill) = self.opt_fill {
+            return fill;
+        }
+        debug_assert_eq!(self.buf_base, 0);
+        let fill = MatchGeneratorDriver::opt_strip_fill(self.level, self.input());
+        *self.opt_fill.insert(fill)
     }
 
     /// Re-derive the domain-keyed schedule at the class's resolution
@@ -1762,6 +1790,7 @@ impl MtEncoderCore {
             fast_capture,
             choice: ReachChoice::Keep,
             bt_domain: None,
+            opt_fill: None,
             dict,
             header_dict_id,
 
@@ -2359,6 +2388,7 @@ impl MtEncoderCore {
             level: self.level,
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
+            opt_fill: OptStripFill::Ring,
             dict: None,
             shape: self.shape,
             ldm_mode: self.ldm_mode,
@@ -2373,6 +2403,7 @@ impl MtEncoderCore {
             level: self.level,
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
+            opt_fill: OptStripFill::Ring,
             dict: None,
             shape: self.shape,
             ldm_mode: self.ldm_mode,
@@ -3995,6 +4026,7 @@ impl MtEncoderCore {
         // The frame's domain class resolves before the input borrow
         // (the head scan reads the buffer immutably).
         let bt_domain = self.frame_bt_domain();
+        let opt_fill = self.frame_opt_fill();
         let bytes = run_job_with(
             &mut state,
             &self.input()[src_lo..src_hi],
@@ -4011,6 +4043,7 @@ impl MtEncoderCore {
             // arm above).
             &[],
             bt_domain,
+            opt_fill,
             strip_lo,
         );
         return_pooled_state(state);
@@ -4119,6 +4152,7 @@ impl MtEncoderCore {
             level: self.level,
             choice: self.choice,
             bt_domain: self.frame_bt_domain(),
+            opt_fill: self.frame_opt_fill(),
             shape: self.shape,
             ldm_mode: self.ldm_mode,
             dict: (start == 0).then(|| self.dict.clone()).flatten(),
@@ -5495,6 +5529,7 @@ mod tests {
                 level: Level::Fastest,
                 choice: ReachChoice::Keep,
                 bt_domain: BtDomain::Far,
+                opt_fill: OptStripFill::Ring,
                 shape: InputShape {
                     len: None,
                     window_log: None,
@@ -5667,6 +5702,7 @@ mod tests {
             level: Level::Fastest,
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
+            opt_fill: OptStripFill::Ring,
             shape: InputShape {
                 len: None,
                 window_log: None,
@@ -5716,6 +5752,7 @@ mod tests {
                 level: Level::Fastest,
                 choice: ReachChoice::Keep,
                 bt_domain: BtDomain::Far,
+                opt_fill: OptStripFill::Ring,
                 shape: InputShape {
                     len: None,
                     window_log: None,
@@ -5809,6 +5846,7 @@ mod tests {
             level: Level::Fastest,
             choice: ReachChoice::Keep,
             bt_domain: BtDomain::Far,
+            opt_fill: OptStripFill::Ring,
             shape: InputShape {
                 len: None,
                 window_log: None,

@@ -3,10 +3,13 @@
 //! Byte equality is the regression gate for optimizations that must not
 //! change the encoder's choices.
 //!
-//! Default dumps the Fastest level as `<shape>.raw.zst`; `--all-levels`
-//! dumps the whole ladder as `<shape>.raw.l<zstd-level>.zst`. `--stream`
-//! swaps the bulk encoders for the streaming cores (read-side, driven like
-//! `matrix --mode enc-stream`): each shape × level lands as the
+//! Default dumps the Fastest level as `<shape>.raw.zst`. `--all-levels`
+//! dumps the whole covered row set (`corpus::DUMP_ROWS`: the six tiers plus
+//! the deep rows 16, 18 and 20-22), and `--levels` names a subset of rows for
+//! a deep-row or a shared-row gate. Every named row set tags its files with
+//! the level as `<shape>.raw.l<level>.zst`.
+//! `--stream` swaps the bulk encoders for the streaming cores (read-side,
+//! driven like `matrix --mode enc-stream`): each shape × level lands as the
 //! {st, mt} × {pledged, open} grid.
 //!
 //! Frames are independent and the gates are per-frame, so emission runs on
@@ -23,7 +26,7 @@ use std::{
 use zstdx::{EncoderOptions, Level, bulk};
 
 use crate::{
-    corpus::{LADDER, LevelName, assert_roundtrip, corpus_dir},
+    corpus::{DUMP_ROWS, LevelSel, assert_roundtrip, corpus_dir},
     pool::{DEFAULT_MAX_WIDTH, run_cells},
 };
 
@@ -35,9 +38,13 @@ use crate::{
 pub struct Args {
     /// Output directory for the compressed snapshots
     pub out_dir: PathBuf,
-    /// Dump every ladder level instead of Fastest only
+    /// Dump every covered row (`corpus::DUMP_ROWS`) instead of Fastest only
     #[arg(long)]
     pub all_levels: bool,
+    /// Dump these rows only, overriding `--all-levels`: numeric levels 1-22
+    /// or tier names, comma separated
+    #[arg(long, value_delimiter = ',')]
+    pub levels: Vec<LevelSel>,
     /// Compress through the multithreaded job path at this worker count
     /// (default: the single-threaded slice path; with --stream, the mt
     /// cells' worker count, default 4)
@@ -207,11 +214,19 @@ pub fn run(args: &Args) {
         }
     }
     names.sort();
-    let levels: Vec<(LevelName, i32)> = if args.all_levels {
-        LADDER.iter().map(|l| (*l, l.pair().1)).collect()
+    let levels: Vec<Level> = if !args.levels.is_empty() {
+        let mut rows: Vec<Level> = args.levels.iter().map(|s| s.numeric()).collect();
+        rows.sort();
+        rows.dedup();
+        rows
+    } else if args.all_levels {
+        DUMP_ROWS.to_vec()
     } else {
-        vec![(LevelName::Fastest, 1)]
+        vec![Level::Fastest]
     };
+    // a named row set tags every file with its level; the default keeps the
+    // bare `<shape>.raw.zst` names
+    let tagged = args.all_levels || !args.levels.is_empty();
     let cells = args
         .stream
         .then(|| StreamCell::grid(args.workers.unwrap_or(4)));
@@ -223,21 +238,19 @@ pub fn run(args: &Args) {
         .collect();
     let mut jobs: Vec<FrameJob> = Vec::new();
     for (name, raw) in names.iter().zip(&raws) {
-        for (level, z) in &levels {
-            let suffix = if args.all_levels {
-                format!(".l{z}")
+        for &level in &levels {
+            let suffix = if tagged {
+                format!(".l{}", level.as_i32())
             } else {
                 String::new()
             };
-            // copies, not borrows: the boxed closures outlive the loops
-            let level = *level;
             if let Some(cells) = &cells {
                 let owned = args.owned;
                 let nt_read = args.nt_read;
                 for &cell in cells {
                     let file = format!("{name}.{}{suffix}.zst", cell.tag());
                     let job = Box::new(move |raw: &[u8]| {
-                        stream_frame(raw, cell.options(level.pair().0, raw), owned, nt_read)
+                        stream_frame(raw, cell.options(level, raw), owned, nt_read)
                     });
                     jobs.push((file, Arc::clone(raw), job));
                 }
@@ -245,12 +258,10 @@ pub fn run(args: &Args) {
                 let file = format!("{name}{suffix}.zst");
                 let job: EncodeFn = match args.workers {
                     None => Box::new(move |raw: &[u8]| {
-                        zstdx::encoding::compress_slice_to_vec(raw, level.pair().0)
+                        zstdx::encoding::compress_slice_to_vec(raw, level)
                     }),
                     Some(w) => Box::new(move |raw: &[u8]| {
-                        let opts = EncoderOptions::new(level.pair().0)
-                            .checksum(false)
-                            .workers(w);
+                        let opts = EncoderOptions::new(level).checksum(false).workers(w);
                         bulk::compress_with(raw, &opts).unwrap()
                     }),
                 };

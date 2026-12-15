@@ -248,14 +248,33 @@ fn twin_at(head: &[u8], table: &mut [u64], mask: usize, p: usize) -> bool {
 /// The screen over a head sample (`head.len() <= SCREEN_SPAN`; callers
 /// clamp). The alphabet bar runs first (a strided pass, µs-scale) —
 /// low-alphabet heads reject without the sampling pass — then the
-/// content-aligned twin count: the far-repeat density class accepts
-/// mid-span at [`TWIN_ACCEPT`], a twinless opening rejects at
-/// [`REJECT_SPAN`], and only a head that showed early signal pays the
-/// full scan to its end.
+/// content-aligned twin count (see [`twin_scan`]).
 pub(crate) fn screen(head: &[u8]) -> FarHead {
     if head.len() < WIN || strided_distinct(head) < LDM_SYMS_MIN {
         return FarHead::Sparse;
     }
+    if twin_scan(head) {
+        FarHead::FarRepeats
+    } else {
+        FarHead::Sparse
+    }
+}
+
+/// The head sample's far-twin density on its own, without the alphabet bar:
+/// the same sampling pass [`screen`] runs. The narrow-alphabet classes
+/// carry exact content-aligned twins well past the screen's own gate — the
+/// tiled `text` head reads 23,728 twins over 4 MiB and 102 sampled symbols
+/// — so a caller keying on repeat distance alone (the opt rows' MT strip
+/// fill bound, see `MatchGeneratorDriver::opt_strip_fill`) reads this.
+pub(crate) fn far_twin_density(head: &[u8]) -> bool {
+    head.len() >= WIN && twin_scan(head)
+}
+
+/// The content-aligned twin count: `true` at [`TWIN_ACCEPT`] twins, `false`
+/// at the sample's end, and `false` at [`REJECT_SPAN`] for a twinless
+/// opening so a sparse head stops the scan early. A trigger that fires
+/// accepts only a window fingerprint already in the table.
+fn twin_scan(head: &[u8]) -> bool {
     // One slot per ~48 bytes of head (expected inserts: one per ~64
     // bytes) keeps the load factor under two thirds; 4 MiB heads land at
     // 128 Ki slots — 1 MiB, L2-resident.
@@ -282,13 +301,13 @@ pub(crate) fn screen(head: &[u8]) -> FarHead {
         }
         i += 4;
         if twins >= TWIN_ACCEPT {
-            return FarHead::FarRepeats;
+            return true;
         }
         if i == REJECT_SPAN && twins < REJECT_TWINS {
-            return FarHead::Sparse;
+            return false;
         }
     }
-    FarHead::Sparse
+    false
 }
 
 #[cfg(test)]
@@ -365,6 +384,33 @@ mod tests {
         }
         let b = a;
         assert_eq!(window_fp(&a), window_fp(&b));
+    }
+
+    /// The density reads past the alphabet bar: a narrow-alphabet head
+    /// whose 64-byte windows repeat (the tiled `text` class's shape) still
+    /// clears it where [`screen`] rejects before the sampling pass, and a
+    /// wide twinless head never does.
+    #[test]
+    fn twin_density_reads_past_the_alphabet_bar() {
+        // A narrow-alphabet block repeated every 256 KiB: the second copy
+        // twins inside the twinless-opening reject span.
+        let block: alloc::vec::Vec<u8> = (0..256 * 1024)
+            .map(|i| (mix64(i as u64 ^ 0x9e) % 100) as u8)
+            .collect();
+        let narrow_tiled: alloc::vec::Vec<u8> =
+            block.iter().copied().cycle().take(4 << 20).collect();
+        assert_eq!(screen(&narrow_tiled), FarHead::Sparse);
+        assert!(far_twin_density(&narrow_tiled));
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let wide: alloc::vec::Vec<u8> = (0..SCREEN_SPAN)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        assert!(!far_twin_density(&wide));
     }
 
     /// The bar's own three classes, on the sample's span: a twinless head

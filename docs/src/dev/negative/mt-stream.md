@@ -374,6 +374,37 @@ The item's second form, a slice that adapts to the job's fill-to-parse ratio aft
 
 The split the arm actually follows is parse cost per byte against the per-job strip fill. The gain class holds the shapes that parse trivially (`zeros`, `skewed`) or find their matches at multi-megabyte distances (`text`'s 2,932,084-byte period, `random`'s empty parse over a pure tree walk), where one crossing per epoch-sized body is the whole cost. The loss class holds the shapes with many short near-local matches, where the parse per byte is what the worker-filling slice's parallelism serves. No microsecond-cost head byte statistic carries that split, so nothing landed.
 
+### The deep rows' tail slice adaptive form
+
+Recorded 2026-12-13 (R137). The item's last form decides the finish tail's slice from the stream's own realized evidence instead of a head statistic: once an epoch has assembled, its output-to-input ratio or its jobs' fill-to-parse share names the class. This round built that form as a same-binary env-switched arm and priced it on every shape. Nothing landed: the evidence needs a mid-tail barrier, and the barrier costs the crossing the epoch slice exists to save.
+
+Epoch geometry first. The deep rows' Growing epochs hold `burst_jobs` jobs of the row's 8 MiB job size and tile from offset zero, so epoch zero ends at 64 MiB at w8 and 128 MiB at w16. A 32 MiB open stream therefore assembles no job before the stream end: the posting trace holds one call for the whole frame, `[0, 32 MiB)` with `job_start` 0, and the finish tail is the entire grid, exactly as the entry above records. Only `dll100` at w8 crosses an epoch boundary mid-stream (64 MiB), and both slices read flat there. The realized evidence available before the tail grid on the 32 MiB cells is the probe's head parse, priced above.
+
+A realized ratio therefore has to come from a completed job, which the finish path can only get by draining a partial tail. Three barriers were priced: one epoch-size job (8 MiB at w8) followed by the rest of the tail at the epoch slice, the same barrier followed by the worker-filling slice, and the cheapest barrier a policy can pay, one `MIN_JOB_SIZE` job (1 MiB) followed by the epoch slice. Each posts the probe job, drains it, reads its realized bytes and slices the remainder. Same-binary env-switched, three position-rotating rounds, medians, `prof enc-stream-read <level> 5 <file> <workers>`, five iterations for the balanced cells and three for the slow deep ones, 32 MiB unless noted:
+
+| cell | stock slice | epoch slice | 8 MiB probe, epoch rest | 1 MiB probe, epoch rest |
+|---|---|---:|---:|---:|
+| text.ultra w8 | 566,531 B at 48 MiB/s | 566,499 at 57 | 566,499 at 38 | 572,074 at 43 |
+| text.ultra w16 | 571,045 at 39 | 566,499 at 54 | 566,499 at 36 | |
+| text.best w8 | 620,728 at 139 | 620,728 at 136 | 620,728 at 139 | |
+| text.best w16 | 623,059 at 102 | 620,725 at 118 | 620,725 at 112 | |
+| skewed.ultra w8 | 16,782,290 at 2,183 | 16,782,232 at 2,711 | 16,782,232 at 2,075 | 16,782,302 at 2,013 |
+| zeros.ultra w8 | 1,030 at 4,075 | 1,030 at 5,700 | 1,030 at 6,226 | |
+| random.ultra w8 | 33,555,206 at 1,983 | 33,555,206 at 2,503 | 33,555,206 at 2,156 | |
+| json.best w8 | 4,635,764 at 362 | 4,635,766 at 280 | 4,635,691 at 155 | |
+| json.ultra w8 | 4,526,397 at 12 | 4,524,877 at 10 | 4,527,090 at 6 | 4,523,742 at 11 |
+| json.ultra w16 | 4,534,745 at 14 | 4,524,877 at 9 | 4,527,090 at 6 | |
+| textreal.ultra w8 | 9,319,545 at 10 | 9,226,087 at 8 | 9,226,087 at 6 | |
+| jsonreal.ultra w8 | 2,661,585 at 25 | 2,646,718 at 20 | 2,646,718 at 13 | |
+| dll100.ultra w8 (100 MB) | 19,371,298 at 27 | 19,352,234 at 27 | 19,346,389 at 17 | |
+| dll100.best w8 (100 MB) | 19,554,291 at 52 | 19,554,291 at 52 | 19,554,291 at 52 | |
+
+The barrier eats the gain it exists to select. `text.ultra` w8 reads 38 with the epoch-size probe and 43 with the 1 MiB probe against the epoch slice's 57 and stock's 48, so the form's best reading on the headline cell is 21 percent below stock. A tail that fits one wave at the epoch slice pays one crossing, and the probe wave is that second crossing. The 8 MiB probe followed by the worker-filling slice reads 33 on `text` and the same shape on the loss class reads 7 on `json` against stock's 12 and 15 on `jsonreal` against 25, so the correct slice after a barrier loses its own 30 to 42 percent. Only `zeros` ties the epoch slice, at a whole-frame wall of about eight milliseconds where the wave boundaries cost nothing.
+
+The realized ratio carries no threshold for the arm's sign either. At the epoch-size span the probe job's own output-to-input ratio reads 6.7 percent on `text` against `json`'s 13.6, while the whole-frame ratios run 1.7 and 13.8 percent. The 1 MiB probe inverts the pair: 19.9 percent on `text` against 13.6 on `json`, because the tiling period is longer than the probe. Across the set the epoch-size statistic reads 0.003 on `zeros` and 100 percent on `random` for the gain class, and 9.3 on `jsonreal`, 13.6 on `json` and 28.2 on `textreal` for the loss class, so the two classes interleave over the statistic's whole range. A threshold that admits `text`'s 6.7 percent admits `jsonreal`, and one that rejects `json`'s 13.6 rejects `skewed`'s 50 and `random`'s 100.
+
+A schedule-side statistic has the same shape: the fill-to-parse share that names the class is a duration, and a schedule input that reads it makes the frame bytes depend on timing. The item's remaining form is refused, and its barrier is recorded here as the reason.
+
 ## Open capture lattice
 
 ### Fast-row LDM prefix chain

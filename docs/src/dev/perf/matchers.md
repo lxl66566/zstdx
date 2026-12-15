@@ -1171,6 +1171,8 @@ The wall ledger, position-balanced interleaved in one binary against the old bar
 | dll100.fast.stream-mt8 l3 | 760 | 767 | +0.9% |
 | text, json, skewed, random, zeros | flat | flat | within +-4% |
 
+The same pass keys the opt rows' MT strip fill bound with the alphabet bar skipped (`far_screen::far_twin_density`): the tiled `text` head carries 23,728 content-aligned twins over its 4 MiB sample where json reads 0, and the fill takes the whole ring only on a twin-carrying head (see [mt-stream](mt-stream.md#row-16s-mt-strip-coverage)).
+
 The paying classes' tax is the accept-side scan span: jsonreal's accept moved from about 0.2 to 0.7 MiB and dll32's from about 1.3 to 3.25, an added 0.3 to 1.3 ms per frame at the measured 1.6 GB/s scan. dll100 pays it on a 180 to 235 ms frame and reads flat inside the box's spread. The prose class pays 2.0 ms more than the old bar's early accept, 2.67 against 0.6 ms for the 4 MiB sample, which is the -2 percent its bulk cells carry.
 
 ### Chain-row MT capture

@@ -12,7 +12,8 @@
 # enc-st enc-mt8 enc-mt16 enc-stream small ratio micro. The name "all" replaces
 # the list with the daily set plus the full numeric ladder per shape, the
 # serial streaming ladder over levels 1 to 22, and the real-corpus side
-# sections that feed the README figures, the release gate. The real-world
+# sections dec-st-real dec-mt-real ratio-real enc-st-real enc-stream-mt8-real
+# that feed the README figures, the release gate. The real-world
 # shapes jsonreal/textreal (bench/gen_real.sh) join the recorded five
 # through an explicit --shape, so the core-five cells stay comparable
 # across passes. Each section's output lands in <out>/<section>.log; a
@@ -55,7 +56,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 DAILY=(dec-st dec-mt files-dll files-multi enc-st enc-mt8 enc-mt16 enc-stream small ratio micro)
-REAL=(dec-st-real ratio-real enc-st-real enc-stream-mt8-real)
+REAL=(dec-st-real dec-mt-real ratio-real enc-st-real enc-stream-mt8-real)
 if [ ${#sections[@]} -eq 0 ]; then
     sections=("${DAILY[@]}")
 elif [ "${sections[0]}" = "all" ]; then
@@ -78,6 +79,10 @@ for f in bench/big/multi.zst3 bench/big/multi_small.zst3 bench/big/multi_balance
 done
 
 mkdir -p "$out"
+# cargo bench runs with crates/zstdx-bench as its cwd, so the micro suite's
+# json paths must be absolute; the gate and the summary read them from the
+# pass directory, which stays repo-relative.
+abs_out=$(cd "$out" && pwd)
 # crates/zstdx-fuzz is its own workspace, so no workspace gate reaches it, and
 # a rustfmt fold once left a target unparseable for eleven days. Parse and
 # type-check every target here, without instrumentation flags: the instrumented
@@ -108,6 +113,7 @@ run_section() {
         ratio)      "$BIN" ratio ;;
         dec-st-real)
             "$BIN" matrix --mode dec-st --pull 4k,16k,64k,256k,1m --shape jsonreal,textreal "${DEC_FILES[@]}" ;;
+        dec-mt-real) "$BIN" matrix --mode dec-mt --shape jsonreal,textreal ;;
         ratio-real) "$BIN" ratio --shape jsonreal,textreal ;;
         enc-st-real)
             "$BIN" matrix --mode enc-st --shape jsonreal,textreal "${ENC_FILES[@]}" ;;
@@ -127,7 +133,7 @@ run_section() {
             for i in $(seq 1 "$runs"); do
                 docs+=("$out/micro-run$i.json")
                 cargo bench -q -p zstdx-bench --bench micro -- \
-                    --json "$out/micro-run$i.json" || rc=$?
+                    --json "$abs_out/micro-run$i.json" || rc=$?
             done
             python3 bench/micro_gate.py summary "${docs[@]}"
             section_note="harness exit $rc"

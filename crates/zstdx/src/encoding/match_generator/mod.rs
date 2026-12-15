@@ -371,6 +371,11 @@ pub struct MatchGeneratorDriver {
     /// The pending domain verdict, armed by [`Self::apply_level`] on a
     /// btlazy2 ladder row; taken by the frame's first matching entry.
     bt_domain_pending: Option<Level>,
+    /// The opt rows' MT strip tree-fill bound (see [`OptStripFill`] and
+    /// [`Self::opt_strip_fill`]): the frame's head verdict, pinned by
+    /// [`Self::set_opt_strip_fill`] before the first job. Frame-continuous
+    /// parses keep the ring, which no strip prefill reads.
+    opt_strip_fill: OptStripFill,
     /// LDM arming context (see [`LdmArming`]); applied inside
     /// [`Self::apply_level`]'s size gate, so entry points set it before
     /// `reset`.
@@ -932,17 +937,57 @@ impl MatchGeneratorDriver {
     /// drops its oldest candidates. The strip tree-fill is the tier's
     /// largest per-job cost (40-73% of summed job time across shapes; see
     /// dev/perf), so the non-ultra rows stop at the ring; their strips are
-    /// the reach, one or two rings wide. The LDM table inside the prefill
-    /// still ingests the whole strip (the far class's server on armed
-    /// frames). Ultra keeps the full domain — the density flagship's row,
-    /// C's btultra2 parity.
+    /// the reach, one or two rings wide. A head without far twins keeps the
+    /// stock half reach instead: its repeats live inside the row's own
+    /// reach, and the ring's extra fill then buys wall, not candidates
+    /// ([`OptStripFill`]). The LDM table inside the prefill still ingests
+    /// the whole strip (the far class's server on armed frames). Ultra
+    /// keeps the full domain — the density flagship's row, C's btultra2
+    /// parity.
     #[cfg(feature = "std")]
-    fn opt_tree_strip(p: &LevelParams) -> u64 {
+    fn opt_tree_strip(p: &LevelParams, fill: OptStripFill) -> u64 {
         let reach = p.chain_reach.unwrap_or(p.window) as u64;
         match p.strategy {
-            Strategy::Opt(knobs) if !knobs.ultra => reach.min(1 << knobs.bt_log),
+            Strategy::Opt(knobs) if !knobs.ultra => match fill {
+                OptStripFill::Ring => reach.min(1 << knobs.bt_log),
+                OptStripFill::HalfReach => reach / 2,
+            },
             _ => reach,
         }
+    }
+
+    /// The frame head's [`OptStripFill`] verdict: the far screen's
+    /// content-aligned twin density without its alphabet bar (see
+    /// `far_screen::far_twin_density`). Only a row whose two bounds differ
+    /// pays the [`far_screen::SCREEN_SPAN`] scan — row 16, whose strip is
+    /// one ring wide; rows 17+ hold one ring inside the half reach either
+    /// way and the ultra rows keep the full domain.
+    #[cfg(feature = "std")]
+    pub(crate) fn opt_strip_fill(level: Level, head: &[u8]) -> OptStripFill {
+        let p = params_for_level(level);
+        let Strategy::Opt(knobs) = p.strategy else {
+            return OptStripFill::Ring;
+        };
+        let reach = p.chain_reach.unwrap_or(p.window) as u64;
+        if knobs.ultra || reach / 2 >= reach.min(1 << knobs.bt_log) {
+            return OptStripFill::Ring;
+        }
+        let span = head.len().min(super::far_screen::SCREEN_SPAN);
+        if super::far_screen::far_twin_density(&head[..span]) {
+            OptStripFill::Ring
+        } else {
+            OptStripFill::HalfReach
+        }
+    }
+
+    /// Pin the frame's [`OptStripFill`] verdict: the MT job paths resolve
+    /// it from the frame head before any job posts (see
+    /// [`Self::opt_strip_fill`]), so no job re-resolves the density from
+    /// its strip window — a strip tail samples content the frame head never
+    /// promised.
+    #[cfg(feature = "std")]
+    pub(crate) fn set_opt_strip_fill(&mut self, fill: OptStripFill) {
+        self.opt_strip_fill = fill;
     }
 
     /// Whether the level runs a btlazy2 row (the Best family, levels
@@ -1379,6 +1424,7 @@ impl MatchGeneratorDriver {
             bal_store: BalancedStore::Chain,
             bt_domain: BtDomain::Far,
             bt_domain_pending: None,
+            opt_strip_fill: OptStripFill::Ring,
             row_attempts_pending: None,
             deep_effort_pending: None,
             slice_size,
@@ -1463,6 +1509,7 @@ impl MatchGeneratorDriver {
             bal_store: BalancedStore::Chain,
             bt_domain: BtDomain::Far,
             bt_domain_pending: None,
+            opt_strip_fill: OptStripFill::Ring,
             row_attempts_pending: None,
             deep_effort_pending: None,
             slice_size: 0,
@@ -2478,7 +2525,7 @@ impl MatchGeneratorDriver {
     pub(crate) fn prefill_job_strip(&mut self, data: &[u8], base: u64) {
         self.prefill_window(data, base);
         if matches!(self.params.strategy, Strategy::Opt(_)) {
-            let tree_back = Self::opt_tree_strip(&self.params);
+            let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
             let bound = base + (data.len() as u64).saturating_sub(tree_back);
             self.next_update = self.next_update.max(bound);
             // The strip crossing runs at the admission density floor from
@@ -4102,6 +4149,7 @@ impl Matcher for MatchGeneratorDriver {
         // the verdict is per-frame state, resolved at the first matching
         // entry like the small-src and attempts verdicts.
         self.bt_domain = BtDomain::Far;
+        self.opt_strip_fill = OptStripFill::Ring;
         self.dict_prefix = false;
         self.opt_strip_top = 0;
         self.opt_strip_base = 0;
@@ -5295,14 +5343,14 @@ pub(in crate::encoding) use hash::{
 use params::SMALL_SRC_MAX;
 pub(crate) use params::{
     BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
-    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, balanced_store, bt_domain_class,
+    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, balanced_store, bt_domain_class,
 };
 use params::{
     BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,
     HEAD_LIMIT, HEAD_MIN_TOTAL, HEAD_SYMS_MIN, HeadPhase, LDM_CANARY, LDM_QUIET, LEVEL_PARAMS,
     LdmFill, LevelParams, ROW_ATTEMPTS_HEAD_SPAN, RowAttempts, SMALL_SRC_HEAD_SPAN, SmallDictRow,
-    SmallSrcRow, Strategy, deep_narrow_head, ldm_min_window, params_for, params_for_row,
-    row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
+    SmallSrcRow, Strategy, deep_narrow_head, ldm_min_window, params_for, params_for_level,
+    params_for_row, row_attempts_light, sampled_distinct, small_dict_row, small_src_btlazy_head,
     small_src_class_plain_only, small_src_class_swapped,
 };
 #[cfg(feature = "std")]
