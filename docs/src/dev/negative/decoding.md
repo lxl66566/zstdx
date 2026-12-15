@@ -208,6 +208,36 @@ The data serializes stage B. A piece's progress at x needs every source of its e
 
 The premise was spent on 2026-09-16. The ramp landed, and the piece-parallel stage B landed with it under the env pair `ZSTDX_MT_RAMP_BYTES` with measured engagement, reaching json.lvl3 mt8 3.2x serial-B as recorded in [mt-stream](../perf/mt-stream.md). This entry's mechanism of arbitrary cuts with live per-sequence gating stays falsified for ramp-less frames. Staging-buffer pooling landed in `3c850d3`, the zero-sequence block fix in `6fdc531`, and wildcopy staged execution in `65e4b98`.
 
+### Plain-frame stage-B piece splitting (R140)
+
+The idea was to cut a plain frame's serial stage-B execute into pieces, because the execute is the mt wall's largest term while the pool spends most of the call idle. Two boundary sources were priced. (a) A cheap first pass over a segment's staged sequences that sums output positions and resolves repcodes, so every piece boundary and the deepest read crossing it are known before execution. (b) The block lattice, whose accumulated output offset is already exact in the staged plan: `BlockPlan::out()` is stage A's own per-block accounting, so publishing block boundaries costs nothing.
+
+The decomposition first, json.zst3 (33.55 MB out, 6.32 MB compressed, 2.12M sequences) over the fixed-slice entry, checksummed, medians of 10 to 16 decodes from a throwaway probe build that timestamps the stage-B consumer loop:
+
+| term, ms | mt8, 16 segments | mt16, 25 segments |
+|---|---:|---:|
+| wall | 10.4 | 10.4 |
+| serial stage-B execute, sum | 7.6 | 7.7 |
+| inline xxh64 absorb | 1.6 | 1.6 |
+| staging wait, sum | 1.1 | 1.1 |
+| stage A CPU, all workers | 14.4 | 19.8 |
+| stage A span, first to last staged | 6.5 | 4.0 to 5.0 |
+
+The controls read the same shape: text.zst3 mt8 sits at 11.8 ms with 8.5 of execute and 1.7 of wait, skewed.zst9 mt8 at 22.2 ms with 16.0 of execute and 3.5 of wait. The serial execute owns 73 percent of a plain json cell and every worker-visible lever on it is already fenced, so the two boundary sources were priced against the `piecepipe` scheduler, which models exact per-byte source dependencies, unlimited lanes and free fine-grained publication:
+
+| cut | crossing reads | per-piece min crossing offset p10 / p50 / p90 | piece-parallel vs serial at 8 lanes |
+|---|---:|---:|---:|
+| json.zst3 128 KiB | 51.0% | 117 / 134 / 370 | 1.001x |
+| json.zst3 256 KiB | 40.8% | 118 / 133 / 265 | 1.001x |
+| json.zst3 1 MiB | 20.2% | 118 / 128 / 375 | 1.000x |
+| json.zst3 2 MiB | 10.2% | 118 / 138 / 382 | 1.000x |
+| text.zst3 2 MiB | 5.9% | 34 / 141 / 535 | 1.000x |
+| skewed.zst9 2 MiB | 31.9% | 462 / 2456 / 3430 | 1.001x |
+
+The ceiling is set by publication, and boundary knowledge does not enter it. A piece's first matches read 100 to 400 B below its start, and those bytes sit at the end of the predecessor's range, so the predecessor must execute nearly its whole piece before the successor's first sequence unblocks. The interval ceiling `s/(s-o_min)` therefore reads 1.000x at every cut size, and a smaller cut only raises the crossing fraction, 10.2 percent of json's sequences at 2 MiB against 51.0 percent at 128 KiB, while the shallowest crossing offset stays in the same band. Stage A keeps wire offsets, so variant (b) still needs variant (a)'s pass for the depths, and that pass measured 2.9 ms on json.zst3, 0.18 ms per 2 MiB segment and 7.3 cycles per sequence at the box's 5.3 GHz boost, 28 percent of the cell's 10.4 ms wall. Both variants thus end at a 1.000x ceiling with their own cost in front of it, and no form was built; the frames that do unchain are the ones whose encoder guaranteed a deep-offset ramp at the cuts, the landed and env-gated `ZSTDX_MT_RAMP_BYTES` plus `mt_pieces` pair whose default arming is the operator's ratio decision.
+
+Reopening condition: an encoder-side deep-offset guarantee at decoder-chosen cuts, which is proposal 9's arming decision and not a decoder change, or a decoder-side form that executes a piece's opening few hundred bytes without the predecessor's output, priced against the 73 percent of the plain-frame wall the serial execute owns.
+
 ### Ramp-armed piece decode as the shipped default
 
 The idea was the R100 map's proposal 9: default-arm the deep-offset ramp on the level-3-class rows at D equal to the row window behind the head-class distinct-bar screens — a bar between 102 and 108 arming dll and holding text, json arming on its own measured bar — so the idle piece executor engages by default through its own measured validation and every zstdx level-3-class frame decodes piece-parallel. The row carried the operator's st-mt byte-identity decision, the frame-continuous `arm_ramp` extension ramping bulk ST and the pledged streams at the virtual job lattice the size or pledge derives; it was never built, because the row died on its own gates by arithmetic on the base tree, measured on 2026-11-06 at 8fadcf9d with the env-paired machinery and no lever build.

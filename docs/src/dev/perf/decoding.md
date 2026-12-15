@@ -70,6 +70,20 @@ The port cut stage B's execute time per segment to 43 percent on skewed.zst9, at
 
 Where the MT wall sits after the port: stage B's execute is memory-bound on the staging round-trip, reading every staged literal and sequence while writing the whole output, and stage A produces in parallel behind it, so json and dll100 split their walls between the two. Moving the literal half of that round-trip into stage A by placing runs at their final output positions was measured on 2026-11-03 and falsified: the staged literal copy doubles as the wildcopy repair of the previous match's overshoot, so placement pays a per-run repair tax plus a parallel re-copy of the same bytes, with the A/B in [negative](../negative/decoding.md). Keeping the executor's copy and moving only the staging buffer's location, as per-segment in-dst zones with a sound collision contract, was measured on 2026-11-04 and falsified as well: the serial executor pays a code-shape tax, the zone warmth crosses cores where the ST arrangement kept it same-core, json's round-trip is sequence-dominated and skewed cannot fit its zones, with the A/B and the split attribution in [negative](../negative/decoding.md). Skewed.zst9 carries only the two 16 MiB restart points its encoder emitted, so its wall was the first segment's staging latency plus two executes, and stage A's per-worker staging rate held every restart-poor frame near single-thread speed. The restart points belong to the frame and the stage-A body widening is falsified, so the floor stood until the R96 planner started staging inside epochs, the next paragraph. Current cells and their spreads are in the [snapshot](../bench/snapshot.md).
 
+R140 (2026-12-13) re-split that wall per term on the current tree. json.zst3 (33.55 MB out, 2.12M sequences) over the fixed-slice entry, checksummed, medians of 10 to 16 decodes from a throwaway probe build that timestamps the stage-B consumer loop, cycles converted at the box's 5.3 GHz boost:
+
+| term | mt8, 16 segments | mt16, 25 segments |
+|---|---:|---:|
+| wall | 10.4 ms, 55M cycles | 10.4 ms, 55M cycles |
+| serial stage-B execute, sum | 7.6 ms, 40M cycles | 7.7 ms, 41M cycles |
+| inline xxh64 absorb | 1.6 ms, 8.5M cycles | 1.6 ms, 8.7M cycles |
+| staging wait, sum | 1.1 ms, 5.8M cycles | 1.1 ms, 5.8M cycles |
+| stage A CPU, all workers | 14.4 ms, 76M cycles | 19.8 ms, 105M cycles |
+| stage A span, first to last staged | 6.5 ms | 4.0 to 5.0 ms |
+
+The serial execute owns 73 percent of a plain json cell, the absorb 15 and the first-batch wait 11, while stage A's 14.4 ms of worker CPU, 17 percent of the eight-worker call's capacity, runs behind all three. text.zst3 mt8 reads the same shape, 11.8 ms with 8.5 of execute and 1.7 of wait, and skewed.zst9 mt8 reads 22.2 ms with 16.0 of execute and 3.5 of wait. The absorb's placements are priced in the checksum section and the wait is the R98 tail, so the execute is the term a lever has to cut. Splitting it into independently executable pieces reads a ceiling of 1.000x on every unramped frame from 128 KiB to 2 MiB cuts at unlimited lanes, because a piece's opening matches read the predecessor's last few hundred bytes, with the boundary and depth pricing in [negative](../negative/decoding.md).
+
+
 R94 (2026-11-04) validated the sequence-read half of that attribution with a traffic model and a padding probe. The model counts stage B's round-trip as the staged sequences read at 12 B each plus the staged literals read plus the whole output written; per-frame counts came from the `seq_dump` recording decoder, and the sum of ll plus ml equals the output on every shape, so raw and RLE blocks are absent and the staged literals are the ll bytes.
 
 | shape | sequences | staged sequences | staged literals | output | sequence share of stage-B traffic |

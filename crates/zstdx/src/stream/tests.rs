@@ -4047,6 +4047,53 @@ mod mt_dict {
         data
     }
 
+    /// The deep band's open schedule (`JobGrid::Deep`) is per-frame state
+    /// resolved from the frame head, while the worker state pool carries the
+    /// previous frame's driver. A fresh process sees one verdict, so the
+    /// pooled contract needs an in-process sequence: an armed deep-row frame
+    /// and a non-armed frame alternate through the stream-mt entry, and every
+    /// frame must equal the frame the same entry produces as its first frame
+    /// on a fresh thread. The armed frame's bytes are also identical at two
+    /// worker counts, the offset-keyed property the ramp shares with the
+    /// pinned lattice.
+    #[test]
+    fn pooled_deep_head_ramp_is_per_frame() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let _switch = DEEP_BAND_SWITCH.lock().unwrap();
+        let armed = &DEEP_BAND_FAR[..];
+        // Below the staging span: the growing grid, no deep resolution.
+        let plain = mt::textish(5 * 1024 * 1024 + 3);
+        let opts = || EncoderOptions::new(Level::Best).workers(2).checksum(true);
+        let reference = |data: &[u8]| {
+            let data = data.to_vec();
+            let opts = opts();
+            std::thread::spawn(move || {
+                encoding::frame_compressor::clear_state_pool_for_tests();
+                mt::read_frame(&data, opts)
+            })
+            .join()
+            .unwrap()
+        };
+        let (armed_ref, plain_ref) = (reference(armed), reference(&plain));
+        assert_eq!(
+            mt::read_frame(armed, opts().workers(4)),
+            armed_ref,
+            "the armed frame must not key on the worker count"
+        );
+        for round in 0..2 {
+            assert_eq!(
+                mt::read_frame(armed, opts()),
+                armed_ref,
+                "armed frame at round {round}"
+            );
+            assert_eq!(
+                mt::read_frame(&plain, opts()),
+                plain_ref,
+                "plain frame at round {round}"
+            );
+        }
+    }
+
     /// The deep-band stream tests' shared subject: five tests in this
     /// module encode the same 17 MiB bytes, so the generator runs once.
     static DEEP_BAND_FAR: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {

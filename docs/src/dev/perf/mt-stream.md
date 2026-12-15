@@ -820,3 +820,51 @@ The wall follows the work. `prof enc-stream-read` over four interleaved rounds, 
 The MT side does not move, and the decomposition that says why is worth recording. The same change leaves the open `random.balanced.stream-mt8` cell's instruction count identical (2,053.96M before and after for two 32 MiB frames at eight workers), because the MT job path's cost is not the block fills: perf puts 81 percent of those instructions in `MatchGeneratorDriver::fill_window_grid`, the per-job strip prefill. `jobdecomp` on the bulk-mt twin reads a 60.75 ms wall over eight 4 MiB jobs with 39.5 of each job's 42 ms fixed, splitting into a 23.9 ms caller-side union build and, over the eight adopters, a 30.8 ms table clone, a 126.2 ms grid replay and a 26.7 ms LDM ingest. The row twin's 16 MiB reach makes every job index four times its own span, and no scan of an all-raw frame consumes a byte of it. A head-keyed arming predicate cannot stand the schedule down (`mt-shared-strip-cost`'s gate: text, jsonreal and textreal all sit inside the admitting alphabet band, and the statistic that separates them needs the whole window indexed), so the sound form is the same deferral one level up: the build and the per-job adoption wait for the job's first scan, which a gated-only job never reaches. That slice is open as todograph `r139-raw-block-stream-wall`, and it owns the whole 81 percent.
 
 Gates: the level-9 stream dump (st, pledged and mt4 cells over the five shapes, 20 frames) diffs empty against the build without the change, the level-9 bulk ladder diffs empty, and the suites read 631 debug and 631 paranoid. The level-9 gate is the affected row: the exemption's predicate only lets a fill happen for the chain, fast, dfast and row strategies at a W26 window, and the opt and btlazy rows already skipped `Skipped` fills at every window, so no other corpus row can move.
+## The deep rows' head ramp on the open stream (R140)
+
+The dll stream-MT cells tie with their own bulk-mt ceiling because the bulk path and the open stream run the same job split, and the split's makespan is one job. The open deep band re-grids onto the pinned btlazy lattice (`btlazy_job_size`, four search domains, 16 MiB at the stock 4 MiB reach) in `resolve_deep_ldm`, so `dll100.best.stream-mt8` cuts seven jobs of 16, 16, 16, 16, 16, 16 and 4 MiB. Per-job walls on those seven, instrumented on the posting thread's job claims at eight workers over three iterations of the open stream (`emitframe --stream`, dll100.raw md5 `153849be1a1a8863bd59683835330fd9`):
+
+<!-- prettier-ignore -->
+| job span, MiB | [0,16) | [16,32) | [32,48) | [48,64) | [64,80) | [80,96) | [96,100) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| run 1, ms | 2988 | 575 | 413 | 1507 | 1131 | 533 | 561 |
+| run 2, ms | 2970 | 586 | 447 | 1489 | 1082 | 589 | 551 |
+| run 3, ms | 2983 | 520 | 393 | 1491 | 1007 | 582 | 494 |
+
+Job zero alone is 39 percent of the 7.71 s summed work and equals the cell's own 3.03 s wall at eight workers (the matrix reading of the same row, 33 MiB/s), so every other worker finishes 1.5 to 2.9 s early. The spread is content: job zero holds the twin-dense ELF head, jobs 1, 2 and 5 are twice as cheap per byte, and the 4 MiB tail job costs a 16 MiB job's quarter. The same lattice on the non-dll rows is balanced, and their cell walls are the sum over workers rather than one job: json best runs eight 4 MiB jobs at 0.154 to 0.185 s each, json opt eight at 1.11 to 1.43 s, text opt eight at 0.32 to 0.38 s, and only text best and dll32 best show a head job (text's cold job zero 0.254 s against the body's 0.09, dll32's 2.89 against 0.30).
+
+Splitting the head is where the cost is not additive. A job pays a per-job term on top of its bytes, and the term grows as the span shrinks: the head band reads 0.19 s/MiB at a 16 MiB span, 0.39 at 8 and 0.49 at 4, the direction `capture_grid`'s comment records as the per-job LDM refill's bucket flooding. A 4 MiB lattice over the whole payload reads 24.7 s of summed job work against 7.71, and a 2.1x wall: the job that starts at 12 MiB costs 7.18 to 7.38 s, more than the whole stock cell. The cut-offsets are content discontinuities rather than spacing: the boundaries 4, 8 and 16 MiB are safe, 12 MiB is not. One interleaved window prices the forms, four rounds each, the latch arms on one binary and the stock and landed arms on their own builds (`emitframe` walls at eight workers over dll100):
+
+<!-- prettier-ignore -->
+| lattice | jobs | walls, ms | against stock |
+|---|---:|---|---|
+| pinned 16 MiB (stock) | 7 | 3552, 3318, 3194, 3391 | - |
+| head cut at 8 | 8 | 3158, 9725, 3310, 3341 | -1% |
+| head cut at 12 | 8 | 7247, 7631, 7308, 7424 | 2.2x worse |
+| head 4 + 4 + 8 (landed) | 9 | 2124, 2151, 2172, 2777 | 1.55x |
+| head 1 + 1 + 2 + 4 + 8 | 11 | 1889, 2463, 2455, 2254 | 1.42x |
+| body cut at 56 | 9 | 3127, 3176, 3184, 3208 | -5% |
+
+The cut-at-8 arm's 9,725 ms round ran under a neighbour's load; its other three rounds and the third and fourth rounds of every other arm keep the window.
+
+The landed lattice is `JobGrid::Deep`: job ends at one search domain (4 MiB), twice it (8 MiB) and the pinned size (16 MiB), then step at the pinned size. `deep_head_end` derives it from the pinned size alone (a quarter of it is the reach), so it carries no worker- or length-keyed input and the armed bytes stay worker-independent. The resolution site is unchanged: `resolve_deep_ldm` still screens the frame head once at the staging span on the posting thread, and only the open arm takes the ramp; the pledged frame keeps `JobGrid::Fixed`, and with it the byte-identical bulk twin the R93 contract requires.
+
+Same-binary env A/B through `matrix --mode enc-stream --parallel 1` at the level-13 row, checksums off:
+
+<!-- prettier-ignore -->
+| cell | stock MiB/s | x | ramp MiB/s | x |
+|---|---:|---:|---:|---:|
+| dll100.best.stream-mt8 | 33 | 2.195 | 53 | 1.315 |
+| dll32.best.stream-mt8 | 11 | 5.688 | 17 | 3.478 |
+| dll100.best.stream-mt4 | 34 | 1.927 | 48 | 1.273 |
+| dll32.best.stream-mt4 | 11 | 5.706 | 17 | 3.580 |
+
+The two-binary `emitframe` A/B (four alternating rounds at w8, three at w4, wall includes the feed and the roundtrip gate) reads dll100 w8 3,605 to 2,580 ms and w4 3,401 to 2,684, and dll32 w8 3,139 to 1,972. The byte cost is 2,046 B on both payloads, 19,686,626 to 19,688,672 (+0.010 percent) on dll100 and 4,307,468 to 4,309,514 (+0.047 percent) on dll32. The corpus cells move no byte: the level 13 and level 19 stream dumps diff empty, and the 220-cell ratio sweep reads the same geo-means before and after (+4.04 percent tier, +0.81 off-tier, +2.56 extended), because no corpus shape reaches the open deep band's fixed-lattice arm.
+
+The divergence is a decision, not a defect. The open deep arm's bytes now differ from the bulk planner's and the pledged stream's pinned lattice on the same frame, which R93's "the open frame re-grids onto the same pinned lattice" no longer describes; the record of what the divergence buys is the table above. The open stream also reads 53 MiB/s against its own 33 MiB/s bulk-mt ceiling, so the bulk path is the next slice: extending the ramp there moves the committed bulk cells' bytes and takes `mt_job_size_for`'s single job size with it, because the analysis tools cut uniform pieces at that number (`piecepipe`'s `--job-size`, `emitframe`'s echo). A unification therefore pays a non-uniform boundary list through the bulk planner, the pledged stream port and both analysis entries, plus a re-run of the R85 grid sweep on the moved set. Tracked as todograph item `mt-deep-head-ramp-bulk`.
+
+The open grid remains keyed on the worker count by design (the growing grid's epochs and the tail re-slice), so the open cells may never be diffed across `--workers`; the deep arm's own lattice is offset-keyed, and the worker-count and chunking independence of its armed bytes is pinned by `deep_rows_windowed_ldm_open_stream_arms_at_the_staging_span`.
+
+The direction this round was handed started from a per-band work estimate that would place boundaries where the estimate says the work is dense. That form is refused, and the numbers are in todograph item `mt-job-grid-work-estimator`: the per-band cost is superlinear in span, so no repartition preserves the summed work, and the measured cost field is spiky at a granularity an estimator cannot resolve (the 12 MiB discontinuity above, and the 40 and 44 MiB bands at 2.4 and 2.6 s on a 4 MiB lattice). The head ramp wins where the estimator would have placed the same boundaries for the same reason, without a frame-long sampling pass.
+
+The pooled pin is `pooled_deep_head_ramp_is_per_frame`: the armed deep-band fixture and a non-armed frame alternate through the stream-mt entry in one process, with the process-global worker-state pool emptied for the reference, and every frame must equal the frame the entry produces as its first frame on a fresh thread; the armed frame is also byte-identical at two and four workers.

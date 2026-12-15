@@ -165,9 +165,9 @@ use crate::{
     },
 };
 
-/// Job boundary schedule. Both variants cut jobs on absolute stream offsets
-/// alone, so without a flush the frame bytes never depend on how the input
-/// was written.
+/// Job boundary schedule. Every variant cuts jobs on absolute stream
+/// offsets alone, so without a flush the frame bytes never depend on how
+/// the input was written.
 enum JobGrid {
     /// Pledged stream: one fixed job size from the shared bulk formula over
     /// the pledge, so an exactly-pledged stream is byte-identical to the
@@ -199,6 +199,29 @@ enum JobGrid {
     /// track that density locally — a stream of length L runs its last
     /// band at the lattice a pledged twin within 2x of L would pin.
     Capture,
+    /// An engaged open-length deep-row band (see
+    /// [`MtEncoderCore::resolve_deep_ldm`]): the pinned bulk job size with a
+    /// doubling head ([`deep_head_end`]). The deep rows' head band parses
+    /// several times the body's cost per byte, so the pinned lattice's first
+    /// job alone sets the dll cells' makespan (dll100 best open stream: 2.99
+    /// of 3.03 s at eight workers). The ramp cuts that band at the row's
+    /// search domain and twice it, then steps at the pinned size. Offset-
+    /// keyed like `Fixed`, so the armed bytes stay worker- and length-
+    /// independent.
+    Deep(usize),
+}
+
+/// The deep band's open lattice: job ends double from a quarter of the
+/// pinned job size, which is the row's search domain, to the pinned size,
+/// then step at the pinned size. A start left of a boundary by a flush ends
+/// on it, the same way `Fixed` ends a shifted start on the next step.
+fn deep_head_end(start: u64, size: u64) -> u64 {
+    let reach = size / 4;
+    match start {
+        s if s < reach => reach,
+        s if s < reach * 2 => reach * 2,
+        s => (s / size + 1) * size,
+    }
 }
 
 /// Jobs per band on the [`JobGrid::Capture`] lattice. The count is a
@@ -1847,7 +1870,7 @@ impl MtEncoderCore {
             }
         };
         let initial_job = match grid {
-            JobGrid::Fixed(size) => size,
+            JobGrid::Fixed(size) | JobGrid::Deep(size) => size,
             JobGrid::Growing => MIN_JOB_SIZE.max(overlap),
             // Engaged mid-stream only; the band base is its floor.
             JobGrid::Capture => far_screen::SCREEN_SPAN,
@@ -2994,9 +3017,12 @@ impl MtEncoderCore {
     /// the job views follow it) and flips the jobs' prefill; the pledged
     /// grid the fixed schedule already cut at is the bulk one, so the
     /// pledged stream keeps matching the bulk frame byte for byte on the
-    /// class, while the open frame re-grids onto the same pinned lattice
-    /// from offset zero (nothing had posted), making the armed bytes
-    /// worker-independent.
+    /// class, while the open frame re-grids from offset zero (nothing had
+    /// posted) onto the pinned bulk job size with the doubling head band
+    /// (see [`JobGrid::Deep`]), making the armed bytes worker-independent.
+    /// The bulk path keeps the plain pinned lattice, so the two entries'
+    /// armed frames diverge by the schedule alone (see
+    /// dev/perf/mt-stream.md).
     fn resolve_deep_ldm(&mut self) {
         if !matches!(self.deep_ldm, DeepLdm::Pending) {
             return;
@@ -3021,12 +3047,12 @@ impl MtEncoderCore {
             // The open frame arms only on its staged length evidence (the
             // span of [`DEEP_LDM_STAGE_SPAN`], checked here as well as at
             // the staging gate so no other call site can arm a below-span
-            // frame), then joins the pinned bulk grid — `btlazy_job_size`
-            // at the stock strip (the search domain the constructor set,
-            // before the widening below) — tiling absolute offsets from
-            // zero, worker- and length-independent like every capture
-            // lattice.
-            self.grid = JobGrid::Fixed(btlazy_job_size(self.overlap));
+            // frame), then re-grids onto `btlazy_job_size` at the stock
+            // strip (the search domain the constructor set, before the
+            // widening below) with the doubling head band, tiling absolute
+            // offsets from zero, worker- and length-independent like every
+            // capture lattice.
+            self.grid = JobGrid::Deep(btlazy_job_size(self.overlap));
         } else {
             return;
         }
@@ -3501,6 +3527,7 @@ impl MtEncoderCore {
     fn job_end(&self, start: u64) -> u64 {
         match self.grid {
             JobGrid::Fixed(size) => start + size as u64,
+            JobGrid::Deep(size) => deep_head_end(start, size as u64),
             JobGrid::Growing => start + self.growing_epoch(start).1,
             // The band edge clamp fires only on a flush-regridded start
             // (a job never straddles a size doubling); an on-lattice
@@ -3712,7 +3739,7 @@ impl MtEncoderCore {
     /// bytes.
     fn post_due(&self, end: u64) -> bool {
         match self.grid {
-            JobGrid::Fixed(_) => {
+            JobGrid::Fixed(_) | JobGrid::Deep(_) => {
                 if self.pos < end {
                     return false;
                 }
@@ -3770,7 +3797,7 @@ impl MtEncoderCore {
             // `burst_jobs` jobs (a worker-count key that would break the
             // armed stream's w4 == w8 == w16 contract), while a short
             // final job is exactly the pledged capture's own finish tail.
-            JobGrid::Fixed(_) | JobGrid::Capture => {
+            JobGrid::Fixed(_) | JobGrid::Deep(_) | JobGrid::Capture => {
                 while *bounds.last().unwrap() < hi {
                     let next = self.job_end(*bounds.last().unwrap()).min(hi);
                     bounds.push(next);
