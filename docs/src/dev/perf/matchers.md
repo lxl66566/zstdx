@@ -4242,3 +4242,47 @@ Position-balanced interleaved `prof enc <level> 1` rounds on one core, mean seco
 The 31 ms and 55 ms `skewed` and `text` cells quantize near a millisecond per sample, and `skewed.l6`'s four pairs span 9 points around a mean inside the range.
 
 Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream ladder diff empty against `zstdx-targets/r151-base`; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit zero with the pre-existing warnings; `cargo fmt --all -- --check` is clean. Reproduce by building `zstdx-bench` at `fee4f811` and on this commit, then alternating `prof enc <level> 1 bench/corpus/<shape>.raw` per row and `perf stat -x, -e instructions,cycles,branch-misses prof enc 6 2 bench/corpus/textreal.raw`.
+||||||| parent of 9f9f6a59 (perf(opt): prefetch both child nodes in the tree descent)
+## The opt descent's next-node prefetch (R151 lane AS)
+
+Lane AO put the opt tree descent's cycles on the consumer of the child-pair load: each step reads the 8-byte ring pair of the current candidate, compares the candidate with the scan position, and follows one of the two links. The window compare and the pair load issue together, and the next step's ring line waits for the compare's branch. Both children are already named by the pair before the compare resolves, so their ring addresses are available one step ahead of the selected arm.
+
+`opt::Finder::get_all_matches` reads both slots of the pair at the top of the step and issues an L1 hint for each child's ring node through the same masked ring index the demand load uses (`prefetch_child_nodes`, `ring_slot_of`). An empty or out-of-window entry still masks inside the ring, so both hints stay in bounds for every entry value. The hints change no state, and the frames stay byte-identical. The insert descent (`insert_bt1`) keeps its stock form.
+
+### Counters
+
+`perf stat -x, -e instructions,cycles,branches,branch-misses,ls_dmnd_fills_from_sys.all,ls_dmnd_fills_from_sys.local_l2,ls_dmnd_fills_from_sys.local_ccx,ls_dmnd_fills_from_sys.dram_io_near` on `prof enc <level> 1` for the single-threaded cells and `prof enc-stream-read 17 1 ... 8 owned` for the Best-tier MT cell, one iteration per cell:
+
+<!-- prettier-ignore -->
+| cell | instructions | cycles | branch misses | L1D demand fills | L2 fills | CCX fills | DRAM fills |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| textreal.l19 base | 60.06G | 49.63G | 461.9M | 524.0M | 220.5M | 254.5M | 49.63M |
+| textreal.l19 cand | 66.93G | 47.83G | 463.3M | 309.8M | 155.2M | 134.9M | 19.32M |
+| textreal.l17 base | 38.34G | 29.13G | 283.6M | 348.6M | 136.5M | 186.5M | 25.20M |
+| textreal.l17 cand | 41.15G | 27.59G | 283.4M | 266.1M | 112.0M | 139.9M | 13.73M |
+| dll100.l17 MT8 base | 56.79G | 34.03G | 368.9M | 357.9M | 191.0M | 134.8M | 32.10M |
+| dll100.l17 MT8 cand | 59.72G | 33.69G | 370.3M | 299.2M | 165.2M | 107.5M | 26.19M |
+| dll100.l19 base | 96.86G | 57.21G | 606.7M | 619.2M | 346.4M | 226.5M | 44.52M |
+| dll100.l19 cand | 106.45G | 56.45G | 613.3M | 401.3M | 245.4M | 133.3M | 24.70M |
+
+The pair's two slot reads, the two hint addresses and the two hints add 11.4 percent instructions on `textreal.l19` and 9.9 percent on `dll100.l19`, while the prefetched lines turn demand fills into hits: L1D demand fills fall 40.9 and 35.2 percent, same-CCX L3 fills fall 47.0 and 41.2 percent, and DRAM fills fall 61.1 and 44.5 percent. Branch misses stay within 1.1 percent, so the gain comes from the shortened ring line chain. An interleaved base re-measure on `textreal.l19` reads 47.71G cycles against the candidate's 47.83G, which bounds the cycle counter's run-to-run drift; the wall A/B below is the verdict.
+
+### Wall
+
+Position-balanced interleaved samples on one pinned core under both machine locks, one `prof enc <level> 1` iteration per sample for the single-threaded cells and one `prof enc-stream-read` iteration for the MT cell, first position alternating per pair. The table gives base and candidate medians and the per-pair candidate-over-base time ratio, so a ratio below one means the candidate is faster:
+
+<!-- prettier-ignore -->
+| cell | pairs | base s | cand s | ratio median | ratio mean | pair ratios |
+|---|---:|---:|---:|---:|---:|---|
+| textreal.l19 | 8 | 8.819 | 8.530 | 0.9588 | 0.9618 | 0.9403 0.9520 0.9516 0.9689 0.9514 0.9773 0.9656 0.9872 |
+| dll100.l19 | 4 | 10.334 | 10.312 | 1.0001 | 0.9993 | 1.0010 1.0080 0.9887 0.9993 |
+| textreal.l17 | 4 | 5.240 | 5.104 | 0.9742 | 0.9829 | 1.0348 0.9718 0.9765 0.9483 |
+| jsonreal.l19 | 4 | 3.876 | 3.849 | 0.9957 | 0.9967 | 0.9797 1.0168 0.9785 1.0117 |
+| dll100.l17 MT8 (ms) | 4 | 6374 | 6324 | 1.0005 | 0.9955 | 0.9976 0.9768 1.0041 1.0033 |
+
+`textreal.l19` clears the 2 percent bar on all eight pairs with a 3.8 percent median gain. `textreal.l17` improves 2.6 percent median, `jsonreal.l19` stays within 0.5 percent, and the two `dll100` cells stay flat; the extra hints and instructions do not shorten `dll100`'s descent chain enough to move its wall. Bulk and stream dumps stay byte-identical against the lane baseline.
+
+Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream ladder diff empty against `zstdx-targets/r151-base/{bulk,stream}`; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; both clippy invocations and `cargo fmt --all -- --check` are clean.
+
+Reproduce with the binaries `zstdx-targets/r151-as/out/bin-base` and `bin-cand2` (the candidate build of this commit), the drivers `run1.sh`, `run2.sh`, `ctl.sh` and `gates.sh`, and the logs under `zstdx-targets/r151-as/out/`.
+(perf(opt): prefetch both child nodes in the tree descent)

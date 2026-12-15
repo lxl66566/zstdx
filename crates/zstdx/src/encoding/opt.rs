@@ -1199,6 +1199,34 @@ pub(crate) fn prefetch_l1(p: *const u32) {
     }
 }
 
+/// Ring slot the entry `entry` resolves to at scan position `pos` (stored
+/// form `q = pack(pos)`), masked to the ring. An invalid entry still lands
+/// inside the ring, so a hint built from it cannot fault.
+#[inline(always)]
+fn ring_slot_of(q: u32, pos: u64, entry: u32, bt_mask: usize) -> usize {
+    let dist = q.wrapping_sub(entry);
+    2 * ((pos.wrapping_sub(dist as u64) as usize) & bt_mask)
+}
+
+/// Hint both children's ring nodes from the pair `(low_entry, high_entry)`.
+/// The pair load names both children before the compare selects one, so the
+/// next step's node line is requested under this step's compare latency.
+#[inline(always)]
+fn prefetch_child_nodes(
+    bt: *mut u32,
+    bt_mask: usize,
+    q: u32,
+    pos: u64,
+    low_entry: u32,
+    high_entry: u32,
+) {
+    // SAFETY: `ring_slot_of` is masked below the ring length on every entry.
+    unsafe {
+        prefetch_l1(bt.add(ring_slot_of(q, pos, low_entry, bt_mask)));
+        prefetch_l1(bt.add(ring_slot_of(q, pos, high_entry, bt_mask)));
+    }
+}
+
 /// Binary-tree match finder plus the per-block constants (`ZSTD_insertBt1` /
 /// `ZSTD_insertBtAndGetAllMatches`).
 pub(crate) struct Finder<'a, 'b> {
@@ -1689,6 +1717,9 @@ impl Finder<'_, '_> {
                 // The child-link address is ready under the count's
                 // latency (libzstd computes `nextPtr` before `ZSTD_count`).
                 let node = bt.add(self.ring_base(ca));
+                // The pair load names both children before the compare.
+                let (low_entry, high_entry) = (*node, *node.add(1));
+                prefetch_child_nodes(bt, self.bt_mask, q, pos, low_entry, high_entry);
                 let (ml, below) = compare_from::<false>(win, idx, cidx, start, self.block_end_idx);
                 // Trace recording as at the rep sites above.
                 #[cfg(feature = "job_trace")]
@@ -1724,7 +1755,7 @@ impl Finder<'_, '_> {
                         break;
                     }
                     smaller = node.add(1);
-                    cand = Self::resolve_q(q, PackedPos::from_slot(*node.add(1)), floor, pos);
+                    cand = Self::resolve_q(q, PackedPos::from_slot(high_entry), floor, pos);
                 } else {
                     *larger = self.pack(ca).slot();
                     common_larger = ml;
@@ -1733,7 +1764,7 @@ impl Finder<'_, '_> {
                         break;
                     }
                     larger = node;
-                    cand = Self::resolve_q(q, PackedPos::from_slot(*node), floor, pos);
+                    cand = Self::resolve_q(q, PackedPos::from_slot(low_entry), floor, pos);
                 }
             }
             if smaller_open {
