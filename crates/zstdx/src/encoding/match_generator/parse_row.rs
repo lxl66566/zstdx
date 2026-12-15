@@ -652,17 +652,14 @@ impl RowEmit<'_> {
     ) -> u64 {
         let mut pos = pos;
         while block_end - pos >= MIN_MATCH as u64 {
-            let Some(cand_abs) = pos.checked_sub(rep[1] as u64) else {
-                break;
-            };
-            if cand_abs < self.win_base {
-                break;
-            }
-            if ramp.blocks(pos, cand_abs) {
-                break;
-            }
             let pidx = (pos - self.win_base) as usize;
-            let cand = (cand_abs - self.win_base) as usize;
+            if pidx < rep[1] as usize {
+                break;
+            }
+            let cand = pidx - rep[1] as usize;
+            if ramp.blocks(pos, self.win_base + cand as u64) {
+                break;
+            }
             // With exactly MIN_MATCH bytes of block left, read4's fourth
             // compare byte lies past the window (the next block's first
             // byte mid-frame, foreign memory at the frame tail), so
@@ -807,25 +804,32 @@ impl MatchGeneratorDriver {
                 (end - pos <= SPEC_TAIL_BYTES) as u64,
             );
             let h = row_hash_at(win, idx, hash_log, ROW_LOG, width);
+            let pos0 = pos;
+            // The step a store-gate miss takes here: `1 + miss_count >> 2`
+            // after the increment is this value. The ramp prefetch below
+            // and the miss advance share it.
+            let miss_step = 1 + ((miss_count + 1) >> 2).min(255) as u64;
             // Pipelining of the next position's rows (the chain loop's
             // pre1): the tag and hash rows of the position the lazy walk
             // below usually searches first, prefetched under the incumbent
             // search's shadow (issue placement is load-bearing — the LDM
-            // lesson).
-            if end - pos > hash_read {
+            // lesson). The hash is carried into the lazy walk's first probe.
+            let hn = if end - pos > hash_read {
                 let hn = row_hash_at(win, idx + 1, hash_log, ROW_LOG, width);
                 row_prefetch::<ROW_LOG>(tables, hn);
-                // A store-gate miss steps `1 + miss>>2` positions, so once
-                // the ramp has grown the next scan position is `pos + step`
-                // and the walk's `pos + 1` is not its only consumer. The
-                // gate's outcome is unknown here, so both rows are faulted;
-                // an emit leaves the ramp target wasted.
-                let step = 1 + ((miss_count + 1) >> 2).min(255);
-                if step > 1 && pos + step as u64 + hash_read <= end {
-                    let hs = row_hash_at(win, idx + step, hash_log, ROW_LOG, width);
+                // A store-gate miss steps `miss_step` positions, so once
+                // the ramp has grown the next scan position is `pos +
+                // miss_step` and the walk's `pos + 1` is not its only
+                // consumer. The gate's outcome is unknown here, so both rows
+                // are faulted; an emit leaves the ramp target wasted.
+                if miss_step > 1 && pos + miss_step + hash_read <= end {
+                    let hs = row_hash_at(win, idx + miss_step as usize, hash_log, ROW_LOG, width);
                     row_prefetch::<ROW_LOG>(tables, hs);
                 }
-            }
+                hn
+            } else {
+                0
+            };
             #[cfg(feature = "scan_census")]
             census::add(
                 census::Ev::RowSpecTailRamp,
@@ -863,11 +867,11 @@ impl MatchGeneratorDriver {
                 } else {
                     pos
                 };
-                if let Some(cand_abs) = probe.checked_sub(rep[0] as u64)
-                    && cand_abs >= win_base
-                {
-                    let pidx = (probe - win_base) as usize;
-                    let cand = (cand_abs - win_base) as usize;
+                let pidx = (probe - win_base) as usize;
+                // `probe >= win_base` holds, so the offset bound is the
+                // window index against `rep[0]`.
+                if pidx >= rep[0] as usize {
+                    let cand = pidx - rep[0] as usize;
                     if read4(win, cand) == read4(win, pidx) {
                         let mut ml = extend_match(win, pidx, cand);
                         if $ldm {
@@ -875,7 +879,7 @@ impl MatchGeneratorDriver {
                         }
                         if ml >= MIN_MATCH
                             && ml + 3 > best_len
-                            && !ramp.blocks(probe, cand_abs)
+                            && !ramp.blocks(probe, win_base + cand as u64)
                         {
                             best_len = ml;
                             best_cand = cand;
@@ -933,8 +937,11 @@ impl MatchGeneratorDriver {
             // Repcode matches stay legal from MIN_MATCH up regardless of
             // the row's min_match; the offset-pays gate matches the chain
             // rows (bypassed on dictionary frames, whose far matches are
-            // the dict parse's payload).
-            if (best_len < min_match && !(rep_hit && best_len >= MIN_MATCH))
+            // the dict parse's payload). A rep hit always carries
+            // `best_len >= MIN_MATCH`: the rep probes only record a match
+            // at or above MIN_MATCH, and every candidate that rewrites
+            // `best_len` clears `rep_hit`.
+            if (best_len < min_match && !rep_hit)
                 || (!dict_row
                     && !pays_for_offset_lit(win, idx, best_len, best_cand, rep_hit, lit_lens))
             {
@@ -946,17 +953,16 @@ impl MatchGeneratorDriver {
                 // skipped positions being a ratio win on rep-dense
                 // shapes).
                 miss_count += 1;
-                let step = 1 + (miss_count >> 2).min(255) as u64;
                 #[cfg(feature = "scan_census")]
                 census::add(
-                    if step == 1 {
+                    if miss_step == 1 {
                         census::Ev::RowSpecStep1
                     } else {
                         census::Ev::RowSpecStepN
                     },
                     1,
                 );
-                pos += step;
+                pos += miss_step;
                 continue $restart;
             }
             #[cfg(feature = "scan_census")]
@@ -972,67 +978,89 @@ impl MatchGeneratorDriver {
 
             // Lazy evaluation: the chain loop's literal-aware alternating
             // gain walk, verbatim (see parse_chain's block for the margin
-            // and pricing commentary).
+            // and pricing commentary). The walk keeps its state as the two
+            // thresholds its gain comparisons read: `thr` is `best_v -
+            // best_price` plus the attempt's search margin (4, then 7) and
+            // `rep_thr` is `best_v * rep_mul / 4 - best_price + 1`
+            // (`rep_mul` 3, then 4; the same field tells attempt 1). Every
+            // improvement and the second-attempt transition rewrites them
+            // from `(v, price)`, so the compares read registers directly.
             let mut best_pos = pos;
-            let mut best_price = if rep_hit {
-                0
-            } else {
-                price_of((best_pos - win_base) as usize, best_cand)
-            };
             if lazy_depth > 0 && best_len < 64 {
                 #[cfg(feature = "scan_census")]
                 census::add(census::Ev::RowSpecLazy, 1);
-                let mut best_v =
+                // Repcode incumbents price 0.
+                let best_price = if rep_hit {
+                    0
+                } else {
+                    price_of((best_pos - win_base) as usize, best_cand)
+                };
+                let best_v =
                     lit_value_clamped(win, (best_pos - win_base) as usize, best_len, &lit_clamp);
-                'lazy: loop {
-                    for (attempt, &(rep_mul, rep_m, search_m)) in
-                        [(3i32, 1i32, 4i32), (4, 1, 7)].iter().enumerate()
-                    {
-                        if attempt > 0 && lazy_depth < 2 {
-                            break;
-                        }
+                let mut score = best_v - best_price;
+                let mut rep_thr = ((best_v * 3) >> 2) - best_price + 1;
+                let mut thr = score + 4;
+                let two = lazy_depth >= 2;
+                let mut rep_mul = 3i32;
+                // The first probe position needs a full hash window; every
+                // later turn is guarded by the previous turn's `more`. The
+                // scan's one-ahead hash is this first probe's row unless the
+                // rep probe advanced `pos`.
+                if pos + 1 + hash_read <= end {
+                    let mut h_cur = if pos == pos0 {
+                        hn
+                    } else {
+                        row_hash_at(
+                            win,
+                            (pos + 1 - win_base) as usize,
+                            hash_log,
+                            ROW_LOG,
+                            width,
+                        )
+                    };
+                    'lazy: loop {
                         let p2 = pos + 1;
-                        if p2 + hash_read > end {
-                            break 'lazy;
-                        }
                         pos = p2;
                         let idx2 = (p2 - win_base) as usize;
-                        let hash2 = row_hash_at(win, idx2, hash_log, ROW_LOG, width);
-                        if p2 + hash_read < end {
+                        let hash2 = h_cur;
+                        // One more hash window leaves the next position
+                        // searchable: pipeline its row hash and prefetch it
+                        // now, and carry it into the next turn.
+                        let more = p2 + hash_read < end;
+                        if more {
                             let hn = row_hash_at(win, idx2 + 1, hash_log, ROW_LOG, width);
                             row_prefetch::<ROW_LOG>(tables, hn);
+                            h_cur = hn;
                         }
                         // Repcode probe at the stepped position (the chain
                         // loop's skip-when-incumbent-is-rep form).
-                        if (!$gated || rep_pending == 0)
-                            && !rep_hit
-                            && let Some(cand_abs) = p2.checked_sub(rep[0] as u64)
-                            && cand_abs >= win_base
-                            && !ramp.blocks(p2, cand_abs)
-                        {
-                            let ci = (cand_abs - win_base) as usize;
-                            if read4(win, ci) == read4(win, idx2) {
+                        if (!$gated || rep_pending == 0) && !rep_hit && idx2 >= rep[0] as usize {
+                            let ci = idx2 - rep[0] as usize;
+                            if !ramp.blocks(p2, win_base + ci as u64)
+                                && read4(win, ci) == read4(win, idx2)
+                            {
                                 let mut ml = extend_match(win, idx2, ci);
                                 if $ldm {
                                     ml = ml.min((end - p2) as usize);
                                 }
-                                if ml >= MIN_MATCH {
-                                    if 6 * ml as i32 * rep_mul / 4
-                                        > best_v * rep_mul / 4 - best_price + rep_m
-                                    {
-                                        let v = lit_value_clamped(win, idx2, ml, &lit_clamp);
-                                        if v * rep_mul / 4
-                                            > best_v * rep_mul / 4 - best_price + rep_m
-                                        {
-                                            best_len = ml;
-                                            best_cand = ci;
-                                            best_pos = p2;
-                                            best_price = 0;
-                                            best_v = v;
-                                            rep_hit = true;
-                                            seed_hit = false;
-                                            continue 'lazy;
+                                if ml >= MIN_MATCH
+                                    && (6 * ml as i32 * rep_mul) >> 2 > rep_thr
+                                {
+                                    let v = lit_value_clamped(win, idx2, ml, &lit_clamp);
+                                    if (v * rep_mul) >> 2 > rep_thr {
+                                        best_len = ml;
+                                        best_cand = ci;
+                                        best_pos = p2;
+                                        rep_hit = true;
+                                        seed_hit = false;
+                                        if !more {
+                                            break 'lazy;
                                         }
+                                        score = v;
+                                        rep_thr = ((v * 3) >> 2) + 1;
+                                        thr = score + 4;
+                                        rep_mul = 3;
+                                        continue 'lazy;
                                     }
                                 }
                             }
@@ -1052,28 +1080,37 @@ impl MatchGeneratorDriver {
                         if $ldm {
                             len2 = len2.min((end - p2) as usize);
                         }
-                        let price2 = if len2 >= min_match {
-                            price_of((p2 - win_base) as usize, cand2)
-                        } else {
-                            0
-                        };
                         if len2 >= min_match {
-                            if 6 * len2 as i32 - price2 > best_v - best_price + search_m {
+                            let price2 = price_of((p2 - win_base) as usize, cand2);
+                            if 6 * len2 as i32 - price2 > thr {
                                 let v2 = lit_value_clamped(win, idx2, len2, &lit_clamp);
-                                if v2 - price2 > best_v - best_price + search_m {
+                                if v2 - price2 > thr {
                                     best_len = len2;
                                     best_cand = cand2;
                                     best_pos = p2;
-                                    best_price = price2;
-                                    best_v = v2;
                                     rep_hit = false;
                                     seed_hit = false;
+                                    if !more {
+                                        break 'lazy;
+                                    }
+                                    score = v2 - price2;
+                                    rep_thr = ((v2 * 3) >> 2) - price2 + 1;
+                                    thr = score + 4;
+                                    rep_mul = 3;
                                     continue 'lazy;
                                 }
                             }
                         }
+                        // Without an improvement the depth-2 walk spends its
+                        // second attempt on the next position; the depth-1
+                        // walk and the block-end turn end here.
+                        if rep_mul != 3 || !two || !more {
+                            break 'lazy;
+                        }
+                        rep_mul = 4;
+                        rep_thr = score + 1;
+                        thr = score + 7;
                     }
-                    break;
                 }
             }
             let mut start = (best_pos - win_base) as usize;

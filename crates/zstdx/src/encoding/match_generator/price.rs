@@ -70,29 +70,39 @@ pub(crate) fn pays_for_offset_lit(
     if ml >= price {
         return true;
     }
-    let pays = if ml >= 6 {
-        let w = &win[idx..idx + 6];
-        let cost = lit_lens[w[0] as usize] as usize
-            + lit_lens[w[1] as usize] as usize
-            + lit_lens[w[2] as usize] as usize
-            + lit_lens[w[3] as usize] as usize
-            + lit_lens[w[4] as usize] as usize
-            + lit_lens[w[5] as usize] as usize;
-        cost * ml >= price * 6
-    } else if ml == 5 {
-        let w = &win[idx..idx + 5];
-        let cost = lit_lens[w[0] as usize] as usize
-            + lit_lens[w[1] as usize] as usize
-            + lit_lens[w[2] as usize] as usize
-            + lit_lens[w[3] as usize] as usize
-            + lit_lens[w[4] as usize] as usize;
-        cost * 5 >= price * 5
-    } else {
-        let mut cost = 0usize;
-        for &b in &win[idx..idx + ml] {
-            cost += lit_lens[b as usize] as usize;
+    // Every caller passes a verified match, so `ml >= MIN_MATCH`: the `ml`
+    // multipliers of the short forms cancel against the positive length.
+    debug_assert!(ml >= MIN_MATCH);
+    // SAFETY: `idx + ml <= win.len()` (the match's own span), so every read
+    // below stays inside the window.
+    let pays = unsafe {
+        let p = win.as_ptr().add(idx);
+        if ml >= 6 {
+            // Two overlapping 4-byte loads cover the six priced bytes.
+            let w0 = crate::bit_io::load_le32(p);
+            let w2 = crate::bit_io::load_le32(p.add(2));
+            let cost = lit_lens[(w0 & 0xff) as usize] as usize
+                + lit_lens[((w0 >> 8) & 0xff) as usize] as usize
+                + lit_lens[((w0 >> 16) & 0xff) as usize] as usize
+                + lit_lens[(w0 >> 24) as usize] as usize
+                + lit_lens[((w2 >> 16) & 0xff) as usize] as usize
+                + lit_lens[(w2 >> 24) as usize] as usize;
+            cost * ml >= price * 6
+        } else if ml == 5 {
+            let w = crate::bit_io::load_le32(p);
+            let cost = lit_lens[(w & 0xff) as usize] as usize
+                + lit_lens[((w >> 8) & 0xff) as usize] as usize
+                + lit_lens[((w >> 16) & 0xff) as usize] as usize
+                + lit_lens[(w >> 24) as usize] as usize
+                + lit_lens[*p.add(4) as usize] as usize;
+            cost >= price
+        } else {
+            let mut cost = 0usize;
+            for i in 0..ml {
+                cost += lit_lens[*p.add(i) as usize] as usize;
+            }
+            cost >= price
         }
-        cost * ml >= price * ml
     };
     #[cfg(feature = "scan_census")]
     {

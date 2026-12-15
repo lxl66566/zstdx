@@ -4212,3 +4212,33 @@ Six position-balanced interleaved rounds on the release binaries, `prof enc 1 4`
 The machine's shared bench lock stayed held by other lanes, so the twelve-pair target matrix and the control matrix were not completed in this round; the six pairs above all clear the 2 percent bar on both prose cells with their minimum pair above 3.26 percent. Byte identity: `dump --all-levels` over the 98-frame bulk ladder and `dump --stream --all-levels --workers 4` over the 392-frame ladder both diff empty against the lane baseline. Gates: `cargo test -p zstdx -- --test-threads 1`, `cargo test --profile paranoid -p zstdx -- --test-threads 1`, `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets` and `cargo fmt --all -- --check` all exit zero.
 
 Reproduce by building `zstdx-bench` at the lane baseline and on this commit, then alternating `prof enc 1 4 bench/corpus/{textreal,text,jsonreal}.raw`.
+
+## Row lazy walk, rep bound and price gate (R151 AP)
+
+Callgrind over a 1 MiB `textreal` prefix at level 6 reads 146.51M Ir: `start_matching_row::<4, false, false>` 73.84M (50.40 percent) with its inlined `row_search` helpers, `price.rs` 6.82M (4.66 percent: `lit_value_clamped` 2.56M, `pays_for_offset_lit` 2.19M, `price_of` 0.79M), `encode_sequences` 8.13M, and the phase-1/phase-2 candidate buffers 12.29M through `uint_macros` and 7.57M through `mut_ptr`. `perf record -e cycles:u -F 8000` on the 32 MiB cell puts the dense covered fill loop at 12.15 percent of samples, the phase-1 candidate store at 8.93, the phase-2 beat check at 9.71, the scan insert at 3.71, the row hashes at 5.0 and `lit_value_clamped` at 1.27; every lazy-driver line stays under 1 percent, so the walk's cost is its per-turn bookkeeping spread across the loop.
+
+Four byte-identical rewrites take the driver and price side. The lazy walk keeps its two gain thresholds as locals, `thr = best_v - best_price + search_m` (search margin 4 on the first attempt, 7 on the second) and `rep_thr = best_v * rep_mul / 4 - best_price + 1` (`rep_mul` 3 then 4, and the field also names the attempt), rewritten only on an improvement or the attempt transition; each comparison then reads a register, and the signed divisions become exact shifts because both products are non-negative. The walk's next-position row hash is carried from one turn to the next, and the scan's one-ahead prefetch hash feeds the first turn unless the rep probe moved `pos`. Both rep probes bound the offset in window indices (`idx >= rep[0]`) instead of `checked_sub` plus a `win_base` compare, and the scan insert reuses the miss step already computed for the ramp prefetch. The store gate drops the `best_len >= MIN_MATCH` term of its repcode arm, because `rep_hit` implies `best_len >= MIN_MATCH` (the probes only record a match at or above `MIN_MATCH`, and every later candidate that rewrites `best_len` clears `rep_hit`). `pays_for_offset_lit` reads its priced bytes through two overlapping 4-byte loads in one block, and its `ml < 6` arms compare `cost >= price` directly since the `ml` multipliers cancel for `ml > 0` (every caller passes a verified match).
+
+`perf stat -x, -e instructions,cycles,branch-misses` on `prof enc 6 2 bench/corpus/textreal.raw` reads 9,672.8M to 9,504.6M instructions (-1.74 percent), 3,341.1M to 3,285.2M cycles (-1.67) and 34.49M to 34.67M branch misses (+0.52); level 9 reads 13,799.2M to 13,608.2M instructions (-1.38), 5,013.2M to 4,948.6M cycles (-1.29) and 54.77M to 54.87M misses (+0.19). Every measured frame is byte-identical.
+
+Position-balanced interleaved `prof enc <level> 1` rounds on one core, mean seconds per encode (negative is the candidate faster):
+
+<!-- prettier-ignore -->
+| cell | pairs | base s | cand s | mean | median | range |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.l6 | 8 | 0.3290 | 0.3201 | -2.73% | -2.43% | -4.40 .. -1.91% |
+| textreal.l9 | 8 | 0.4909 | 0.4794 | -2.32% | -2.01% | -5.24 .. -0.66% |
+| dll100.l6 | 4 | 0.6393 | 0.6197 | -3.06% | -3.09% | -3.29 .. -2.77% |
+| dll100.l9 | 4 | 0.6685 | 0.6303 | -5.62% | -6.05% | -8.93 .. -1.46% |
+| jsonreal.l6 | 4 | 0.1300 | 0.1275 | -1.95% | -1.78% | -3.22 .. -1.00% |
+| jsonreal.l9 | 4 | 0.1533 | 0.1512 | -1.36% | -1.75% | -2.87 .. +0.92% |
+| text.l6 | 4 | 0.2671 | 0.2611 | -2.26% | -2.47% | -2.61 .. -1.46% |
+| text.l9 | 4 | 0.0555 | 0.0538 | -2.93% | -3.66% | -7.68 .. +3.28% |
+| skewed.l6 | 4 | 0.0310 | 0.0315 | +1.57% | +2.17% | -3.61 .. +5.56% |
+| skewed.l9 | 4 | 0.0395 | 0.0392 | -0.71% | -0.63% | -1.40 .. -0.19% |
+| textreal.l1 | 4 | 0.1207 | 0.1218 | +0.89% | -0.18% | -0.57 .. +4.48% |
+| textreal.l3 | 4 | 0.1448 | 0.1449 | +0.06% | +0.26% | -0.85 .. +0.57% |
+
+The 31 ms and 55 ms `skewed` and `text` cells quantize near a millisecond per sample, and `skewed.l6`'s four pairs span 9 points around a mean inside the range.
+
+Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream ladder diff empty against `zstdx-targets/r151-base`; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit zero with the pre-existing warnings; `cargo fmt --all -- --check` is clean. Reproduce by building `zstdx-bench` at `fee4f811` and on this commit, then alternating `prof enc <level> 1 bench/corpus/<shape>.raw` per row and `perf stat -x, -e instructions,cycles,branch-misses prof enc 6 2 bench/corpus/textreal.raw`.
