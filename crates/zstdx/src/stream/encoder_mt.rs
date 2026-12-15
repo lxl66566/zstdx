@@ -645,6 +645,9 @@ struct LdmPrefixWalk {
 struct SharedPrefixWalk {
     inner: Mutex<LdmPrefixWalk>,
     ready: Condvar,
+    /// Scan lanes for each fill: the walk runs beside the parsing workers,
+    /// so it sizes its split from their idle cores.
+    fill_lanes: usize,
 }
 
 /// One posted job: the frozen source view (see the recycling rules in
@@ -1276,7 +1279,18 @@ fn run_claimed_job(
                                     let data = &src[(from - base) as usize..*first];
                                     #[cfg(feature = "job_trace")]
                                     let trace_walk = std::time::Instant::now();
-                                    walk.state.matcher.ldm_fill_prefix(data, from, from, start);
+                                    if shared.fill_lanes > 1 {
+                                        crate::encoding::ldm::with_prefix_fill_lanes(
+                                            shared.fill_lanes,
+                                            || {
+                                                walk.state
+                                                    .matcher
+                                                    .ldm_fill_prefix(data, from, from, start);
+                                            },
+                                        );
+                                    } else {
+                                        walk.state.matcher.ldm_fill_prefix(data, from, from, start);
+                                    }
                                     #[cfg(feature = "job_trace")]
                                     crate::encoding::job_trace::add_fast_prefix(trace_walk);
                                 }
@@ -3067,6 +3081,7 @@ impl MtEncoderCore {
             self.fast_prefix = Some(Arc::new(SharedPrefixWalk {
                 inner: Mutex::new(self.build_fast_prefix()),
                 ready: Condvar::new(),
+                fill_lanes: crate::encoding::ldm::prefix_walk_lanes(self.workers as usize),
             }));
         }
         // The header re-serializes with the far window before any byte of

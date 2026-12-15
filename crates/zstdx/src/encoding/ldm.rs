@@ -22,6 +22,8 @@
 //!   bound.
 
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::cell::Cell;
 use core::num::NonZero;
 #[cfg(feature = "std")]
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -1462,13 +1464,22 @@ impl Drop for FillInFlight {
 /// scheduling choice: the split set is position-pure, so the lane count
 /// cannot move the output.
 #[cfg(feature = "std")]
-fn parallel_fill_lanes() -> usize {
+fn machine_cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZero::get))
+}
+
+#[cfg(feature = "std")]
+fn parallel_fill_lanes() -> usize {
+    let forced = prefix_fill_lanes();
+    if forced > 1 {
+        return forced;
+    }
     let form = fill_lane_form();
     if let FillLaneForm::Fixed(lanes) = form {
         return lanes;
     }
-    let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZero::get));
+    let cores = machine_cores();
     if cores < 6 {
         return 1;
     }
@@ -1480,6 +1491,69 @@ fn parallel_fill_lanes() -> usize {
         FillLaneForm::Fixed(_) => unreachable!(),
     }
     .clamp(1, PARALLEL_FILL_LANES)
+}
+
+// Thread-local lane override for the shared prefix walk's fills (see
+// `with_prefix_fill_lanes`). Zero leaves the stock concurrent-fill budget.
+#[cfg(feature = "std")]
+std::thread_local! {
+    static PREFIX_FILL_LANES: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "std")]
+fn prefix_fill_lanes() -> usize {
+    PREFIX_FILL_LANES.with(Cell::get)
+}
+
+#[cfg(feature = "std")]
+struct PrefixLaneGuard(usize);
+
+#[cfg(feature = "std")]
+impl Drop for PrefixLaneGuard {
+    fn drop(&mut self) {
+        PREFIX_FILL_LANES.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Run one shared prefix walk fill with `lanes` scan lanes instead of the
+/// concurrent-fill budget. Position-pure like the stock lane count: the
+/// split set cannot move.
+#[cfg(feature = "std")]
+pub(crate) fn with_prefix_fill_lanes<T>(lanes: usize, f: impl FnOnce() -> T) -> T {
+    let lanes = if lanes > 1 {
+        lanes.min(MAX_FILL_LANES)
+    } else {
+        0
+    };
+    let prev = PREFIX_FILL_LANES.with(|cell| cell.replace(lanes));
+    let _guard = PrefixLaneGuard(prev);
+    f()
+}
+
+/// Scan lanes for one shared prefix walk fill: the walk runs beside
+/// `workers` parsing threads and no other fill, so it takes the idle cores
+/// (`cores - workers`), keeping at least the stock lone-fill lanes and
+/// stopping at [`MAX_FILL_LANES`] (the joiner's insert run stays serial).
+#[cfg(feature = "std")]
+pub(crate) fn prefix_walk_lanes(workers: usize) -> usize {
+    let form = fill_lane_form();
+    if let FillLaneForm::Fixed(lanes) = form {
+        return lanes;
+    }
+    let cores = machine_cores();
+    if cores < 6 {
+        return 1;
+    }
+    let stock = match form {
+        FillLaneForm::Headroom => cores - 1,
+        FillLaneForm::Full => cores,
+        FillLaneForm::Fixed(_) => unreachable!(),
+    }
+    .clamp(1, PARALLEL_FILL_LANES);
+    cores
+        .saturating_sub(workers)
+        .max(stock)
+        .clamp(1, MAX_FILL_LANES)
 }
 
 /// Lanes a lone fill spreads its scan over: three (a captured frame's
@@ -1520,8 +1594,8 @@ fn fill_lane_form() -> FillLaneForm {
     })
 }
 
-/// Widest split a lane sweep can force: the arm the lane-ceiling sweep tops
-/// out at.
+/// Widest split a lane sweep or the prefix walk can force: the arm the
+/// lane-ceiling sweep tops out at.
 #[cfg(feature = "std")]
 const MAX_FILL_LANES: usize = 8;
 
@@ -2008,6 +2082,42 @@ mod tests {
         });
         await_fills_at_most(baseline, "the fill's registration leaked past its scan");
         drop(held);
+    }
+
+    /// A prefix-walk override lands the exact serial table, rolling state
+    /// and arm for every lane count; the guard restores the previous
+    /// override.
+    #[cfg(feature = "std")]
+    #[test]
+    fn prefix_walk_fill_matches_serial_whatever_the_lane_count() {
+        let span = PARALLEL_FILL_MIN;
+        let win_base = 32768u64;
+        let base = 65536u64;
+        let mut data = rand_bytes(
+            win_base as usize + base as usize + span as usize + 123,
+            0x5eed_1a7e,
+        );
+        for (i, b) in data.iter_mut().enumerate() {
+            if i % 64 < 4 {
+                *b ^= ((i >> 6) & 0xff) as u8;
+            }
+        }
+        let win = &data[win_base as usize..];
+        let end = base + span;
+        let mut reference = LdmState::new(20, 1 << 20);
+        reference.restart(base);
+        reference.fill(win, win_base, base, end);
+        for lanes in [2, 3, 5, 8] {
+            let mut state = LdmState::new(20, 1 << 20);
+            state.restart(base);
+            let inside = with_prefix_fill_lanes(lanes, || {
+                state.fill(win, win_base, base, end);
+                prefix_fill_lanes()
+            });
+            assert_eq!(inside, lanes);
+            assert_eq!(prefix_fill_lanes(), 0);
+            assert!(state.snapshot().same_as(&reference.snapshot()));
+        }
     }
 
     /// The lane-keyed dispatch of [`LdmState::fill`] (the streaming jobs'
