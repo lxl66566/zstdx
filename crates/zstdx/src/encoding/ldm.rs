@@ -707,7 +707,6 @@ impl LdmState {
         self.stale = false;
     }
 
-    #[cfg(feature = "std")]
     /// Absolute position up to which the rolling hash has been fed (the
     /// resume point of a continuation fill).
     pub(super) fn fed(&self) -> u64 {
@@ -1694,6 +1693,7 @@ mod tests {
     /// exact table state: the deferred gated-run fill rides this (the run's
     /// per-block fills are skipped, so nothing inserts between the split
     /// fills, and the continuation entry carries the rolling state).
+    #[cfg(feature = "std")]
     #[test]
     fn union_fill_matches_split_fills() {
         for seed in [0x00dd_ba11, 0x5eed_5eed, 0x1234_5678] {

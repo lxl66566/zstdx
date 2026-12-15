@@ -1835,3 +1835,46 @@ Wall medians at the class's own domain, seconds per 32 MiB (textreal 32 MiB, dll
 The domain axis at H22 reproduces R134 and R135's frontier, which is the session's own calibration: jsonreal's 4, 8 and 16 MiB points run 0.870, 1.000 and 1.165 of the 8 MiB wall for +146,446, 0 and -115,909 B, and textreal's 4, 8 and 16 MiB points run 1.000, 1.368 and 1.549 for 0, -162,323 and -284,869 B. dll100 keys its domain to the compare-volume class, so its grid carries the head axis alone.
 
 No cell clears the 2 percent bar at unchanged-or-better size. The size side of the whole head axis spans 0.001 to 0.012 percent: H23 and H24 are the uniformly denser logs and buy 80, 364, 164 B and 170, 406, 192 B, H20 costs 333, 945 and 806 B, and the wall side moves against those signs on two of the three payloads. The refusal record and the reopen condition are in [negative](../negative/matchers.md#the-best-tiers-head-table-axis-at-the-cells-scale-r137).
+
+### The DUBT descent's LCP-prune census (R141)
+
+R137 left one reopen condition on the descent: an order structure that states a subtree's longest common prefix. This census measures how much of the descent a prefix bound can prune and what the cheapest per-node prefix field costs. It is measured on the full 32 MiB payloads at level 13 with a throwaway stat block inside `dubt.rs` (relaxed atomics plus a side array for the field, deleted with the round) and one `prof enc 13 1 <payload>` pass per payload. Each payload runs in a fresh process: reusing the pooled matcher across two files keeps the first frame's heads, and jsonreal then reads 12,701,540 descents over 63,932,607 steps against its fresh 2,581,515 over 9,693,119.
+
+The prune rule. A step at node `n` computes `a = LCP(pos, n)`. When every key `k` below `n` satisfies `LCP(k, n) > a`, then `LCP(pos, k) = a` for all of them and every key's ordering byte is `n[a]`, so the rest of the walk is the extreme spine: it takes the same side at every step and needs no count. The bound is the subtree's common prefix length, and a per-node field holding a lower bound of it is maintained by the descent's own count (`p[n] = min(p[n], ml)`), so the prune test and the field clamp are one comparison.
+
+Events and geometry per 32 MiB encode. The count calls are the two walks' steps, matching R140's census exactly.
+
+<!-- prettier-ignore -->
+| level 13, 32 MiB bulk ST | textreal | jsonreal |
+|---|---:|---:|
+| tree class, ring, head table, window, compares | Dense, 32 MiB, 16 MiB, 4 MiB, 16 | Far, 64 MiB, 16 MiB, 8 MiB, 16 |
+| `find_best` descents | 10,120,025 | 2,581,515 |
+| descent steps (mean) | 54,239,488 (5.360) | 9,693,119 (3.755) |
+| batch-sort descents | 16,789,123 | 5,711,245 |
+| batch-sort steps (mean) | 91,290,110 (5.437) | 23,352,285 (4.089) |
+| count calls | 145,529,598 | 33,045,404 |
+
+The ceiling of any prefix-bounded prune that keeps the insertion path, measured by walking the chosen child's whole sorted subtree and comparing its true minimum `LCP(k, n)` against `a`. One descent in 512 is sampled, so the sampled step counts are 1/512 of the rows above. The claim itself is checked in the same build: every step after a fire keeps the fire step's count and takes the same side, and 105,530 sampled textreal steps and 19,252 jsonreal steps read zero violations of either, so a fired suffix is a spine by measurement.
+
+<!-- prettier-ignore -->
+| oracle, 32 MiB level 13 | textreal | jsonreal |
+|---|---:|---:|
+| descent steps prunable | 3,719 of 105,936 (3.51%) | 1,904 of 18,932 (10.06%) |
+| descents firing at least once | 15,929 of 19,766 (80.6%) | 3,880 of 5,042 (77.0%) |
+| batch-sort steps prunable | 7,034 of 178,301 (3.94%) | 3,514 of 45,610 (7.70%) |
+| batch-sort descents firing | 29,231 of 32,791 (89.2%) | 10,670 of 11,155 (95.6%) |
+| prunable count calls | 5.50M of 145.5M (3.78%) | 2.77M of 33.0M (8.39%) |
+
+The cheapest sound field. A `u32` per ring position holds the subtree's prefix lower bound; a node that acquires a whole subtree in one step needs the acquisition init `min(p_old, first ml)` (the new bucket head acquires the old bucket tree, the batch-sort node acquires its chain link's subtree).
+
+<!-- prettier-ignore -->
+| sound field, 32 MiB level 13 | textreal | jsonreal |
+|---|---:|---:|
+| descents firing | 529,411 (5.23%) | 319,154 (12.4%) |
+| descent steps pruned | 139,470 (0.257%) | 175,038 (1.81%) |
+| batch-sort descents firing | 394,039 (2.35%) | 421,604 (7.38%) |
+| batch-sort steps pruned | 132,457 (0.145%) | 172,362 (0.738%) |
+| field stores that lowered the bound | 1,193,754 of 145.5M (0.82%) | 1,088,094 of 33.0M (3.29%) |
+| field bytes | +16 MiB on the 32 MiB ring | +32 MiB on the 64 MiB ring |
+
+Price. R140 lane I put the compare's first-word `cmp` at 27.0 percent of textreal's 14.95G cycles over 145.5M count calls, 27.8 cycles per call, and textreal's whole compare class at 32.3 percent. The perfect bound's 5.50M pruned calls therefore price at 153M cycles, 1.02 percent of the cell (1.22 percent on the compare class), and jsonreal's 2.77M of 33.0M calls at the same per-call price read 1.77 percent of its 4.36G cycles. The field path costs one load and one compare per count call, about 3 instructions over 145.5M and 33.0M steps: 437M and 99M instructions, 163M and 86M cycles at R136's 0.373 and jsonreal's 0.87 cycles per instruction, i.e. 1.09 and 1.98 percent of the two cells. Both numbers are under the round's 2 percent bar before any implementation risk, so no form was built; the rule's derivation, the acquisition-init warning and the refusal are in the [matcher negative results](../negative/matchers.md#common-prefix-bounded-pruning-at-the-cells-scale-r141).
