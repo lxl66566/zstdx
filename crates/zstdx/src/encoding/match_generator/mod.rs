@@ -122,6 +122,24 @@ struct DeferredStrip {
     len: usize,
     /// Absolute position of `data[0]`.
     base: u64,
+    kind: DeferredKind,
+}
+
+/// Which table half a pending [`DeferredStrip`] runs at its first
+/// table-touching block.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+enum DeferredKind {
+    /// The stock per-job strip fill: clear, own grid fill and seed scan.
+    Own,
+    /// The reach-band shared row strip: the build is demanded on the first
+    /// table-touching block of any adopter, and this job then clones the
+    /// published tables, replays its own strip grid and seeds.
+    #[cfg(feature = "std")]
+    Shared {
+        share: *const crate::common::monitor::Monitor<SharedStripPublish>,
+        poison: *const PoisonSlot,
+    },
 }
 
 /// History kept for matching; also the window size declared in the frame header.
@@ -622,6 +640,108 @@ pub(crate) struct StripSnapshot {
 pub(crate) struct RowSharedStrip {
     tables: HeadTables,
     row_heads: Vec<u8>,
+}
+
+/// Pool for the shared row strip's publication: the calling thread runs the
+/// union build only once an adopter reaches its first table-touching block,
+/// so an all-gated frame pays neither the build nor the per-adopter clone,
+/// replay and LDM ingest.
+#[cfg(feature = "std")]
+pub(crate) struct SharedStripPublish {
+    /// The published build; `None` until the calling thread fills it.
+    pub(crate) shared: Option<alloc::sync::Arc<RowSharedStrip>>,
+    /// Set by the first adopter that reaches a table-touching block.
+    pub(crate) demanded: bool,
+    /// Set when the build panicked or the pool is unwinding: adopters run the
+    /// stock per-job strip fill instead.
+    pub(crate) aborted: bool,
+    /// Adopters that finished without touching a table.
+    pub(crate) finished: usize,
+    /// Total adopter jobs (every job after job zero).
+    pub(crate) adopters: usize,
+}
+
+/// The pool slot a caller-side build panic parks in (see
+/// `mt::run_caller_builds`).
+#[cfg(feature = "std")]
+pub(crate) type PoisonSlot = std::sync::Mutex<Option<alloc::boxed::Box<dyn core::any::Any + Send>>>;
+
+/// One adopter's handle on the shared row strip's publication.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+pub(crate) struct SharedRowStripGate<'a> {
+    pub(crate) share: &'a crate::common::monitor::Monitor<SharedStripPublish>,
+    pub(crate) poison: &'a PoisonSlot,
+}
+
+#[cfg(feature = "std")]
+impl SharedRowStripGate<'_> {
+    /// Demand the build and wait for it. `None` when the frame is already
+    /// unwinding: the caller then runs the stock strip fill, whose bytes are
+    /// discarded with the frame while the ordered assembly drains.
+    fn demand(&self) -> Option<alloc::sync::Arc<RowSharedStrip>> {
+        let mut g = self.share.lock();
+        loop {
+            if let Some(shared) = &g.shared {
+                return Some(alloc::sync::Arc::clone(shared));
+            }
+            if g.aborted {
+                #[cfg(test)]
+                crate::encoding::mt::note_poison_wake();
+                return None;
+            }
+            if !g.demanded {
+                g.demanded = true;
+                self.share.notify_all();
+            }
+            if self.poison.lock().unwrap().is_some() {
+                #[cfg(test)]
+                crate::encoding::mt::note_poison_wake();
+                return None;
+            }
+            g = self.share.wait(g);
+        }
+    }
+
+    /// Record one adopter that ended without touching a table.
+    fn finish_without_demand(&self) {
+        let mut g = self.share.lock();
+        g.finished += 1;
+        let all = g.finished >= g.adopters;
+        drop(g);
+        if all {
+            self.share.notify_all();
+        }
+    }
+}
+
+/// Whether the calling thread must run the shared row-strip build: waits for
+/// an adopter demand, for every adopter to finish without one, or for the pool
+/// poison. `false` marks the gate aborted so a later demander falls back.
+#[cfg(feature = "std")]
+pub(crate) fn await_shared_strip_demand(
+    share: &crate::common::monitor::Monitor<SharedStripPublish>,
+    poison: &PoisonSlot,
+) -> bool {
+    let mut g = share.lock();
+    loop {
+        if g.aborted {
+            return false;
+        }
+        if poison.lock().unwrap().is_some() {
+            g.aborted = true;
+            drop(g);
+            share.notify_all();
+            return false;
+        }
+        if g.demanded {
+            return true;
+        }
+        if g.finished >= g.adopters {
+            return false;
+        }
+        g = share.wait(g);
+    }
 }
 
 /// Captured LDM fill state for a shared prefix fill: the LDM table after a
@@ -2643,31 +2763,81 @@ impl MatchGeneratorDriver {
                 data: data.as_ptr(),
                 len: data.len(),
                 base,
+                kind: DeferredKind::Own,
             }),
             _ => None,
         };
     }
 
-    /// Run a deferred strip's table half (see [`DeferredStrip`]): the
-    /// per-job clear, the grid inserts over the strip and the seed scan, in
-    /// the order the eager prefill ran them.
+    /// Run a deferred strip's table half (see [`DeferredStrip`]) ahead of the
+    /// first table-touching block's own inserts: the stock clear, grid fill
+    /// and seed scan, or the shared row-strip adoption that demands the
+    /// calling thread's build.
     #[cfg(feature = "std")]
     fn flush_deferred_strip(&mut self) {
         let Some(p) = self.deferred_strip.take() else {
             return;
         };
+        match p.kind {
+            DeferredKind::Own => self.flush_own_strip(p.data, p.len, p.base),
+            DeferredKind::Shared { share, poison } => {
+                let gate = SharedRowStripGate {
+                    // SAFETY: the monitor lives on the posting thread's stack
+                    // for the whole job scope, and this block runs inside it.
+                    share: unsafe { &*share },
+                    // SAFETY: the poison lives beside the monitor for the
+                    // same scope.
+                    poison: unsafe { &*poison },
+                };
+                match gate.demand() {
+                    Some(shared) => {
+                        // SAFETY: the job view outlives the job (the
+                        // `adopt_window` contract), and the prefill handed
+                        // this driver that strip.
+                        let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
+                        self.adopt_row_strip_shared(&shared, data, p.base);
+                    },
+                    None => self.flush_own_strip(p.data, p.len, p.base),
+                }
+            },
+        }
+    }
+
+    /// The stock per-job table half: clear, row grid fill and seed scan. Also
+    /// the shared adoption's abort fallback while the frame unwinds.
+    #[cfg(feature = "std")]
+    fn flush_own_strip(&mut self, data_ptr: *const u8, len: usize, base: u64) {
         #[cfg(feature = "job_trace")]
         let trace_clear = std::time::Instant::now();
         clear_table(self.tables.heads_mut());
         #[cfg(feature = "job_trace")]
         super::job_trace::add_clear(trace_clear);
         // SAFETY: the job view outlives the job (the `adopt_window`
-        // contract), and the prefill handed this driver that view's strip.
-        let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
+        // contract), and the prefill handed this driver that strip.
+        let data = unsafe { core::slice::from_raw_parts(data_ptr, len) };
         if data.len() >= HASH_READ {
             let last = data.len() - HASH_READ;
-            self.row_grid_fill(data, p.base, 0, last);
+            self.row_grid_fill(data, base, 0, last);
             self.acquire_seed(data, last);
+        }
+    }
+
+    /// Report a still-pending deferred strip at job end: an adopter that
+    /// never touched a table releases the build demand count.
+    #[cfg(feature = "std")]
+    pub(crate) fn finish_deferred_strip(&mut self) {
+        let Some(p) = self.deferred_strip.take() else {
+            return;
+        };
+        if let DeferredKind::Shared { share, poison } = p.kind {
+            let gate = SharedRowStripGate {
+                // SAFETY: same posting-scope contract as
+                // `flush_deferred_strip`.
+                share: unsafe { &*share },
+                // SAFETY: same posting-scope contract.
+                poison: unsafe { &*poison },
+            };
+            gate.finish_without_demand();
         }
     }
 
@@ -2707,17 +2877,21 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// The shared strip's adopter, table-independent half: reset the state
-    /// flags a stock job's clear leaves, then run exactly the stock job's
-    /// LDM strip ingest, uniform scan, gate replay and seed scan over the
-    /// job's own stock strip span. None of it reads the row tables, so it
-    /// runs against the shared build instead of behind it (the wait is
-    /// [`Self::adopt_row_strip_shared`]'s).
+    /// Arm one shared-strip adopter: the table-independent half runs now (the
+    /// gap and latch flags, the LDM restart with its strip fill deferred to
+    /// the next consumer, the uniform scan and the gate replay), while the
+    /// table half (the shared clone, this job's grid replay and the seed
+    /// scan) waits for the job's first table-touching block (see
+    /// [`Self::flush_deferred_strip`]). An all-gated job therefore reads
+    /// neither the build nor the tables.
     #[cfg(feature = "std")]
-    pub(crate) fn prefill_row_strip_shared(&mut self, strip_win: &[u8], strip_base: u64) {
+    pub(crate) fn arm_job_strip_shared(
+        &mut self,
+        strip_win: &[u8],
+        strip_base: u64,
+        gate: SharedRowStripGate<'_>,
+    ) {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        #[cfg(feature = "job_trace")]
-        let trace_ldm = std::time::Instant::now();
         self.gap_start = u64::MAX;
         self.gate_hold = false;
         self.strip_parse = true;
@@ -2726,24 +2900,25 @@ impl MatchGeneratorDriver {
         self.ldm_canary = 0;
         if let Some(ldm) = &mut self.ldm {
             ldm.restart(strip_base);
+            self.ldm_deferred = strip_win.len() >= super::ldm::MIN_MATCH_LENGTH;
+        } else {
             self.ldm_deferred = false;
-            if strip_win.len() >= super::ldm::MIN_MATCH_LENGTH {
-                ldm.fill(
-                    strip_win,
-                    strip_base,
-                    strip_base,
-                    strip_base + strip_win.len() as u64,
-                );
-            }
         }
         #[cfg(feature = "job_trace")]
-        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Ldm, trace_ldm);
-        let uniform = super::util::is_uniform(strip_win);
-        #[cfg(feature = "job_trace")]
         let trace_gate = std::time::Instant::now();
+        let uniform = super::util::is_uniform(strip_win);
         self.seed_gate_probe(strip_win, uniform);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Gate, trace_gate);
+        self.deferred_strip = Some(DeferredStrip {
+            data: strip_win.as_ptr(),
+            len: strip_win.len(),
+            base: strip_base,
+            kind: DeferredKind::Shared {
+                share: gate.share,
+                poison: gate.poison,
+            },
+        });
     }
 
     /// The shared strip's adopter, table half: take the shared build's

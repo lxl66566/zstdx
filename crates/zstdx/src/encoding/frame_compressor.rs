@@ -8,7 +8,7 @@ use std::sync::Mutex;
 #[cfg(feature = "std")]
 use super::ldm::LdmSeq;
 #[cfg(feature = "std")]
-use super::match_generator::{LdmPrefixSnapshot, RowSharedStrip, StripSnapshot};
+use super::match_generator::{LdmPrefixSnapshot, SharedRowStripGate, StripSnapshot};
 use super::{
     Matcher,
     block_enc::compressed::DictEntropy,
@@ -1000,44 +1000,13 @@ pub(crate) enum JobSpf<'a> {
     Feed(&'a [LdmSeq], u64),
     /// The reach-band shared row-strip adoption: the row family's entry
     /// table comes from the shared build's whole-span clone plus a replay
-    /// of the job's own stock strip span's grid inserts, while the LDM
-    /// state, gate replay and seed scan still run the stock per-job path
-    /// over the same span (every non-table state matches a stock job
-    /// exactly). The job waits the build out itself, after its
-    /// table-independent prefill (see [`SharedRowStripGate`]).
+    /// of the job's own stock strip span's grid inserts. The table half
+    /// waits for the job's first table-touching block (see
+    /// `MatchGeneratorDriver::arm_job_strip_shared`), so an all-gated job
+    /// demands no build and clones nothing; the LDM strip ingest, gate
+    /// replay and seed scan still match a stock job exactly over the same
+    /// span.
     Shared(SharedRowStripGate<'a>, usize),
-}
-
-/// The gate a reach-band adopter waits on: the calling thread's shared
-/// row-strip build publishes into `share` while the workers encode, and
-/// `poison` aborts the wait when the pool is already unwinding.
-#[cfg(feature = "std")]
-#[derive(Clone, Copy)]
-pub(crate) struct SharedRowStripGate<'a> {
-    pub(crate) share: &'a crate::common::monitor::Monitor<Option<Arc<RowSharedStrip>>>,
-    pub(crate) poison: &'a Mutex<Option<Box<dyn core::any::Any + Send>>>,
-}
-
-#[cfg(feature = "std")]
-impl SharedRowStripGate<'_> {
-    /// Block until the calling thread publishes the shared row-strip build,
-    /// or `None` once the pool's poison is up (the caller's frame is
-    /// already unwinding: the bulk driver parks the payload before it wakes
-    /// the waiters, and the ordered assembly resumes the panic).
-    pub(crate) fn wait(&self) -> Option<Arc<RowSharedStrip>> {
-        let mut guard = self.share.lock();
-        loop {
-            if let Some(shared) = guard.as_ref() {
-                return Some(Arc::clone(shared));
-            }
-            if self.poison.lock().unwrap().is_some() {
-                #[cfg(test)]
-                crate::encoding::mt::note_poison_wake();
-                return None;
-            }
-            guard = self.share.wait(guard);
-        }
-    }
 }
 
 /// [`compress_job_blocks`] with a donated prefix: `start_cursor` blocks of
@@ -1178,21 +1147,14 @@ pub(crate) fn compress_job_blocks_inner(
         JobSpf::Shared(gate, ldm_span) => {
             if start_cursor <= job.start {
                 let ldm_base = job.start.saturating_sub(ldm_span);
-                let strip_win = &src[ldm_base..job.start];
-                // The table-independent half runs against the build instead
-                // of behind it: the LDM strip ingest, the uniform scan and
-                // the gate replay touch no table state.
-                state
-                    .matcher
-                    .prefill_row_strip_shared(strip_win, ldm_base as u64);
-                let Some(shared) = gate.wait() else {
-                    // Poisoned pool: the frame is aborting, and the ordered
-                    // assembly resumes the parked panic.
-                    return Vec::new();
-                };
-                state
-                    .matcher
-                    .adopt_row_strip_shared(&shared, strip_win, ldm_base as u64);
+                // The table-independent half runs now; the shared clone, this
+                // job's grid replay and the seed scan wait for the first
+                // table-touching block (see `DeferredKind::Shared`).
+                state.matcher.arm_job_strip_shared(
+                    &src[ldm_base..job.start],
+                    ldm_base as u64,
+                    gate,
+                );
             }
         },
     }
@@ -1226,6 +1188,8 @@ pub(crate) fn compress_job_blocks_inner(
         state.split.note_block(decided, output.len() - before);
         cursor = block_end;
     }
+    #[cfg(feature = "std")]
+    state.matcher.finish_deferred_strip();
     #[cfg(feature = "job_trace")]
     super::job_trace::add_job(trace_job);
     output

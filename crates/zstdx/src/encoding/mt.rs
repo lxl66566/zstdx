@@ -30,8 +30,8 @@ use super::{
     checksum::SliceChecksum,
     compress_fastest, far_screen,
     frame_compressor::{
-        CompressState, JobSpf, SharedRowStripGate, compress_job_blocks_inner, new_owned_state,
-        new_slice_state, reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
+        CompressState, JobSpf, compress_job_blocks_inner, new_owned_state, new_slice_state,
+        reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
         take_pooled_slice_state, take_slice_state,
     },
     frame_header::FrameHeader,
@@ -39,8 +39,8 @@ use super::{
     match_generator::{
         BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
         BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
-        OptStripFill, RowSharedStrip, SPF_MIN_PREFIX, SPF_SEG, StripSnapshot, balanced_store,
-        bt_domain_class, ldm_head_parses,
+        OptStripFill, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate, SharedStripPublish,
+        StripSnapshot, await_shared_strip_demand, balanced_store, bt_domain_class, ldm_head_parses,
     },
     reach_probe,
 };
@@ -589,10 +589,17 @@ pub fn compress_slice_mt(
     );
     let (job_overlap, shared_gate) = if shared_row_strip {
         // The twin's chain reach (see `balanced_row_params`: the row's
-        // search domain, one step under the 24-bit entry wrap).
+        // search domain, one step under the 24-bit entry wrap). The gate
+        // stays unpublished until an adopter demands a table touch.
         (
             BALANCED_ROW_REACH,
-            Some(Arc::new(Monitor::new(None::<Arc<RowSharedStrip>>))),
+            Some(Arc::new(Monitor::new(SharedStripPublish {
+                shared: None,
+                demanded: false,
+                aborted: false,
+                finished: 0,
+                adopters: n_jobs - 1,
+            }))),
         )
     } else {
         (job_overlap, None)
@@ -671,6 +678,13 @@ pub fn compress_slice_mt(
             gate.notify_all();
         }
         if let Some(gate) = &shared_gate {
+            // Park the abort under the monitor lock so a waiter between its
+            // predicate check and its wait cannot sleep through the poison.
+            let mut g = gate.lock();
+            if g.shared.is_none() {
+                g.aborted = true;
+            }
+            drop(g);
             gate.notify_all();
         }
         match spf.as_ref() {
@@ -741,11 +755,10 @@ pub fn compress_slice_mt(
                         JobSpfOwned::Windowed(None)
                     } else if let Some(gate) = shared_gate.as_ref() {
                         // The shared strip: job zero keeps the stock
-                        // empty-strip start; every later job hands its
-                        // prefill the build's gate and adopts the final
-                        // table snapshot plus its own strip replay (the
-                        // wait happens there, after the table-independent
-                        // half — see `JobSpf::Shared`).
+                        // empty-strip start; every later job arms its
+                        // table-independent prefill and defers the shared
+                        // adoption to its first table-touching block (see
+                        // `JobSpf::Shared`).
                         if id == 0 {
                             JobSpfOwned::None
                         } else {
@@ -890,39 +903,63 @@ pub fn compress_slice_mt(
             // while the workers encode: one grid fill over the union of the
             // substitution jobs' reach strips, published as a single final
             // snapshot every later job adopts. Job zero never reads it. The
-            // build's span posts on its own caller-side counter for the same
-            // reason the shared prefix fill's does: posting-thread work the
-            // per-job spans cannot see.
-            if let Some(gate) = &shared_gate {
+            // build waits until an adopter reaches its first table-touching
+            // block, so an all-gated frame runs no build and no adoption
+            // copy. The build's span posts on its own caller-side counter
+            // for the same reason the shared prefix fill's does: posting
+            // thread work the per-job spans cannot see.
+            if let Some(gate) = &shared_gate
+                && await_shared_strip_demand(gate, &poison)
+            {
                 #[cfg(feature = "job_trace")]
                 let trace_row = std::time::Instant::now();
                 let union_end = (n_jobs - 1) * job_size;
-                let mut bstate = take_slice_state(level, shape, choice, LdmArming::Job);
-                prepare_job_state(
-                    &mut bstate,
-                    level,
-                    shape,
-                    choice,
-                    LdmArming::Job,
-                    0,
-                    ldm_mode,
-                    bal_head,
-                    bt_domain,
-                    opt_fill,
-                );
-                bstate
-                    .matcher
-                    .fill_row_strip_shared_build(&src[..union_end], 0);
-                // The build finished with every adopter parked; the publish
-                // step is where the armed panic fires (see `BUILD_PANIC_INPUT`).
-                #[cfg(test)]
-                assert!(!build_panic_armed(src), "injected shared build panic");
-                let shared = Arc::new(bstate.matcher.row_strip_snapshot());
-                return_slice_state(bstate);
-                #[cfg(feature = "job_trace")]
-                crate::encoding::job_trace::add_row_build(trace_row);
-                *gate.lock() = Some(shared);
-                gate.notify_all();
+                // A build panic marks the gate aborted so parked
+                // adopters fall back to the stock strip fill; the
+                // unwinding caller then resumes the payload.
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut bstate = take_slice_state(level, shape, choice, LdmArming::Job);
+                    prepare_job_state(
+                        &mut bstate,
+                        level,
+                        shape,
+                        choice,
+                        LdmArming::Job,
+                        0,
+                        ldm_mode,
+                        bal_head,
+                        bt_domain,
+                        opt_fill,
+                    );
+                    bstate
+                        .matcher
+                        .fill_row_strip_shared_build(&src[..union_end], 0);
+                    // The build finished with every adopter parked; the
+                    // publish step is where the armed panic fires (see
+                    // `BUILD_PANIC_INPUT`).
+                    #[cfg(test)]
+                    assert!(!build_panic_armed(src), "injected shared build panic");
+                    let shared = Arc::new(bstate.matcher.row_strip_snapshot());
+                    return_slice_state(bstate);
+                    shared
+                }));
+                match built {
+                    Ok(shared) => {
+                        #[cfg(feature = "job_trace")]
+                        crate::encoding::job_trace::add_row_build(trace_row);
+                        let mut g = gate.lock();
+                        g.shared = Some(shared);
+                        drop(g);
+                        gate.notify_all();
+                    },
+                    Err(payload) => {
+                        let mut g = gate.lock();
+                        g.aborted = true;
+                        drop(g);
+                        gate.notify_all();
+                        std::panic::resume_unwind(payload);
+                    },
+                }
             }
 
             // Build the shared prefix fill on the calling thread while the
@@ -1713,7 +1750,8 @@ enum JobSpfOwned<'a> {
         span: Vec<LdmSeq>,
         window: u64,
     },
-    /// The reach-band shared row-strip adoption (see [`RowSharedStrip`]):
+    /// The reach-band shared row-strip adoption (see
+    /// [`MatchGeneratorDriver::arm_job_strip_shared`]):
     /// the build's gate plus the stock strip span the job's own LDM ingest
     /// and grid replay cover. The job waits the build out inside its
     /// prefill, after the table-independent half (see
@@ -3004,6 +3042,38 @@ mod tests {
         let mut back = vec![0u8; armed.len()];
         let n = FrameDecoder::new().decode_all(&one, &mut back).unwrap();
         assert_eq!((n, &back[..n]), (armed.len(), &armed[..]));
+    }
+
+    /// An all-gated frame never reaches a table: every adopter leaves its
+    /// deferred shared arm pending until job end, so the caller skips the
+    /// build and no adopter clones the shared strip. The incompressible
+    /// fixture still arms the row twin's reach band and repeats through the
+    /// pool; both decoders verify the frame.
+    #[test]
+    fn shared_row_strip_all_gated_frame_is_pooled_deterministic() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let src = lcg(16 << 20);
+        let enc = || {
+            compress_slice_mt(
+                &src,
+                Level::Balanced,
+                false,
+                8,
+                None,
+                None,
+                None,
+                crate::LdmMode::Auto,
+            )
+        };
+        let one = enc();
+        let two = enc();
+        assert_eq!(one, two);
+        let mut back = vec![0u8; src.len()];
+        let n = FrameDecoder::new().decode_all(&one, &mut back).unwrap();
+        assert_eq!((n, &back[..n]), (src.len(), &src[..]));
+        let mut decoded = Vec::new();
+        zstd::stream::copy_decode(one.as_slice(), &mut decoded).unwrap();
+        assert_eq!(decoded, src);
     }
 
     /// The substitution rides the pooled job states like any schedule:
