@@ -28,8 +28,7 @@ use core::num::NonZero;
 #[cfg(feature = "std")]
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-// Only the portable `gear_run` fallback scans in `gear4` groups; on x86-64
-// the whole-loop asm below took over the scan.
+// The portable scan runs in `gear4` groups; x86-64 runs the batch asm below.
 #[cfg(not(target_arch = "x86_64"))]
 use super::gear::gear4;
 use super::{
@@ -80,8 +79,12 @@ mod batch_poison {
 
 /// libzstd's `ZSTD_ldm_gearTab`: one random u64 per byte; bit n of the
 /// rolling hash depends on the last n bytes, so the split mask reads the
-/// highest-weight bits of the 64-byte window.
-static GEAR_TAB: [u64; 256] = [
+/// highest-weight bits of the 64-byte window. The 128-byte alignment keeps
+/// the 2 KiB table on 16 whole 128-byte line pairs.
+#[repr(align(128))]
+struct GearTable([u64; 256]);
+
+static GEAR_TAB: GearTable = GearTable([
     0xf5b8f72c5f77775c,
     0x84935f266b7ac412,
     0xb647ada9ca730ccc,
@@ -338,121 +341,203 @@ static GEAR_TAB: [u64; 256] = [
     0xbbcbd3df14e08580,
     0xcf751f27ecdab2c,
     0x2b4da14f2613d8f4,
-];
+]);
 
-/// Whole-loop gear scan (see `gear_scan`): feeds groups of four from `h`
-/// without returning, exiting at the FIRST checkpoint whose top bits
-/// (under `mask`) are zero — the state there and the fed byte count come
-/// back so the caller can apply the floor gate, stage the split and
-/// resume; a no-trigger run consumes every whole group and returns the
-/// final state. Resuming at the triggering checkpoint reproduces the
-/// stock loop's in-group order exactly (the next call's first
-/// checkpoints ARE the old group's c2..c4), so the split set and the
-/// exit states are unchanged whatever the call granularity.
+/// x86-64 gear scan (`gear_scan`): one assembly loop feeds eight-byte
+/// groups from `h` until [`BATCH_SIZE`] splits are staged or fewer than
+/// eight bytes remain, staging every trigger at or past `floor` inline.
+///
+/// Each group checkpoint is the sequential state `h = 2h + GEAR_TAB[b]`.
+/// All byte checkpoints are tested in the same order whatever the group
+/// boundaries, and a full batch returns the state at its last trigger, so
+/// the split sequence and exit state match the byte-wise loop. Staging
+/// inline drops the per-split call and re-grouping overhead.
+///
+/// `floor_ptr` is the first window pointer whose checkpoint passes the
+/// floor gate, and `bias` maps a window pointer to its split position
+/// (`p + bias = base + (p - start) - MIN_MATCH_LENGTH`). Returns
+/// `(next pointer, state, count)`.
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
-fn gear_run(win: &[u8], mut h: u64, mask: u64) -> (usize, u64, bool) {
-    debug_assert!(win.len() >= 4);
-    let mut p = win.as_ptr();
-    let (n, trig, s, c1, p2, c2, p3, c4, p4): (
-        usize,
-        u64,
-        *const u8,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-        u64,
-    );
-    // SAFETY: baseline x86-64 instructions only; reads `win[0..4]` blocks
-    // and the 2 KiB GEAR_TAB, writes nothing but the outputs.
+#[inline]
+unsafe fn gear_scan_groups(
+    start: *const u8,
+    limit: *const u8,
+    mut h: u64,
+    mask: u64,
+    floor_ptr: *const u8,
+    bias: u64,
+    splits: *mut u64,
+) -> (*const u8, u64, u64) {
+    let mut p = start;
+    let mut count: u64 = 0;
+    // SAFETY: `p < limit <= end - 7` bounds every eight-byte load, the
+    // table pointer names `GEAR_TAB`, `floor_ptr` and `bias` are derived
+    // from the caller's span, and `count < 64` bounds every staged write.
     unsafe {
         core::arch::asm!(
-            "mov {p}, {s}",
             "2:",
-            "cmp {e4}, {p}",
-            "jae 8f",
-            "movzbl ({p}), {c1:e}",
-            "movzbl 1({p}), {p2:e}",
-            "movzbl 2({p}), {c2:e}",
-            "movzbl 3({p}), {p3:e}",
-            "mov ({t}, {c1}, 8), {c1}",
-            "mov ({t}, {p2}, 8), {p2}",
-            "mov ({t}, {c2}, 8), {c2}",
-            "mov ({t}, {p3}, 8), {p3}",
-            "lea ({c1}, {h}, 2), {c4}",
-            "test {m}, {c4}",
+            "cmp {limit}, {p}",
+            "jae 9f",
+            "movzbl 0({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
             "jz 11f",
-            "lea ({p2}, {c1}, 2), {c1}",
-            "lea ({c1}, {h}, 4), {p4}",
-            "test {m}, {p4}",
+            "21:",
+            "movzbl 1({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
             "jz 12f",
-            "lea ({c2}, {c1}, 2), {c1}",
-            "lea ({c1}, {h}, 8), {c4}",
-            "test {m}, {c4}",
+            "22:",
+            "movzbl 2({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
             "jz 13f",
-            "lea ({p3}, {c1}, 2), {c1}",
-            "mov {h}, {c2}",
-            "shl $4, {c2}",
-            "lea ({c1}, {c2}), {c4}",
-            "test {m}, {c4}",
+            "23:",
+            "movzbl 3({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
             "jz 14f",
-            "mov {c4}, {h}",
-            "add $4, {p}",
+            "24:",
+            "movzbl 4({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
+            "jz 15f",
+            "25:",
+            "movzbl 5({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
+            "jz 16f",
+            "26:",
+            "movzbl 6({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
+            "jz 17f",
+            "27:",
+            "movzbl 7({p}), {t:e}",
+            "mov ({tab}, {t}, 8), {t}",
+            "lea ({t}, {h}, 2), {h}",
+            "test {mask}, {h}",
+            "jz 18f",
+            "28:",
+            "add $8, {p}",
             "jmp 2b",
             "11:",
-            "mov {c4}, {h}",
-            "add $1, {p}",
-            "mov $1, {trig:e}",
+            "lea 1({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 21b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 21b",
+            "lea 1({p}), {p}",
             "jmp 9f",
             "12:",
-            "mov {p4}, {h}",
-            "add $2, {p}",
-            "mov $1, {trig:e}",
+            "lea 2({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 22b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 22b",
+            "lea 2({p}), {p}",
             "jmp 9f",
             "13:",
-            "mov {c4}, {h}",
-            "add $3, {p}",
-            "mov $1, {trig:e}",
+            "lea 3({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 23b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 23b",
+            "lea 3({p}), {p}",
             "jmp 9f",
             "14:",
-            "mov {c4}, {h}",
-            "add $4, {p}",
-            "mov $1, {trig:e}",
+            "lea 4({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 24b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 24b",
+            "lea 4({p}), {p}",
             "jmp 9f",
-            "8:",
-            "mov $0, {trig:e}",
+            "15:",
+            "lea 5({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 25b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 25b",
+            "lea 5({p}), {p}",
+            "jmp 9f",
+            "16:",
+            "lea 6({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 26b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 26b",
+            "lea 6({p}), {p}",
+            "jmp 9f",
+            "17:",
+            "lea 7({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 27b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 27b",
+            "lea 7({p}), {p}",
+            "jmp 9f",
+            "18:",
+            "lea 8({p}), {t}",
+            "cmp {flp}, {t}",
+            "jb 28b",
+            "add {bias}, {t}",
+            "mov {t}, ({sp}, {cnt}, 8)",
+            "inc {cnt}",
+            "cmp $64, {cnt}",
+            "jne 28b",
+            "lea 8({p}), {p}",
             "9:",
-            "mov {p}, {n}",
-            "sub {s}, {n}",
             p = inout(reg) p,
-            e4 = in(reg) win.as_ptr().add(win.len() - 4),
-            t = in(reg) GEAR_TAB.as_ptr(),
-            m = in(reg) mask,
             h = inout(reg) h,
-            s = out(reg) s,
-            trig = out(reg) trig,
-            c1 = out(reg) c1,
-            p2 = out(reg) p2,
-            c2 = out(reg) c2,
-            p3 = out(reg) p3,
-            c4 = out(reg) c4,
-            p4 = out(reg) p4,
-            n = lateout(reg) n,
+            cnt = inout(reg) count,
+            limit = in(reg) limit,
+            mask = in(reg) mask,
+            flp = in(reg) floor_ptr,
+            bias = in(reg) bias,
+            sp = in(reg) splits,
+            tab = in(reg) GEAR_TAB.0.as_ptr(),
+            t = out(reg) _,
             options(nostack, att_syntax)
         );
     }
-    let _ = (p, s, c1, p2, c2, p3, c4, p4);
-    (n, h, trig != 0)
+    (p, h, count)
 }
 
-/// Portable [`gear_run`]: the same exit contract over `gear4` groups.
+/// Portable [`gear_scan`]: groups of four through [`gear4`].
 #[cfg(not(target_arch = "x86_64"))]
 fn gear_run(win: &[u8], mut h: u64, mask: u64) -> (usize, u64, bool) {
     let mut n = 0;
     while n + 4 <= win.len() {
-        let (c1, c2, c3, c4) = gear4(&GEAR_TAB, &win[n..], h);
+        let (c1, c2, c3, c4) = gear4(&GEAR_TAB.0, &win[n..], h);
         for (m, c) in [(1usize, c1), (2, c2), (3, c3), (4, c4)] {
             if c & mask == 0 {
                 return (n + m, c, true);
@@ -587,6 +672,19 @@ fn prefetch_bucket(table: *const u64, hash: usize) {
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (table, hash);
+}
+
+/// Pull the bucket's round-robin cursor line toward L1 before its insert.
+#[inline(always)]
+fn prefetch_offset(offsets: *const u8, hash: usize) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `hash` indexes the bucket array and prefetch never faults.
+    unsafe {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(offsets.add(hash).cast::<i8>());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (offsets, hash);
 }
 
 /// AVX-512 `checksum_mask`: two shifted 8-lane compares replace sixteen
@@ -902,7 +1000,7 @@ impl LdmState {
         let mut hash = self.rolling;
         let idx = (pos - MIN_MATCH_LENGTH as u64 - win_base) as usize;
         for k in 0..MIN_MATCH_LENGTH {
-            hash = (hash << 1).wrapping_add(GEAR_TAB[win[idx + k] as usize]);
+            hash = (hash << 1).wrapping_add(GEAR_TAB.0[win[idx + k] as usize]);
         }
         self.rolling = hash;
         self.fed = pos;
@@ -1045,6 +1143,7 @@ impl LdmState {
             );
             for &(hash, _) in &pairs[..count] {
                 prefetch_bucket(self.table.as_ptr(), hash as usize);
+                prefetch_offset(self.bucket_offsets.as_ptr(), hash as usize);
             }
             for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
                 // SAFETY: `hash` was masked with `self.hash_mask`.
@@ -1199,6 +1298,7 @@ impl LdmState {
             );
             for &(hash, _) in &pairs[..count] {
                 prefetch_bucket(self.table.as_ptr(), hash as usize);
+                prefetch_offset(self.bucket_offsets.as_ptr(), hash as usize);
             }
             for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
                 // SAFETY: `hash` was masked with `self.hash_mask`.
@@ -1294,6 +1394,7 @@ impl LdmState {
             );
             for &(hash, _) in &pairs[..chunk.len()] {
                 prefetch_bucket(self.table.as_ptr(), hash as usize);
+                prefetch_offset(self.bucket_offsets.as_ptr(), hash as usize);
             }
             for (&split, &(hash, checksum)) in chunk.iter().zip(pairs[..chunk.len()].iter()) {
                 // SAFETY: `hash` was masked with `self.hash_mask`.
@@ -1352,6 +1453,7 @@ impl LdmState {
             );
             for &(hash, _) in &pairs[..count] {
                 prefetch_bucket(self.table.as_ptr(), hash as usize);
+                prefetch_offset(self.bucket_offsets.as_ptr(), hash as usize);
             }
             for (&split, &(hash, checksum)) in splits[..count].iter().zip(pairs[..count].iter()) {
                 // (offset, forward match end); the longest forward run
@@ -1446,7 +1548,68 @@ impl LdmState {
 /// leaving `*rolling` at the exit checkpoint (the mid-batch freeze
 /// included). Free so the parallel fill's lanes can scan their own chunk
 /// of a span without a whole [`LdmState`].
-#[inline(never)]
+#[cfg(target_arch = "x86_64")]
+fn gear_scan(
+    win: &[u8],
+    win_base: u64,
+    base: u64,
+    end: u64,
+    floor: u64,
+    mask: u64,
+    rolling: &mut u64,
+    splits: &mut [u64; BATCH_SIZE],
+) -> (usize, usize) {
+    let start_off = (base - win_base) as usize;
+    let end_off = (end - win_base) as usize;
+    let len = end_off - start_off;
+    let start = win.as_ptr().wrapping_add(start_off);
+    let mut h = *rolling;
+    let mut n = 0usize;
+    let mut count = 0usize;
+    if len >= 8 {
+        let endp = win.as_ptr().wrapping_add(end_off);
+        let limit = endp.wrapping_sub(7);
+        let nmin = (floor + MIN_MATCH_LENGTH as u64).saturating_sub(base) as usize;
+        let floor_ptr = start.wrapping_add(nmin);
+        let bias = base
+            .wrapping_sub(MIN_MATCH_LENGTH as u64)
+            .wrapping_sub(start as u64);
+        // SAFETY: `start..end` lies inside `win`, `limit` bounds the
+        // eight-byte groups, and `floor_ptr` is at or before `end`.
+        let (p, h2, c) = unsafe {
+            gear_scan_groups(start, limit, h, mask, floor_ptr, bias, splits.as_mut_ptr())
+        };
+        h = h2;
+        n = p as usize - start as usize;
+        count = c as usize;
+        if count == BATCH_SIZE {
+            *rolling = h;
+            return (n, count);
+        }
+    }
+    let floor_trigger = floor + MIN_MATCH_LENGTH as u64;
+    let bytes = &win[start_off..end_off];
+    while n < len {
+        let g = GEAR_TAB.0[bytes[n] as usize];
+        h = g.wrapping_add(h << 1);
+        n += 1;
+        if h & mask == 0
+            && base + n as u64 >= floor_trigger
+            && record_split(
+                splits,
+                &mut count,
+                base + n as u64 - MIN_MATCH_LENGTH as u64,
+            )
+        {
+            break;
+        }
+    }
+    *rolling = h;
+    (n, count)
+}
+
+/// Portable gear scan: [`gear_run`] group returns plus a byte tail.
+#[cfg(not(target_arch = "x86_64"))]
 fn gear_scan(
     win: &[u8],
     win_base: u64,
@@ -1463,13 +1626,6 @@ fn gear_scan(
     let len = win.len();
     let mut n = 0usize;
     let mut count = 0usize;
-    // The group scan runs in `gear_run` (whole-loop asm on x86-64, `gear4`
-    // groups elsewhere): one call feeds groups until the first
-    // top-bits-zero checkpoint, the Rust side applies the floor gate
-    // and staging, and the resume reproduces the stock in-group order
-    // exactly (the next call's first checkpoints ARE the old group's
-    // c2..c4). A full batch exits with the state frozen at exactly
-    // the triggering checkpoint.
     while n + 4 <= len {
         let (fed, h2, fired) = gear_run(&win[n..], hash, mask);
         hash = h2;
@@ -1489,7 +1645,7 @@ fn gear_scan(
         }
     }
     while n < len {
-        let g = GEAR_TAB[win[n] as usize];
+        let g = GEAR_TAB.0[win[n] as usize];
         hash = g.wrapping_add(hash << 1);
         n += 1;
         if hash & mask == 0
@@ -1526,7 +1682,7 @@ fn gear_entry(win: &[u8], win_base: u64, pos: u64) -> u64 {
         &win[(pos - MIN_MATCH_LENGTH as u64 - win_base) as usize..(pos - win_base) as usize];
     let mut hash = 0u64;
     for &b in bytes {
-        hash = GEAR_TAB[b as usize].wrapping_add(hash << 1);
+        hash = GEAR_TAB.0[b as usize].wrapping_add(hash << 1);
     }
     hash
 }
@@ -2025,7 +2181,7 @@ mod tests {
         let mut serial = Vec::new();
         let mut h = !(u32::MAX as u64);
         for (t, &b) in data.iter().enumerate() {
-            h = GEAR_TAB[b as usize].wrapping_add(h << 1);
+            h = GEAR_TAB.0[b as usize].wrapping_add(h << 1);
             if h & st.stop_mask == 0 && t as u64 + 1 >= MIN_MATCH_LENGTH as u64 {
                 serial.push(t as u64 + 1 - MIN_MATCH_LENGTH as u64);
             }
@@ -2411,7 +2567,7 @@ mod tests {
         // not inherit that blindness, whatever its implementation.
         let (a, b) = (0u64..256)
             .flat_map(|a| (0u64..256).map(move |b| (a, b)))
-            .find(|&(a, b)| a != b && GEAR_TAB[a as usize] & 1 == GEAR_TAB[b as usize] & 1)
+            .find(|&(a, b)| a != b && GEAR_TAB.0[a as usize] & 1 == GEAR_TAB.0[b as usize] & 1)
             .expect("gear table has a parity pair");
         let mut w1 = rand_bytes(MIN_MATCH_LENGTH, 0x5a5a);
         let mut w2 = w1.clone();
