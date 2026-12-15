@@ -239,6 +239,55 @@ What the split leaves is the shape difference, and it is arithmetic on the cycle
 
 The band closes as a floor attribution rather than a lever row. Its one named component is the per-block entropy rebuild machinery, +4.1M cycles and +14.1M instructions on jsonreal.zst1, and every one of its five rebuild rates lands in a residue class the record already carries: todo 44's two-pass FSE build at 1.41x, the R123 X2 fill's remainder at 2.0 to 2.2x, and the description-parse and weights-FSE readers at 3.5x and 2.1x, all passes the reference also runs rather than wire work. The avenues the probe's recipe named are closed by its own numbers: the keyed table cache's reopen condition counts zero repeated sequence and Huffman descriptions in every jsonreal frame, the copy-kernel family is falsified and the executor already reads below the reference, and the checksum prices at parity on both sides. The reopening condition is the one todo 44 names, a build-side diet landing those five rates inside the record's per-build bands without reopening the falsified single-pass fusion, the R124 dispatch classes or the entropy-side closures, [negative](../negative/decoding.md). The R130 round ran that diet: it landed the zero pre-fill, the NCount window, the X2 wide-span form and the spread's unchecked slot cursor, and re-priced all five rates (see the per-block entropy rebuild diet below).
 
+### The R142 streaming re-measurement and the wrap instantiation
+
+The 2026-12-13 R142 pass re-ran the differential on jsonreal with the R141 textreal recipe: libzstd 1.5.7 built from the reference checkout with gcc 16.2 and clang 18.1.8, both at `-O3`, against one throwaway two-implementation driver that carries the matrix's bulk cell (`FrameDecoder::decode_all` into one reused buffer against `ZSTD_decompressDCtx`) and its 64 KiB-pull streaming cell (`StreamingDecoder`'s `io::Read` against `ZSTD_decompressStream`), six position-alternated rounds of four decodes a side, medians in MiB/s. x is unchanged: our time over the reference time.
+
+<!-- prettier-ignore -->
+| cell | zstdx | 1.5.7 gcc | x | 1.5.7 clang | x |
+|---|---:|---:|---:|---:|---:|
+| jsonreal.zst1 bulk | 2927.6 | 2943.8 | 1.006 | 2938.4 | 0.993 |
+| jsonreal.zst1 stream | 2797.9 | 2898.2 | 1.036 | 2743.7 | 1.057 |
+| jsonreal.zst3 bulk | 3015.0 | 2940.6 | 0.975 | 2929.4 | 1.028 |
+| jsonreal.zst3 stream | 2839.4 | 2860.6 | 1.008 | 2829.6 | 1.034 |
+| jsonreal.zst9 bulk | 3235.5 | 3280.3 | 1.014 | 3365.0 | 0.996 |
+| jsonreal.zst9 stream | 3087.6 | 3141.1 | 1.017 | 3078.1 | 1.046 |
+
+The bulk cells straddle parity in both reference columns, while every stream cell trails in both: per-round pair ratios run 0.923 to 0.996 on the six stream cells, i.e. no round reverses, and the medians read 1.008 to 1.057. The band therefore reproduces above the cell's own spread and it is the streaming path's shape, not a jsonreal-wide one. Its instructions, `perf stat -e cycles:u,instructions:u,branch-misses:u` over five decodes a side against the clang build, per decode:
+
+<!-- prettier-ignore -->
+| cell | cycles | x | instructions | x | branch misses | x |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 bulk | 60.94M | 0.996 | 185.6M | 1.006 | 0.698M | 1.086 |
+| jsonreal.zst1 stream | 60.72M | 1.047 | 196.5M | 1.061 | 0.738M | 1.091 |
+| jsonreal.zst3 bulk | 60.16M | 0.965 | 181.6M | 1.001 | 0.650M | 1.065 |
+| jsonreal.zst3 stream | 60.78M | 1.034 | 195.3M | 1.066 | 0.745M | 1.058 |
+| jsonreal.zst9 bulk | 56.97M | 1.053 | 162.1M | 0.997 | 0.555M | 1.110 |
+| jsonreal.zst9 stream | 57.77M | 1.082 | 175.3M | 1.064 | 0.651M | 1.072 |
+
+The stream cells execute 6.1 to 6.6 percent more instructions than the reference at 185.3 to 183.1M, while the bulk cells sit at 0.997 to 1.006 of it, so the deficit is instruction-side and the whole of it sits in the streaming path. The zst9 bulk cycle reading of 1.053 at parity instructions is box co-tenant load, not a mechanism: the same run's stream cells read cycle ratios between their instruction ratios.
+
+The callgrind split, one and three iterations of the same driver with per-function 3-minus-1 diffs, names it. Per decode, ours against the reference and our streaming cell against our own bulk cell:
+
+<!-- prettier-ignore -->
+| region | zst1 stream | zst1 bulk | zst3 stream | zst3 bulk | zst9 stream | zst9 bulk |
+|---|---:|---:|---:|---:|---:|---:|
+| fused executor, ours | 123.04M | 115.32M | 128.83M | 121.13M | 112.76M | 106.77M |
+| fused executor, reference | 115.15M | 115.29M | 121.06M | 120.98M | 106.61M | 106.47M |
+| wrapped match copy, ours | 2.18M | - | 4.88M | - | 6.11M | - |
+| drain and staging `memcpy`, ours | 38.13M | 0.35M | 37.61M | 0.2M | 36.54M | 0.2M |
+| drain and staging `memcpy`, reference | 34.05M | 0.2M | 34.52M | 0.2M | 34.48M | 0.2M |
+| checksum absorb, ours | 23.08M | 23.08M | 23.08M | 23.08M | 23.08M | 23.08M |
+| checksum absorb, reference | 32.52M | 32.52M | 32.52M | 32.52M | 32.52M | 32.52M |
+| rebuild chain (listed sites), ours | 23.7M | 23.7M | 21.4M | 21.4M | 17.6M | 17.6M |
+| rebuild chain (listed sites), reference | 15.7M | 15.7M | 14.1M | 14.1M | 11.6M | 11.6M |
+
+Two frame-level terms cancel on both paths and are not part of the streaming band: the rebuild chain's +8.0, +7.3 and +6.0M per frame against the checksum's -9.4M, the todo 44 residue the section above prices; the chain reads the same on the stream cell as on the bulk cell by construction. The executor is at parity on bulk, 115.32M against 115.29M, and its streaming instantiation costs 7.7, 7.7 and 6.0M more than the same loop on bulk, where the reference's streaming instantiation is flat against its bulk: the multi-generation mapping (`FlatView`'s generation floor in the active generation's address frame) is carried through the fused loop and spills the repcode triplet. The wrapped match copy's 2.2 to 6.1M and the streaming drain are the two-generation model's own terms; the drain itself reads 33.6M on both sides (1.0 Ir/B of the 32 MiB handed out) and is not a lever. The remaining 4.1M of the memcpy column is the reader entry's per-block body staging: `decompress_block_flat` copies each compressed block body into `block_content_buffer`, where the one-shot slice entries parse it in place, so the streaming cell pays one compressed-frame copy (4.3 MB at zst1) the reference's pointer-shaped input never does.
+
+Three byte-exact forms were built on the loop and refused. Outlining the wrapped step so the loop keeps only `prefix_start` cuts the executor to 115.46M at zst1 stream, exactly our bulk loop's cost and -3.3 percent of the frame's instructions, and it reads +4.7 percent instructions on the bulk cells (967.60M against 927.86M over five decodes), the added function's placement re-laying the shared loop: refused on that control before a wall A/B. Deriving the floor inside `copy_wrapped_match` and the exact path with no new function keeps the same shape in the loop, reads -1.5 percent stream instructions at +0.5 percent on bulk, and reads -2.2 to -2.9 percent wall on the three stream cells and -2.0 to -2.9 percent on bulk. The lazy in-branch mapping reads +2.0 percent instructions, the register re-roll class. Removing the reader staging buffer's zero fill (`resize(n, 0)` before `read_exact`) removes 0.6M valgrind instructions and 4.3 MB of stores per frame; two six-round sessions read +0.6 to +1.6 percent on the three stream cells with the bulk control flat at -0.5 to +0.1, then +0.3 to +0.7 with the bulk control at -0.5 to -2.3, so the form stays inside the build-to-build placement band.
+
+The band stays open as a streaming-path instruction deficit with three priced terms, all recorded classes: the fused loop's multi-generation instantiation at 4 percent of the stream frame, the wrapped match copy at 1 to 3, and the reader entry's compressed-body staging at 2.2. The reopening condition is one of those forms converting outside the placement band: a wrap instantiation whose cold-path state costs the loop nothing without an outlined call per wrapped match, a wrapped-copy kernel that reaches the call's own cost, or a streaming entry that hands the block body over as a slice, which Rust's orphan rules bar for a generic `Read` source and which would take a source-typed constructor. Record in [negative](../negative/decoding.md).
+
 ## The per-block entropy table census
 
 The table machinery prices at about 5.5 percent of the dll100 decode wall, and one dll100.zst3 decode pays about 3.9K sequence-table and 1.2K X1 Huffman rebuilds, so a per-decoder cache of built tables keyed on the description bytes looked like it could cut repeated work. A throwaway build instrumented every rebuild site of the one-shot single-threaded path, hashed the description bytes each rebuild consumed together with the table kind and its accuracy log or table log, and counted per frame how many rebuilds receive a description byte-identical to an earlier one of the same kind. The share is 3 percent of the sequence rebuilds and 0.4 percent of the Huffman rebuilds: the descriptions are per-block unique work, and the cache's whole ceiling is 0.20 percent of the frame's instructions, about 0.1 percent of its wall.

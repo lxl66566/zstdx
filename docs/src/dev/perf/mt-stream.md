@@ -1144,6 +1144,8 @@ The wall A/B is a same-binary latch (`ZSTDX_CHAIN_FILL_PREFETCH=0` selects the s
 
 Gates: the bulk `dump --all-levels` (98 frames), the stream `dump --stream --all-levels` (392 frames) and the bulk `dump --levels 9 --workers 8` grid (7 frames) all diff empty against a build of `a653e6d4`, so the ratio sweep is unchanged by construction. 886 workspace tests at `-j 2`, 338 no-default-features tests, 639 paranoid tests and 25 doctests pass, `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`, and `cargo clippy --workspace --all-targets` and `cargo fmt --check` are clean.
 
+The match stage is the cell's largest term after that and its per-byte instruction cost is the frame-continuous parse's own: 81.1 per byte inside a w16 job against 81.2 for the 100 MiB frame the same bytes form, so the job split carries no instruction term in the match body and only a byte-determining geometry change reaches it. The decomposition and the priced refusal are in [negative MT](../negative/mt-stream.md#the-l9-field-cells-match-body-at-the-two-scales-r142).
+
 ## The fast open capture's shared prefix fill (R141)
 
 Recorded 2026-12-13. The [capture lattice refusal](negative/mt-stream.md#the-fastest-rows-open-capture-lattice-r141) left the per-job W26 LDM fill as the cell's largest term: `dll100.fastest.stream-mt8` pays 28.5 percent of its job time in `LdmState::fill`, because every job cold-fills its clamped window strip.
@@ -1155,3 +1157,58 @@ The open band's jobs start at absolute offsets inside the window, so their fills
 `jobdecomp --modes stream-mt` at w8 reads the prefix jobs' LDM span at 0.001 to 0.005 ms against 6.1 to 45.7 ms before, with the two cold fills unchanged at 21.2 and 23.8 ms. The frame reads 24,088,252 B at w4, at w8 and across two w8 runs, the recorded armed open size.
 
 The wall A/B is open. A co-tenant lane held a paranoid suite at about 1450 percent CPU and a load average of 6 through this measurement window, and the same binary's job sum moved from 511 to 971 ms between two runs, so no wall number here separates the form. Re-price on an idle box with a same-binary latch over the cold-fill schedule, and run both dump ladders and the 120-cell sweep as the byte gates; only the target cell's frame size is confirmed so far.
+
+## The l9 field cell's strip prefill memory bill (R142)
+
+Recorded 2026-12-13. The [match-body record](../negative/mt-stream.md#the-l9-field-cells-match-body-at-the-two-scales-r142) left the per-job strip prefill as this cell's last measured term: 133.5 of its 235.1 instructions per payload byte, 57 percent of the instructions at 24.5 percent of the job time. This pass re-measured the cell at four worker counts on the counter build, put the prefill against the machine's measured memory ceilings, and refused the three candidate cuts with their prices (the refusals are in [negative MT](../negative/mt-stream.md#the-l9-field-cells-strip-prefill-memory-bill-r142)).
+
+Vehicle. `jobdecomp bench/big/dll400.raw --level balanced --modes stream-mt --hint --iters 1` built with `--features job_trace` (the counter build), one 400 MiB payload cell at a time under `/tmp/myflock.lock`, and `perf stat -e instructions,cycles,cache-references,cache-misses,dtlb-load-misses,minor-faults,task-clock` around the same process. The harness runs the roundtrip gate encode plus the timed encode, so every process counter below covers two frames while the wall and the spans cover one. The box carried two co-tenant lanes at a load average of 5.9 through the window: the counters and the within-arm spans are the evidence, and the wall column is indicative. Frames are the cell's own per-width sizes, 72,598,248 B at w1, 72,555,783 at w4, 72,541,987 at w8 and 72,737,377 at w16.
+
+Per-job spans, microseconds per job. `w1` runs the single-thread fallback (one job, no prefill), so the four-width ladder starts at `w4`, 12 jobs of a 33.3 MiB body, 24 of 16.7 at `w8` and 48 of 8.3 at `w16`.
+
+| workers | wall ms | job sum ms | prefill/job | LDM ingest | grid fill | gate replay | seed scan |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 3716.87 | - | 0 | - | - | - | - |
+| 4 | 2178.38 | 7728.90 | 28.9 | 18.2 | 6.8 | 1.3 | 2.5 |
+| 8 | 1605.68 | 10838.93 | 44.0 | 25.1 | 11.5 | 3.2 | 4.2 |
+| 16 | 1462.03 | 19233.52 | 101.6 | 59.8 | 25.4 | 8.5 | 7.8 |
+
+`perf stat` over the two frames, instructions and cycles in 1e9:
+
+| workers | instructions | cycles | cycles/instruction | L2 misses | dTLB misses | minor faults |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 84.63 | 48.93 | 0.58 | 647.0M | 2.05M | 365,162 |
+| 4 | 100.13 | 83.75 | 0.84 | 660.0M | 2.75M | 433,191 |
+| 8 | 118.00 | 125.80 | 1.07 | 713.4M | 3.39M | 479,593 |
+| 16 | 152.58 | 228.83 | 1.50 | 841.2M | 4.32M | 534,354 |
+
+**The per-fill footprint.** A job fills its whole 64 MiB window strip whatever its body size. The LDM ingest scans it at one split per 64 bytes, 1,048,576 splits read and inserted into the 8 MiB bucket table. The seed scan reads the same 64 MiB backward, eight overlapping 64-byte loads per candidate block. The gate replay reads about 25 MiB of the strip tail, the coupon-collector span 32K decided probe slots need. The chain grid fill hashes the 4 MiB reach tail at stride 3, 1,398,101 positions, each one head read-modify-write over the 8 MiB head table plus one link store into the 4 MiB link table. The resident table set is 20 MiB per worker (8 heads, 4 links, 8 LDM buckets), 12 MiB of it touched by the grid fill alone. The read footprint is about 157 MiB per fill. The aggregate over a frame is 1.84 GiB at w4, 3.68 at w8 and 7.36 at w16, i.e. 4.7, 9.4 and 18.8 times the frame's own bytes.
+
+**The machine's ceilings.** A throwaway probe on this box reads 384 MiB sequentially at 39.8 GB/s on one thread and 48.5 to 51.4 GB/s at 2 to 16 threads, and stores random 8-byte words into one 8 MiB table per thread at 1.6 ns per store solo, 0.4 ns at 4 threads (32 MiB aggregate, the L3 slice size) and 1.1 to 1.2 ns at 8 and 16 threads (0.9 G stores/s aggregate, 59 GB/s of line traffic). L3 is 64 MiB in two 32 MiB slices.
+
+`perf stat` around an isolated prefill run (a temporary bench binary over `dll400`'s own job lattice: one 64 MiB strip per fill, strips 12 MiB apart, `prefill_window` only) reads 2.6M L2 misses per fill at one fill and 2.2M at sixteen, against the footprint's own 2.4M lines. Every strip line misses at both ends: the strip does not fit L3 at any width, and concurrent fills do not share strip lines although their strips overlap by 52 of 64 MiB. The fill's aggregate byte rate stays near 20 GB/s from one fill to sixteen. The isolated curve, microseconds per fill, with the lane count `parallel_fill_lanes` gives each fill:
+
+| concurrent fills | lanes | per fill | LDM ingest | grid fill | gate replay | seed scan |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 3 | 6910 | 3190 | 2590 | 500 | 620 |
+| 2 | 3 | 9750 | 5000 | 3570 | 520 | 660 |
+| 4 | 3 | 21050 | 10360 | 8320 | 1230 | 1140 |
+| 8 | 3 | 54940 | 28450 | 17260 | 5240 | 3960 |
+| 16 | 1 | 129920 | 76680 | 28660 | 14910 | 9590 |
+
+**The doubling is the fill lane budget first and per-core miss latency second; bandwidth and fault cost are excluded by the same readings.** Minor faults move 365k to 534k while the fill count moves 0 to 48 and the prefill volume 0 to 7.4 GiB, so no fill term scales with them: the 169k delta is the per-worker table first-touch (20 MiB times 16) and the payload's compulsory pages. The fills' aggregate rate on the 157 MiB footprint stays near 20 GB/s at every width, 2.4 times under the measured 48 GB/s ceiling, while the per-fill time grows: DRAM bandwidth has over half of its capacity idle at w16. The largest term's growth is the lane budget: `parallel_fill_lanes` computes `cores/inflight - 1`, clamped to 3, which is 3 lanes at up to 8 concurrent fills and 1 lane at 16, and the LDM ingest's per-fill 25.1 to 59.8 ms (2.4 times) is the 3-to-1 lane loss, corroborated by the isolated curve's 28.5 to 76.7 ms at the same 8-to-16 step. The lane-free terms (grid fill, gate replay, seed scan) keep one miss per footprint line at every width and grow 1.9 to 2.6 times per doubling through per-core L2-miss latency on a 12 to 20 MiB working set. The field cell's whole-encoder cycles per instruction reads 0.58 at w1 against 1.50 at w16; the reference's own ladder is 0.34 against 0.59, and our prefill's 57 percent instruction share at 24.5 percent of job time is the same statement from the other side.
+
+**The lane budget's form is priced and refused (R143).** The residue above was re-measured on the same cell through a same-binary dev latch, `ZSTDX_FILL_LANES=headroom|full|<n>` (`fill_lane_form`): `headroom` is the stock `cores/inflight - 1`, `full` divides the cores over the fills outright, and a number forces that lane count for sweeps. At `w16` the stock form grants one lane per fill and `full` grants two. Six position-balanced rounds of `matrix --mode enc-feed --file bench/big/dll400.raw --level balanced --workers 16` read 262.5 MiB/s median for `headroom` against 261.0 for `full`, and the `job_trace` ladder reads the summed LDM span flat to worse (medians 2529 against 2729 ms over 48 jobs) although the scan term falls 1681 to 1427 ms, because the joiner's serial insert run absorbs it (848 to 1302 ms, 53 percent). Three and four lanes read the same shape, so the wall buys nothing at any width (1497, 1544, 1551 and 1496 ms medians). The cap is priced on the same ladder at `w8`: two lanes cost 11 percent of the per-job prefill and four lanes are inside the spread, so the constant three is the knee. At `w8` both forms resolve the cap, which makes the form inert where the light rows' fills are armed; both armed cells are lane-sensitive the other way, `dll100.fastest.stream-mt8` reading its LDM span at 34.06 ms over ten jobs with the stock three-lane split against 52.95 at two lanes and 65.59 serial, and `dll100.best.stream-mt8` 121.19 ms over eight jobs against 183.84 serial. The form is refused with its mechanism and reopen conditions in [negative MT](../negative/mt-stream.md#the-fill-lane-budget-forms-r143); the latch stays as the instrument.
+
+## The l9 field fill's second passes (R143)
+
+Recorded 2026-12-14. The [memory bill](#the-l9-field-cells-strip-prefill-memory-bill-r142) bills 157 MiB of walk per fill, 89 of it the seed scan and the gate replay over strip lines the LDM ingest already read. This pass prices what those two passes actually walk and what a single-pass form would save; the three forms are refused in [negative MT](../negative/mt-stream.md#the-l9-field-fills-second-passes-r143).
+
+The gate replay's 25 MiB is its early-stopped extent: the backward last-writer-wins walk stops once all 32K probe slots hold their final tag, at about 0.40M of the strip's 1.03M samples. The seed scan's 64 MiB is the whole strip, and its walk stops at the first confirmed repeat. Stock per-job spans on the field cell (`jobdecomp bench/big/dll400.raw --level balanced --modes stream-mt --hint --iters 1`, the counter build, one payload cell at a time under the box lock, four co-tenant lanes at a load average of 11 to 27):
+
+| workers | jobs | prefill/job ms | chain grid | seed scan | gate replay | LDM ingest |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 | 24 | 46.5 to 49.3 | 10.4 to 14.0 | 4.0 | 3.3 to 4.2 | 22.6 to 27.0 |
+| 16 | 48 | 99.4 to 105.1 | 24.2 to 27.0 | 7.9 to 8.8 | 7.7 to 8.5 | 59.0 to 62.2 |
+
+The two second passes therefore hold 15.7 percent of the prefill at w16 and 15.9 at w8. The prefill is 25.6 percent of the w16 job and 10.3 of the w8 one, so eliminating both passes buys at most 2.8 percent of the w16 wall and 1.1 at w8 at the measured 0.7 follow. The fused forward pass reads them *worse* (seed scan 688 against 421 ms, gate replay 679 against 441 ms over the cell's 48 jobs): a forward walk visits every position, and the gate replay's 1.03M samples against the stock walk's 0.40M already outgrow the lines the fusion saves. Cutting the ingest into 256 KiB spans instead leaves the prefill flat and the wall worse in 5 of 6 pairs. The ingest's 64 MiB and its 1M inserts stay the fill's byte floor, contract-bound by the far window.

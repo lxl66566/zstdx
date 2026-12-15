@@ -1418,14 +1418,22 @@ impl Drop for FillInFlight {
 #[cfg(feature = "std")]
 fn parallel_fill_lanes() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let form = fill_lane_form();
+    if let FillLaneForm::Fixed(lanes) = form {
+        return lanes;
+    }
     let cores = *CORES.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZero::get));
     if cores < 6 {
         return 1;
     }
     let inflight = FILLS_IN_FLIGHT.load(Ordering::Relaxed).max(1);
-    (cores / inflight)
-        .saturating_sub(1)
-        .clamp(1, PARALLEL_FILL_LANES)
+    let shared = cores / inflight;
+    match form {
+        FillLaneForm::Headroom => shared.saturating_sub(1),
+        FillLaneForm::Full => shared,
+        FillLaneForm::Fixed(_) => unreachable!(),
+    }
+    .clamp(1, PARALLEL_FILL_LANES)
 }
 
 /// Lanes a lone fill spreads its scan over: three (a captured frame's
@@ -1434,6 +1442,42 @@ fn parallel_fill_lanes() -> usize {
 /// split only shortens the scan it divides.
 #[cfg(feature = "std")]
 const PARALLEL_FILL_LANES: usize = 3;
+
+/// How [`parallel_fill_lanes`] spends the core budget. `Headroom` reserves
+/// one thread per fill for its inline worker, the thread that carries the
+/// serial insert run; `Full` hands every core to the burst's scans.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+enum FillLaneForm {
+    Headroom,
+    Full,
+    /// A fixed lane count for lane sweeps, outside the core budget.
+    Fixed(usize),
+}
+
+/// Dev override of the budget form (`ZSTDX_FILL_LANES`): `full` drops the
+/// inline-lane headroom, a lane count forces that split for sweeps, and
+/// anything else keeps the stock form. Parsed once; the lane count is
+/// position-pure, so the output cannot move.
+#[cfg(feature = "std")]
+fn fill_lane_form() -> FillLaneForm {
+    static FORM: std::sync::OnceLock<FillLaneForm> = std::sync::OnceLock::new();
+    *FORM.get_or_init(|| match std::env::var("ZSTDX_FILL_LANES").as_deref() {
+        Ok("full") => FillLaneForm::Full,
+        Ok(v) => v
+            .trim()
+            .parse::<usize>()
+            .map_or(FillLaneForm::Headroom, |lanes| {
+                FillLaneForm::Fixed(lanes.clamp(1, MAX_FILL_LANES))
+            }),
+        Err(_) => FillLaneForm::Headroom,
+    })
+}
+
+/// Widest split a lane sweep can force: the arm the lane-ceiling sweep tops
+/// out at.
+#[cfg(feature = "std")]
+const MAX_FILL_LANES: usize = 8;
 
 /// Span floor at which [`LdmState::fill`] takes the parallel scan (see
 /// [`LdmState::fill_parallel`]): the windowed capture's job-start spans

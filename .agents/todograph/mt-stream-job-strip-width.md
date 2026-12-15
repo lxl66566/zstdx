@@ -1,12 +1,12 @@
 ---
 id: mt-stream-job-strip-width
-description: "Unpledged stream-MT jobs keep the frame strip at every worker count; the body-capped band form is byte-priced but its wall needs an idle box"
+description: Unpledged stream-MT jobs keep the frame strip at every worker count; the body-capped band form is byte-priced but its wall needs an idle box
 status: open
 priority: 1
 type: task
 tags: [perf, encode, mt, stream]
-created_at: 2026-12-12T02:35:00.000000000Z
-updated_at: 2026-12-12T02:35:00.000000000Z
+created_at: 2026-12-12T02:35:00Z
+updated_at: 2026-12-13T16:35:48.403373214Z
 ---
 State: priced, unlanded. The Growing grid cuts one job per worker, so the job count follows the pool width while each job keeps the frame's `strip_span()`: 16 MiB at row 9, 8 MiB at rows 17 and 19, worker-count independent. Summed strip work doubles from w4 to w8 (random.balanced 48 to 112 MiB, textreal.opt 24 to 56 MiB), and the same doubling costs the four extra job boundaries (jsonreal.opt 2,803,166 to 2,841,222 B, textreal.opt 9,500,247 to 9,601,091, textreal.ultra 9,226,091 to 9,319,545).
 
@@ -17,3 +17,11 @@ Not landed: the box stayed at a load average near 10 through the window, so the 
 Reopen condition: an idle-box pass with the latch, `dump --stream --all-levels --parallel 1` at `--workers 4` and `--mt-workers 8`, the 32 MiB deep-row cells at w8 against a 20 percent bar, and the 120-cell ratio geo-mean as the byte gate.
 
 Evidence: docs/src/dev/negative/mt-stream.md `### The unpledged Growing grid's per-job strip (R139)`.
+
+## Field-shape price (R142)
+
+At the l9 field shape the cap is the job body against a 64 MiB strip: 33.3 MiB at w4, 16.7 at w8 and 8.3 at w16, so the three strip-wide passes scale while the 4 MiB grid reach tail does not. Per-job prefill 28.9 to 18.3 ms at w4, 44.0 to 19.9 at w8 and 101.6 to 35.3 at w16, i.e. 1.6/5.3/16.5 percent of job time and 1.1/3.7/11.6 percent of the wall at the measured 0.7 follow. Refused on the byte contract: the LDM ingest would index the job body instead of the row's 64 MiB far window, which carries this cell's 22 percent frame advantage over libzstd's 4 MiB no-LDM l9 (72.5 against 94.2 MB), and the strip is a per-job span, so the far class would move with the worker count. The R139 corpus lattice priced only cells whose job bodies exceed their strips. Reopen on an operator parity decision that spends the far class. Record in `docs/src/dev/negative/mt-stream.md` `### The l9 field cell's strip prefill memory bill (R142)`, attribution in `docs/src/dev/perf/mt-stream.md`.
+## The fill's second passes (R143)
+
+Recorded 2026-12-14. The strip's seed scan and gate replay were priced against the body-capped band's byte contract: they hold 15.7 percent of the w16 prefill and 8.2 at w8, they early-exit (the gate replay stops at about 0.55M of 1.03M samples), and their fusion into the forward ingest is byte-identical but reads 63 and 54 percent worse. The one byte-bound term stays the ingest's 64 MiB window, i.e. the band's far-class price stands. Refusal and spans in docs/src/dev/negative/mt-stream.md and docs/src/dev/perf/mt-stream.md `## The l9 field fill's second passes (R143)`.
+Correction, same pass: the second passes hold 15.7 percent of the w16 prefill and 15.9 at w8, 2.8 and 1.1 percent of the cell's wall at the measured 0.7 follow.

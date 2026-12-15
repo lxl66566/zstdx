@@ -6,7 +6,7 @@ priority: 3
 type: task
 tags: [perf, encode, mt, stream, ldm]
 created_at: 2026-12-10T09:46:36.749069295Z
-updated_at: 2026-12-10T09:46:36.749069295Z
+updated_at: 2026-12-13T16:09:56.594335651Z
 ---
 The lane count now divides the machine's cores over the fills running concurrently (R135), which resolves the light rows' six-job burst to three lanes each. What it still cannot see is how long each fill will run: the burst's three eligible fills are 8, 20 and 28 MiB, and a 32-core box under a six-job burst has room for three lanes on more fills than the formula grants at higher concurrency.
 
@@ -26,3 +26,9 @@ Any span-aware form has to key on a quantity known before the fill runs, and the
 ## Notes
 
 The lane-ceiling sweep on the target cell reads 686 MiB/s at two lanes, 739 at three, 727 at five and 728 at eight, so the ceiling stays three; this item is about how many fills get them, not how many there are.
+## Field-shape reading (R142)
+
+At the l9 field shape the split is measured on the per-fill span: `parallel_fill_lanes` reads 3 lanes at up to 8 concurrent fills and 1 lane at 16 on this 32-thread box, and the LDM ingest's per-fill 25.1 to 59.8 ms at w8 to w16 is that 3-to-1 step (an isolated fill curve over the same strips repeats it, 28.5 to 76.7 ms, and the LDM's own 3-lane rate is 3.2 to 5.0 ms per 64 MiB fill at one and two fills). Flat lanes would put 16 fills times 3 lanes at 48 scanners on 32 threads and read the LDM ingest at about the 8-fill 25 ms per job, 8.8 percent of a 400.7 ms job and about 6 percent of the wall at the recorded 0.7 follow, provided the parses keep their cores. That displacement is the blocker this item already names, and it is unmeasured at the field shape: the R142 window carried two co-tenant lanes at load 5.9. Reopen with an idle box and a same-binary lane latch; the lane count is position-pure, so both dump ladders are the byte gate. Record in `docs/src/dev/negative/mt-stream.md` `### The l9 field cell's strip prefill memory bill (R142)`.
+## Field-shape reading (R143)
+
+The R142 reopen is answered on the field cell through the same-binary dev latch `ZSTDX_FILL_LANES=headroom|full|<n>` (`fill_lane_form`, landed). At w16 the stock form grants one lane per fill and `full` two: six position-balanced feed-mt16 rounds read 262.5 against 261.0 MiB/s medians, and the `job_trace` ladder reads the summed LDM span flat to worse (2529 against 2729 ms over 48 jobs) with the scan term falling 1681 to 1427 ms while the joiner's serial insert run grows 848 to 1302 ms (+53 percent). Three and four lanes read the same shape (2544 and 2619 ms LDM, insert runs 1230 and 1303), wall 1497/1544/1551/1496 ms medians. The cap is priced at w8: two lanes cost 11 percent of the per-job prefill (47.76 against 42.98 ms medians), four lanes are inside the spread, so the constant three is the knee. At w8 both forms resolve the cap, so the latch is inert on the light rows' armed fills; the serial arm reads dll100.best.stream-mt8 at 190.88 ms LDM against 160.70 stock, and dll100.fastest.stream-mt8 arms no LDM fill. The form is refused with mechanism and reopen conditions in docs/src/dev/negative/mt-stream.md `### The fill lane budget forms (R143)`; the reopen is a one-thread-per-core machine or a byte-legal insert-run shortening.
