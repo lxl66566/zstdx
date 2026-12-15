@@ -276,7 +276,7 @@ impl MatchGeneratorDriver {
         // the gap bounds only exist in the segmenting instantiation.
         let mut end;
         macro_rules! scan_fast {
-            ($restart:lifetime, $gated:literal, $ldm:expr) => {
+            ($restart:lifetime, $gated:literal, $ldm:expr, $pair:literal) => {
                 let idx0 = (pos - win_base) as usize;
                 // One u64 load per position feeds the hash, the 4-byte
                 // probe prefilter (its low half) and the repcode compares.
@@ -285,15 +285,17 @@ impl MatchGeneratorDriver {
                 let prev0 = heads.get(h0);
                 #[cfg(feature = "scan_census")]
                 census::add(census::Ev::Pairs, 1);
-                let mut pair_len = 1u64;
+                let mut pair_len = if $pair { 2u64 } else { 1u64 };
                 let mut idx1 = idx0;
                 let mut h1 = h0;
                 let mut prev1 = prev0;
                 let mut v1 = v0;
-                if end - pos > hash_read {
+                if $pair || end - pos > hash_read {
                     pair_len = 2;
                     idx1 = idx0 + 1;
-                    v1 = read8(win, idx1);
+                    // The hash, the 4-byte prefilter and the `MIN_ML <= 6`
+                    // fold read at most seven bytes from `idx1`.
+                    v1 = v0 >> 8;
                     h1 = hash5_log(v1, hash_log);
                     prev1 = heads.get(h1);
                 }
@@ -319,14 +321,13 @@ impl MatchGeneratorDriver {
                 // `probe >= win_base + rep[0]` with win_base folded out).
                 let mut rep1_armed = false;
                 {
-                    let anchor_idx = (anchor - win_base) as usize;
                     // A gated job start must not probe repcodes (unknown
                     // decoder history); probe 0 sits below the bound, which
                     // folds the underflow guard into the same single
                     // comparison.
                     let pidx = if $gated && rep_pending != 0 {
                         0
-                    } else if idx0 == anchor_idx {
+                    } else if pos == anchor {
                         idx0 + 1
                     } else {
                         idx0
@@ -355,7 +356,10 @@ impl MatchGeneratorDriver {
                         #[cfg(feature = "scan_census")]
                         census::rep_dist(r as u64, false);
                         let a = read4(win, pidx - r) ^ read4(win, pidx);
-                        let b = if pair_len == 2 && idx1 >= r {
+                        // `pair_len == 2` puts `pidx <= idx1`, so the window
+                        // bound below `r` already holds for the second
+                        // position.
+                        let b = if pair_len == 2 {
                             read4(win, idx1 - r) ^ v1 as u32
                         } else {
                             1
@@ -403,6 +407,7 @@ impl MatchGeneratorDriver {
                                 if ml >= MIN_MATCH
                                     && !ramp_blocks::<RAMPED>(ramp, win_base + pidx as u64, win_base + cand as u64)
                                 {
+                                    let anchor_idx = (anchor - win_base) as usize;
                                     let mut start = pidx;
                                     let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
                                     // Extend backwards into the pending literals;
@@ -526,7 +531,7 @@ impl MatchGeneratorDriver {
                 // enters through its own rarely-taken branch instead.
                 let mut cand0 = resolve(prev0, pos, idx0, idx0);
                 let m0 = (cand0 == idx0) as u64 | ((read8(win, cand0) ^ v0) << FOLD_SHIFT);
-                let pos1 = win_base + idx1 as u64;
+                let pos1 = pos + (pair_len >> 1);
                 let mut cand1 = resolve(prev1, pos1, idx1, idx1);
                 let m1 = (cand1 == idx1) as u64 | ((read8(win, cand1) ^ v1) << FOLD_SHIFT);
                 'probes: {
@@ -794,10 +799,28 @@ impl MatchGeneratorDriver {
             'seeded: while (rep_pending != 0 || seed_offset != 0)
                 && end.saturating_sub(pos) >= hash_read
             {
-                scan_fast!('seeded, true, LDM);
+                scan_fast!('seeded, true, LDM, false);
             }
-            'restart: while end.saturating_sub(pos) >= hash_read {
-                scan_fast!('restart, false, LDM);
+            let limit = end.saturating_sub(hash_read);
+            'restart: while pos < limit {
+                scan_fast!('restart, false, LDM, true);
+            }
+            if end >= hash_read && pos == limit {
+                fast_scan_tail::<RAMPED, DENSE, SMALL_WIDE, LDM>(
+                    win,
+                    win_base,
+                    end,
+                    max_window,
+                    hash_log,
+                    heads,
+                    &mut emit,
+                    ramp,
+                    &mut pos,
+                    &mut anchor,
+                    &mut miss_count,
+                    &mut rep,
+                    &lit_lens,
+                );
             }
             let seq = if LDM {
                 self.ldm_seqs.get(self.ldm_i).copied()
@@ -920,4 +943,141 @@ impl MatchGeneratorDriver {
             );
         }
     }
+}
+
+/// Single-position epilogue of the steady fast scan: handles the one
+/// position left when a segment ends with exactly [`HASH_READ`] bytes
+/// unprobed. The pair loop's `pair_len` is then constant 2, which folds
+/// the per-pair tail test, the second-position stores and the pair step
+/// out of the hot body; this copy runs once per segment and stays out of
+/// line so the pair loop's footprint and alignment are unchanged.
+#[inline(never)]
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn fast_scan_tail<
+    const RAMPED: bool,
+    const DENSE: bool,
+    const SMALL_WIDE: bool,
+    const LDM: bool,
+>(
+    win: &[u8],
+    win_base: u64,
+    end: u64,
+    max_window: u64,
+    hash_log: u32,
+    heads: TableHandle,
+    emit: &mut TableEmit<'_>,
+    ramp: RampGate,
+    pos: &mut u64,
+    anchor: &mut u64,
+    miss_count: &mut usize,
+    rep: &mut [u32; 3],
+    lit_lens: &[u8; 256],
+) {
+    let hash_read = HASH_READ as u64;
+    debug_assert_eq!(*pos + hash_read, end);
+    let idx0 = (*pos - win_base) as usize;
+    let v0 = read8(win, idx0);
+    let h0 = hash5_log(v0, hash_log);
+    let prev0 = heads.get(h0);
+    heads.put(h0, pack_pos(*pos));
+    let lo = win_base + 1;
+
+    // Repcode probe, first position of the pair as in the steady body.
+    let pidx = if *pos == *anchor {
+        idx0 + 1
+    } else {
+        idx0
+    };
+    if pidx >= rep[0] as usize {
+        let cand = pidx - rep[0] as usize;
+        if read4(win, cand) == read4(win, pidx) {
+            prefetch_line(win, ((cand | 63) + 1).min(win.len() - 1));
+            let ml = if LDM {
+                extend_match_gap(win, pidx, cand, (end - win_base - pidx as u64) as usize)
+            } else {
+                extend_match(win, pidx, cand)
+            };
+            if ml >= MIN_MATCH
+                && !ramp_blocks::<RAMPED>(ramp, win_base + pidx as u64, win_base + cand as u64)
+            {
+                let anchor_idx = (*anchor - win_base) as usize;
+                let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
+                let back = back_extend_len(
+                    win,
+                    pidx,
+                    cand,
+                    pidx.saturating_sub(anchor_idx + 1)
+                        .min(cand.saturating_sub(cfl)),
+                );
+                let start = pidx - back;
+                let ml = ml + back;
+                *anchor = emit.emit(win, *anchor, start, ml, 1, rep);
+                *pos = emit.rep1_chain::<RAMPED>(win, None, *anchor, end, rep, ramp);
+                *anchor = *pos;
+                *miss_count = 0;
+                return;
+            }
+        }
+    }
+
+    // Hash probe.
+    let entry = prev0 as u64;
+    let cand0 = if entry.wrapping_sub(lo) <= idx0 as u64 && entry + max_window > *pos {
+        (entry - lo) as usize
+    } else {
+        idx0
+    };
+    let fold_shift = 64
+        - 8 * if SMALL_WIDE {
+            4
+        } else {
+            6
+        };
+    if cand0 != idx0 && ((read8(win, cand0) ^ v0) << fold_shift) == 0 {
+        let ml = if LDM {
+            extend_match_gap(win, idx0, cand0, (end - *pos) as usize)
+        } else {
+            extend_match(win, idx0, cand0)
+        };
+        if !ramp_blocks::<RAMPED>(ramp, *pos, win_base + cand0 as u64) {
+            let anchor_idx = (*anchor - win_base) as usize;
+            let cfl = ramp_ext_floor::<RAMPED>(ramp, cand0, win_base);
+            let back = back_extend_len(
+                win,
+                idx0,
+                cand0,
+                (idx0 - anchor_idx).min(cand0.wrapping_sub(cfl)),
+            );
+            let start = idx0 - back;
+            let cand0 = cand0 - back;
+            let ml = ml + back;
+            let bar_ok = !DENSE
+                || start - cand0 < DENSE_BAR_MIN_DIST
+                || pays_for_offset_lit(win, start, ml, cand0, false, lit_lens);
+            if bar_ok {
+                let of_value = (start - cand0 + 3) as u32;
+                *anchor = emit.emit(win, *anchor, start, ml, of_value, rep);
+                *pos = emit.rep1_chain::<RAMPED>(win, None, *anchor, end, rep, ramp);
+                *anchor = *pos;
+                *miss_count = 0;
+                return;
+            }
+        }
+    }
+
+    // Both probes missed: the miss ramp's single-position step.
+    *miss_count += 1;
+    let ramp_shift = if SMALL_WIDE {
+        7
+    } else {
+        2
+    };
+    let step = 1 + ((*miss_count >> ramp_shift).min(255) as u64);
+    let step = if DENSE && *miss_count > DENSE_STEP_AFTER {
+        step * 2
+    } else {
+        step
+    };
+    *pos += step;
 }

@@ -3976,3 +3976,26 @@ Two byte-identical changes cut that instruction volume. The walk clamps every li
 The medians agree (`textreal.l6` 2.0878 to 2.0411, -2.24 percent), and every control cell improves rather than regresses. Bytes are unchanged: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream grid both diff empty against the base dumps. Gates: `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` pass (642 lib tests plus 2, 14 and 25 tests, one ignored), `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit clean with only the pre-existing stream and mod warnings, and `cargo fmt --all -- --check` is clean.
 
 Reproduction: build `zstdx-bench` in release with `-C debuginfo=2 -C strip=none`, time base and candidate with `perf stat -x, -e instructions,cycles,branch-misses,l1d-load-misses` on `prof enc 6 4 bench/corpus/textreal.raw`, and alternate the two binaries on the cells above. The row-search variants that were measured and refused are recorded in `negative/matchers.md`.
+
+## Level-1 Fastest steady loop pair-constant split (R151 M)
+
+The R151 re-check priced the 2 percent bar on the Fastest row's prose cells at 7.7 Ir per probed position. The steady pair loop still carried a runtime `pair_len`, because the last iteration of a segment can hold only one position. A steady loop over full pairs (`pos < end - hash_read`) folds `pair_len` to the constant 2, and the single tail position left when a segment ends exactly `HASH_READ` bytes from the cursor moves to an out-of-line cold helper (`fast_scan_tail`). That helper runs once per segment, so the hot loop keeps its footprint and alignment; the earlier in-function epilogue instantiation cost 3 percent of instructions and 7 percent of wall through block displacement.
+
+Folding `pair_len` removes the per-iteration tail test, the second-position store test, the `pair_len` arm of the window-bounded repcode prefilter and the scaled miss step. The steady body also derives `v1` from `v0` shifted one byte, since the hash, the 4-byte prefilter and the `MIN_ML <= 6` fold read at most seven bytes from the second position, derives `pos1` from `pos`, and drops the second position's redundant prefilter window bound.
+
+Callgrind on the 1 MiB `textreal` slice at level 1 reads whole-encode instructions 48.81M to 45.34M (-7.1 percent), branches 4.59M to 4.16M (-9.3), and mispredicts 287.97K to 284.44K. Position-balanced interleaved bulk-ST A/B, level 1, on the 32 MiB corpus payloads:
+
+<!-- prettier-ignore -->
+| cell | pairs | passes | base MiB/s | candidate MiB/s | delta |
+|---|---:|---:|---:|---:|---:|
+| textreal.l1 | 16 | 5 | 289.0 | 302.0 | +4.5% |
+| text.l1 | 16 | 5 | 336.5 | 346.0 | +2.8% |
+| jsonreal.l1 | 16 | 5 | 892.0 | 913.5 | +2.4% |
+| dll100.l1 (100 MiB) | 10 | 2 | 551.5 | 563.5 | +2.2% |
+| json.l1 | 10 | 2 | 666.5 | 685.0 | +2.8% |
+| skewed.l1 | 10 | 2 | 2633.5 | 2664.0 | +1.2% |
+| zeros.l1 | 8 | 40 | 59679.5 | 60178.5 | +0.8% |
+
+The cut converts at about 0.45 percent of wall per percent of instructions on `textreal`. The loop is latency and mispredict bound: its branch misses stay flat at 35.3M on `textreal` while the instruction count falls, and the removed instructions were partly overlapped with the existing stalls.
+
+Bytes are unchanged: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame ladder both diff empty against the pre-change tree.
