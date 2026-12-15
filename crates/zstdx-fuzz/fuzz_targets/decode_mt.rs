@@ -55,6 +55,10 @@ fn check_with(data: &[u8], workers: u32) {
     }
 }
 
+/// The decode worker-count sweep: segment cuts and lane groups move with the
+/// count, so odd counts (never on a benchmark grid) must agree too.
+const MT_WORKERS: [u32; 8] = [2, 3, 4, 5, 6, 7, 8, 12];
+
 fn check(data: &[u8]) {
     check_with(data, 4);
 }
@@ -206,7 +210,7 @@ fn mt_frames_seed(data: &[u8]) {
         // several depths; the engagement counter pins the piece executor,
         // never the serial fallback, taking the frame — a ramp frame
         // whose validation fails is an encoder guarantee violation.
-        let workers = [2u32, 4, 8, 12][byte(13) as usize & 3];
+        let workers = MT_WORKERS[byte(13) as usize % MT_WORKERS.len()];
         let before = piece_engagements();
         check_with(&frame, workers);
         assert!(
@@ -242,11 +246,11 @@ fn mt_frames_seed(data: &[u8]) {
 /// noise frame anchors any stream that would otherwise sit below the
 /// 512-KiB parallel floor, so the lane path engages on every qualifying
 /// input — pinned by the engagement counter — while the decode worker
-/// count rides spare bits, running the lanes grouped and per-frame at
-/// 2/4/8/12 workers.
+/// count rides spare bits, running the lanes grouped and per-frame across
+/// [`MT_WORKERS`].
 fn multiframe_seed(data: &[u8]) {
     let byte = |i: usize| data.get(i).copied().unwrap_or(0x5a);
-    let workers = [2u32, 4, 8, 12][byte(9) as usize & 3];
+    let workers = MT_WORKERS[byte(9) as usize % MT_WORKERS.len()];
     let n_frames = 2 + byte(8) as usize % 15;
     let mut rng = Rng(u64::from(byte(10)) | 0x0fed_cba9_8765_4321);
     // Sizes span empty and sub-floor frames up to multi-MiB frames; the

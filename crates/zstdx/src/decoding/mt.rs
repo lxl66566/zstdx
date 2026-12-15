@@ -2074,33 +2074,53 @@ mod tests {
     static INJECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Our own multithreaded encoder output must decode identically through
-    /// the parallel decoder, our sequential decoder and libzstd.
+    /// the parallel decoder, our sequential decoder and libzstd. The encoder's
+    /// job grid and the decoder's segment cuts are independent decisions, so
+    /// the grids cross instead of pairing: a frame encoded at one worker count
+    /// decodes at every count.
     #[test]
     fn mt_frames_decode_identically() {
         let data = textish(8 * 1024 * 1024);
-        for workers in [2u32, 4] {
-            let compressed =
-                bulk::compress_with(&data, &EncoderOptions::new(Level::Fastest).workers(workers))
-                    .unwrap();
-            let mut out = vec![0u8; data.len()];
-            let n = decode_all_mt(&compressed, &mut out, workers, MAX_WINDOW, true).unwrap();
-            assert_eq!((n, &out[..n]), (data.len(), &data[..]));
-
-            let mut vec_out = Vec::new();
-            decode_to_vec_mt(&compressed, &mut vec_out, workers, MAX_WINDOW, true).unwrap();
-            assert_eq!(vec_out, data);
-
+        for encode_workers in [2u32, 3, 5, 6] {
+            let compressed = bulk::compress_with(
+                &data,
+                &EncoderOptions::new(Level::Fastest).workers(encode_workers),
+            )
+            .unwrap();
             let mut seq = vec![0u8; data.len()];
             let mut decoder = FrameDecoder::new();
             assert_eq!(
                 decoder.decode_all(&compressed, &mut seq).unwrap(),
-                data.len()
+                data.len(),
+                "encode {encode_workers}"
             );
-            assert_eq!(seq, out);
+            assert_eq!(seq, data, "encode {encode_workers}");
 
             let mut libzstd = Vec::new();
             zstd::stream::copy_decode(compressed.as_slice(), &mut libzstd).unwrap();
-            assert_eq!(libzstd, data);
+            assert_eq!(libzstd, data, "encode {encode_workers}");
+
+            for workers in [1u32, 2, 3, 4, 5, 6, 7, 8] {
+                // The compare is a self-compare unless every count reaches
+                // the planner; the sequential fallback would pass it.
+                if workers > 1 {
+                    assert!(
+                        scan(&compressed, workers, MAX_WINDOW).is_some(),
+                        "encode {encode_workers} / decode {workers}: no plan"
+                    );
+                }
+                let mut out = vec![0u8; data.len()];
+                let n = decode_all_mt(&compressed, &mut out, workers, MAX_WINDOW, true).unwrap();
+                assert_eq!(
+                    (n, &out[..n]),
+                    (data.len(), &data[..]),
+                    "encode {encode_workers} / decode {workers}"
+                );
+
+                let mut vec_out = Vec::new();
+                decode_to_vec_mt(&compressed, &mut vec_out, workers, MAX_WINDOW, true).unwrap();
+                assert_eq!(vec_out, data, "encode {encode_workers} / decode {workers}");
+            }
         }
     }
 
@@ -2800,7 +2820,7 @@ mod tests {
         for (name, frame) in fold_class_frames() {
             let expect = bulk::decompress(&frame, 0).unwrap();
             assert!(!expect.is_empty());
-            for workers in [2u32, 4, 8] {
+            for workers in [2u32, 3, 4, 5, 6, 7, 8] {
                 let plan = scan(&frame, workers, MAX_WINDOW).expect("frame must scan");
                 assert!(
                     plan.segments.iter().any(|s| s.prime.is_some()),

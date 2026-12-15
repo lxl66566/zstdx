@@ -11,7 +11,7 @@ pub struct Args {
     /// Directory containing .zst / .zstN files
     pub dir: PathBuf,
     /// Worker counts to validate
-    #[arg(long, value_delimiter = ',', default_value = "2,4,8,16")]
+    #[arg(long, value_delimiter = ',', default_value = "1,2,3,4,5,6,7,8,16")]
     pub workers: Vec<u32>,
 }
 
