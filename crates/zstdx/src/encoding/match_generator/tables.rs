@@ -900,28 +900,32 @@ impl TableEmit<'_> {
             // (the branch lives in this outlined body, never in the scan
             // loop).
             if self.covered_fill == CoveredFill::Strided {
-                // Kept rolled: the modal gated match holds 3-4 stride-2
-                // inserts, where an unrolled pair form's peel and tail
-                // checks cost more than they save (measured on dll100).
-                while p < end {
+                // Two stride-2 positions per iteration. The selected tail
+                // repeats the last stored position on an even count; that
+                // repeated write carries the pair's own slot and value, so
+                // the table state matches a single ascending insert run.
+                while p + 2 < end {
                     put!(p);
-                    p += 2;
+                    put!(p + 2);
+                    p += 4;
                 }
+                let last = if p < end {
+                    p
+                } else {
+                    p.wrapping_sub(2)
+                };
+                put!(last);
                 return;
             }
-            // Peel the odd tail before the loop: `while p < end` alone
-            // unrolls mod 2 behind a per-entry parity guard that
-            // mispredicts on every other insert (measured on
-            // json.fastest).
-            if (end - p) & 1 == 1 {
-                put!(p);
-                p += 1;
-            }
-            while p < end {
+            while p + 1 < end {
                 put!(p);
                 put!(p + 1);
                 p += 2;
             }
+            // The unpaired last position on an odd span; on an even span it
+            // repeats the pair loop's final write, which leaves the table
+            // state unchanged.
+            put!(end - 1);
         } else {
             // match_len > 16 on this branch, so the -2 cannot wrap.
             let base = self.win_base + start as u64;

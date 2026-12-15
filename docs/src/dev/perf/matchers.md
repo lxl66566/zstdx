@@ -4154,3 +4154,40 @@ Level 13 uses eight pairs because the first and second slot of a pair differ by 
 `perf stat` on the carried-word build reads instructions 10.4866G to 10.3689G (-1.12 percent) at level 6 and 15.7665G to 15.0094G (-4.80 percent) at level 9 on `textreal`. The final binary keeps the carried-word path for both cells. Branch misses read 40.13M to 40.31M and 66.18M to 66.37M.
 
 Bytes are unchanged: `dump --all-levels --parallel 8` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4 --parallel 8` over the 392-frame stream grid both diff empty against `zstdx-targets/r151-base`. Gates: `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` pass, `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit clean with only the pre-existing warnings, and `cargo fmt --all -- --check` is clean. Reproduction: alternate the two binaries on `prof enc 9 1 bench/corpus/textreal.raw`, `prof enc 6 1 bench/corpus/textreal.raw` and `prof enc 13 1 bench/corpus/textreal.raw`; pin each run to one core.
+## Level-1 Fastest covered fill unroll (R151 W)
+
+Lane R priced the covered fill at 21.4 percent of `textreal.l1` branch-miss samples. `insert_covered_fast` still spent one branch per inserted position: the dense path peeled the odd tail behind `(end - p) & 1` before its pair loop, and the strided path stepped one stride-2 write per iteration. Lane W unrolls both writes and moves the remainder to one tail store.
+
+The strided loop writes `p` and `p + 2` per iteration and advances `p` by four. Its tail repeats `p` when `p < end`, otherwise repeats `p - 2`, so an even count repeats the final store with the same slot and value. The dense loop runs while `p + 1 < end` and then writes `end - 1` unconditionally: that is the unpaired last position on an odd span and a repeat of the pair's final store on an even span. The insert sequence therefore leaves the same table state, and the `--all-levels` bulk and stream dumps are byte-identical.
+
+`perf stat -x, -e cycles,instructions,branch-misses,branches` over sixteen level-1 encodes per cell reads:
+
+<!-- prettier-ignore -->
+| cell | cycles base -> cand | instructions base -> cand | branch misses base -> cand |
+|---|---:|---:|---:|
+| textreal.raw | 573.7M -> 558.4M (-2.7%) | 1,510.8M -> 1,532.3M (+1.4%) | 6.872M -> 6.233M (-9.3%) |
+| text.raw | 497.4M -> 492.7M (-1.0%) | 1,258.4M -> 1,280.3M (+1.7%) | 6.990M -> 6.075M (-13.1%) |
+| json.raw | 254.6M -> 250.7M (-1.5%) | 928.9M -> 944.6M (+1.7%) | 1.890M -> 1.735M (-8.2%) |
+| jsonreal.raw | 190.6M -> 186.8M (-2.0%) | 512.0M -> 518.1M (+1.2%) | 2.229M -> 1.997M (-10.4%) |
+
+The extra instruction per pair buys a branch-miss cut of 8 to 13 percent. Position-balanced interleaved A/B runs on the release binaries:
+
+<!-- prettier-ignore -->
+| cell | rounds | base MiB/s | cand MiB/s | delta mean | delta median |
+|---|---:|---:|---:|---:|---:|
+| textreal.l1 | 12 | 297.8 | 305.7 | +2.67% | +2.67% |
+| text.l1 | 12 | 343.9 | 351.2 | +2.14% | +2.04% |
+| jsonreal.l1 | 10 | 917.7 | 931.5 | +1.50% | +1.53% |
+| json.l1 | 12 | 689.0 | 687.4 | -0.22% | -0.36% |
+| skewed.l1 | 10 | 2766.7 | 2782.4 | +0.58% | +0.32% |
+| zeros.l1 | 10 | 61161.7 | 63577.7 | +4.28% | +1.96% |
+| dll100.l1 | 8 | 571.0 | 575.2 | +0.75% | +0.87% |
+| json.l3 | 6 | 452.7 | 456.0 | +0.76% | +0.67% |
+| json.l6 | 6 | 179.8 | 179.8 | 0.00% | 0.00% |
+| text.l6 | 6 | 118.3 | 119.2 | +0.71% | +0.85% |
+| json.l9 | 6 | 156.3 | 156.0 | -0.20% | -0.64% |
+| json.l13 | 6 | 84.2 | 83.3 | -0.98% | 0.00% |
+
+Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --stream --all-levels --workers 4` over the 392-frame ladder both diff empty against the lane baseline; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit zero with the pre-existing warnings; `cargo fmt --all -- --check` is clean.
+
+Reproduce by building `zstdx-bench` at `c0984d23` and on this commit, then alternating `prof enc 1 4 bench/corpus/<shape>.raw` (eight iterations for `zeros` and `dll100` uses two on the 100 MiB file).
