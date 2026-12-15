@@ -153,39 +153,72 @@ impl PackedPos {
     }
 }
 
-/// The entry-domain admission window of a read at the position whose stored
+/// The entry-domain admission floor of a read at the position whose stored
 /// form is `pos_low`, with span `span_d`: a stored form `v` is a candidate
-/// iff it is not the null link and its distance `pos_low - v` lies in
-/// `[1, span_d - 1]`, i.e. iff `v.wrapping_sub(lo) < span_d - 1` with
-/// `lo = pos_low - (span_d - 1)`. Both bounds are hoisted per call, so the
-/// per-step test is a subtract and a compare of the raw slot value and the
-/// descent never rebuilds the distance to check it.
+/// iff its distance `pos_low - v` lies in `[0, span_d - 1]`, i.e. iff
+/// `v >= floor` with `floor = pos_low - (span_d - 1)`. The floor is hoisted
+/// per call, so the per-step test is a single compare of the raw slot value
+/// and a walk never rebuilds the distance to check it.
 ///
-/// The null link is rejected by its stored form alone, because the distance
-/// cannot tell it apart: its 0 rebuilds as the read position's distance to
-/// the 4 GiB floor this period, a live in-window distance once a frame
-/// passes a 4 GiB boundary, and position 0's packed form is that same 0.
+/// The floor carries two of the window's edges alone. It is at least 1 on
+/// every site ([`Admit::new`]), so it rejects the null link's 0 — which the
+/// distance cannot tell apart from a live candidate, since its 0 rebuilds as
+/// a distance inside the span once a read position sits just past a 4 GiB
+/// boundary. And the upper edge needs no test, because every value a walk
+/// follows is strictly older than the read position: the head and every
+/// chain link were written by an earlier read or by a fill of a position
+/// below the read's, and a descent writes only an admitted candidate as a
+/// child, so the tree's edges only go older. That invariant is what makes
+/// the floor equal to the window `[floor, pos_low)` on every admitted value,
+/// and the debug walls restate it as that window so a violation fails as a
+/// debug assert instead of admitting a future position.
+///
+/// A read position whose low 32 bits sit below `span_d` (only reachable by
+/// crossing a 4 GiB boundary) inverts the floor for the candidates whose
+/// stored form wrapped past that boundary: the window's `[0, pos_low)` part
+/// is rejected, i.e. the newest `pos_low` positions behind the read lose
+/// their candidates and the block parses sparser there. Never a false match,
+/// and at most one span per 4 GiB of input.
 #[derive(Clone, Copy)]
 struct Admit {
-    lo: u32,
-    span_m1: u32,
+    floor: u32,
+    /// The window `(lo, span_m1)` the floor stands in for, i.e.
+    /// `[lo, lo + span_m1) = [floor, pos_low)`.
+    #[cfg(debug_assertions)]
+    window: (u32, u32),
 }
 
 impl Admit {
+    /// `span_d` is at least 1 at every site: the read position sits behind the
+    /// window base and the span is its distance to the window's floor.
     #[inline(always)]
     fn new(pos_low: u32, span_d: u32) -> Self {
-        let span_m1 = span_d.saturating_sub(1);
+        debug_assert!(span_d >= 1, "an empty span has no floor");
+        let span_m1 = span_d - 1;
+        let floor = pos_low.wrapping_sub(span_m1);
         Self {
-            lo: pos_low.wrapping_sub(span_m1),
-            span_m1,
+            floor,
+            #[cfg(debug_assertions)]
+            window: (floor, span_m1),
         }
     }
 
-    /// Whether `v` is a candidate at this read position: not the null link,
-    /// and its distance inside `[1, span_d - 1]`.
+    /// Whether `v` clears the floor at this read position. Given that every
+    /// value a walk follows is strictly older than the read position, this is
+    /// its distance in `[1, span_d - 1]`.
     #[inline(always)]
     fn admits(self, v: PackedPos) -> bool {
-        v.0 != 0 && v.0.wrapping_sub(self.lo) < self.span_m1
+        // Only the admitted side is constrained: a value below the floor is a
+        // lawful rejection, while an admitted value must sit below the read
+        // position, which the window states across the 4 GiB wrap.
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            v.0 < self.floor || v.0.wrapping_sub(self.window.0) < self.window.1,
+            "an admitted candidate at or past the read position: {} at {:?}",
+            v.0,
+            self.window
+        );
+        v.0 >= self.floor
     }
 }
 
@@ -547,10 +580,9 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             debug_assert!(h < self.table.len());
             let mut cand = PackedPos::from_slot(*self.table.as_ptr().add(h));
             let mut prev = PackedPos::NULL;
-            // Fused `unsort_limit < cand < pos` range check in the entry
-            // domain, with the null link rejected.
             // `find_best` runs at `idx >= 1` (the first frame position has
-            // nothing behind it), so `unsort_limit < pos` holds.
+            // nothing behind it), so `unsort_limit < pos` and the span is at
+            // least one.
             let unsort_admit = Admit::new(pos_low, (pos - unsort_limit) as u32);
             loop {
                 if !unsort_admit.admits(cand) {
@@ -615,8 +647,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let own = bt.add(own);
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
-            // Fused range check as in insert_dubt1: `floor < cand < pos` in
-            // the entry domain, with the null link rejected.
+            // The descent's entry floor, as in insert_dubt1: the candidate
+            // is older than `pos` by the tree's invariant.
             let admit = Admit::new(pos_low, (idx as u64).min(self.max_window) as u32);
             // `d >= ring_half` is `cidx <= idx - ring_half` in the
             // window-index domain; a window shorter than the ring admits
@@ -636,8 +668,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                         match_end = self.win_base + cidx as u64 + ml as u64;
                     }
                     best_len = ml;
-                    // The admission window ends at `pos - 1`, so `cidx < idx`
-                    // and the distance fits the entry domain.
+                    // The admission admits only values below `pos`, so
+                    // `cidx < idx` and the distance fits the entry domain.
                     let off = (idx - cidx) as u32 + 3;
                     let score = scale_value(scale, ml) - lazy_price(off);
                     if score > found.cand.map_or(i32::MIN, |c| c.score) {
@@ -776,45 +808,62 @@ mod tests {
         assert_eq!(PackedPos::from_slot(0x100).ring_base(0xff), 0);
     }
 
-    /// Admission is the distance window `[1, span_d - 1]` tested in the entry
-    /// domain, so it has to agree with the distance form on every stored value
-    /// and reject the null link, whose 0 rebuilds as a live in-window distance
-    /// once a read position sits just past a 4 GiB boundary. Synthetic span at
-    /// the true boundary scale: no 4 GiB frame is built, the read position is
-    /// injected.
+    /// Admission is the floor `pos_low - (span_d - 1)` tested in the entry
+    /// domain: outside the phantom band it accepts the whole span and rejects
+    /// the position one span back; inside the band, which a read position only
+    /// reaches by crossing a 4 GiB boundary, it loses the candidates whose
+    /// stored form wrapped below the read position. The null link is rejected
+    /// in both regimes.
+    /// Synthetic span at the true boundary scale: no 4 GiB frame is built, the
+    /// read position is injected.
     #[test]
     fn null_link_is_dead_at_the_4_gib_boundary() {
         const SPAN_D: u32 = 1 << 20;
         // The phantom band: the null link's 64-bit distance rebuilds inside
-        // the span, so only the stored-form test rejects it.
+        // the span, so a stored-form test is what rejects it. The floor is
+        // exact on the candidates whose stored form stays above the wrapped
+        // floor and drops the ones that wrapped below the read position.
         for pos in [
             0x1_0000_0001u64,
             0x1_0000_1000,
             0x2_0000_0001,
             0x0100_0000_8000,
         ] {
-            let admit = Admit::new(pos as u32, SPAN_D);
+            let pos_low = pos as u32;
+            let admit = Admit::new(pos_low, SPAN_D);
             assert!(
-                pos as u32 > 0 && (pos as u32) < SPAN_D,
+                pos_low > 0 && pos_low < SPAN_D,
                 "pos {pos:#x} is outside the phantom band"
             );
             assert!(!admit.admits(PackedPos::NULL), "pos {pos:#x}");
-            // A real position at a distance inside the span stays admitted;
-            // the read position itself and the span's floor are not.
-            assert!(admit.admits(PackedPos::pack(pos - 2)), "pos {pos:#x}");
-            assert!(!admit.admits(PackedPos::pack(pos)), "pos {pos:#x}");
+            // `pos - 2` packs above the wrapped floor whenever its own form
+            // stays in the period's top part, and below it otherwise.
+            let wrapped = PackedPos::pack(pos - 2);
+            assert_eq!(
+                admit.admits(wrapped),
+                wrapped.slot() > pos_low,
+                "pos {pos:#x}"
+            );
+        }
+        // Outside the band the floor stands in for the whole window, across
+        // read positions above 4 GiB, and rejects the position one span back.
+        for pos in [
+            SPAN_D as u64,
+            0x1_0000_1000 + SPAN_D as u64,
+            0x0100_0000_8000 + SPAN_D as u64,
+        ] {
+            let admit = Admit::new(pos as u32, SPAN_D);
+            assert!(!admit.admits(PackedPos::NULL), "pos {pos:#x}");
+            for d in [1u32, 2, 7, SPAN_D / 2, SPAN_D - 1] {
+                assert!(
+                    admit.admits(PackedPos::pack(pos - d as u64)),
+                    "pos {pos:#x} d {d}"
+                );
+            }
             assert!(
                 !admit.admits(PackedPos::pack(pos - SPAN_D as u64)),
                 "pos {pos:#x}"
             );
-            assert!(
-                admit.admits(PackedPos::pack(pos - (SPAN_D as u64 - 1))),
-                "pos {pos:#x}"
-            );
         }
-        // Exactly on a 4 GiB boundary the distance form rejects the null link
-        // too (`d == 0`), and so does the entry domain.
-        assert!(!Admit::new(0, SPAN_D).admits(PackedPos::NULL));
-        assert!(!Admit::new(1000, SPAN_D).admits(PackedPos::NULL));
     }
 }

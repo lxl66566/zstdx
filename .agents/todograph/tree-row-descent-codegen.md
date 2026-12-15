@@ -1,12 +1,12 @@
 ---
 id: tree-row-descent-codegen
-description: "The tree rows' per-step volume: the packed-slot rebuild landed as the distance-domain resolve, leaving the compare primitives and the ring and order arithmetic"
+description: "The tree rows' per-step volume: the admission landed as a one-sided entry floor, leaving the compare's per-call cap, the common bounds and the ordering compares"
 status: open
 priority: 2
 type: task
 tags: [encode, matchers, tree-rows]
 created_at: 2026-12-07T04:36:51.621951553Z
-updated_at: 2026-12-08T11:21:30.496561446Z
+updated_at: 2026-12-10T16:20:00.000000000Z
 ---
 The R131 lane B decomposition on 8 MiB `bench/corpus/textreal.raw` and `jsonreal.raw` slices at ladder level 13 puts the best tier's event counts at parity with libzstd 1.6.0 (+1.8% fills, +4.5% descent steps, +9.2% batch-sort steps, +7.4% compares, mean compare 8.0 B from a 3.7 B prefix against 7.96 B from 3.54 B), so the whole-encode instruction ratio 1.72x is per-step codegen. The compare primitive's fixed cost was the largest single term and landed 2026-12-07 with the compare run's word prime (1.08G to 0.40G Ir at 8 MiB textreal, -13.7% whole-encode Ir, -3.8% and -5.2% wall on textreal.best and jsonreal.best), which leaves the descent and sort step bodies: dubt.rs plus its inlined core arithmetic reads about 2.18G against libzstd's 1.92G on the same pass, and the driver's lazy ladder 0.23G against 0.03G.
 
@@ -28,3 +28,7 @@ The reopening condition narrows accordingly: a step body that drops instructions
 
 
 R134 lane 1 landed the per-frame tree-domain rule (`best-row-tree-domain-footprint`), so this item's cell moved under it: textreal.best runs 4.32 to 2.80 s (1.54x on an eight-round interleaved A/B), rows 14-15 1.80x and 2.02x, text.best 1.18x, jsonreal.best flat. The domain term R133 priced at 70 percent of that cell's gap is now halved, so what remains of the gap is the descent body this item carries, still at pinned events and with the same reopening condition (a step body that drops instructions without a register re-roll).
+
+R136 lane K re-derived the item at the cell's own scale after the R135 knee and landed the entry-domain admission as a one-sided floor on 2026-12-10. At 32 MiB level 13 `textreal.best` is no longer the miss-bound cell R133 priced: it reads 14.94G instructions in 14.84G cycles (IPC 1.007) against libzstd's 10.94G in 11.24G (0.97), so the gap is per-step volume at matched IPC, and the finder's 12,126.7M instructions split as 640.4M admission tests over 187.8M tests (4.4 percent of the encode, two branches and a spill pair per test), 3,537.3M compare, 769.0M for the two common-prefix bounds, 624.0M ordering compares, 2,709.0M line-0 spills and 2,517M ring-slot and index arithmetic; the table is in docs/src/dev/perf/matchers.md, 'The Best tier's admission as a one-sided entry floor (R136)'. The test is now `v >= floor` with `floor = pos_low - (span_d - 1)`: the null link needs no test because the floor is at least 1 on all three sites, and the upper edge is the tree's strictly-older invariant, which the debug walls restate as the two-sided window so a violation fails as a debug assert instead of admitting a future position. Whole-encode Ir 14,535.4M to 13,661.1M (-6.01 percent) and branches -9.38 percent at pinned events, cycles -2.2 percent, walls 1.023 and 1.031 on `textreal.best` in two locked sessions, 1.022 on `dll100.best`, byte-identical on the 42/42/168 ladders and the 120-cell ratio table. The 4 GiB band is the recorded price: a read position whose low 32 bits sit below `span_d` loses the candidates whose stored form wrapped past the boundary, never a false match.
+
+The residue this leaves is the compare's per-call cap arithmetic (`count_from_long` 734.2M on textreal, kernel firing on 0.11 percent of calls), the two common-prefix bounds (769.0M, both live across the count so both spill) and the ordering compares (624.0M with 65.9M mispredicts, which is the reference's own shape). The two structural routes the round's roadmap asked about — one pass for the fill and the descent, a batch-sort order from a precomputed permutation — are closed by structure in docs/src/dev/negative/matchers.md 'The Best tier's remaining descent-body candidates (R136)', and the compare's cap is the one item there with a recorded reopen condition. A candidate must still report per-site Ir at pinned events and the cell's wall at the cell's own scale.

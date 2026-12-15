@@ -1555,3 +1555,52 @@ The row-13 cell gains 13.7 percent of wall (per-round median) on the densest lad
 Moved frames, the class's own cells plus one grid artifact. Bulk `dump --all-levels`: 1 of 42 (jsonreal.raw.l13). Bulk `--workers 4`: 2 of 42 (jsonreal.l13 at the price; json.l13 +2 B). Streaming `dump --stream --all-levels` at default workers: 8 of 168, the jsonreal l13 bulk and stream twins at the price, and `json.stream-mt4.l13` +160 B (+2 pledged), `skewed.stream-mt4.l13` +3 B, `zeros.stream-mt4.l13` +3 B. The last three are the near class's strip contract: `strip_domain` maps `Near` onto the default row's strip so near frames keep their pinned MT grid, and that strip is the far class's reach, so their level-13 job grid follows the row to 8 MiB. The same artifact is the only movement in the full 120-cell sweep (json.best.bulk-mt +2 B, json.best.stream-mt +160 B, skewed.best.stream-mt +3 B, zeros.best.stream-mt +3 B); every other cell reproduces byte for byte.
 
 Gates: `cargo nextest run -p zstdx --lib` 607 passed, `--no-default-features` 330, `--cargo-profile release` 618 (1 skipped), `--cargo-profile paranoid` 623 (1 skipped), all at `-j 1` because the box's parallel process pool crosses its memory ceiling on the MT window tests. The bulk, bulk-mt and stream dumps above are the byte gate; the ratio pair above is the size gate.
+
+### The Best tier's admission as a one-sided entry floor (R136)
+
+The R135 knee halved the Best cells' tree domain, which moved the residue under the descent body: at 32 MiB level 13 `textreal.best` now reads 14.94G instructions in 14.84G cycles (IPC 1.007) against libzstd 1.6.0's 10.94G in 11.24G (0.97), so the remaining gap is per-step volume at matched IPC rather than the miss term R133 measured at the stock 16 MiB domain. This lane re-decomposed that body at the cell's scale and took the one instruction class it found on the wrong side of the reference: the entry-domain admission.
+
+Method: one `perf stat` pass per shape per side, then whole-program callgrind (`--branch-sim=yes`, twice: source-line annotation and `--dump-instr=yes` mapped through `addr2line -i` so the inlined core frames resolve), all on `prof enc 13 1 bench/corpus/<shape>.raw` with a `--profile bench` build on both sides (the base side rebuilt from `bf6f9d61` under the same profile; a `--release` base against a `--profile bench` candidate reads 1.5 percent slow on this host, which is larger than the effect).
+
+Event set at 32 MiB textreal (callgrind `Bc`, so no source change moves it): 10,120,025 `find_best` calls, 54,239,256 descent steps, 91,290,110 batch-sort steps, 42,315,201 unsorted-chain steps, 27,010,280 fill positions and therefore **187,846,000 admission tests**.
+
+The per-site split of the encode's 14,535.4M instructions (source-line callgrind annotation of one pass; the finder's two instantiations together carry 12,126.7M, the rest is the driver and the emit):
+
+<!-- prettier-ignore -->
+| site, 32 MiB textreal level 13 | Ir | share | branches | mispredicts |
+|---|---:|---:|---:|---:|
+| `Admit::admits`, three loops inlined | 640.4M | 4.4% | 371.5M | 27.7M |
+| batch-sort loop body (lines 344-381) | 1,194.6M | 8.2% | | |
+| descent loop body (lines 625-683) | 957.4M | 6.6% | | |
+| ordering-byte compares, both loops | 624.0M | 4.3% | 145.5M | 65.9M |
+| equal-tail test, batch sort | 288.3M | 2.0% | 91.3M | 62 |
+| unsorted-chain walk (lines 556-580) | 160.8M | 1.1% | 50.9M | 9.2M |
+| compare, `count_from_long` and its kernel | 1,891.1M | 13.0% | | |
+| `core::cmp` (mostly the two `min` sites) | 769.0M | 5.3% | | |
+| ring-slot, window-index and `Option` arithmetic | 2,516.5M | 17.3% | | |
+| line-0 spills and inline-expanded core frames in `dubt.rs` | 2,709.0M | 18.6% | | |
+| fill (`fill_range`, lines 737-751) | 212.9M | 1.5% | | |
+
+The admission's 640.4M did not include its own spill reloads (the `Admit` pair lives on the stack: `mov 0x68(%rsp),%rax` inside the test), and it ran two branches per step, the `v != 0` null test and the window compare. The null test exists for one case: the null link's stored 0 rebuilds as an in-window distance once a read position sits just past a 4 GiB boundary (R132's phantom band). libzstd pays neither, because its window floor is a one-sided `matchIndex > windowLow` and its walk never looks below `curr` (its `assert(matchIndex < curr)`).
+
+The landing restates the admission as the floor `pos_low - (span_d - 1)` and tests `v >= floor`, one compare, one branch, no spill pair. Two of the window's three edges then need no test: the floor is at least 1 on all three sites (`pos_low >= span_d` because the read position is behind the window base and the span never exceeds the window), so it rejects the null link's 0 by itself; and the upper edge is the tree's own invariant, because every value a walk follows is strictly older than the read position — the head and every chain link were written by an earlier read or by a fill of a position below this one, and a descent writes only an admitted candidate as a child, so the edges only go older. The debug walls restate the two-sided window for that reason: `admits` asserts that an admitted value also lands inside `[floor, pos)` (across the 4 GiB wrap), so a broken invariant fails as a debug assert instead of admitting a future position, and that assert is clean over the bulk, bulk-mt and streaming ladders under `--profile paranoid` and over 27 `prof enc` cells at rows 13/14/17 on `bench/big` and the real corpus.
+
+The band is the price. A read position whose low 32 bits sit below `span_d` — only reachable by crossing a 4 GiB boundary — has a wrapped floor, and loses the candidates whose stored form wrapped past that boundary, i.e. the newest `pos_low` positions behind it. The old form admitted those and rejected the null link separately; the new one rejects both, so such a position parses sparser. Never a false match, and at most one span per 4 GiB of input.
+
+Counters, whole encode, one pass a side: textreal 14,535.4M to 13,661.1M instructions (-6.01%), branches 1,965.7M to 1,781.4M (-9.38%, 184.2M fewer conditional branches against 187.8M admission tests) and mispredicts 173.62M to 168.78M (-2.79%); jsonreal 5,610.2M to 5,398.0M (-3.78%) and 62.64M to 60.40M mispredicts (-3.58%). `perf stat`'s deterministic instruction count reads 14,635.4M to 13,761.2M on textreal (-5.97%) and 15.60G to 15.26G cycles. The removed 874M are 4.7 instructions and one branch per admission test, the spill pair included.
+
+Walls, position-alternating interleaved A/B of the two `--profile bench` builds in one locked batch (`prof enc <level> 1 <payload>` and `prof enc-stream-read <level> 1 <payload> 1`, 6 to 10 rounds a side, per-round medians):
+
+<!-- prettier-ignore -->
+| cell | session 1 base | landed | ratio | session 2 base | landed | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.best (13) | 2.7355 s | 2.6540 s | 1.031 | 2.9115 s | 2.8450 s | 1.023 |
+| textreal.best.stream-st (13) | 2.8280 s | 2.7510 s | 1.028 | 2.8445 s | 2.8130 s | 1.011 |
+| jsonreal.best (13) | 0.7150 s | 0.6980 s | 1.024 | 0.7240 s | 0.7170 s | 1.010 |
+| dll100.best (13) | 2.9450 s | 2.8810 s | 1.022 | 2.9905 s | 2.9275 s | 1.022 |
+| textreal.balanced (9, byte-identical control) | 0.5260 s | 0.5240 s | 1.004 | 0.5260 s | 0.5240 s | 1.004 |
+| text.best (prof loop, 176 ms) | 0.1755 s | 0.1780 s | 0.986 | - | - | - |
+
+The cell converts at 0.34G cycles for the 0.874G removed instructions, one cycle per 2.6 — the same conversion the R133 compare cut measured, so the admission test was issuing under the count loop's slack and none of it was the bound. `text.best` is the one cell that reads slower, 1.4 percent on its 176 ms prof loop, whose own recorded per-round spread is 0.854 to 1.207; it is byte-identical, so the reading is the timer's resolution on a 30 ms matrix cell.
+
+Gates: bulk `dump --all-levels` 42 of 42, bulk `--workers 4` 42 of 42, `dump --stream --all-levels` 168 of 168 and the 120-cell `ratio` sweep byte table identical to the base build; the same bulk and stream ladders under `--profile paranoid` identical with every wall on. Suites at `-j 1`: 612 debug, 607 release, 331 no-default-features, 612 paranoid.
