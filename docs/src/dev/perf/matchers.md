@@ -3776,6 +3776,42 @@ A first form probed only the first word and left later comparisons to `count`. I
 
 Reproduction. The two A/B binaries are `zstdx-targets/r151-j/out/bench-base` and `bench-final2`, driven by `out/final-ab.sh` and `out/final-extra.sh` with `taskset -c 16 <binary> prof enc <level> <iterations> <payload>`. The callgrind run is `valgrind --tool=callgrind --callgrind-out-file=<out> <binary> prof enc 13 1 bench/corpus/textreal.raw` and the counter run is `perf stat -e instructions,cycles <binary> prof enc 13 1 <payload>`. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
 
+## The opt and ultra descents prefix-compare both words (R151 lane X)
+
+The Best tier's first-word compare introduced in `b653ca12` primes a candidate's own window words but lives in `DubtFinder`, so the opt and ultra rows keep the separate `opt::Finder` descent unchanged. Those descents compare at the carried common prefix `min(common_smaller, common_larger)`, and every step entered `count_from` or its inlined long twin, paying the register save, the phase-proof alignment stub and a separate ordering byte pair after the count returned. On `textreal.l19` the row still retired 66.48G instructions, so this is a second finder with the same compare work rather than a path the Best tier change already covered.
+
+`compare_from<LONG>` primes the read position's word at the carried prefix and the candidate's word at the same offset. A nonzero xor resolves the length as `start + first_diff_byte` and the child order as the first differing byte of that word pair (`ord_word`) without entering the primitive. An equal first word primes the second word at `start + 8` the same way. Only a full 16-byte match past the prefix calls `count_from` or `count_from_long` at `start + 16`; blocks whose tail leaves fewer than 16 bytes keep the stock call at `start` or `start + 8` through the same room test. Candidate words at `start` and `start + 8` are read before the primitive's reads at `start + 16`, so the load order matches the base. `insert_bt1` uses the same helper with `count_limit = min(block_end, idx + OPT_NUM)` and the same `LONG` monomorphization. Length and order are exact because every byte below `start` is equal by the descent invariant, so the candidate sequence, the `job_trace` compare census and every frame byte are unchanged.
+
+One `perf stat` pass per cell on the base and candidate binaries, back to back:
+
+| cell | instructions | cycles | branch misses | branches |
+|---|---|---|---|---|
+| `textreal.l19` | 66.475G to 60.082G (-9.6%) | 51.043G to 48.831G (-4.3%) | 466.18M to 464.48M (-0.4%) | 10.502G to 9.748G (-7.2%) |
+| `textreal.l17` | 40.776G to 38.392G (-5.9%) | 28.992G to 27.838G (-4.0%) | 284.41M to 282.91M (-0.5%) | 6.234G to 5.834G (-6.4%) |
+| `dll100.l19` | 106.065G to 96.964G (-8.6%) | 59.132G to 56.345G (-4.7%) | 615.30M to 610.00M (-0.9%) | 16.795G to 15.674G (-6.7%) |
+
+The instruction and branch cuts are the removed call, prologue, alignment stub and ordering pair on every compare that resolves in the first two words. Branch misses stay nearly flat and cycles fall less than instructions, because each resolved candidate still pays its own first-word load and the compare chain remains the critical path.
+
+Interleaved wall samples on one pinned core, one `prof enc` iteration per sample, positions alternating between the two binaries. The base and candidate medians are in seconds, with the last column the mean of per-pair candidate over base ratios:
+
+| cell | pairs | base | candidate | median ratio | pair mean |
+|---|---|---|---|---|---|
+| `textreal.l19` | 8 | 9.394 | 9.152 | 0.974 | 0.970 |
+| `textreal.l17` | 8 | 5.391 | 5.274 | 0.978 | 0.985 |
+| `dll100.l19` | 4 | 11.291 | 10.791 | 0.956 | 0.961 |
+| `dll100.l17` | 4 | 6.717 | 6.530 | 0.972 | 0.966 |
+| `jsonreal.l19` | 6 | 3.975 | 3.848 | 0.968 | 0.974 |
+| `text.l19` | 6 | 0.453 | 0.427 | 0.942 | 0.963 |
+| `textreal.l13` | 8 | 2.449 | 2.426 | 0.991 | 0.985 |
+| `jsonreal.l9` | 8 | 0.147 | 0.147 | 1.000 | 0.995 |
+| `textreal.l6` | 8 | 0.338 | 0.338 | 1.000 | 1.000 |
+
+All eight `textreal.l19` pairs sit between 0.949 and 0.994. Its `textreal.l17` counterpart is noisier across pairs (0.907 to 1.038) and is supported by the cycle cut above. `skewed.l19` belongs to the deep narrow chain row and encodes in 16 ms, so it is not an opt cell and stays flat. The libzstd side of the ladder matrix is untouched, so each x scales by the ratio above: `textreal.l19` 1.062 to 1.035 and `textreal.l17` 0.828 to 0.810.
+
+**Gates.** `compare_from_matches_count_and_order` checks length and child order against `count_from` over the first two words and the room fallbacks. `dump --all-levels` and `dump --all-levels --stream --workers 4` diff empty against `/root/programs/fork/zstdx-targets/r151-base/{bulk,stream}` (98 and 392 frames). `cargo test -p zstdx` and `cargo test --profile paranoid -p zstdx` pass 687 tests each (646 library, 16 integration, 25 doc, one ignored). `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets` and `cargo fmt --all -- --check` exit 0.
+
+Reproduction. Binaries are `zstdx-targets/r151-x/base/release/zstdx-bench` and `zstdx-targets/r151-x/cand/release/zstdx-bench`. Wall cells use `taskset -c 16 <binary> prof enc <level> 1 <payload>`; counters use `perf stat -e cycles,instructions,branch-misses,branches` around the same command. Corpus fingerprints match the J2 section: `textreal.raw` `7b761c83755b8efb`, `jsonreal.raw` `bd4618ad550291b3`, `text.raw` `f6d7f4f79cb4c8ac`, `dll100.raw` `5ef484e5138aa800`.
+
 ## Content-adaptive block boundaries (R147)
 
 The frame's blocks sit on the fixed 128 KiB cap grid, and the R140 census already priced the cap itself: 128 KiB is the densest grid on 27 of 28 cells and the whole sub-cap direction is a loss. This round prices the other direction on the same axis: two content-adaptive boundary rules that keep the cap, but cut full blocks at a content boundary. The rules are cheap encode-path candidates, not ports: the first cuts at the strongest adjacent-8 KiB-chunk change in matched-byte density (the permitted stationarity form over the parse's own candidate density), the second cuts where the block's literal and packed-code histograms stop matching its prefix (normalized L1 per stream, summed). Both replace the stock post-parse splitter when armed and both are oracle-gated: the caller runs the real table-build estimator over the proposed cut and commits only when the two halves estimate smaller than the whole range, so the measured bytes are the best case for each rule's cut choice, not a heuristic's guess. The arm is a throwaway build; nothing in the tree changed.

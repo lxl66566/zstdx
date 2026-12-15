@@ -766,6 +766,85 @@ fn mismatch_in_word(win: &[u8], idx: usize, cand: usize, start: usize) -> Option
     }
 }
 
+/// Whether the candidate's byte is lower at the first differing byte of two
+/// native-endian window words.
+#[inline(always)]
+fn ord_word(cand: u64, own: u64) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        cand.swap_bytes() < own.swap_bytes()
+    }
+    #[cfg(target_endian = "big")]
+    {
+        cand < own
+    }
+}
+
+/// One tree-descent compare from the carried common prefix `start`: prime up
+/// to two 8-byte window words in place and take both the match length and the
+/// candidate's order from their xor, falling back to the compare primitive
+/// only when both words are equal. `limit` is the compare's bound in the
+/// window-index domain; every byte below `start` is equal by the descent's
+/// subtree invariant, so each resolved length and order is exact. The caller
+/// keeps `cand < idx` and `start < limit - idx`, which bounds the candidate
+/// side below the read position's own reads inside the block.
+#[inline(always)]
+fn compare_from<const LONG: bool>(
+    win: &[u8],
+    idx: usize,
+    cand: usize,
+    start: usize,
+    limit: usize,
+) -> (usize, Option<bool>) {
+    let room = limit - idx;
+    debug_assert!(cand < idx && start < room);
+    // SAFETY: `idx + start + 8 <= limit <= win.len()` in each armed branch,
+    // and `cand < idx` bounds the candidate-side reads.
+    unsafe {
+        let base = win.as_ptr();
+        if start + 16 <= room {
+            let own0 = base.add(idx + start).cast::<u64>().read_unaligned();
+            let cand0 = base.add(cand + start).cast::<u64>().read_unaligned();
+            let d0 = own0 ^ cand0;
+            if d0 != 0 {
+                return (start + first_diff_byte(d0), Some(ord_word(cand0, own0)));
+            }
+            let own1 = base.add(idx + start + 8).cast::<u64>().read_unaligned();
+            let cand1 = base.add(cand + start + 8).cast::<u64>().read_unaligned();
+            let d1 = own1 ^ cand1;
+            if d1 != 0 {
+                return (start + 8 + first_diff_byte(d1), Some(ord_word(cand1, own1)));
+            }
+            let full = if LONG {
+                count_from_long(win, idx, cand, start + 16, limit)
+            } else {
+                count_from(win, idx, cand, start + 16, limit)
+            };
+            return (full, None);
+        }
+        if start + 8 <= room {
+            let own0 = base.add(idx + start).cast::<u64>().read_unaligned();
+            let cand0 = base.add(cand + start).cast::<u64>().read_unaligned();
+            let d0 = own0 ^ cand0;
+            if d0 != 0 {
+                return (start + first_diff_byte(d0), Some(ord_word(cand0, own0)));
+            }
+            let full = if LONG {
+                count_from_long(win, idx, cand, start + 8, limit)
+            } else {
+                count_from(win, idx, cand, start + 8, limit)
+            };
+            return (full, None);
+        }
+        let full = if LONG {
+            count_from_long(win, idx, cand, start, limit)
+        } else {
+            count_from(win, idx, cand, start, limit)
+        };
+        (full, None)
+    }
+}
+
 /// Common-prefix length of `win[idx..]` and `win[cand..]` given `start`
 /// pre-verified bytes, bounded by window index `limit`. Returns the full
 /// length from offset zero, so callers take the result as-is (libzstd's
@@ -1307,31 +1386,16 @@ impl Finder<'_, '_> {
                 }
                 nb -= 1;
                 let cidx = (ca - self.win_base) as usize;
-                let mut ml = common_smaller.min(common_larger);
+                let start = common_smaller.min(common_larger);
                 debug_assert!(self.ring_base(ca) + 1 < self.bt.len());
                 // The child-link address is ready under the count's
                 // latency (libzstd computes `nextPtr` before `ZSTD_count`).
                 let node = bt.add(self.ring_base(ca));
+                let (ml, below) = compare_from::<LONG>(win, idx, cidx, start, count_limit);
                 // The trace build records the compare like `dubt::count` does,
-                // so the opt rows' tree volume lands in the same counter;
-                // default builds keep the plain call.
+                // so the opt rows' tree volume lands in the same counter.
                 #[cfg(feature = "job_trace")]
-                {
-                    ml = if LONG {
-                        count_from_long(win, idx, cidx, ml, count_limit)
-                    } else {
-                        count_from(win, idx, cidx, ml, count_limit)
-                    };
-                    super::job_trace::add_cmp(ml);
-                }
-                #[cfg(not(feature = "job_trace"))]
-                {
-                    ml = if LONG {
-                        count_from_long(win, idx, cidx, ml, count_limit)
-                    } else {
-                        count_from(win, idx, cidx, ml, count_limit)
-                    };
-                }
+                super::job_trace::add_cmp(ml);
                 if ml > best_len {
                     best_len = ml;
                     if ca + ml as u64 > match_end {
@@ -1344,7 +1408,11 @@ impl Finder<'_, '_> {
                     break;
                 }
                 debug_assert!(cidx + ml < win.len() && idx + ml < win.len());
-                if *win.get_unchecked(cidx + ml) < *win.get_unchecked(idx + ml) {
+                let cand_below = match below {
+                    Some(b) => b,
+                    None => *win.get_unchecked(cidx + ml) < *win.get_unchecked(idx + ml),
+                };
+                if cand_below {
                     *smaller = self.pack(ca).slot();
                     common_smaller = ml;
                     if ca <= bt_low {
@@ -1616,22 +1684,15 @@ impl Finder<'_, '_> {
                 }
                 nb -= 1;
                 let cidx = (ca - self.win_base) as usize;
-                let mut ml = common_smaller.min(common_larger);
+                let start = common_smaller.min(common_larger);
                 debug_assert!(self.ring_base(ca) + 1 < self.bt.len());
                 // The child-link address is ready under the count's
                 // latency (libzstd computes `nextPtr` before `ZSTD_count`).
                 let node = bt.add(self.ring_base(ca));
-                // Trace recording as at the rep sites above (default
-                // builds keep the plain call).
+                let (ml, below) = compare_from::<false>(win, idx, cidx, start, self.block_end_idx);
+                // Trace recording as at the rep sites above.
                 #[cfg(feature = "job_trace")]
-                {
-                    ml = count_from(win, idx, cidx, ml, self.block_end_idx);
-                    super::job_trace::add_cmp(ml);
-                }
-                #[cfg(not(feature = "job_trace"))]
-                {
-                    ml = count_from(win, idx, cidx, ml, self.block_end_idx);
-                }
+                super::job_trace::add_cmp(ml);
                 if ml > best_len {
                     if ca + ml as u64 > match_end {
                         match_end = ca + ml as u64;
@@ -1651,7 +1712,11 @@ impl Finder<'_, '_> {
                     break;
                 }
                 debug_assert!(cidx + ml < win.len() && idx + ml < win.len());
-                if *win.get_unchecked(cidx + ml) < *win.get_unchecked(idx + ml) {
+                let cand_below = match below {
+                    Some(b) => b,
+                    None => *win.get_unchecked(cidx + ml) < *win.get_unchecked(idx + ml),
+                };
+                if cand_below {
                     *smaller = self.pack(ca).slot();
                     common_smaller = ml;
                     if ca <= bt_low {
@@ -2954,6 +3019,46 @@ mod tests {
                         count_from_long(&win, idx, cand, start, limit),
                         count_from_scalar(&win, idx, cand, start, limit),
                         "count_from_long(start {start}, room {room}, plant {plant})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `compare_from` resolves the same length as the compare primitives and
+    /// returns the exact child order whenever it resolves before the
+    /// fallback. Bytes below `start` are equal by the descent invariant.
+    #[test]
+    fn compare_from_matches_count_and_order() {
+        let idx = 128;
+        let cand = 4;
+        for room in [8usize, 9, 16, 23, 64, 100] {
+            let limit = idx + room;
+            for start in [0usize, 1, 3, 7, 8, 13] {
+                if start >= room {
+                    continue;
+                }
+                for plant in start..room {
+                    let mut win: Vec<u8> = (0..320).map(|i| (i * 37 % 251) as u8).collect();
+                    for i in 0..plant {
+                        win[cand + i] = win[idx + i];
+                    }
+                    win[idx + plant] ^= 0x10;
+                    let want = count_from(&win, idx, cand, start, limit);
+                    assert_eq!(want, plant, "room {room} start {start} plant {plant}");
+                    let (ml, below) = compare_from::<false>(&win, idx, cand, start, limit);
+                    assert_eq!(ml, want, "room {room} start {start} plant {plant}");
+                    if let Some(b) = below {
+                        assert_eq!(
+                            b,
+                            win[cand + ml] < win[idx + ml],
+                            "order room {room} start {start} plant {plant}"
+                        );
+                    }
+                    let (ml_long, _) = compare_from::<true>(&win, idx, cand, start, limit);
+                    assert_eq!(
+                        ml_long, want,
+                        "long room {room} start {start} plant {plant}"
                     );
                 }
             }
