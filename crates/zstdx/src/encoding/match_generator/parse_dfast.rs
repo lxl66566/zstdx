@@ -6,6 +6,21 @@ use super::*;
 #[cfg(feature = "scan_census")]
 use crate::encoding::match_generator::census;
 
+/// The dfast long-table multiplier (`hash8_at_log`), applied to a window
+/// word the scan loop already loaded for its byte compare.
+const LONG_PRIME: u64 = 0xcf1b_bcdc_b7a5_6463;
+
+#[inline(always)]
+fn hash8_word(v: u64, log: u32) -> usize {
+    (v.wrapping_mul(LONG_PRIME) >> (64 - log)) as usize
+}
+
+/// The dfast short-table hash (`hash_at_width`) on an already-loaded word.
+#[inline(always)]
+fn hash_small_word(v: u64, log: u32, width: ChainHashWidth) -> usize {
+    ((v & width.mask()).wrapping_mul(HASH_PRIME) >> (64 - log)) as usize
+}
+
 impl MatchGeneratorDriver {
     /// The double-hash strategy loop (level [`Level::Fast`], libzstd's
     /// dfast): one 8-byte long-hash probe and one 5-byte short-hash probe
@@ -127,6 +142,7 @@ impl MatchGeneratorDriver {
             long_log,
             small_log,
             width: short_width,
+            entry_base: (win_base as u32).wrapping_add(1),
         };
 
         // Long-distance candidates of this block ([`Self::ldm_generate`]):
@@ -162,18 +178,14 @@ impl MatchGeneratorDriver {
         // within the window log, so the index, the pair position and the
         // index plus one past `max_window` all fit u32; the wrap test over
         // u32 rejects exactly the entries below the window base because
-        // `lo + ip = pos_abs + 1` never reaches 2^32.
+        // `lo + ip = pos_abs + 1` never reaches 2^32. The probe sites test
+        // `idx < ip` directly: an entry resolving to the current position
+        // is never a candidate, so the strict bound folds that rejection
+        // into the window-index bound and the invalid case skips the
+        // window read altogether.
         let lo = (win_base + 1) as u32;
         let reach_plus = (max_window + 1) as u32;
         debug_assert!(win_base + block_len as u64 + max_window + 1 < (1 << 32));
-        let resolve = |entry: u32, ip: usize| -> usize {
-            let idx = entry.wrapping_sub(lo);
-            if idx <= ip as u32 && idx + reach_plus > ip as u32 {
-                idx as usize
-            } else {
-                ip
-            }
-        };
 
         // The current segment's bounds, retargeted per segment: `seg_limit`
         // is the probe margin (the stock `limit_idx` semantics inside the
@@ -201,15 +213,23 @@ impl MatchGeneratorDriver {
                     break $outer;
                 }
                 let mut ip1_idx = ip_idx + 1;
-                let mut hl0 = hash8_at_log(win, ip_idx, long_log);
+                // One window word per position: `v0` feeds the current
+                // position's hashes and compares and carries across the
+                // miss step; `v1` feeds the preload at `ip1_idx`.
+                let mut v0 = read8(win, ip_idx);
+                let mut hl0 = hash8_word(v0, long_log);
                 let mut entry_l0 = long.get(hl0);
 
                 loop {
-                let hs0 = hash_at_width(win, ip_idx, small_log, short_width);
+                // `ip1_idx` jumps ahead of `ip_idx + 1` on the miss step,
+                // so this word belongs to the prepared probe only; the rep
+                // probe at `ip_idx + 1` reads its own bytes.
+                let v1 = read8(win, ip1_idx);
+                let hs0 = hash_small_word(v0, small_log, short_width);
                 let entry_s0 = small.get(hs0);
                 let pos_abs = win_base + ip_idx as u64;
                 // Insert after both lookups, before probing (newest-wins).
-                let entry = pack_pos(pos_abs);
+                let entry = lo.wrapping_add(ip_idx as u32);
                 long.put(hl0, entry);
                 small.put(hs0, entry);
 
@@ -263,7 +283,7 @@ impl MatchGeneratorDriver {
                     // probe's pos-advance can otherwise cancel a seed
                     // offset of one into a zero-offset self-compare (the
                     // pays gate's ilog2(0)).
-                    if ci < ip_idx && read4(win, ci) == read4(win, ip_idx) {
+                    if ci < ip_idx && read4(win, ci) == v0 as u32 {
                         // Gap bound folded into the extend (the match
                         // starts at ip_idx), as above.
                         let mut ml = if $ldm {
@@ -306,15 +326,17 @@ impl MatchGeneratorDriver {
                     }
                 }
 
-                let hl1 = hash8_at_log(win, ip1_idx, long_log);
+                let hl1 = hash8_word(v1, long_log);
 
                 // Long probe: a full 8-byte match at the long-hash candidate.
                 {
-                    let cand = resolve(entry_l0, ip_idx);
-                    if cand != ip_idx
-                        && read8(win, cand) == read8(win, ip_idx)
-                        && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + cand as u64)
+                    let idx = entry_l0.wrapping_sub(lo);
+                    if idx < ip_idx as u32
+                        && idx + reach_plus > ip_idx as u32
+                        && read8(win, idx as usize) == v0
+                        && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + idx as u64)
                     {
+                        let cand = idx as usize;
                         let mut start = ip_idx;
                         let mut c = cand;
                         // Gap bound folded into the extend, as above.
@@ -338,7 +360,7 @@ impl MatchGeneratorDriver {
                             // The emit moved the anchor past ip1, so the
                             // match covers it: indexing it cannot pollute
                             // later probes.
-                            long.put(hl1, pack_pos(win_base + ip1_idx as u64));
+                            long.put(hl1, lo.wrapping_add(ip1_idx as u32));
                         }
                         // A literal offset shifts the decoder's history one
                         // slot down; after the third one a job-start gate
@@ -365,8 +387,12 @@ impl MatchGeneratorDriver {
                 // Short probe: 4 bytes at the short-hash candidate, upgraded
                 // by the long probe prepared for the next position.
                 {
-                    let cand = resolve(entry_s0, ip_idx);
-                    if cand != ip_idx && read4(win, cand) == read4(win, ip_idx) {
+                    let idx = entry_s0.wrapping_sub(lo);
+                    if idx < ip_idx as u32
+                        && idx + reach_plus > ip_idx as u32
+                        && read4(win, idx as usize) == v0 as u32
+                    {
+                        let cand = idx as usize;
                         let mut start = ip_idx;
                         let mut c = cand;
                         // Gap bound folded into the extend, as above.
@@ -375,8 +401,12 @@ impl MatchGeneratorDriver {
                         } else {
                             extend_match(win, ip_idx, cand)
                         };
-                        let c1 = resolve(entry_l1, ip1_idx);
-                        if c1 != ip1_idx && read8(win, c1) == read8(win, ip1_idx) {
+                        let idx1 = entry_l1.wrapping_sub(lo);
+                        if idx1 < ip1_idx as u32
+                            && idx1 + reach_plus > ip1_idx as u32
+                            && read8(win, idx1 as usize) == v1
+                        {
+                            let c1 = idx1 as usize;
                             // Gap bound folded into the extend for the
                             // upgrade candidate (its match starts at ip1).
                             let l1len = if $ldm {
@@ -407,7 +437,7 @@ impl MatchGeneratorDriver {
                                 // The emit moved the anchor past ip1, so the
                                 // match covers it: indexing it cannot pollute
                                 // later probes.
-                                long.put(hl1, pack_pos(win_base + ip1_idx as u64));
+                                long.put(hl1, lo.wrapping_add(ip1_idx as u32));
                             }
                             if $gated {
                                 rep_pending = rep_pending.saturating_sub(1);
@@ -434,6 +464,7 @@ impl MatchGeneratorDriver {
                 ip_idx = ip1_idx;
                 ip1_idx += 1 + ((ip1_idx - anchor_idx) >> 8);
                 hl0 = hl1;
+                v0 = v1;
                 entry_l0 = entry_l1;
                 if ip1_idx > seg_limit {
                     break;

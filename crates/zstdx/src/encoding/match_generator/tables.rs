@@ -1179,6 +1179,10 @@ pub(super) struct DfastEmit<'a> {
     pub(super) insert_max_idx: usize,
     pub(super) long_log: u32,
     pub(super) small_log: u32,
+    /// Packed entry of window index 0 (`pack_pos(win_base)`): every table
+    /// write adds its window index as a u32 instead of widening the
+    /// absolute position and re-adding the bias.
+    pub(super) entry_base: u32,
     /// Short-table hash width: 4 on dictionary frames (libzstd's
     /// small-table dfast rows), 5 otherwise. A field, not a const generic:
     /// these insert sites run per sequence, not per position.
@@ -1211,16 +1215,10 @@ impl DfastEmit<'_> {
     /// bytes of window.
     #[inline(always)]
     pub(super) fn insert_both(&mut self, win: &[u8], idx: usize) {
-        put_both(
-            self.long,
-            self.small,
-            win,
-            WinPos::new(self.win_base, self.win_base + idx as u64),
-            0,
-            self.long_log,
-            self.small_log,
-            self.width,
-        );
+        let entry = self.entry_base.wrapping_add(idx as u32);
+        self.long.put(hash8_at_log(win, idx, self.long_log), entry);
+        self.small
+            .put(hash_at_width(win, idx, self.small_log, self.width), entry);
     }
 
     /// Emit one sequence (literals from `anchor_idx`, match at `start`) and
@@ -1267,15 +1265,14 @@ impl DfastEmit<'_> {
         // tail, where only the pair anchor still fits, keeps its own.
         let me2 = match_end - 2;
         debug_assert!(me2 >= curr_idx + 2);
+        let entry2 = self.entry_base.wrapping_add(me2 as u32);
         if me2 <= self.insert_max_idx {
             self.insert_both(win, curr_idx + 2);
-            let pos2 = self.win_base + me2 as u64;
-            self.long
-                .put(hash8_at_log(win, me2, self.long_log), pack_pos(pos2));
+            self.long.put(hash8_at_log(win, me2, self.long_log), entry2);
             if me2 < self.insert_max_idx {
                 self.small.put(
                     hash_at_width(win, me2 + 1, self.small_log, self.width),
-                    pack_pos(pos2 + 1),
+                    entry2.wrapping_add(1),
                 );
             }
         } else if curr_idx + 2 <= self.insert_max_idx {

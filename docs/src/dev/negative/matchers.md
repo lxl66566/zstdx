@@ -1977,4 +1977,125 @@ The skewed head has 16 distinct bytes in its 8 KiB sample, so its btlazy row res
 
 ## Level-6 row search and insert forms (R151 F)
 
-The R146 residual named the level-6 row body's instruction volume per probe as the band's lever, and a callgrind breakdown against libzstd puts that volume in the priced scan rather than the row search (see the R151 F record in `perf/matchers.md`). Byte-identical row-search and row-insert forms do not convert even on instructions. The punctured-mask forms (`t = (pos-1-entry) & MASK`, `rel = ~t`, probe pointer `q = idx + ml - 3`, and the fused one-deep pipeline) cut 2.1 to 2.8 percent instructions on `textreal.l6` but cycles stay flat or rise 0.3 to 1.3 percent, and a six-round interleaved A/B reads 1.5 percent slower on the deepest form. Removing the candidate prefetch raises cycles 4.35 percent while cutting 1.8 percent instructions. Batching the covered fill's row prefetch in 16-position blocks adds 6 percent instructions and 2.6 percent cycles; removing the covered fill entirely cuts 18.6 percent instructions but only 2.9 percent cycles. **Reopen condition:** a row search form that also lowers cycles, or a candidate-collection layout whose additional instructions retire under the existing prefetch stalls.
+The R146 residual named the level-6 row body's instruction volume per probe as the band's lever, and a callgrind breakdown against libzstd puts that volume in the priced scan rather than the row search (see the R151 F record in `perf/matchers.md`). Byte-identical row-search and row-insert forms do not convert even on instructions. The punctured-mask forms (`t = (pos-1-entry) & MASK`, `rel = ~t`, probe pointer `q = idx + ml - 3`, and the fused one-deep pipeline) cut 2.1 to 2.8 percent instructions on `textreal.l6` but cycles stay flat or rise 0.3 to 1.3 percent, and a six-round interleaved A/B reads 1.5 percent slower on the deepest form. Removing the candidate prefetch raises cycles 4.35 percent while cutting 1.8 percent instructions. Batching the covered fill's row prefetch in 16-position blocks adds 6 percent instructions and 2.6 percent cycles; removing the covered fill entirely cuts 18.6 percent instructions but only 2.9 percent cycles. **Reopen condition:** a row search form that also lowers cycles, or a candidate-collection layout whose additional instructions retire under the existing prefetch stalls.<<<<<<< ours
+
+## R151 lane Q: DUBT rep probes and branchless descent
+
+The post-J2 callgrind pass on `prof enc 13 1 bench/corpus/textreal.raw` totals 11.734G Ir. `DubtFinder<5,true>::find_best_inner` carries 58.7 percent and `DubtFinder<5,true,false>` 22.3 percent. Selected regions inside the armed instantiation read 654.6M in the rep block and prologue, 1,228.5M in the descent body, 1,246.3M in the batch sort, 275.6M in the descent setup and 216.8M in the unsorted chain.
+
+The rep-probe split moves bounds into the offset domain (`off.wrapping_sub(1) < idx.min(max_window)`), hoists the searched word and the hash head above the probes, expands the `ll0` triples as three rotated macro probes, and moves the cold count, census, best update and table insertion into an out-of-line `accept_rep`. The match end stays in the window-index domain and converts to `next_update` once. The seven level-13 quick dumps stay byte-identical for all three forms. Two interleaved `perf stat` pairs read:
+
+<!-- prettier-ignore -->
+| cell | base Ir | split Ir | delta | base branches | split branches | base / split branch misses |
+|---|---:|---:|---:|---:|---:|---:|
+| `textreal.l13` | 11,840M | 11,414M | -3.59% | 1,825.4M | 1,663.9M | 149.0M / 148.7M |
+| `dll100.l13` | 17,478M | 16,449M | -5.89% | 2,755.5M | 2,403.7M | 151.9M / 152.1M |
+| `jsonreal.l13` | 4,740M | 4,558M | -3.83% | - | - | - |
+| `text.l13` | 1,309M | 1,262M | -3.62% | - | - | - |
+
+The wall A/B is position-balanced on one pinned core under the machine lock. Values are medians of the candidate-over-base time ratios: six pairs on `dll100.l13` for every form and on `textreal.l13` for the split and both-walks forms, four pairs on `textreal.l13` for the descent select and on every control. A second candidate replaces the descent's two-arm child selection with cmov selects for the child pointer and both tail pointers, leaving the batch sort branch untouched; the child pair already sits in a register for the prefetch, so this form does not place a child load behind the ordering compare. A third candidate applies the same selects to both walks.
+
+<!-- prettier-ignore -->
+| cell | rep split | descent select | both walks select |
+|---|---:|---:|---:|
+| `textreal.l13` | 0.992 | 1.009 | 0.991 |
+| `dll100.l13` | 0.985 | 0.989 | 0.989 |
+| `jsonreal.l13` (control) | 0.975 | 0.954 | 0.992 |
+| `text.l13` (control) | 0.993 | 0.993 | 1.016 |
+| `skewed.l13` (control) | 0.983 | 1.001 | 0.997 |
+| `json.l13` (control) | 0.991 | 0.993 | 0.978 |
+| `random.l13` (control) | 0.999 | 0.985 | 0.999 |
+
+The rep split cuts instructions and branches without moving branch misses, and its best target is `dll100.l13` at -1.49 percent wall, below the 2 percent bar. The descent select gives back 0.40 points on `dll100.l13` and 1.75 points on `textreal.l13` against the rep split, and the both-walks form also regresses `text.l13` by 1.64 percent. The select direction agrees with the R86 record. **Verdict: no encoder code lands; the worktree returns to `e70200f8`.** **Reopen condition:** a rep-path form that lowers cycles along with instructions, or a descent or batch-sort structure whose position-balanced wall clears 2 percent on `textreal.l13` or `dll100.l13` while all five controls stay within 1 percent.
+
+
+### The DUBT candidate compare order on the row search (R151 lane P)
+
+J2 (`perf(dubt): compare candidates from the first word`, `b653ca12`) cut DubtFinder Ir 21.5 percent and wall 4.6 percent on `textreal.l13` by resolving each candidate from its own first 16 bytes with `first_diff_byte`, falling back to `count_from` only when all 16 bytes match. This lane applied the same order to the row search's candidate collection and verify on the 32 MiB bulk single-thread cells (`textreal.l5/l6/l9/l10`, `jsonreal.l9`, `text.l6/l9`). Two byte-identical forms were built and timed; both lose on wall, cycles, Ir and branch misses, and no encoder code lands.
+
+**The stock row search spends its Ir in collection.** Callgrind with `--dump-instr=yes` on `textreal.l9` reads 8,009,376,213 program Ir, of which the collection loop is 2,535,518,739 (31.7 percent) across the two inlined `row_search_cap` copies (1,763,050,443 and 772,468,296). The two inlined copies run 7,078,342 and 3,930,753 searches with 76,914,231 and 33,723,653 collection iterations, 10.9 and 8.6 per search (10.05 overall): prose repeats put more than half of a row's 16 slots on the search's 8-bit tag, so the candidate cap seldom binds. Of the 110.6M iterations, 27,532 die on the zero sentinel and the reach test rejects none. Phase 2 verifies 110.6M candidates, and its 4-byte beat gate passes 45,112,121 (40.8 percent) into `extend_match`. The level-6 census and the R146 `l9search` record carry the same structure on an 8 MiB prefix.
+
+**Form 1: pointer-buffered candidates.** The phase-1 buffer held `win + cand` pointers so phase 2 could address each candidate word directly, and phase 2 hoisted the search position's first two words `w0`/`w8`, kept a `chk` mask of the incumbent's first `min(best_len + 1, 8)` bytes, resolved each surviving candidate with `trailing_zeros >> 3`, and called `opt::count_from` only on a full-16 equal prefix. Frame xor is identical to the base build on every probed cell (`textreal` l5 11,384,879, l6 11,001,814, l9 10,388,175, l13 10,066,586). Eight position-balanced interleaved pairs on the single cells read `textreal.l9` 0.542 to 0.624 s (+15.0 percent), `textreal.l6` 0.356 to 0.387 (+8.6), `jsonreal.l9` 0.163 to 0.205 (+25.8), `text.l6` 0.288 to 0.323 (+12.2) and `text.l9` 0.057 to 0.065 (+14.0). `perf stat` on `textreal.l9` reads 8,148,544,048 to 8,348,097,673 Ir (+2.4 percent), 2,863,902,306 to 3,291,077,328 cycles (+14.9) and 36,368,012 to 50,651,613 branch misses (+39).
+
+**Form 2: stock collection, rewritten verify.** Phase 1 returned to the stock `u32` candidate buffer and the 24-bit wrap admission, with the compare rewritten in the J2 order: hoisted `w0`/`w8`, `diff & chk` skip, length from `trailing_zeros >> 3`, `count_from` fallback. Frame xor stays identical on the same cells. `perf stat` reads:
+
+<!-- prettier-ignore -->
+| cell (32 MiB bulk ST) | build | wall | instructions | cycles | branch misses |
+|---|---|---:|---:|---:|---:|
+| textreal.l9 | base | 0.539 s | 8,149,153,084 | 2,859,282,491 | 36,339,680 |
+| textreal.l9 | form 2 | 0.611 s | 8,309,213,410 | 3,241,608,603 | 50,335,522 |
+| textreal.l6 | base | 0.363 s | 5,386,446,704 | 1,897,187,591 | 21,249,313 |
+| textreal.l6 | form 2 | 0.388 s | 5,463,609,276 | 2,049,041,356 | 26,001,996 |
+
+A single pair on `textreal.l5` reads 0.233 to 0.276 s (+18.0 percent). The Ir delta is +160M on l9 and +77M on l6; the branch-miss delta is +14.0M and +4.8M.
+
+**Why the DUBT win does not transfer.** DUBT's `find_best` compare is an equal-word length loop with variable trip count: each candidate walks a dependent load chain, so reading its own first word removes most of the candidate's work. The row probe is constant-time: every candidate costs one 4-byte beat load pair and a compare, and the 40.8 percent that pass enter `extend_match`, whose short-match path is a straight word compare. The `chk` gate instead tests strict improvement over a threshold that moves with `best_len`, adding a second data-dependent branch inside the verify loop. That branch accounts for the branch-miss rise (+14.0M is about +210M cycles at 15 cycles per miss) and the `chk` arithmetic accounts for the Ir rise. Form 1 adds a second term: holding `win + cand` pointers forces the sign-extended rebuild `not`/`movslq`/`lea` on every collected candidate, two more instructions across 110.6M iterations, and its measured instruction delta is +199.6M after the verify side's small saving. Neither form touches the 10.9 collected candidates per search that put 31.7 percent of the frame in the collection loop.
+
+**Verdict: refused, no encoder code lands.** The source tree returns to `e70200f8`. **Reopen condition:** a compare-side form that lowers branch misses below the stock 4-byte probe, meaning no second data-dependent branch in the candidate loop, or a collection-side form that lowers the 110.6M collection iterations while keeping the 4-byte entry, the age order and the byte-identical candidate set. The J2 transfer applies where the verify is a variable-length dependent compare; the row and chain probes are constant-time beat checks.
+## Level-1 Fastest branch-miss pricing (R151 lane R)
+
+Lane M's pair-constant split left the Fastest steady loop latency and mispredict bound: the cut converted about 0.45 percent of wall per percent of instructions and `textreal.l1` branch misses stayed flat. This pass priced the steady loop's branch misses and dependency chain, then refused both byte-identical restructurings of the admit sandwich. No encoder code lands, and the tree keeps lane M's loop.
+
+**Counters.** `perf stat -x, -e cycles,instructions,branch-misses,branches,L1-dcache-load-misses` on `prof enc 1 16 bench/corpus/textreal.raw`, with per-encode values and the 4-iteration reading for the two shorter cells:
+
+<!-- prettier-ignore -->
+| cell | cycles | instructions | IPC | branches | branch misses | L1d load misses |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.l1 | 574.2M | 1,510.4M | 2.63 | 154.0M | 6.86M | 29.8M |
+| text.l1 | 512.8M | 1,272.6M | 2.48 | 131.2M | 7.24M | 23.7M |
+| jsonreal.l1 | 208.5M | 522.7M | 2.51 | 59.4M | 2.48M | 9.5M |
+
+Every `textreal.l1` encode executes 5,187,072 pair iterations (6.47 input bytes per pair) at 111 cycles and 291 instructions per pair. Branch misses alone price at 0.205 per byte, 1.32 per pair, and about 110M cycles, which is 19 percent of the encode when a miss costs 16 cycles.
+
+**Admit entropy.** The `scan_census` build on the same three payloads reads the steady loop's per-pair probabilities:
+
+<!-- prettier-ignore -->
+| cell | pairs | rep fold | rep hit 0 | hash probe 0 | hash probe 1 | sequences | covered inserts/sequence |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| textreal.l1 | 5,187,072 | 0.012 | 0.010 | 0.310 | 0.146 | 2,434,333 | 5.22 |
+| text.l1 | 3,818,792 | 0.014 | 0.013 | 0.453 | 0.154 | 2,417,961 | 7.75 |
+| jsonreal.l1 | 1,453,764 | 0.046 | 0.037 | 0.441 | 0.094 | 901,183 | 5.87 |
+
+The two hash admissions are the only unpredictable branches executed on every pair. With `m0` taken at 0.310 of pairs and `m1` at 0.212 of the surviving 0.690, the static-bias floor is 0.456 misses per pair, or 2.37M of the 6.86M `textreal.l1` branch misses (34 percent). The rep prefilter folds into one calibrated pair of compares (0.012 and 0.002 taken) and contributes no measurable share. The other 66 percent follows the per-emit match-length ladder in the inlined `extend_match` loop and the covered fill, which `insert_covered_fast` owns on its own (21.4 percent of `branch-misses:u` samples against `start_matching_fast`'s 75.2 percent).
+
+**Cycle attribution.** `perf record -e cycles:u -F 8000` on 8 `textreal.l1` encodes puts 62.4 percent of samples in `start_matching_fast<false,false,0,false,false>`, 17.0 percent in `insert_covered_fast`, 7.9 percent in `encode_sequences`, 3.2 percent in `write_packed_codes_dual_bmi2`, 2.5 percent in `twin_chunk` and 2.0 percent in `histogram_literals`. Inside the scan body the two `shl $0x10` fold instructions hold 22.3 percent of the function's cycles between them (15.2 and 7.1), because each consumes the random candidate word load `read8(win, cand)` that follows the random table entry load. The loop head's two hash and table-entry loads hold a further 17 percent, and the inlined extend asm 16 percent. So the critical chain per pair is window word load, hash multiply and shift, table load, range select, candidate load, fold, branch: about 42 cycles, which matches the measured loop-head-plus-fold share, and the two positions overlap only their head end.
+
+**Refusal 1: fold-seeded extend.** The fold already holds `d = read8(win, cand) ^ read8(win, pos)`, so the admitted extend can start from `dtz >> 3` (the exact length when the run ends inside the first word), resuming one word in when `d == 0`, and drop the loop's first compare and two loads. The candidate is byte-identical (98-frame `--all-levels` bulk and 392-frame `--stream --workers 4` dumps diff empty against the baseline) and moved `perf stat` on 16 encodes to 24.778G instructions against 24.166G (+2.5 percent) and 110.66M branch misses against 109.76M (+0.8 percent). The extra live value across the admit split re-rolls the register allocation of an already spill-bound loop. Eight position-balanced interleaved rounds:
+
+<!-- prettier-ignore -->
+| cell | base MiB/s | candidate MiB/s | delta mean | delta median |
+|---|---:|---:|---:|---:|
+| textreal.l1 | 299.2 | 299.9 | +0.21% | +0.17% |
+| text.l1 | 345.6 | 345.1 | -0.14% | +0.15% |
+| jsonreal.l1 | 928.8 | 916.1 | -1.35% | -0.97% |
+| json.l1 | 691.6 | 688.0 | -0.54% | +0.43% |
+| skewed.l1 | 2809.0 | 2772.1 | -1.31% | -0.76% |
+| dll100.l1 (4 pairs) | 583.8 | 590.2 | +1.12% | +0.94% |
+| json.l3 / l6 / l9 / l13 | 452.0 / 179.6 / 157.5 / 84.1 | 450.1 / 180.4 / 156.1 / 84.5 | -0.41 / +0.42 / -0.87 / +0.45% | -0.55 / +0.28 / -0.64 / 0.00% |
+| text.l6 (4 pairs) | 118.8 | 118.0 | -0.63% | -0.84% |
+
+**Refusal 2: single-compare candidate select.** Folding the reach check `entry + max_window > pos` into the admission mask leaves the candidate load's address depending on one compare and one cmov instead of two chained cmovs. No dump gate was spent: the same eight-round A/B refused it outright, `textreal.l1` -1.99 percent (median -2.16), `text.l1` -1.69, `jsonreal.l1` -0.91, `json.l1` +0.10, `skewed.l1` -0.02, `dll100.l1` +2.95, and the level 3/6/9/13 controls -0.41 to +1.49 percent. The reach compare and its mask add an instruction to the loop head, and this loop trades one instruction there for one cycle.
+
+**Pricing and reopen condition.** A 3 percent wall target on `textreal.l1` is 3.3 cycles per pair, which at 16 cycles per miss is 0.2 branch misses per pair: 44 percent of the 0.456 admit floor, with nothing left to remove from the two decisions themselves because the emitted sequence order fixes them. Both refused restructurings changed the same decisions' codegen and lost through the loop's spill budget, so the admit sandwich is closed to byte-identical rewrites. Reopen on one of: a change that alters which probes share a branch, so the admission entropy drops rather than its cost; a covered-fill form whose per-emit parity branch (21.4 percent of branch misses, `insert_covered_fast`) drops without touching the pair loop's register allocation; or a table geometry whose slot load is L1-resident at equal frame bytes. Reproduce with `CARGO_TARGET_DIR=... cargo build --release -p zstdx-bench`, `perf stat -x, -e cycles,instructions,branch-misses,branches,L1-dcache-load-misses` on `prof enc 1 4` and `1 16 bench/corpus/textreal.raw`, `--features scan_census` for the census lines, and the position-balanced A/B alternation of two binaries on `prof enc 1 4` over the three target payloads and `1 8` over the controls.
+## R151 lane V: DUBT branch misses after the first-word compare
+
+The base tree (`b4fd7025`) was re-attributed on `prof enc 13 1 bench/corpus/textreal.raw`. `perf stat -x, -e instructions,branches,branch-misses` reads 11.83G instructions, 1.829G branches and 149.2M branch misses. Sampled through `perf record -q -F 15000 -e branch-misses:u`, the misses land 63.4 percent in `DubtFinder<5,true>::find_best_inner`, 27.0 percent in `DubtFinder<5,true,false>::find_best_inner` and 9.1 percent in `run_block_lazy`. Whole-program callgrind with `--branch-sim=yes` reads 11.715G instructions, 1.572G branches and 179.11M mispredicts. The two `find_best_inner` specializations (`<5,true>` and `<5,true,false>`, plus the small `<5>` call) carry 8.30G instructions (70.9 percent) and 166.11M mispredicts (92.7 percent). The batch sort owns 36.10M mispredicts on its child-select branch (44.6 percent of 80.9M executions), the descent owns 20.27M on the matching line, and the two `diff != 0` first-word branches own 34.63M together.
+
+<!-- prettier-ignore -->
+| site, `dubt.rs` line | branches | mispredicts | share | rate |
+|---|---:|---:|---:|---:|
+| child select: sort `if cand_below` L505, descent `below` L884 | 160.9M | 56.37M | 31.5% | 35.0% |
+| `if diff != 0`, first window word: L461, L807 | 137.2M | 34.63M | 19.3% | 25.2% |
+| `while nb > 0` entry: L447, L793 | 266.5M | 29.04M | 16.2% | 10.9% |
+| unsorted-chain break: L714 | 42.3M | 9.35M | 5.2% | 22.1% |
+| `if ml > best_len`: L841 | 52.9M | 9.25M | 5.2% | 17.5% |
+| unsorted-chain walk `while m != NULL`: L740 | 25.9M | 5.74M | 3.2% | 22.2% |
+| `if diff8 != 0`, second window word: L470, L821 | 48.2M | 4.14M | 2.3% | 8.6% |
+| `if score > cand.score`: L850 | 17.1M | 1.40M | 0.8% | 8.2% |
+| fill loop `while idx < target_idx`: L961 | 13.2M | 1.60M | 0.9% | 12.1% |
+
+**The batch sort's child select still loses.** A byte-identical form replaced the two-arm child pick of `insert_dubt1` with selects for the destination tail slot, both tail pointers and the next child, reading the child pair before the store. The descent was untouched. On `textreal.l13` the frame xor stays `10066586`. Four consecutive pairs, base first in each pair, read 2.568 s against 2.638 s medians (ratio 1.027), so the pair read and the selects cost more than the sort branch's 44.6 percent miss rate saves. This agrees with the R86 record and with lane Q's refusal of the descent select: a select puts the ordering result on the next ring load's address chain.
+
+**The branchless two-word resolve still carries a tail hazard.** A form that loads both candidate words and selects `ml` and `below` from `d0 = w0 ^ cw` and `d1 = w8 ^ cw8` removes the first-word and second-word branches, 38.8M simulated mispredicts together. Its first spelling changed the `textreal.l13` xor to `10066666`. On the `room < 16` tail it fell through to `count_from(..., 8, ...)`, which assumes the first word matched. The tail has to keep the first-word branch. Machine lock contention from the other R151 lanes left no window to time the corrected form. **Verdict: no encoder code lands; the tree returns to `b4fd7025`.** **Reopen condition:** a descent or batch-sort form that lowers the hardware branch-miss count at the child-select or first-word sites without lengthening the next-child address chain, or a branchless two-word resolve that clears 2 percent wall on `textreal.l13` or `dll100.l13` in a position-balanced A/B with the l13 controls within 1 percent.
+
+Reproduction. Base binaries `zstdx-targets/r151-v/base/release/zstdx-bench` for `perf stat` and `base-dbg/release/zstdx-bench` (`-C debuginfo=2 -C strip=none`) for `perf record` and callgrind. Callgrind output `zstdx-targets/r151-v/out/cg-base.out` (`valgrind --tool=callgrind --branch-sim=yes` on `prof enc 13 1 bench/corpus/textreal.raw`), line data `out/cg-base.ann`, branch samples `out/bm-tr.data`. Corpus fingerprint `textreal.raw` 33,554,432 B `7b761c83755b8efb`.

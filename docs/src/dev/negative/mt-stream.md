@@ -1196,3 +1196,31 @@ The boundary is `dll100`'s own. A 2 MiB lattice over the frame prices the field 
 The head pieces lose 114 percent of the cell for 2,110 B. `jobdecomp` reads the per-job fixed cost at 0.8 percent of job time on `dll32` and 1.5 to 2.0 on `dll100`, so the price is the parse's own movement with the cut.
 
 **Verdict: refused, no code lands.** A landing needs the 48 and 56 MiB cut, and that cut exists only as a measured constant of this payload. [R140](../perf/mt-stream.md#the-deep-rows-head-ramp-on-the-open-stream-r140) already refuses the per-band estimator that would place it at runtime: the field is spiky at a granularity an estimator cannot resolve and the per-byte cost is superlinear in the span. The open stream cannot wait for such a pass at all because its jobs post as the bytes arrive. The reopen is an operator decision to fit the one measured constant on the dll pin, `3*size + size/2` on the deep band's body when the frame runs past `4*size`, priced above at +0.027 percent bytes, -15.5 percent at w8 and -3.7 at w4 on `dll100.l13`, with `dll32` and the corpus cells unchanged (the 400 MB class is unpriced). Its gates are the R85 grid sweep over the moved deep cells and the R93 pledged-equals-bulk re-derivation, because the pledged stream keeps the egal grid.
+
+## The shared prefix walk's sub-8 MiB gap staging misses the critical path (R151)
+
+Recorded 2026-12-15 (R151). [The shared prefix walk's lane budget](../perf/mt-stream.md#the-shared-prefix-walks-lane-budget-r151) left the 4 MiB gaps on the stock serial fill and named a sub-8 MiB split that leaves the fill dispatch untouched as the reopen. This pass staged each ticket's sub-8 MiB gap off the walk lock: the worker scans the gap in parallel before taking its ticket, inserts the staged split positions under the lock with `ldm_insert_splits`, and advances the rolling hash with a zero-length `ldm_fill_prefix`. The position set is pure, so the table and bytes are unchanged; an isolated `prefix_scan_splits_match_serial_fill` test checks lane invariance at 2, 3, 4, 5 and 8 lanes and equality with two serial segments. `emitframe --stream --level 1` reads byte-identical frames on dll100 at w4 and w8 and on dll400 at w8.
+
+**Job decomposition.** Three position-balanced pairs, four iterations each, on `jobdecomp bench/big/dll100.raw --level fastest --modes stream-mt --workers 8`; walls in ms:
+
+| staged scan lanes at w8 | baseline walls | staged walls | speed change |
+|---|---:|---:|---:|
+| 4 (cores / workers) | 92.39, 89.95, 89.26 | 89.27, 88.99, 89.33 | +1.49 percent on the means |
+| 8 (headroom / 3 + 1, capped at 8) | 89.03, 89.13, 87.47 | 88.04, 90.31, 88.47 | -0.45 percent on the means |
+
+The staged arm moves the gap scan ahead of the walk turn, but the LDM insert run grows by the serial fingerprint recompute of every staged position, and the early 4 MiB fills are not the makespan. Raising the staged lane budget from 4 to 8 does not recover the gap.
+
+**Interleaved speed.** `prof enc-stream-read` alternates the baseline and the 8-lane staged binary in position-balanced pairs. Values are MiB/s; the last column is the median of the per-pair staged/base ratios.
+
+| cell | pairs / iterations | baseline mean | staged mean | change mean | pair median |
+|---|---:|---:|---:|---:|---:|
+| dll100 fastest stream-mt8 | 6 / 20 | 1173.3 | 1193.5 | +1.72 percent | +1.54 percent |
+| dll100 fastest stream-mt4 | 6 / 12 | 1155.5 | 1176.8 | +1.84 percent | +2.04 percent |
+| dll400 fastest stream-mt8 | 5 / 3 | 1186.8 | 1179.4 | -0.62 percent | +0.26 percent |
+| textreal fastest stream-mt8 | 3 / 20 | 1794.7 | 1718.7 | -4.24 percent | -6.00 percent |
+| text fastest stream-mt8 | 3 / 20 | 2284.3 | 2262.0 | -0.98 percent | -1.47 percent |
+| jsonreal fastest stream-mt8 | 3 / 20 | 4884.0 | 4803.7 | -1.64 percent | -1.43 percent |
+
+The dll100 target stays below 2 percent on the mean and the median at w8. textreal's job decomposition reads a zero prefix walk span, and the control still loses 4.2 percent, which fails the 1 percent control gate. The first 4-lane timing battery read dll100-w8 1124.2 to 1133.6 MiB/s (+0.84 percent mean), the same ceiling.
+
+**Verdict: refused, no code lands.** The staged scan is byte-pure but does not clear the 2 percent target and breaks the 1 percent textreal control. Reopening needs a form that removes the serial fingerprint recompute and leaves the control cells flat, or critical-path evidence that places an early sub-8 MiB walk fill inside the makespan; a larger staged scan lane budget is already priced and does not supply either.
