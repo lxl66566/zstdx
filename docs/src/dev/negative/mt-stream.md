@@ -1154,9 +1154,9 @@ The census's `x1.079` and the session's `x1.104` are the same cell's band; the 3
 
 **Verdict: refused, no code lands.** The body is closed for this geometry by the priced refusals: the far-class floor lift and its widened ring (2.0x instructions, 4.1x MT wall), the head-table and tree-domain frontier (no point clears 2 percent at unchanged size), the descent's node layout and step width, the prefix prune, and the per-event codegen diet. The json cell's search-budget S3 knee is the same family priced on another payload. A sixth form needs a new mechanism in the finder or the row tree, and the round assigns the DUBT finder and row tree to another lane, so this one does not touch them. The schedule half is pinned byte-load-bearing: the best rows' job size is worker-independent by design (R85) and the open stream's `JobGrid::Deep` body step is R141's landed form, so a different grid moves the frame. The only byte-identical non-body lever left is the LDM ingest's lane count, capped at 1.5 percent of wall. Reopen on a body mechanism or on an operator decision that trades the job grid's bytes.
 
-## The bulk deep cell's job grid keeps its pin (R148)
+## The bulk deep cell's job grid keeps its pin (R150)
 
-Recorded 2026-12-15 (R148). [R140](../perf/mt-stream.md#the-deep-rows-head-ramp-on-the-open-stream-r140) landed the `JobGrid::Deep` head ramp on the open stream, where job zero alone was 2.99 s of the cell's 3.03 s w8 wall, and left the bulk planner and the pledged stream on the pinned lattice. This pass priced the bulk cell through a temporary boundary list and refuses the transfer.
+Recorded 2026-12-15 (R150). [R140](../perf/mt-stream.md#the-deep-rows-head-ramp-on-the-open-stream-r140) landed the `JobGrid::Deep` head ramp on the open stream, where job zero alone was 2.99 s of the cell's 3.03 s w8 wall, and left the bulk planner and the pledged stream on the pinned lattice. This pass priced the bulk cell through a temporary boundary list and refuses the transfer.
 
 **The bulk cell's makespan is a body band.** `dll100.best` level 13 runs the deep band's pinned grid, seven jobs of 16, 16, 16, 16, 16, 16 and 4 MiB, at every worker count. Per-job walls from `ZSTDX_TRACE_TIMELINE` (`emitframe bench/big/dll100.raw --level 13`, trace build, medians of three w8 frames and two w4 frames, ms):
 

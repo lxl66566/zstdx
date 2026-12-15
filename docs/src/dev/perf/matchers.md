@@ -361,9 +361,46 @@ Reference, by inlined source file (M Ir and Ir per pair iteration):
 
 The hash and extends are 9 percent ahead of libzstd's on both shapes, which repeats the Fastest row's verdict on that group. The two excess groups are the table traffic plus emission at 1.66x and 1.73x, and the body plus core arithmetic at 1.59x and 1.39x. The body group carries 6.64M of `textreal`'s 9.70M scan excess, 13.9 percent of the whole encode, and the table group 3.71M, 7.7 percent. On `jsonreal` they are 1.79M (10.1 percent) and 1.27M (7.1 percent).
 
-The body group's largest owner is the candidate resolve, which is still in the distance domain on this row: `uint_macros` plus `cmp` is 6.01M on `textreal` and 2.09M on `jsonreal`, 12.5 and 11.8 percent of the whole encode. The Fastest row's port of the identical resolve to the entry domain removed 9.55M of its 264.55M scan at byte-identical output, 3.6 percent, which scales to about 1.2M here, 2.5 percent of the `textreal` encode. The table group runs three bound tests and `push_seq_packed` per sequence against libzstd's one `step < 4` test and unconditional complementary inserts; a form at libzstd's own volume is worth 7.7 percent of the `textreal` encode and 7.1 of `jsonreal`. The row is therefore not at its floor: two byte-identical forms are priced above the round's 2 percent bar, and item `r150-dfast-real-cell-decomposition` carries the entry-domain port as the next slice.
+The body group's largest owner is the candidate resolve, which is still in the distance domain on this row: `uint_macros` plus `cmp` is 6.01M on `textreal` and 2.09M on `jsonreal`, 12.5 and 11.8 percent of the whole encode. The Fastest row's port of the identical resolve to the entry domain removed 9.55M of its 264.55M scan at byte-identical output, 3.6 percent, which scales to about 1.2M here, 2.5 percent of the `textreal` encode. The table group runs three bound tests and `push_seq_packed` per sequence against libzstd's one `step < 4` test and unconditional complementary inserts; a form at libzstd's own volume is worth 7.7 percent of the `textreal` encode and 7.1 of `jsonreal`. The row is therefore not at its floor: two byte-identical forms were priced above the round's 2 percent bar, and the entry-domain resolve port landed as the next section.
 
 Reproduction. Build both sides as above, `head -c 1048576 bench/corpus/<shape>.raw` for the probe cell, and run `valgrind --tool=callgrind --dump-instr=yes --callgrind-out-file=<out> <binary> prof enc 3 1 <prefix>` for ours and `<harness> 3 <prefix>` for the reference, then `callgrind_annotate --inclusive=no --threshold=100 --auto=yes`. The groups are the inline symbols above for ours; for the reference they are the `ZSTD_hash8`/`ZSTD_hash5` and `ZSTD_count` lines of `zstd_compress_internal.h` for hash and extends, its `seqStorePtr->*` and `ZSTD_copy16` lines plus the `hashLong[...]`/`hashSmall[...]` store lines of `zstd_double_fast.c` for table traffic and emission, and the remaining self cost for the body.
+
+### The dfast row's entry-domain resolve (R151)
+
+The R150 next slice ported `start_matching_dfast`'s `resolve` to the entry domain, the form R131 lane J landed on the Fastest row. A live entry sits above `win_base` and at or before the position whose store wrote it, so `entry - (win_base + 1) <= pos - win_base` in wrapping u64 rejects the empty sentinel, previous-4-GiB-cycle entries and entries past the scanning position, `entry + max_window > pos` is the window bar, and the window index is `entry - (win_base + 1)`. The distance and the clamped reach leave the loop. The three probe sites drop the per-position `reach` and `reach1` minima; the pair pipeline and insertion order are untouched, so the frame bytes are identical.
+
+**Byte gate.** `dump --all-levels` (98 bulk frames) and `dump --all-levels --stream` (392 stream frames) diff empty against the base build at `c3f77ed6`.
+
+**Instructions.** Same 1 MiB cells and method as R150 (`prof enc 3 1`, `valgrind --tool=callgrind --dump-instr=yes`, `callgrind_annotate --inclusive=no --threshold=100` on a `RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"` release build). The scan is bounded by the same 214,368 and 100,064 pair iterations on `textreal` and `jsonreal`, so every comparison is per pair. The named resolve symbols lose 30.7 and 32.9 percent: `uint_macros` plus `cmp` moves 6.004 -> 4.158M on `textreal` and 2.092 -> 1.404M on `jsonreal`. Inlining shifts the remainder between the spine and the table helpers, while the scan total drops 4.82 and 2.41 percent and the whole encode 3.36 and 1.59 percent.
+
+| symbol | textreal base / new (M Ir) | jsonreal base / new (M Ir) |
+|---|---:|---:|
+| `parse_dfast.rs` spine | 9.233 / 10.324 | 3.455 / 3.980 |
+| `tables.rs` | 6.942 / 6.270 | 2.247 / 2.063 |
+| `hash.rs` | 6.212 / 5.966 | 2.366 / 2.395 |
+| `core::num::uint_macros` | 5.406 / 4.158 | 1.872 / 1.404 |
+| `core::cmp` | 0.598 / 0.000 | 0.220 / 0.000 |
+| `seq_codes.rs` | 1.610 / 1.726 | 0.578 / 0.615 |
+| `core::ptr::mod` | 1.604 / 1.484 | 0.528 / 0.499 |
+| `sequence_execution.rs` | 0.763 / 0.729 | 0.197 / 0.194 |
+| `alloc::vec`, `raw_vec` and the small helpers | 1.015 / 1.116 | 0.302 / 0.331 |
+| scan total | 33.383 / 31.774 | 11.764 / 11.481 |
+| whole encode | 47.903 / 46.295 | 17.781 / 17.498 |
+
+Per pair iteration the scan moves 155.7 -> 148.2 Ir on `textreal` and 117.6 -> 114.8 on `jsonreal`, and the whole encode 223.5 -> 216.0 and 177.7 -> 174.9.
+
+**Wall.** Locked, position-alternating, eight invocations a side of `matrix --mode enc-st --level 3 --shape textreal,jsonreal,text,json --budget-ms 200 --parallel 1` (each invocation carries 3 to 5 internal interleaved rounds), reporting the median of the per-invocation medians (and the range across invocations):
+
+| cell | base x | new x | base MiB/s | new MiB/s | libzstd MiB/s base / new |
+|---|---:|---:|---:|---:|---:|
+| `textreal.fast` | 1.089 [1.069..1.113] | 1.062 [1.052..1.066] | 241 | 246 | 262 / 261 |
+| `jsonreal.fast` | 1.189 [1.181..1.195] | 1.140 [1.136..1.146] | 718 | 744 | 852 / 850 |
+| `text.fast` | 1.050 [1.047..1.088] | 1.026 [1.008..1.053] | 326 | 333 | 342 / 342 |
+| `json.fast` | 1.075 [1.067..1.081] | 1.033 [1.028..1.036] | 433 | 449 | 464 / 464 |
+
+The four cells gain 2.1, 3.6, 2.1 and 3.7 percent with disjoint ranges, and the reported frame sizes stay byte-identical (`textreal` 11,896,929 B, `jsonreal` 3,684,504, `text` 8,379,687, `json` 6,336,103).
+
+**Reproduction.** Build the base and new `zstdx-bench` binaries, run the two dumps above and `diff -r` each against the base, build both with `RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`, take `head -c 1048576 bench/corpus/<shape>.raw` and run callgrind as in R150, then alternate the two binaries on `matrix --mode enc-st --level 3 --shape textreal,jsonreal,text,json --budget-ms 200 --parallel 1` eight times a side under the machine lock. Gates: debug and paranoid `cargo test -p zstdx`, `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets`, and `cargo fmt --all -- --check`.
 
 ### Level-1 real-shape cell-scale attribution (R133)
 

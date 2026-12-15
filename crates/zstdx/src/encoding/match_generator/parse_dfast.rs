@@ -146,22 +146,25 @@ impl MatchGeneratorDriver {
             self.ldm_won = false;
         }
 
-        // Resolve a table entry to a window index. Same distance trick as
-        // the fast loop's `resolve`: `dist = pos - (entry - 1)` wraps huge
-        // for the empty sentinel and previous-4-GiB-cycle entries, so
-        // `dist <= reach` (reach = min(pos - win_base, max_window)) rejects
-        // every failure mode in one compare, and invalid entries alias the
+        // Resolve a table entry to a window index. Same entry-domain form
+        // as the fast loop's `resolve`: a live entry sits above the window
+        // base and at or before the position whose store wrote it, so
+        // `entry - (win_base + 1) <= pos - win_base` in wrapping u64 rejects
+        // the empty sentinel, previous-4-GiB-cycle entries and entries past
+        // the scanning position, while `entry + max_window > pos` is the
+        // window bar. The index is `entry - (win_base + 1)`, so neither a
+        // distance nor a clamped reach stays live. Invalid entries alias the
         // scanning position itself, whose bytes always compare equal — the
         // byte compare plus `cand != ip_idx` then rejects them with
         // predictable branches (libzstd's selectAddr trick).
         //
         // SAFETY: none needed — the select keeps the index inside the
         // window either way.
-        let resolve = |entry: u32, pos_abs: u64, reach: u64, ip: usize| -> usize {
-            // Same double-wrapping form as the fast loop's `resolve`.
-            let dist = pos_abs.wrapping_sub(entry as u64).wrapping_add(1);
-            if dist <= reach {
-                (pos_abs - win_base) as usize - dist as usize
+        let lo = win_base + 1;
+        let resolve = |entry: u32, pos_abs: u64, ip: usize| -> usize {
+            let entry = entry as u64;
+            if entry.wrapping_sub(lo) <= ip as u64 && entry + max_window > pos_abs {
+                (entry - lo) as usize
             } else {
                 ip
             }
@@ -200,9 +203,6 @@ impl MatchGeneratorDriver {
                 let hs0 = hash_at_width(win, ip_idx, small_log, short_width);
                 let entry_s0 = small.get(hs0);
                 let pos_abs = win_base + ip_idx as u64;
-                // Oldest usable candidate age: within the level window and
-                // inside the live window buffer.
-                let reach = (pos_abs - win_base).min(max_window);
                 // Insert after both lookups, before probing (newest-wins).
                 let entry = pack_pos(pos_abs);
                 long.put(hl0, entry);
@@ -305,7 +305,7 @@ impl MatchGeneratorDriver {
 
                 // Long probe: a full 8-byte match at the long-hash candidate.
                 {
-                    let cand = resolve(entry_l0, pos_abs, reach, ip_idx);
+                    let cand = resolve(entry_l0, pos_abs, ip_idx);
                     if cand != ip_idx
                         && read8(win, cand) == read8(win, ip_idx)
                         && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + cand as u64)
@@ -360,7 +360,7 @@ impl MatchGeneratorDriver {
                 // Short probe: 4 bytes at the short-hash candidate, upgraded
                 // by the long probe prepared for the next position.
                 {
-                    let cand = resolve(entry_s0, pos_abs, reach, ip_idx);
+                    let cand = resolve(entry_s0, pos_abs, ip_idx);
                     if cand != ip_idx && read4(win, cand) == read4(win, ip_idx) {
                         let mut start = ip_idx;
                         let mut c = cand;
@@ -371,8 +371,7 @@ impl MatchGeneratorDriver {
                             extend_match(win, ip_idx, cand)
                         };
                         let pos1_abs = win_base + ip1_idx as u64;
-                        let reach1 = (pos1_abs - win_base).min(max_window);
-                        let c1 = resolve(entry_l1, pos1_abs, reach1, ip1_idx);
+                        let c1 = resolve(entry_l1, pos1_abs, ip1_idx);
                         if c1 != ip1_idx && read8(win, c1) == read8(win, ip1_idx) {
                             // Gap bound folded into the extend for the
                             // upgrade candidate (its match starts at ip1).
