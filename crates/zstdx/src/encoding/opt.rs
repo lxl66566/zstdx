@@ -1108,7 +1108,7 @@ fn count_from_scalar(win: &[u8], idx: usize, cand: usize, start: usize, limit: u
 /// L1 prefetch hint (no-op off x86_64). The pointer is only handed to
 /// the prefetch instruction, never dereferenced.
 #[inline(always)]
-fn prefetch_l1(p: *const u32) {
+pub(crate) fn prefetch_l1(p: *const u32) {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: prefetch is a hint, legal on any addressable pointer.

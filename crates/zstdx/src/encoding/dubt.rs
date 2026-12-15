@@ -47,7 +47,8 @@
 //! before use.
 
 use super::opt::{
-    Match, OPT_NUM, count_from, count_from_long, hash3_at, hash4_at, hash5_at, hit3, read4,
+    Match, OPT_NUM, count_from, count_from_long, hash3_at, hash4_at, hash5_at, hit3, prefetch_l1,
+    read4,
 };
 
 /// Offset price class (`highbit32(offBase)`); ~free for repcodes and for
@@ -690,6 +691,21 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 }
                 debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
                 let node = bt.add(cand.ring_base(self.bt_mask));
+                // Both child links share the ring's 8-byte pair, so one
+                // unaligned read yields both and the ordering compare only
+                // selects the half. The slots are native u32s, so the
+                // lower-address slot is the pair's low half on little-endian
+                // and its high half on big-endian.
+                let pair = node.cast::<u64>().read_unaligned();
+                #[cfg(target_endian = "big")]
+                let pair = pair.rotate_left(32);
+                // Both children's ring lines are hinted here: the compare and
+                // the ordering read stand between this pair and the child the
+                // next step dereferences.
+                prefetch_l1(bt.add(PackedPos::from_slot(pair as u32).ring_base(self.bt_mask)));
+                prefetch_l1(
+                    bt.add(PackedPos::from_slot((pair >> 32) as u32).ring_base(self.bt_mask)),
+                );
                 debug_assert!(cidx + ml < self.win.len() && idx + ml < self.win.len());
                 if *self.win.get_unchecked(cidx + ml) < *self.win.get_unchecked(idx + ml) {
                     *smaller = cand.slot();
@@ -699,7 +715,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                         break;
                     }
                     smaller = node.add(1);
-                    cand = PackedPos::from_slot(*node.add(1));
+                    cand = PackedPos::from_slot((pair >> 32) as u32);
                 } else {
                     *larger = cand.slot();
                     common_larger = ml;
@@ -708,7 +724,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                         break;
                     }
                     larger = node;
-                    cand = PackedPos::from_slot(*node);
+                    cand = PackedPos::from_slot(pair as u32);
                 }
             }
             *smaller = PackedPos::NULL.slot();

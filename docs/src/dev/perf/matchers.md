@@ -1967,3 +1967,52 @@ Counters, one `prof enc 13 1` pass per side under `perf stat -e cycles:u,instruc
 | jsonreal demand fills | 99.34M | 100.34M | 101.30M |
 
 The read path adds 7.9M demand fills on textreal (3.8 percent): a 12-byte stride puts one node in eight across a cache-line boundary, and the signature load is the access that demands the second line. `l1-dcache-loads` and `l1-dcache-load-misses` read 8.349G and 222.2M on the base build against 9.372G and 239.6M on the read path, so the signature costs a load and a compare on every step and repays them on 0.8 percent of them. R140's 8-byte form answers 63 percent of the calls and keeps the 16-byte stride line-aligned; it removed 3.6M fills net. This width answers 1 percent of the calls and costs fills. The refusal and the frontier are in [negative/matchers.md](../negative/matchers.md#the-best-tiers-narrow-candidate-signature-r141).
+
+### The Best tier's descent child pair and prefetch (R143)
+
+The tier's instruction side is closed: R142's three byte-identical ablations cut 3.60 percent of the cell's instructions for no wall, and R140 cut 540.9M more for zero cycles. This lane took the lever the tier's own diagnosis names, the descent's dependent-load chain. The step's child link is loaded behind the count and the ordering compare and is L2 or L3 served, so the landed form reads the parent's 8-byte slot pair once, which supplies both children's ring addresses, and prefetches both children's lines before the compare. That takes 2.3 to 2.7 percent of the wall off `textreal.best` and reads flat on `jsonreal.best`. No byte moves: `dump --all-levels` is identical in all 98 cells and `dump --stream --all-levels` in all 392.
+
+Method. Three release builds of this tree with `codegen-units = 1`: stock, the pair read alone (one unaligned `u64` read of the two `u32` slots, the compare selecting the half), and the pair read plus the two `prefetch_l1` hints, which is the landed form. Each pass is `prof enc 13 1` over the full 32 MiB `bench/corpus/{textreal,jsonreal}.raw` and its xor is checked against the stock frame. Walls are interleaved A/B under the exclusive machine lock, order rotated per round, medians of twelve position-balanced rounds a side on the real payloads and eight on the synthetic cells; two further sessions repeat the landed form against stock and against the pair-only build. Counters are five interleaved `perf stat -e cycles:u,instructions:u,L1-dcache-load-misses:u,cache-misses:u` passes a side. The cache column is whole-program callgrind with `--cache-sim=yes`, one pass a side per payload.
+
+**The pair read alone is a loss.** The descend step loads one child link and writes the other, so the pair's second half has no load to remove: the read widens the one 4-byte load into an 8-byte load and adds a shift on the smaller arm. It reads +0.69 percent of `textreal`'s instructions (14.04G to 14.14G) and +0.29 of `jsonreal`'s (4.961G to 4.976G) for a wall of 0.9983 on `textreal` and 0.9771 on `jsonreal`, both inside the host's spread. Its only use is supplying both children's addresses for the prefetch without a second load.
+
+**The prefetch is the term.** Wall medians, the first session's three-position rotation:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | stock | pair only | landed | pair/stock | landed/stock | landed/pair |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal.best | 3.2585 s | 3.2530 s | 3.1830 s | 0.9983 | 0.9768 | 0.9785 |
+| jsonreal.best | 0.7645 s | 0.7470 s | 0.7670 s | 0.9771 | 1.0033 | 1.027 |
+
+The two repeat sessions read `textreal` at 0.9726 (per-round median over 16 rounds against stock, the landed build faster in 15 of 16 rounds) and 0.9803 against the pair-only build, and `jsonreal` at 1.0032 and 0.9952 against the same two sides, i.e. flat. The synthetic Best cells carry no verdict at these cell sizes: text 0.9972, json 0.9545 and skewed 1.0439 over eight rounds on 57 to 418 ms cells whose per-round spread is 10 to 20 percent.
+
+Counters, medians of five interleaved passes a side:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | textreal stock | textreal landed | jsonreal stock | jsonreal landed |
+|---|---:|---:|---:|---:|
+| cycles | 15.20G | 14.83G | 3.940G | 3.979G |
+| instructions | 14.04G | 14.96G | 4.961G | 5.110G |
+| L1-dcache-load-misses | 225.6M | 241.5M | 147.8M | 151.1M |
+| cache-misses | 154.7M | 167.1M | 34.78M | 36.44M |
+
+The landed form pays 6.6 percent of the instructions on `textreal` and 3.0 on `jsonreal`, most of it the two `ring_base` address computations per step (the two prefetch instructions themselves are 108.5M and 19.4M). The extra misses are the prefetches that find the line outside L1: 15.9M of 108.5M on `textreal` (14.6 percent) and 3.3M of 19.4M on `jsonreal` (17.0 percent), with 12.4M and 1.66M extra generic cache misses, i.e. 11.4 and 8.6 percent of the prefetches. These are the fetches the demand path would issue later, moved ahead of the compare; the wall follows only on `textreal`, whose walk is the deeper one per byte.
+
+The demand stream itself is unchanged, which is why the cache simulation shows nothing: callgrind reads `textreal` at 3,715.4M data reads and 175.46M D1 read misses on stock against 3,712.8M and 175.53M landed, and 10.13M against 10.14M last-level read misses; `jsonreal` reads 1,379.0M and 105.29M against 1,355.1M and 105.27M, and 2.985M against 2.986M. A prefetch is not a load, so the simulation prices the hint at zero. The counter deltas above are the only instrument that sees it.
+
+The chain, whole-cell counters divided by R137's descent-step census:
+
+<!-- prettier-ignore -->
+| 32 MiB level 13 | textreal stock | textreal landed | jsonreal stock | jsonreal landed |
+|---|---:|---:|---:|---:|
+| descent steps | 54,239,488 | 54,239,488 | 9,693,119 | 9,693,119 |
+| instructions per step | 259.6 | 276.6 | 511.9 | 527.3 |
+| cycles per step | 280.2 | 273.4 | 406.5 | 410.6 |
+| L1-dcache-load-misses per step | 4.159 | 4.453 | 15.25 | 15.59 |
+| cache-misses per step | 2.852 | 3.081 | 3.588 | 3.759 |
+
+`textreal`'s chain is deeper per byte (54.2M steps over 32 MiB against 9.7M) and its walk is the cell's binding term, so removing 6.8 cycles per step from 280 is what the wall reads. `jsonreal` runs 15.3 L1 misses per step and 68 percent of its compares resolve past 8 bytes against `textreal`'s 38 percent, a longer serial count between the hint and the child's load, and the same hint converts nothing there.
+
+**Verdict.** Landed. The pair read is the prefetch's enabler and the prefetch is the wall: 2.3 to 2.7 percent on `textreal.best`, flat on `jsonreal.best`, +6.6 percent of `textreal`'s instructions on a tier whose instruction side is closed. Both ladders diff empty, `cargo fmt`, the workspace nextest suite, the `--no-default-features` suite and the paranoid profile are green, and `cargo check -p zstdx --target s390x-unknown-linux-gnu` covers the big-endian arm: the slots are native `u32`s, so the pair's halves swap there before use and the read is not a little-endian load.
+
+The open forms: the hint costs two `ring_base` computations because both children are prefetched before the outcome is known, and a form that prefetches only the compare's selected child after the compare would halve that at the cost of the lead time. A placement two steps ahead, or a host with a narrower A/B so the `jsonreal` reading resolves the 0.3 percent it now cannot, reopen the same cell.
