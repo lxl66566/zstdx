@@ -4557,7 +4557,7 @@ fn avx512_row_collect_matches_scalar() {
     let mut table = vec![0u32; rows << 4];
     let mut heads = vec![0u8; rows];
     for head in [0u8, 1, 7, 15] {
-        for attempts in [1usize, 8, 15, 16] {
+        for attempts in 0usize..=16 {
             for max_window in [0x200000u64, 0x1000000] {
                 for &tag in &[0u32, 0x5a] {
                     table.fill(0);
@@ -4701,4 +4701,36 @@ fn avx512_row_collect_matches_scalar() {
         assert_eq!(avx, scalar, "rotated head={head}");
         assert_eq!(avx8, scalar8, "lanes8 rotated head={head}");
     }
+    // All sixteen slots match: the pair scan reads the padded slot past count
+    // sixteen.
+    table.fill(0);
+    heads.fill(0);
+    let hash = 0x0077u32 | (2u32 << 8);
+    let row = ((hash >> 8) << 4) as usize;
+    for slot in 0..16 {
+        table[row + slot] = row_entry(hash, base + 3000 + slot as u64 * 13);
+    }
+    let handle = RowHandle::at(table.as_mut_ptr(), heads.as_mut_ptr(), rows);
+    let pos = WinPos::new(base, pos_abs);
+    let scalar = row_search::<4, false, false>(
+        &win,
+        handle,
+        pos,
+        hash,
+        pos_abs + 600,
+        16,
+        0x1000000,
+        RampGate::OFF,
+    );
+    let avx = row_search_avx::<4, false, false, false>(
+        &win,
+        handle,
+        pos,
+        hash,
+        pos_abs + 600,
+        16,
+        0x1000000,
+        RampGate::OFF,
+    );
+    assert_eq!(avx, scalar, "sixteen candidates");
 }

@@ -1468,12 +1468,17 @@ fn run_claimed_job(
                         let start = *first as u64 + base;
                         // The shared gate table covers whole blocks from the
                         // frame prefix: scan this ticket's gap before taking
-                        // the walk lock when the window base is zero and both
-                        // ends sit on a block boundary.
+                        // the walk lock when both ends sit on a block
+                        // boundary. A sliding window's base is a block
+                        // boundary too, so its gap scan keeps the prefix
+                        // provenance current and the window table comes from
+                        // filtering the prefix by the window base.
                         let block = state.matcher.block_size() as u64;
-                        let prev_start = if base == 0 && start > 0 && block > 0 {
+                        let prev_start = if start > 0 && block > 0 {
                             shared.previous_ticket_start(ticket, start).filter(|&prev| {
-                                prev.is_multiple_of(block) && start.is_multiple_of(block)
+                                prev >= base
+                                    && prev.is_multiple_of(block)
+                                    && start.is_multiple_of(block)
                             })
                         } else {
                             None
@@ -1516,9 +1521,14 @@ fn run_claimed_job(
                                 if let (Some(prev), Some(gap)) = (prev_start, shared_gap.as_ref())
                                     && walk.gate_upto == prev
                                 {
-                                    walk.gate.merge(gap);
+                                    walk.gate.merge_at(gap, prev);
                                     walk.gate_upto = start;
-                                    state.matcher.windowed_ldm_adopted_shared(&walk.gate);
+                                    if base == 0 {
+                                        state.matcher.windowed_ldm_adopted_shared(&walk.gate);
+                                    } else {
+                                        let window_gate = walk.gate.filtered(base);
+                                        state.matcher.windowed_ldm_adopted_shared(&window_gate);
+                                    }
                                     shared_gate = true;
                                 } else {
                                     walk.gate_upto = u64::MAX;

@@ -1,13 +1,13 @@
 ---
 id: textreal-l9-row-search-handoff
-description: textreal.l9 per-search arithmetic gap closed by the R156 lane T AVX-512 row collect. The dll100 insertion-skip ratio trade is still open.
+description: The textreal.l9 row search's phase-1 collect and phase-2 pair loop are landed; the dll100 insertion-skip ratio trade is still open.
 status: open
 priority: 2
 type: task
 tags: [r146, textreal, level9, row-search]
 assignee: row-scan lane
 created_at: 2026-12-14T12:14:03.722431652Z
-updated_at: 2026-12-18T14:17:57.397569609Z
+updated_at: 2026-12-19T06:00:00Z
 ---
 R146 l9ladder census (2026-12-14). Per-search measurement on an 8 MiB textreal prefix, callgrind both sides with our search count from the scan_census probe and the reference's from ZSTD_RowFindBestMatch_noDict_5_4 call counts: ours 2,824,001 searches at 731.6 Ir/search whole-program, the reference 2,860,541 at 635.0, so volume is at parity and the parse body is x1.215 per search. Both sides hash 5 bytes into 25 bits with 8 of them tag over 2^21 four-byte slots, so candidate multiplicity is the same object (ours 10.05 collected per search, 1.37 gates, 1.36 improving at mean best 8.44). Terms the reference has no counterpart for, per search: `price_of` 24.4 Ir and the offset-pays gate 5.5; the residue of about 95 is the packed entry's phase-1 bookkeeping (level-6 record: 20 against 11 instructions per collected candidate) plus the four-chunk u32 tag mask against one 16-byte tag-byte compare. Searches per byte differ 15.5x between the payloads (textreal 0.328, text 0.021), which is why a per-search cut lands almost 1:1 on textreal.l9 and hardly at all on text.l9.
 
@@ -38,3 +38,6 @@ R156 lane T (2026-12-18). Landed the AVX-512 phase-1 collect for the stock `ROW_
 
 
 R156 lane Z (2026-12-18). The lane T reopen's hosted inline task landed for the level-6 profile at base `b49cb408`: `row_scan_body.incl` is shared by the scalar and hosted AVX-512 wrappers and `row_collect_avx512<const LANES8>` inlines the eight-attempt collect without the outlined call, return and `vzeroupper`. Six locked position-balanced pairs read `textreal.l6` +4.54% and `text.l6` +5.46% wall with `textreal.l7`/`l8`/`l9` and `jsonreal.l9` controls at +3.98/+3.99/+3.01/+3.11%. The level-9 row search is unchanged and the dll100 insertion-skip ratio trade stays open as the operator's decision. Records: `docs/src/dev/perf/matchers.md` 'The level-6 row band's hosted AVX-512 collect (R156 lane Z)'.
+
+
+R157 lane F (2026-12-19). Landed the pair-unrolled phase-2 verify in `row_search_cap4_avx` at base `16a4e176` (code `30f50eae`). The AVX-512 collect's candidates are now consumed two at a time from a 17-slot stack buffer: an odd count copies the last candidate into the trailing slot, so the pair read stays initialized, and the duplicate cannot pass the beat check its source failed. A first-slot hit advances the cursor by one and a second-slot hit by two, so every verify and carried-probe update keeps the original age order. On 32 MiB `textreal.raw` level 9, release `perf stat` reads 4,857.52M to 4,808.68M instructions (-1.01%), 614.71M to 589.73M branches (-4.06%), 24.03M to 23.57M branch misses (-1.89%) and 2,111.2M to 2,077.0M cycles (-1.62%). Locked tourbillon `lanes` replay over eight or more pairs reads `bulk/textreal/l9` -2.21% [16 pairs, ±0.891%] and `stream/read/st/open/textreal/l9` -2.50% [8 pairs, ±0.863%], both improved; controls read `textreal.l8` -3.27%, `textreal.l7` -3.89%, `textreal.l6` -1.49%, `stream/text/l9` -1.95%, `stream/json/l9` -4.94% with `bulk/jsonreal/l9` -0.76% inconclusive cap, `bulk/text/l9` -3.57% inconclusive unconfirmed, `bulk/json/l9` +0.68% inconclusive cap, `bulk/jsonreal/l6` +0.13% unchanged, `bulk/text/l6` -0.29% unchanged and `stream/jsonreal/l9` -3.75% inconclusive unconfirmed. Gates: bulk levels 5-9 (35 frames) and stream levels 6-9 workers 4 (112 frames) dump diffs empty, debug suite and no-default check pass. Refused forms are recorded in `docs/src/dev/negative/matchers.md` ('R157 lane F') and the landing in `docs/src/dev/perf/matchers.md` ('The row band's pair-unrolled phase-2 verify (R157 lane F)'). The dll100 insertion-skip decision stays open as the operator's ratio trade; the row family reopens on a byte-identical form that removes a phase-2 beat-check mispredict without a variable-trip branch of its own or cuts cycles at the stock geometry.

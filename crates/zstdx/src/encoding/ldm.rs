@@ -796,6 +796,121 @@ fn copy_table(dst: &mut [u64], src: &[u64]) {
     crate::common::nt_copy::copy(s, d);
 }
 
+/// The position shift of one packed LDM entry: a zero low word stays
+/// untouched (the empty-slot and bias-wrap encoding, see
+/// [`LdmState::copy_from_shifted`]).
+#[cfg(feature = "std")]
+#[inline(always)]
+fn shift_entry(s: u64, shift: u32) -> u64 {
+    if s as u32 == 0 {
+        s
+    } else {
+        (s & 0xffff_ffff_0000_0000) | ((s as u32).wrapping_sub(shift) as u64)
+    }
+}
+
+/// Whether this CPU takes the AVX2 shift-copy kernel (under the runtime
+/// tier clamp).
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+fn avx2_ok() -> bool {
+    use crate::common::simd::{self, SimdTier};
+    simd::allows(SimdTier::Avx2) && std::is_x86_feature_detected!("avx2")
+}
+
+/// Fused copy and position shift for a shifted LDM adoption: one NT-store
+/// pass over the table with the wrapping low-word subtract in registers,
+/// replacing the temporal copy plus the destination rewrite pass.
+#[cfg(feature = "std")]
+fn copy_shift_table(dst: &mut [u64], src: &[u64], shift: u32) {
+    debug_assert_eq!(dst.len(), src.len());
+    if shift == 0 {
+        copy_table(dst, src);
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    {
+        if avx512_mask_ok() {
+            // SAFETY: both spans are initialized tables of equal length;
+            // the kernel reads `src` and writes only `dst`.
+            unsafe { shift_copy_avx512(src.as_ptr(), dst.as_mut_ptr(), src.len(), shift) };
+            return;
+        }
+        if avx2_ok() {
+            // SAFETY: same contract as the AVX-512 kernel.
+            unsafe { shift_copy_avx2(src.as_ptr(), dst.as_mut_ptr(), src.len(), shift) };
+            return;
+        }
+    }
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = shift_entry(s, shift);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512f")]
+unsafe fn shift_copy_avx512(src: *const u64, dst: *mut u64, len: usize, shift: u32) {
+    use core::arch::x86_64::*;
+    let head = (((64 - ((dst as usize) & 63)) & 63) / 8).min(len);
+    let mut i = 0usize;
+    // SAFETY: `i < head <= len` bounds both tables.
+    while i < head {
+        unsafe { *dst.add(i) = shift_entry(*src.add(i), shift) };
+        i += 1;
+    }
+    // SAFETY: `dst.add(i)` is 64-byte aligned by the head, and `i + 8 <= len`
+    // bounds both tables for each 64-byte load/store.
+    unsafe {
+        let vshift = _mm512_set1_epi64(shift as i64);
+        let zero = _mm512_setzero_si512();
+        while i + 8 <= len {
+            let v = _mm512_loadu_si512(src.add(i).cast());
+            let sub = _mm512_sub_epi32(v, vshift);
+            let eq = _mm512_cmpeq_epi32_mask(v, zero);
+            let out = _mm512_mask_mov_epi32(sub, eq, v);
+            _mm512_stream_si512(dst.add(i).cast(), out);
+            i += 8;
+        }
+        while i < len {
+            *dst.add(i) = shift_entry(*src.add(i), shift);
+            i += 1;
+        }
+        _mm_sfence();
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn shift_copy_avx2(src: *const u64, dst: *mut u64, len: usize, shift: u32) {
+    use core::arch::x86_64::*;
+    let head = (((32 - ((dst as usize) & 31)) & 31) / 8).min(len);
+    let mut i = 0usize;
+    // SAFETY: `i < head <= len` bounds both tables.
+    while i < head {
+        unsafe { *dst.add(i) = shift_entry(*src.add(i), shift) };
+        i += 1;
+    }
+    // SAFETY: `dst.add(i)` is 32-byte aligned by the head, and `i + 4 <= len`
+    // bounds both tables for each 32-byte load/store.
+    unsafe {
+        let vshift = _mm256_set1_epi64x(shift as i64);
+        let zero = _mm256_setzero_si256();
+        while i + 4 <= len {
+            let v = _mm256_loadu_si256(src.add(i).cast());
+            let sub = _mm256_sub_epi32(v, vshift);
+            let eq = _mm256_cmpeq_epi32(v, zero);
+            let out = _mm256_blendv_epi8(sub, v, eq);
+            _mm256_stream_si256(dst.add(i).cast(), out);
+            i += 4;
+        }
+        while i < len {
+            *dst.add(i) = shift_entry(*src.add(i), shift);
+            i += 1;
+        }
+        _mm_sfence();
+    }
+}
+
 impl LdmState {
     /// Build a state holding one window of splits: `hash_log` entries at
     /// one split per `2^HASH_RATE_LOG` bytes covers `window` exactly
@@ -930,14 +1045,7 @@ impl LdmState {
         debug_assert_eq!(self.window, other.window);
         debug_assert_eq!(self.stop_mask, other.stop_mask);
         debug_assert_eq!(self.hash_mask, other.hash_mask);
-        self.table.clone_from(&other.table);
-        let shift = origin as u32;
-        for slot in self.table.iter_mut() {
-            if *slot as u32 != 0 {
-                *slot =
-                    (*slot & 0xffff_ffff_0000_0000) | ((*slot as u32).wrapping_sub(shift)) as u64;
-            }
-        }
+        copy_shift_table(&mut self.table, &other.table, origin as u32);
         self.bucket_offsets.clone_from(&other.bucket_offsets);
         self.rolling = other.rolling;
         self.fed = other.fed.saturating_sub(origin);
@@ -2655,6 +2763,35 @@ mod tests {
         dirty.fill(&[0xa5u8; 4096], 0, 0, 4096);
         dirty.copy_from(&state);
         assert!(dirty.snapshot().same_as(&snap));
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn shifted_adopt_copy_matches_restore_over_nt_span() {
+        let mut data = rand_bytes(256 * 1024, 0x2468_acdf);
+        for (i, b) in data.iter_mut().enumerate() {
+            if i % 64 < 4 {
+                *b ^= ((i >> 6) & 0xff) as u8;
+            }
+        }
+        let mut state = LdmState::new(26, 1 << 26);
+        state.restart(0);
+        state.fill(&data, 0, 0, data.len() as u64);
+        let snap = state.snapshot();
+        for origin in [777u64, 4 << 20] {
+            let mut restored = LdmState::new(26, 1 << 26);
+            restored.restart(origin);
+            restored.restore_shifted(&snap, origin);
+            let mut adopted = LdmState::new(26, 1 << 26);
+            adopted.restart(origin);
+            adopted.copy_from_shifted(&state, origin);
+            assert!(adopted.snapshot().same_as(&restored.snapshot()));
+            let mut dirty = LdmState::new(26, 1 << 26);
+            dirty.restart(0);
+            dirty.fill(&[0xa5u8; 4096], 0, 0, 4096);
+            dirty.copy_from_shifted(&state, origin);
+            assert!(dirty.snapshot().same_as(&restored.snapshot()));
+        }
     }
 
     #[cfg(feature = "std")]

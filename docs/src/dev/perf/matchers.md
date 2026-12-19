@@ -5265,3 +5265,30 @@ The fill skip cuts `text` instructions and branches because its blocks are dense
 The strided pair-load form replaces the second 8-byte load of each stride-2 pair with `v >> 16` from the first load, and removes the always-true long-match `hi > lo` inner branch. Its level-1 corpus xors match base. The outlined fill body keeps `0x1a8` bytes and its strided loop still reads 18 instructions per two inserts: the lift removes one load and adds a copy and a shift, leaving the instruction ledger unchanged. Two interleaved `perf stat` pairs over `prof enc 1 4` read instruction ratios 0.998/1.001 on textreal, 1.000/1.000 on text, 0.990/0.999 on jsonreal and 0.990/0.999 on json, with cycle ratios 0.981/0.993, 0.989/0.998, 0.971/0.990 and 0.973/0.984; the first base pair in each cell carries a cold-process count bump and no wall A/B was spent on the form.
 
 Artifacts: `/root/programs/fork/zstdx-targets/r157-b/` holds `zstdx-bench-base`, `zstdx-bench-cand2`, `zstdx-bench-cand3`, `lanes-base`, `lanes-cand2`, `bytes-prof-cand2.log`, `bytes-prof-cand3.log`, `perf-cand2.log`, `fill-base-cli.asm`, `fill-cand3-cli.asm`, `scan-base.asm`, `scan-cand2.asm` and `base-src/`. Reproduction: `taskset -c 20 perf stat -x, -e cycles,instructions,branches,branch-misses <bin> prof enc 1 4 bench/corpus/<shape>.raw`, under the machine lock.
+## The row band's pair-unrolled phase-2 verify (R157 lane F)
+
+Recorded 2026-12-19 (R157). Base `16a4e176` (code `30f50eae`). The lane targeted the balanced prose row cell and the row family's prose cells after the R156 AVX-512 collect landings, using tourbillon `lanes` replay comparison at unchanged frame bytes. The base binaries are `zstdx-bench-base` for counters and `lanes-base` for the lane cells; the candidate is `zstdx-bench-candB` and the `lanes` build of the same source.
+
+**Landed form.** `row_search_cap4_avx` consumes the collected candidates in pairs instead of one at a time. The candidate buffer carries a seventeenth slot; an odd collected count copies the last candidate into slot `n`, so the pair read always sees initialized memory. When the first candidate hits, the cursor advances by one and the second by two, so the carried-probe update and every verify stay in age order. The duplicate never passes the beat check its source failed, so the accepted candidate set and output bytes are unchanged.
+
+**Counters (release `perf stat`, 32 MiB `textreal.raw`, level 9, two interleaved base/candidate pairs, one encode per sample).**
+
+<!-- prettier-ignore -->
+| build | instructions | branches | branch misses | cycles | L1 load misses |
+|---|---:|---:|---:|---:|---:|
+| base | 4,857.52M | 614.71M | 24.03M | 2,111.2M | 140.6M |
+| candidate | 4,808.68M (-1.01%) | 589.73M (-4.06%) | 23.57M (-1.89%) | 2,077.0M (-1.62%) | 139.1M |
+
+**Locked tourbillon `lanes` replay compare** (`--max-time 45s --min-samples 8 --compare-bin lanes-base`, base recorded under the same knobs). `pairs` is the kept pair count; the delta is the candidate time over the base time.
+
+<!-- prettier-ignore -->
+| cell | pairs | delta | interval | verdict |
+|---|---:|---:|---:|---|
+| `bulk/textreal/l9` | 16 | -2.21% | ±0.891% | improved |
+| `stream/read/st/open/textreal/l9` | 8 | -2.50% | ±0.863% | improved |
+
+**Controls (same knobs, base recorded for each cell).** `bulk/textreal/l8` -3.27% [8 pairs, ±0.69%, improved], `bulk/textreal/l7` -3.89% [8 pairs, ±0.626%, improved], `bulk/textreal/l6` -1.49% [32 pairs, ±0.198%, improved], `bulk/text/l9` -3.57% [32 pairs, ±1.82%, inconclusive: unconfirmed], `bulk/jsonreal/l9` -0.76% [188 pairs, ±0.474%, inconclusive: cap], `bulk/json/l9` +0.68% [136 pairs, ±0.594%, inconclusive: cap], `bulk/jsonreal/l6` +0.13% [64 pairs, ±0.659%, unchanged], `bulk/text/l6` -0.29% [16 pairs, ±0.541%, unchanged], `stream/text/l9` -1.95% [32 pairs, ±0.431%, improved], `stream/json/l9` -4.94% [8 pairs, ±2.05%, improved] and `stream/jsonreal/l9` -3.75% [8 pairs, ±1.29%, inconclusive: unconfirmed]. Every control is flat or faster; the two positive cells sit inside their `cap` intervals and inside the cell spreads. The `lanes` suite has no bulk `l5` or single-threaded bulk `dll`/`skewed` cells; `L5`, `L9_LIGHT` and the LDM row bodies are unchanged code, and `dll100` level-9 bulk `emitframe` output is byte-identical.
+
+**Verdict: landed.** Gates: `dump --levels 5,6,7,8,9 --parallel 2` (35 bulk frames) `diff -r` empty against the base binary; `dump --stream --levels 6,7,8,9 --workers 4 --parallel 2` (112 stream frames) `diff -r` empty; `cargo test -p zstdx` debug passes 708 lib tests plus the integration and doctest suites; `cargo check -p zstdx --no-default-features` exits 0; `cargo fmt --all -- --check` is clean. The parity unit test `avx512_row_collect_matches_scalar` now sweeps attempt caps 0 through 16 and adds a sixteen-candidate case that exercises the padded trailing slot.
+
+**Refused forms and reproduction.** Hosted L7/L8/L9 bodies, the hosted and outlined 16-byte candidate stores, the quad-unrolled phase 2 and the packed six-register helper arguments are recorded in [negative matchers](../negative/matchers.md#r157-lane-f-the-row-bands-hosted-collect-store-quad-unroll-and-packed-argument-forms-refused). Artifacts under `/root/programs/fork/zstdx-targets/r157-f/`: `zstdx-bench-base`, `lanes-base`, `zstdx-bench-candB`, `candB-unroll2.patch`, `compare-candB-targets/`, `compare-candB-controls/`, `base-record/`, `base-record-controls/`, `dumps/`, `test-debug-final.log`, `check-nodef-final.log` and `fmt-check-final.log`.

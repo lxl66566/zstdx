@@ -664,7 +664,7 @@ fn row_search_cap4_avx<const RAMPED: bool, const LANES8: bool>(
     let reach = (pos_abs - win_base).min(max_window) as u32;
     let pos32m1 = (idx as u32).wrapping_add(win_base as u32);
     let idxm1 = (idx as u32).wrapping_sub(1);
-    let mut cands = [const { MaybeUninit::<u32>::uninit() }; 16];
+    let mut cands = [const { MaybeUninit::<u32>::uninit() }; 17];
     // The eight-attempt L6 profile fills at most eight lanes; the wide row
     // profiles keep all sixteen.
     let cap = if LANES8 {
@@ -691,38 +691,59 @@ fn row_search_cap4_avx<const RAMPED: bool, const LANES8: bool>(
     census::add(census::Ev::RowCands, n as u64);
     let mut best_len = 0usize;
     let mut best_cand = usize::MAX;
-    // SAFETY: the collect wrote `n <= 16` initialized slots into `cands`.
-    let filled = unsafe { core::slice::from_raw_parts(cands.as_ptr().cast::<u32>(), n) };
+    if n != 0 {
+        // SAFETY: the collect wrote `n <= 16` slots and the buffer holds a
+        // seventeenth. The copy can only repeat a missed beat check when the
+        // pair reads past the last candidate.
+        unsafe {
+            let last = cands.get_unchecked(n - 1).assume_init();
+            cands.get_unchecked_mut(n).write(last);
+        }
+    }
     let win_p = win.as_ptr();
     // SAFETY: `idx` is the scan position inside the window.
     let mut probe_word = unsafe { crate::bit_io::load_le32(win_p.add(idx)) };
     let mut probe_base = win_p;
-    for &cand in filled {
-        let cand = cand as usize;
+    let mut i = 0usize;
+    while i < n {
+        // SAFETY: slots below `n` were initialized by the collect and slot
+        // `n` by the copy above; the pair read stays inside the buffer.
+        let c0 = unsafe { cands.get_unchecked(i).assume_init() } as usize;
+        let c1 = unsafe { cands.get_unchecked(i + 1).assume_init() } as usize;
         // SAFETY: `probe_base.add(cand)` is the probe's own candidate word,
         // inside the window by the carried-probe argument.
-        let hit = !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
-            && unsafe { crate::bit_io::load_le32(probe_base.add(cand)) } == probe_word;
-        if hit {
+        let hit0 = !(RAMPED && ramp.blocks(pos_abs, win_base + c0 as u64))
+            && unsafe { crate::bit_io::load_le32(probe_base.add(c0)) } == probe_word;
+        let cand = if hit0 {
+            i += 1;
+            c0
+        } else {
+            let hit1 = !(RAMPED && ramp.blocks(pos_abs, win_base + c1 as u64))
+                && unsafe { crate::bit_io::load_le32(probe_base.add(c1)) } == probe_word;
+            i += 2;
+            if !hit1 {
+                continue;
+            }
+            c1
+        };
+        #[cfg(feature = "scan_census")]
+        census::add(census::Ev::RowGates, 1);
+        let ml = extend_match(win, idx, cand);
+        if ml > best_len {
             #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowGates, 1);
-            let ml = extend_match(win, idx, cand);
-            if ml > best_len {
-                #[cfg(feature = "scan_census")]
-                census::add(census::Ev::RowImproves, 1);
-                best_len = ml;
-                best_cand = cand;
-                if pos_abs + ml as u64 >= block_end {
-                    break;
-                }
-                let probe = ml - 3;
-                // SAFETY: without the break above, `idx + ml` stays short of
-                // the block end, so `idx + probe + 4` and `cand + probe + 4`
-                // stay inside the window.
-                unsafe {
-                    probe_base = win_p.add(probe);
-                    probe_word = crate::bit_io::load_le32(probe_base.add(idx));
-                }
+            census::add(census::Ev::RowImproves, 1);
+            best_len = ml;
+            best_cand = cand;
+            if pos_abs + ml as u64 >= block_end {
+                break;
+            }
+            let probe = ml - 3;
+            // SAFETY: without the break above, `idx + ml` stays short of
+            // the block end, so `idx + probe + 4` and `cand + probe + 4`
+            // stay inside the window.
+            unsafe {
+                probe_base = win_p.add(probe);
+                probe_word = crate::bit_io::load_le32(probe_base.add(idx));
             }
         }
     }

@@ -145,6 +145,8 @@ pub(super) const GATE_MIN_BLOCK: usize = 16384;
 pub(crate) struct SharedGateGap {
     table: Vec<u32>,
     mask: Vec<u64>,
+    /// Last forward-sample offset of each touched slot inside the gap.
+    last_pos: Vec<u64>,
 }
 
 #[cfg(feature = "std")]
@@ -158,18 +160,25 @@ impl SharedGateGap {
         debug_assert_eq!(data.len() % block, 0);
         let mut table = vec![0u32; SLOTS];
         let mut mask = vec![0u64; SLOTS / 64];
+        let mut last_pos = vec![0u64; SLOTS];
         let stride = (block >> 11) | 1;
-        for seg in data.chunks_exact(block) {
+        for (seg_index, seg) in data.chunks_exact(block).enumerate() {
+            let seg_off = (seg_index * block) as u64;
             let mut i = 0usize;
             while i + HASH_READ <= block {
                 let h = read8(seg, i).wrapping_mul(GATE_HASH_MUL);
                 let slot = (h >> (64 - GATE_PROBE_LOG)) as usize;
                 table[slot] = h as u32;
                 mask[slot >> 6] |= 1u64 << (slot & 63);
+                last_pos[slot] = seg_off + i as u64;
                 i += stride;
             }
         }
-        Self { table, mask }
+        Self {
+            table,
+            mask,
+            last_pos,
+        }
     }
 }
 
@@ -180,6 +189,8 @@ impl SharedGateGap {
 #[cfg(feature = "std")]
 pub(crate) struct SharedGatePrefix {
     table: Vec<u32>,
+    /// Absolute frame offset of each slot's latest forward sample.
+    last_pos: Vec<u64>,
 }
 
 #[cfg(feature = "std")]
@@ -189,13 +200,23 @@ impl SharedGatePrefix {
         const SLOTS: usize = 1 << GATE_PROBE_LOG;
         Self {
             table: vec![0u32; SLOTS],
+            last_pos: vec![0u64; SLOTS],
         }
     }
 
     /// Fold one scanned gap into the accumulated prefix: later gaps are the
     /// later forward samples, so every slot the gap touched takes the gap's
     /// last tag and untouched slots keep the earlier gap's.
+    #[cfg(test)]
     pub(crate) fn merge(&mut self, gap: &SharedGateGap) {
+        self.merge_at(gap, 0);
+    }
+
+    /// [`Self::merge`] for a gap whose slice begins at absolute frame offset
+    /// `gap_base`: the merged table also records each slot's latest sample
+    /// position so a windowed adopter can filter the prefix by its window
+    /// base.
+    pub(crate) fn merge_at(&mut self, gap: &SharedGateGap, gap_base: u64) {
         debug_assert_eq!(self.table.len(), gap.table.len());
         for (w, &mask) in gap.mask.iter().enumerate() {
             let mut m = mask;
@@ -203,6 +224,7 @@ impl SharedGatePrefix {
                 let bit = m.trailing_zeros() as usize;
                 let slot = w * 64 + bit;
                 self.table[slot] = gap.table[slot];
+                self.last_pos[slot] = gap_base + gap.last_pos[slot];
                 m &= m - 1;
             }
         }
@@ -212,6 +234,30 @@ impl SharedGatePrefix {
     pub(crate) fn copy_into(&self, out: &mut [u32]) {
         debug_assert_eq!(out.len(), self.table.len());
         out.copy_from_slice(&self.table);
+    }
+
+    /// The probe table restricted to samples at or after `win_base`: a
+    /// windowed job's window `[win_base, start)` takes exactly the latest
+    /// prefix sample of every slot it still covers, and zeros every slot
+    /// whose latest prefix sample predates the window.
+    pub(crate) fn filtered(&self, win_base: u64) -> Self {
+        debug_assert_eq!(self.table.len(), self.last_pos.len());
+        let table = self
+            .table
+            .iter()
+            .zip(&self.last_pos)
+            .map(|(&tag, &pos)| {
+                if pos >= win_base {
+                    tag
+                } else {
+                    0
+                }
+            })
+            .collect();
+        Self {
+            table,
+            last_pos: self.last_pos.clone(),
+        }
     }
 }
 
@@ -544,5 +590,62 @@ pub(super) unsafe fn seed_scan_avx512(data: &[u8], last: usize, a8: u64) -> Opti
         (0..bottom).rev().find(|&u| {
             read8(data, u) == a8 && seed_agrees(data, u, last) && seed_confirms(data, u, last)
         })
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::{
+        super::{MatchGeneratorDriver, Matcher},
+        *,
+    };
+
+    /// A sliding window `[win_base, start)` filtered from the accumulated
+    /// prefix provenance equals the stock from-scratch replay over that
+    /// window at every block-aligned base.
+    #[test]
+    fn shared_gate_filtered_matches_window_replay() {
+        let mut acc = MatchGeneratorDriver::new_direct();
+        acc.reset(crate::Level::Fastest);
+        let block = acc.block_size();
+        let mut data = alloc::vec::Vec::with_capacity(4 * block);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        while data.len() < 4 * block {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.push((state & 0xff) as u8);
+        }
+        let mut prefix = SharedGatePrefix::new();
+        for (i, chunk) in data.chunks_exact(block).enumerate() {
+            let gap = acc.shared_gate_scan(chunk);
+            prefix.merge_at(&gap, (i * block) as u64);
+        }
+        for base_blocks in 0..4 {
+            let base = base_blocks * block;
+            let filtered = prefix.filtered(base as u64);
+            let mut table = alloc::vec![0u32; 1 << GATE_PROBE_LOG];
+            filtered.copy_into(&mut table);
+            let mut replay = MatchGeneratorDriver::new_direct();
+            replay.reset(crate::Level::Fastest);
+            replay.seed_gate_probe(&data[base..], false);
+            assert_eq!(table, replay.probe, "window base {base_blocks} blocks");
+        }
+        let uniform = alloc::vec![0x5au8; 4 * block];
+        let mut uniform_prefix = SharedGatePrefix::new();
+        for (i, chunk) in uniform.chunks_exact(block).enumerate() {
+            let gap = acc.shared_gate_scan(chunk);
+            uniform_prefix.merge_at(&gap, (i * block) as u64);
+        }
+        for base_blocks in 0..4 {
+            let base = base_blocks * block;
+            let filtered = uniform_prefix.filtered(base as u64);
+            let mut table = alloc::vec![0u32; 1 << GATE_PROBE_LOG];
+            filtered.copy_into(&mut table);
+            let mut replay = MatchGeneratorDriver::new_direct();
+            replay.reset(crate::Level::Fastest);
+            replay.seed_gate_probe(&uniform[base..], true);
+            assert_eq!(table, replay.probe, "uniform window base {base_blocks}");
+        }
     }
 }
