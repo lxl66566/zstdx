@@ -29,3 +29,6 @@ The small-call literal and emit fold landed on the shared encode path. `build_le
 ### R157 lane D
 
 The shared entropy and emit paths landed another small-call fold on the seed-image path: sentinel repeat costs, the entropy identity bound with margin fallback, sequence-selection hints and u16 lane histograms, the hot interleaved FSE weight writer, the fused Huffman plan with a pooled packed table box, the literal reject alphabet shortcut, the slot-table AVX-512 histogram, the BMI2 `bzhi` sequence mask and the exact-shape seed cache match. On the 110 KiB formatted dictionary fixture the pinned-core diagnostic A/B reads json 1K L1 2.75 to 2.49 us (-9.6%), json 1K L3 2.96 to 2.70 (-8.8%), json 4K L1 7.47 to 7.16 (-4.2%), json 4K L3 7.47 to 7.20 (-3.6%), text 1K L1 3.91 to 3.61 (-7.5%), text 1K L3 5.48 to 5.11 (-6.6%), text 4K L1 7.75 to 7.39 (-4.7%) and text 4K L3 8.23 to 7.82 (-5.0%), with every frame byte and hash identical and plain controls improving 1.5 to 5.3 percent. The chain, row, BtLazy and opt table copies still stay on the copied image per the R155 lane J price, and the attached scan body remains the dominant 4 KiB level 3 share. Record: docs/src/dev/perf/encoding.md "Dictionary small-call entropy and emit fold (R157)".
+
+
+The stopped R157 lane H dictionary WIP is tracked as `r157-h-dict-scan-wip`.

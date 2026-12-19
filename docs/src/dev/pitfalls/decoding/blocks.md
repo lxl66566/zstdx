@@ -13,7 +13,7 @@ Bound checks are only as trustworthy as their arithmetic. Sums of match lengths 
 
 ## Bound the stored side
 
-Libzstd rejects every block whose stored size exceeds `blockSizeMax` at the header stage; RLE's `cBlockSize` is its single payload byte. A 1 KiB-window frame with a 2 KiB Compressed body is corruption there, while zstdx accepted it because the output cap never fired on a small body. The check lives in `parse_sections` before the body is read, every sequential Compressed path funnels through it, and the MT scan compares the same `max_block_output(window)` so such frames fall back to the sequential error.
+Libzstd rejects every block whose stored size exceeds `blockSizeMax` at the header stage; RLE's `cBlockSize` is its single payload byte. A 1 KiB-window frame with a 2 KiB Compressed body is corruption there, while zstdx accepted it because the output cap never fired on a small body. The check lives in `parse_sections` before the body is read, every sequential Compressed path funnels through it, and the MT scan compares the same `max_block_output(window)` so such frames fall back to the sequential error. Own frames stay safe because the encoder shrinks blocks to `min(window, 128K)` and keeps a Compressed block only when its stored size is below the input block size. The splitter runs only at window 2^17 and above, where the cap equals the absolute maximum, and its per-partition `csize >= src_bytes` guard restarts unsplit.
 
 ## Restart points have two entropy axes
 

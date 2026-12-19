@@ -194,6 +194,8 @@ The general Huffman writer was priced from the same profiles: instruction share 
 
 Verdict: refused, no encoder code lands; tree stays `2875fd0b`. Forms `zstdx-targets/r154-h/c7.patch` (arena plus outlined wide path; safe but state-reload bound) and `zstdx-targets/r154-h/c12.patch` (branchless upper bound; unguarded). Captures stay under `zstdx-targets/r154-h/` in `cg-*`, `ps-*`, `p-c7/`, `p-c12/`, `s-c7/`, `seqstat-*`. Reopen on a byte-identical sequence form whose width guard costs at most 0.2% of the cell, arena copy gated below short blocks, and reaching 2% wall on textreal.l3 or text.l3 over at least eight position-balanced pairs with l1/l6/l9 and json/jsonreal controls in noise; or a Huffman writer packer clearing that bar after pair-table/gather cost.
 
+R157 lane J met this reopen condition on base `3523a0fc` and landed the guarded combined writer. The form is byte-identical on the 28-frame level 1, 3, 6 and 9 dump, its AVX-512 max-add guard reads +0.16 percent of `textreal.l3` cell Ir and +0.19 percent of `json.l3`, blocks below 512 sequences keep the stock loop, and pinned-core tourbillon `--compare-bin` pairs read `textreal.l3` -3.98 percent confirmed (-4.16 percent confirmation) and -2.57 percent confirmed (-2.10). The 16 s control session puts every l1, l6 and l9 control's settled draw inside 0.9 percent. The record is in [encoding](../perf/encoding.md), "Combined arena writer (R157 lane J)".
+
 ## Literals and Huffman
 
 ### Big-Huffman-block residue

@@ -1,15 +1,16 @@
 ---
 id: r154-h-sequence-writer-width-guard
-description: "R154 lane H: sequence-writer arena/branchless forms at the width-guard wall"
-status: open
+description: "R157 lane J: guarded sequence-writer arena landed, closing the R154 width-guard reopen"
+status: done
 priority: 3
 type: task
 tags: [perf, encode, entropy, wall]
 created_at: 2026-12-17T06:27:57.363181656Z
-updated_at: 2026-12-17T06:27:57.363181656Z
+updated_at: 2026-12-19T06:15:24.000000Z
+done_at: 2026-12-19T06:15:24.000000Z
 ---
-State: refused below the 2 percent wall bar. `encode_sequences_bmi2` reads 21.9 percent of textreal.l3 and 23.9 percent of json.l3 instructions (82.0 Ir per sequence), and the branchless arena form (c12, unguarded upper bound) moves 32 MiB textreal.l3 cycles -2.3 percent and json.l3 -1.6 percent while wall reads +1.87 median textreal and +1.48 json over six pairs. The safe cold-path form (c7) reads textreal median +2.10, text +1.14, json 0.00 and jsonreal +0.44 with cycles -1.5 percent textreal and flat json. The arena's 9 KiB per-block copy regresses the 1k cells -2 to -3 percent, so any form must gate short blocks; the branchless form needs a block-level max-add-width guard that costs at most 0.2 percent cell Ir.
+State: done. R157 lane J landed the guarded combined sequence writer on base 3523a0fc. Blocks of at least 512 sequences take the arena writer when the widest add payload plus the three table accuracy logs fits the 56-bit accumulator, and shorter blocks keep the stock loop and skip the max-add scan. The AVX-512 masked max-add scan costs 0.16 percent of the textreal.l3 cell Ir and 0.19 percent of the json.l3 cell Ir. The output is byte-identical on the 28-frame levels 1, 3, 6 and 9 dump, debug and no-default-features gates pass, and pinned-core tourbillon lanes pairs read textreal.l3 -3.98 percent confirmed and -2.57 percent confirmed. The 16 s control session puts every l1, l6 and l9 settled draw inside 0.9 percent.
 
-Record: `docs/src/dev/negative/entropy.md` "Sequence-writer arena and branchless forms (R154 lane H)". Artifacts: `/root/programs/fork/zstdx-targets/r154-h/c7.patch`, `c12.patch`, `p-c7/`, `p-c12/`, `s-c7/`, `cg-*`, `ps-*`, `seqstat-*`.
+Record: `docs/src/dev/perf/encoding.md` "Combined arena writer (R157 lane J)" and `docs/src/dev/negative/entropy.md` "Sequence-writer arena and branchless forms (R154 lane H)". Artifacts: `/root/programs/fork/zstdx-targets/r157-g/` holds the binaries, run documents, logs and scripts.
 
-Reopen: a byte-identical sequence form whose width guard is at most 0.2 percent of the cell and whose copy is gated below short blocks, reaching 2 percent wall on textreal.l3 or text.l3 over at least eight position-balanced pairs with l1/l6/l9 and json/jsonreal controls inside noise; or a Huffman writer packer whose instruction cut clears the same bar after its pair-table or gather cost.
+Reopen: none for this item. The R154 alternate, a Huffman writer packer whose instruction cut clears 2 percent wall after its pair-table or gather cost, remains a separate direction without a measured form.
