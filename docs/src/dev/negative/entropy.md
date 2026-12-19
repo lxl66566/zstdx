@@ -68,6 +68,10 @@ AVX-512 `vpmullq` vectorization of the 16-or-fewer full-density insertion loop r
 
 Wider lanes, u64-load extracts or deeper unroll for exact gate-histogram binning were falsified on paper after perf-annotate on 2026-09-12. The 4-lane loop already runs at the x86 mem-op floor, 3 mem-ops per byte from a `movzbl` load plus RMW load/store at 3 per cycle, 1.04 cycles per byte. u64-load extracts trade byte loads for shift uops LLVM load-narrowing undoes; unrolling only drops ALU overhead off the port-bound path. An exact per-byte count cannot go below 1 RMW per byte; skip the pass through the sticky hold, never cheapen it.
 
+### Dfast attached dictionary probe preloads (R158 lane A)
+
+The R157 lane H WIP preloaded the attached dfast dictionary long and short entries (`dict_l0`, `dict_s0`, `dict_l1`) ahead of the repcode and hash probes so the read-only dictionary fallback read overlapped their latency. Pinned-core 16 position-balanced cross-binary A/B, eight interleaved rounds on the 110 KiB formatted dictionary fixture, base `fdf63134`: json 1K L1 +2.6%, json 1K L3 +4.6%, json 4K L1 +0.1%, json 4K L3 +6.1%, text 1K L1 +0.7%, text 1K L3 +5.2%, text 4K L1 +0.1%, text 4K L3 +7.5% (base medians 2.48 to 7.84 us, frame bytes identical). The unconditional dictionary loads add work on live payload slots and the overlap does not pay; refused.
+
 ## Sequence encoding and table selection
 
 ### Fastest non-match serial ceiling
@@ -211,6 +215,10 @@ The blind accept fires exactly where the landed exact treeless-against-fresh com
 ### Small-payload gap
 
 Text 1-64K at +7.5% to +13.7% on l1/l9 was hunted in entropy sections: FSE tableLog scaling at low nseq, predefined-against-fresh bar, literals reject-floor margins in `compress_literals` and `sampled_gate_rejects`' flat description term, window/table clamping at wLog 10-12, checksum-flag parity. Frame-parser section diffs on 2026-09-21 falsified it: sequence sections at parity, reject margins moved at most 10 B, both CLIs default checksum on with 4 B constant, `adjust_params` already matches `ZSTD_adjustCParams` clamp. Gap decomposed onto frame shape at +4 B/frame, srcSize-keyed cParams row and l1 parse bars. Entropy keeps only the tail: literal Huffman descriptions +6 to +10 B, where `HUF_optimalTableLog` cap landed, and json l1 1-4K residue +29 to +112 pm from description bytes at tiny sizes, recorded in [encoding](../perf/encoding.md).
+
+### Shared entropy restore skips on dictionary small cells (R158 lane A)
+
+The R157 lane H WIP skipped redundant `Arc::clone` calls in seed restore when the live entropy slot or dictionary attach already shared the same pointer, skipped clearing empty tree buffers on non-tree family restores, and skipped copying empty row heads. Pinned-core 16 position-balanced cross-binary A/B, eight interleaved rounds on the 110 KiB formatted dictionary fixture, base `fdf63134`: json 1K L1 -0.2%, json 1K L3 +0.1%, json 4K L1 -1.0%, json 4K L3 -0.3%, text 1K L1 -0.1%, text 1K L3 -0.3%, text 4K L1 -0.7%, text 4K L3 +0.2% (median ratios 0.993 to 1.003, frame bytes identical). Restore holds 0.35% to 1.5% of cycles after the R156/R157 entropy attach, so pointer refcounts and empty-buffer moves do not hold a 2% cell; refused.
 
 ## Bit I/O, histograms and dispatch
 

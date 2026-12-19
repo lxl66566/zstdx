@@ -126,8 +126,45 @@ impl MatchGeneratorDriver {
     /// rides [`DfastEmit::emit`] so the anchor backfill keeps the stock
     /// policy. An empty candidate set is one segment — the stock parse,
     /// byte-identical.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn start_matching_dfast<
+        const RAMPED: bool,
+        const MM4: bool,
+        const LONG_LOG: u32,
+        const SMALL_LOG: u32,
+        const LDM: bool,
+        const ATTACH: bool,
+    >(
+        &mut self,
+        literals: &mut Vec<u8>,
+        seqs: &mut Vec<SeqWord>,
+    ) {
+        // Attached dictionary frames take the constant-log body when the
+        // seeded geometry matches a full dfast row, folding the hash shifts
+        // to immediates; clamped-window shapes keep the runtime-log body.
+        if ATTACH && LONG_LOG == RUNTIME_LOG && SMALL_LOG == RUNTIME_LOG {
+            let long_log = self.tables.head_len().trailing_zeros();
+            let small_log = self.tables.second_len().trailing_zeros();
+            match (long_log, small_log) {
+                (17, 16) => {
+                    return self.start_matching_dfast_impl::<RAMPED, MM4, 17, 16, LDM, ATTACH>(
+                        literals, seqs,
+                    );
+                },
+                (18, 18) => {
+                    return self.start_matching_dfast_impl::<RAMPED, MM4, 18, 18, LDM, ATTACH>(
+                        literals, seqs,
+                    );
+                },
+                _ => {},
+            }
+        }
+        self.start_matching_dfast_impl::<RAMPED, MM4, LONG_LOG, SMALL_LOG, LDM, ATTACH>(
+            literals, seqs,
+        );
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_matching_dfast_impl<
         const RAMPED: bool,
         const MM4: bool,
         const LONG_LOG: u32,

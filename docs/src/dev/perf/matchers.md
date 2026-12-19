@@ -678,6 +678,32 @@ No repcode offset reaches past 1 MiB on any shape, so the candidate's own line i
 
 The json.fastest ranges are disjoint, 670-678 against 678-684, which is the crossing class the form consumes: 57-byte rep matches cross the candidate's line on most hits. text.fastest's 17-byte matches cross a quarter as often, so its +0.59 sits inside the cell's 333-342 range overlap, and textreal.fastest reads the same median. The fast and balanced rows run no fast-family scan at all, so the code path is absent there and their moves are the session's drift (jsonreal.fast 721-752 against 723-739, textreal.balanced 60-61 against 53-61, both overlapping). The form is a record-class-only lever, landed at that narrowness. Reproduction. `CARGO_TARGET_DIR=zstdx-targets/r146-rf/census cargo build --release -p zstdx-bench --features scan_census` then `zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw` prints the block. The extend line's per-line counts are the recorded base run's `cg_annotate` line for `core::arch::asm!` in `hash.rs`. The form's A/B is the `matrix` command above on the two binaries under the exclusive machine lock, alternating which binary runs first; outputs are `zstdx-targets/r146-rf/ab/r<round>-<arm>.txt` beside the `base`, `cand`, `census` and `dbg` target directories.
 
+### The Fastest row's lookahead head prefetch and fold stall split (R158 lane C)
+
+The prose Fastest cells carry the largest non-MT wall deficit, and the R157 lane B reopen condition names the head-table or candidate load latency as the spine lever. This pass measured where the cell's samples actually stop and priced the one lookahead form the loop's control flow leaves free.
+
+**Method.** Release `zstdx-bench` at base `fdf63134`, 32 MiB level 1 bulk single-thread. `perf record -F 4000 -e cycles:u` over `prof enc 1 10 bench/corpus/textreal.raw` with ASLR off, then `perf script -F ip` aggregated per instruction against the `valgrind --tool=callgrind --dump-instr=yes --branch-sim=yes` per-address instruction counts of the same cell (`prof enc 1 1`), which name the inlined site of each address in `start_matching_fast::<false, false, 0, false, false, false>`. The two records agree at the function level: scan 60.85 percent of Ir and 58.84 percent of samples, `insert_covered_fast` 14.56 and 20.37, `encode_sequences_combined_bmi2` 9.34 and 7.21, `write_packed_codes_dual_bmi2` 5.69 and 4.31, `far_screen::twin_chunk` 3.13 and 2.00.
+
+**Where the samples stop.** The steady pair loop's fixed work is 79 instructions per pair, 40 in the pair head and 39 in the resolve-plus-fold block, together 47.6 percent of the scan's instructions. Its sampled stall sites are the load consumers, one per dependent load, because a sample lands on the instruction that waits:
+
+| site in the pair loop | samples | share of cell | Ir per encode | branch mispredicts |
+|---|---:|---:|---:|---:|
+| `shl $0x10,%r12` after the position-0 candidate load | 376 | 9.4% | 5.13M | 0 |
+| `lea (%r11,%r9,1),%r13` after the position-1 candidate load | 180 | 4.5% | 5.13M | 0 |
+| `lea 0x1(%rsi),%rbx` after the position-0 head-table load | 142 | 3.6% | 5.19M | 0 |
+| `lea 0x1(%rdi),%ecx` after the position-1 head-table load | 65 | 1.6% | 5.19M | 0 |
+| `je` on `m0 == 0` inside the entered probe block | 147 | 3.7% | 2.37M | 17 |
+| fold decision `je` on `m0 == 0` | 4 | 0.1% | 5.13M | 1,844,188 |
+| fold decision `je` on `m1 == 0` | 32 | 0.8% | 3.53M | 895,477 |
+
+The two candidate-word loads therefore own 13.9 percent of the cell's cycles against 5.2 percent for the head table. The fold's two decision branches carry the largest mispredict lump (2.74M of the cell's 6.61M) while sampling few cycles at the branch itself, because recovery cycles land on the instructions behind them. Both loads are downstream of `resolve`: the candidate address exists only once the table entry has arrived, so the candidate read cannot be issued from the pair head.
+
+**The lookahead head prefetch, measured flat.** The one cursor the loop knows before its probe is the post-emission successor, since `push_seq_packed` returns `match_end` before the covered fill runs and `rep1_chain` continues on 0.5 percent of emissions. Reading the eight-byte word at `win[match_end]`, hashing both positions and issuing `prefetcht0` on both head slots ahead of the fill is byte-identical (13,561,072 B, `xor` 13561072) and costs 24.6M instructions per encode (+1.7 percent). Four alternating `perf stat` rounds of `prof enc 1 4`: instructions 1,430.7M to 1,455.3M, cycles median 552.6M to 557.4M (+0.9 percent, base 549.1-556.1M against candidate 551.4-563.0M), L1d load misses 30.95M to 30.66M at loads 517M to 539M. No wall run was taken at a regression of that size and at zero counter gain; the form is recorded in the [matcher negative results](../negative/matchers.md#the-lookahead-head-slot-prefetch-r158-lane-c).
+
+**Reading.** The head-table load is already covered by the out-of-order window, which is the fold-hoist loss of R146 seen from the memory side, so the spine's remaining latency lever is a head entry that carries the fold's accepted six bytes and removes the candidate read from the chain. No u32 slot holds both the position and the accepted bytes, so the form needs a slot layout or tag array updated at every head insert site, which reaches the prefill and the strip fills outside this lane's owned files. The cell's other measured lumps stand as recorded: the emit tail's two branches (1.34M mispredicts across the two inlined sites, three branchless spellings refused at R137), the covered fill's loop exits (1.48M mispredicts, four unroll and dispatch forms refused), and `far_screen::twin_chunk` at 2.0 percent of cycles, whose 4 MiB sample walk is verdict-exact by construction.
+
+**Reproduction.** `perf record -F 4000 -e cycles:u -o <out> setarch $(uname -m) -R target/release/zstdx-bench prof enc 1 10 bench/corpus/textreal.raw`, `perf script -i <out> -F ip` and `perf report --no-children --sort=symbol`; the per-address instruction counts come from `valgrind --tool=callgrind --dump-instr=yes --branch-sim=yes --callgrind-out-file=<out> target/release/zstdx-bench prof enc 1 1 bench/corpus/textreal.raw`. Artifacts are under `zstdx-targets/r158-c/` (`prof/`, `zstdx-bench-base`, `zstdx-bench-pf`).
+
 ## Fast
 
 ### Tier choice and skeleton

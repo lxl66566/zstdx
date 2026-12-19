@@ -2506,20 +2506,41 @@ fn compress_literals(
         huff,
     );
 
-    // The fresh table's description, needed on the wire when it wins and for
-    // the reuse decision itself (libzstd compares exact coding costs — the
-    // dictionary-seeded table enters through the same `last_table` slot).
-    huff0_encoder::write_weights_desc_scratch(n, fse, huff);
-    let desc_len = huff.desc.len();
+    // The fresh table's description is needed on the wire when it wins and
+    // for the reuse decision itself (libzstd compares exact coding costs —
+    // the dictionary-seeded table enters through the same `last_table` slot).
+    // Any serialized form is at least `desc_min` bytes; when that bound
+    // already proves the previous table wins, the description is skipped.
+    let old_cost = match last_table {
+        Some(table) if encodable => Some(table.estimate_compressed_size(&counts[..=max_symbol])),
+        _ => None,
+    };
+    let desc_min = if n < 4 {
+        1 + n.div_ceil(2)
+    } else if n <= 128 {
+        3
+    } else {
+        1
+    };
+    let reuse_proven = old_cost.is_some_and(|old_cost| {
+        old_cost <= new_cost.saturating_add(desc_min) || literals.len() <= desc_min + 12
+    });
+    let (desc_len, full_decision) = if reuse_proven {
+        (0, false)
+    } else {
+        huff0_encoder::write_weights_desc_scratch(n, fse, huff);
+        let desc_len = huff.desc.len();
+        debug_assert!(desc_len >= desc_min);
+        (desc_len, true)
+    };
 
-    let new_table = match last_table {
-        Some(table) if encodable => {
+    let new_table = match (last_table, old_cost) {
+        (Some(_), Some(old_cost)) if encodable => {
             // libzstd's decision in HUF_compress_internal: keep the previous
             // table when its exact cost beats the fresh table's cost plus the
             // description, or the description cannot pay for itself at this
             // literals size.
-            let old_cost = table.estimate_compressed_size(&counts[..=max_symbol]);
-            !(desc_len + 12 >= literals.len() || old_cost <= desc_len + new_cost)
+            full_decision && !(desc_len + 12 >= literals.len() || old_cost <= desc_len + new_cost)
         },
         _ => true,
     };

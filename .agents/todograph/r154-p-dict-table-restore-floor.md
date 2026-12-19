@@ -1,12 +1,12 @@
 ---
 id: r154-p-dict-table-restore-floor
-description: Fast/dfast dictionary tables attach read-only; R156 cut the small-call entropy and setup floor; chain/row/BtLazy/opt table copies remain
+description: Fast/dfast dictionary tables attach read-only; R156-R158 cut the small-call floor; chain/row/BtLazy/opt copies remain
 status: open
 priority: 3
 type: task
 tags: [perf, encode, dict]
 created_at: 2026-12-17T09:20:28.170216136Z
-updated_at: 2026-12-18T06:45:07.736167Z
+updated_at: 2026-12-19T07:55:04.807292768Z
 ---
 The dictionary restore no longer copies the window content or the gate probe table, and the small-src BtLazy rows reuse a cached dictionary prefix fill. The search tables themselves are still copied per frame: level 3's Dfast head and short tables are 768 KiB and read 11.6 of the 22.4 microseconds of the 4 KiB dictionary call in `HeadTables::restore`, level 1's fast head table is 128 KiB, and the opt rows restore 0.5 to 1 MiB of filled tree tables.
 
@@ -32,3 +32,7 @@ The shared entropy and emit paths landed another small-call fold on the seed-ima
 
 
 The stopped R157 lane H dictionary WIP is tracked as `r157-h-dict-scan-wip`.
+
+### R158 lane A
+
+R158 refused both R157 lane H WIP groups (shared entropy restore skips flat within layout spread; dfast attached probe preloads +4.6% to +7.5% on level 3 cells) and landed two small-call changes on the seed-image path. Attached dfast frames now dispatch constant-log bodies at table geometry (17, 16)/(18, 18): pinned-core A/B text 1K L3 5.13 to 4.88 us (-5.0%), text 4K L3 7.84 to 7.49 us (-4.5%), json L3 within layout spread. `compress_literals` skips fresh Huffman weight description serialization when a lower bound on its length already proves the previous table wins: json 1K L3 2.67 to 2.35 us (-12%), text 1K L3 4.88 to 4.81 us, all frame bytes identical; final 10-round A/B json 1K L3 2684 to 2354 ns (-12.3%), text 1K L3 5140 to 4810 (-6.4%), text 4K L3 7840 to 7441 (-5.1%), other cells -1.4% to +0.4%; plain controls within ±1.1%, 64 KiB and high-level cells within ±0.8%. Gates: 3,952-cell bulk and 432-cell stream fixture sweeps, full bulk/stream all-levels dumps, debug/no-default/release/paranoid/doctests, fmt pass. Same-process CDict ratios read json 1K L1 x1.82, json 1K L3 x1.45, json 4K L1 x1.60, json 4K L3 x1.34, text 1K L1 x1.70, text 1K L3 x1.73, text 4K L1 x1.66, text 4K L3 x1.35. Residue: level 1 fast cells x1.66 to 1.80 on attached fast scan and covered fill (~41% cycles) and description-bound misses where fresh is cheaper by more than 3 bytes; json 4K L3 x1.33 and json 1K L3 x1.47 on attached dfast scan and sequence/entropy setup; chain/row/BtLazy/opt copies remain at R155 lane J prices. Record: docs/src/dev/perf/encoding.md "Dictionary small-call dfast logs and Huffman description bound (R158 lane A)".
