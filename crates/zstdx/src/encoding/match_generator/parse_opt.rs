@@ -202,11 +202,18 @@ impl MatchGeneratorDriver {
         if self.bt_step == BtStepPhase::Armed {
             let win = window_slice(&self.win, self.ext.as_ref());
             let idx = self.idx_of(self.block_start);
+            let head = &win[idx..(idx + 8192).min(win.len())];
             let mut seen = [0u64; 4];
-            for &b in &win[idx..(idx + 8192).min(win.len())] {
-                seen[(b >> 6) as usize] |= 1 << (b & 63);
+            let mut syms = 0u32;
+            for chunk in head.chunks(64) {
+                for &b in chunk {
+                    seen[(b >> 6) as usize] |= 1 << (b & 63);
+                }
+                syms = seen.iter().map(|w| w.count_ones()).sum();
+                if syms >= HEAD_SYMS_MIN {
+                    break;
+                }
             }
-            let syms: u32 = seen.iter().map(|w| w.count_ones()).sum();
             self.bt_step = if syms >= HEAD_SYMS_MIN {
                 BtStepPhase::Dense
             } else {

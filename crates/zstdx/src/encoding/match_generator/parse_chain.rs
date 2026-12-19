@@ -667,7 +667,7 @@ impl MatchGeneratorDriver {
             if $gated && rep_pending != 0 {
                 pos = anchor;
             } else {
-                pos = emit.rep1_chain::<true, false>(
+                pos = emit.rep1_chain::<true, false, RUNTIME_LOG>(
                     win,
                     Some(links),
                     anchor,
@@ -819,7 +819,7 @@ impl MatchGeneratorDriver {
             let bound = ldm_seqs.get(ldm_i).map_or(block_end, |s| s.split);
             let mut cursor = next;
             if rep_pending == 0 {
-                cursor = emit.rep1_chain::<true, false>(
+                cursor = emit.rep1_chain::<true, false, RUNTIME_LOG>(
                     win,
                     Some(links),
                     next,

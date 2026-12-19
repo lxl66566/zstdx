@@ -9,7 +9,7 @@ use super::{
     MIN_MATCH, PREFILL_STRIDE,
     gates::{CoveredFill, RampGate},
     hash::{
-        ChainHashWidth, extend_match, extend_match_gap, hash_at_log, hash_at_width,
+        ChainHashWidth, RUNTIME_LOG, extend_match, extend_match_gap, hash_at_log, hash_at_width,
         hash_width_word, hash5_log, hash8_at_log, hash8_word, read4, read8,
     },
     parse_row::prefetch_l1,
@@ -1077,8 +1077,10 @@ impl TableEmit<'_> {
     /// [`Self::insert_covered_fast`] for an attached dictionary frame: the
     /// writes carry the payload generation bias `tag` (see
     /// `MatchGeneratorDriver::payload_tag`), the scan loop's own stores use.
+    /// A non-zero `LOG` folds the hash shift to an immediate at the row's
+    /// table geometry; `RUNTIME_LOG` keeps the runtime shift.
     #[inline(never)]
-    pub(super) fn insert_covered_fast_attached(
+    pub(super) fn insert_covered_fast_attached<const LOG: u32>(
         &self,
         win: &[u8],
         start: usize,
@@ -1094,6 +1096,11 @@ impl TableEmit<'_> {
                 census::add(census::Ev::CoveredLong, 1);
             }
         }
+        let hash_log = if LOG == RUNTIME_LOG {
+            self.hash_log
+        } else {
+            LOG
+        };
         macro_rules! put {
             ($pos:expr) => {{
                 #[cfg(feature = "scan_census")]
@@ -1106,7 +1113,7 @@ impl TableEmit<'_> {
                     self.table,
                     WinPos::new(self.win_base, $pos),
                     0,
-                    self.hash_log,
+                    hash_log,
                     tag,
                 )
             }};
@@ -1132,7 +1139,7 @@ impl TableEmit<'_> {
                 return;
             }
             while p + 1 < end {
-                insert_pair_at(win, self.table, self.win_base, p, self.hash_log, tag);
+                insert_pair_at(win, self.table, self.win_base, p, hash_log, tag);
                 p += 2;
             }
             put!(end - 1);
@@ -1161,7 +1168,7 @@ impl TableEmit<'_> {
     /// call.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit<const ATTACH: bool>(
+    pub(super) fn emit<const ATTACH: bool, const LOG: u32>(
         &mut self,
         win: &[u8],
         anchor: u64,
@@ -1195,7 +1202,7 @@ impl TableEmit<'_> {
             self.seqs,
         );
         if ATTACH {
-            self.insert_covered_fast_attached(win, start, match_len, tag);
+            self.insert_covered_fast_attached::<LOG>(win, start, match_len, tag);
         } else {
             let _ = tag;
             self.insert_covered_fast(win, start, match_len);
@@ -1327,7 +1334,7 @@ impl TableEmit<'_> {
     /// on its own. Returns the cursor after the last chained match.
     /// `inline(always)` for the same budget reason as [`DfastEmit::rep_chain`].
     #[inline(always)]
-    pub(super) fn rep1_chain<const RAMPED: bool, const ATTACH: bool>(
+    pub(super) fn rep1_chain<const RAMPED: bool, const ATTACH: bool, const LOG: u32>(
         &mut self,
         win: &[u8],
         chain: Option<TableHandle>,
@@ -1370,7 +1377,7 @@ impl TableEmit<'_> {
             debug_assert!(ml >= MIN_MATCH);
             pos = match chain {
                 Some(links) => self.emit_linked(win, links, pos, pidx, ml, rep),
-                None => self.emit::<ATTACH>(win, pos, pidx, ml, 1, rep, tag),
+                None => self.emit::<ATTACH, LOG>(win, pos, pidx, ml, 1, rep, tag),
             };
             // The emit's literal advance can push the cursor past the
             // bound; the clamp keeps the loop-bar subtraction above

@@ -4734,3 +4734,40 @@ fn avx512_row_collect_matches_scalar() {
     );
     assert_eq!(avx, scalar, "sixteen candidates");
 }
+
+/// The capped strided screen must return the exact distinct count below its
+/// limit and cap at the limit once reached, so every threshold caller keeps
+/// its verdict while wide heads stop sampling early.
+#[test]
+fn sampled_distinct_cap_matches_exact_scan() {
+    fn exact(win: &[u8], start: usize, end: usize) -> u32 {
+        let stride = ((end - start) >> 11) | 1;
+        let mut bitmap = [0u64; 4];
+        let mut i = start;
+        while i < end {
+            let b = win[i] as usize;
+            bitmap[b >> 6] |= 1 << (b & 63);
+            i += stride;
+        }
+        bitmap.iter().map(|w| w.count_ones()).sum()
+    }
+    let mut x = 0x243f_6a88u32;
+    for &len in &[0usize, 1, 7, 64, 511, 1024, 4096, 8192, 70000] {
+        for &alphabet in &[4usize, 16, 24, 39, 48, 70, 128, 256] {
+            let mut win = Vec::with_capacity(len);
+            for _ in 0..len {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                win.push(((x >> 24) as usize % alphabet) as u8);
+            }
+            let want = exact(&win, 0, win.len());
+            for &limit in &[24u32, 48, 96, 128] {
+                let got = super::params::sampled_distinct(&win, 0, win.len(), limit);
+                assert_eq!(
+                    got,
+                    want.min(limit),
+                    "len={len} alphabet={alphabet} limit={limit} want={want}"
+                );
+            }
+        }
+    }
+}

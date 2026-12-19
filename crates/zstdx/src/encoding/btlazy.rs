@@ -213,12 +213,67 @@ pub(crate) fn run_block_lazy(
     let block_end_idx = (block_end - win_base) as usize;
     let table_log = table.len().trailing_zeros();
     let bt_mask = bt.len() / 2 - 1;
+    // The small-src swap row's compile-time profiles: the same folding as
+    // the stock rows' profiles for the clamp geometry classes the swap row
+    // takes on plain frames up to 64 KiB (zero base, no store gate, tree
+    // hash width 4, ring equal to the window). Wider swap frames keep the
+    // runtime profile.
+    if win_base == 0
+        && tree_mls == 4
+        && knobs.mls == 5
+        && knobs.min_match == 4
+        && knobs.sufficient_len == 32
+        && !knobs.pays_gate
+        && bt.len() == 2usize << knobs.bt_log
+        && max_window == 1u64 << knobs.bt_log
+    {
+        macro_rules! run_swap {
+            ($h:literal, $b:literal, $s:literal, $l:literal, $r:literal) => {
+                block_lazy_swap_profile::<$h, $b, $s, $l, $r>(
+                    step,
+                    win,
+                    block_start,
+                    block_end,
+                    max_window,
+                    ldm_seqs,
+                    table,
+                    bt,
+                    next_update,
+                    lit_lens,
+                    rep,
+                    rep_pending,
+                    literals,
+                    seqs,
+                )
+            };
+        }
+        macro_rules! go_swap {
+            ($h:literal, $b:literal, $s:literal) => {
+                match (long_compare, full_reps) {
+                    (false, false) => return run_swap!($h, $b, $s, false, false),
+                    (false, true) => return run_swap!($h, $b, $s, false, true),
+                    (true, false) => return run_swap!($h, $b, $s, true, false),
+                    (true, true) => return run_swap!($h, $b, $s, true, true),
+                }
+            };
+        }
+        match (table_log, knobs.bt_log, knobs.search_log) {
+            (11, 10, 5) => go_swap!(11, 10, 5),
+            (12, 11, 5) => go_swap!(12, 11, 5),
+            (13, 12, 5) => go_swap!(13, 12, 5),
+            (14, 13, 5) => go_swap!(14, 13, 5),
+            (15, 14, 5) => go_swap!(15, 14, 5),
+            (16, 15, 5) => go_swap!(16, 15, 5),
+            (17, 16, 5) => go_swap!(17, 16, 5),
+            _ => {},
+        }
+    }
     // The stock Best rows' compile-time profiles: the row's hash log, ring,
     // search budget, knobs and zero window base are all const, so the fill's
     // hash shift and ring mask and the descent's reach, prune, store gate and
     // base arithmetic fold to literals. Non-zero bases (sliding windows and
-    // MT jobs), clamped windows, dictionary rows, the swap rows and the
-    // row-9 head keep the runtime profile below.
+    // MT jobs), clamped windows, dictionary rows, the unprofiled swap
+    // geometries and the row-9 head keep the runtime profile below.
     let profile = if win_base == 0
         && tree_mls == 5
         && knobs.mls == 5
@@ -409,6 +464,68 @@ fn block_lazy_profile<
     )
 }
 
+/// One small-src swap row profile instantiation: the swap row's clamped
+/// geometry folded like a stock row's profile, with the store gate off and
+/// the tree hash width fixed at 4. `win_base` is zero by the dispatcher's
+/// condition, so the profile takes it as a literal.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn block_lazy_swap_profile<
+    const HASH_LOG: u32,
+    const BT_LOG: u32,
+    const SEARCH_LOG: u32,
+    const LONG: bool,
+    const REPS: bool,
+>(
+    step: LazyStep,
+    win: &[u8],
+    block_start: u64,
+    block_end: u64,
+    max_window: u64,
+    ldm_seqs: &[LdmSeq],
+    table: &mut [u32],
+    bt: &mut [u32],
+    next_update: &mut u64,
+    lit_lens: &[u8; 256],
+    rep: &mut [u32; 3],
+    rep_pending: &mut u8,
+    literals: &mut Vec<u8>,
+    seqs: &mut Vec<SeqWord>,
+) -> bool {
+    let win_base = 0u64;
+    let block_end_idx = block_end as usize;
+    let mut finder: DubtFinder<'_, '_, 4, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true> =
+        DubtFinder {
+            win,
+            win_base,
+            block_end_idx,
+            max_window,
+            table,
+            table_log: HASH_LOG,
+            bt,
+            bt_mask: (1usize << BT_LOG) - 1,
+            next_update,
+            nb_compares: 1usize << SEARCH_LOG,
+            min_match: 4,
+            sufficient_len: 32,
+        };
+    block_lazy_segments::<4, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true>(
+        false,
+        step,
+        &mut finder,
+        lit_lens,
+        ldm_seqs,
+        block_start,
+        block_end,
+        win,
+        win_base,
+        rep,
+        rep_pending,
+        literals,
+        seqs,
+    )
+}
+
 /// The block loop proper, monomorphized over the tree hash width, compare
 /// form, and the best-row const profile.
 #[allow(clippy::too_many_arguments)]
@@ -447,11 +564,6 @@ fn block_lazy_segments<
     literals: &mut Vec<u8>,
     seqs: &mut Vec<SeqWord>,
 ) -> bool {
-    let pays_gate = if STOCK {
-        true
-    } else {
-        pays_gate
-    };
     let mut lit_clamp = [0i32; 256];
     for (dst, &len) in lit_clamp.iter_mut().zip(lit_lens.iter()) {
         *dst = (len as i32).min(6);
@@ -856,6 +968,94 @@ mod tests {
     fn last_match_len(seqs: &[SeqWord]) -> u32 {
         let last = seqs.last().expect("the fixture must emit a sequence");
         decode_packed(last.codes, last.add).1
+    }
+
+    /// The small-src swap profile must match the runtime profile bit for bit:
+    /// the profile only folds the swap row's clamp geometry into constants.
+    #[test]
+    fn swap_profile_matches_runtime_path() {
+        const TABLE_LOG: u32 = 17;
+        const SWAP_BT_LOG: u32 = 16;
+        let mut win = alloc::vec![0u8; 16 * 1024];
+        let mut x = 0x0123_4567_89ab_cdefu64;
+        for b in &mut win {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = b'a' + ((x >> 33) % 69) as u8;
+        }
+        // Seed repeated spans so the tree, rep probes and lazy path fire.
+        for offset in [2000usize, 5000, 9000] {
+            let (src, dst) = win.split_at_mut(offset);
+            dst[..1024].copy_from_slice(&src[..1024]);
+        }
+        let profile = OptKnobs {
+            search_log: 5,
+            sufficient_len: 32,
+            min_match: 4,
+            mls: 5,
+            insert_log: 5,
+            bt_log: SWAP_BT_LOG,
+            hash3_log: 0,
+            ultra: false,
+            pays_gate: false,
+        };
+        // `knobs.mls` only selects the profile; the block scan hashes at
+        // `tree_mls`, so a different value forces the runtime path over the
+        // same geometry without moving any scan behavior.
+        let runtime = OptKnobs { mls: 6, ..profile };
+        let run = |knobs: &OptKnobs, long_compare: bool, full_reps: bool| {
+            let mut table = alloc::vec![0u32; 1 << TABLE_LOG];
+            let mut bt = alloc::vec![0u32; 2 << SWAP_BT_LOG];
+            let mut next_update = 0u64;
+            let mut scratch = LazyScratch::new();
+            let lit_lens = [4u8; 256];
+            let mut rep = [1u32, 4, 8];
+            let mut rep_pending = 0u8;
+            let mut literals = Vec::new();
+            let mut seqs = Vec::new();
+            run_block_lazy(
+                knobs,
+                4,
+                LazyStep::Dense,
+                long_compare,
+                full_reps,
+                &win,
+                0,
+                0,
+                win.len() as u64,
+                1u64 << SWAP_BT_LOG,
+                &[],
+                &mut table,
+                &mut bt,
+                &mut next_update,
+                &mut scratch,
+                &lit_lens,
+                &mut rep,
+                &mut rep_pending,
+                &mut literals,
+                &mut seqs,
+            );
+            (
+                next_update,
+                literals,
+                seqs.iter()
+                    .map(|s| (s.codes, s.add, s.add_nb))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (long_compare, full_reps) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let a = run(&profile, long_compare, full_reps);
+            let b = run(&runtime, long_compare, full_reps);
+            assert!(!a.2.is_empty(), "fixture emits sequences");
+            assert_eq!(
+                a, b,
+                "swap profile diverged from the runtime path (long={long_compare} \
+                 reps={full_reps})"
+            );
+        }
     }
 
     /// The long-emitted-match fill skip applies at produced length strictly

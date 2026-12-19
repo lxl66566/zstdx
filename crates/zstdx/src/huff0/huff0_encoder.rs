@@ -302,6 +302,96 @@ pub(crate) fn write_weights_desc_scratch(
     write_weights_desc_from(weights, fse, &mut scratch.desc, &mut scratch.desc_fse);
 }
 
+/// Lower bound on the serialized length [`write_weights_desc_scratch`]
+/// produces for the plan in `scratch` (`n` counts, `n - 1` wire weights),
+/// for 4 to 128 weights where both the raw and FSE forms are possible. The
+/// raw form's length is exact when the FSE form is skipped; otherwise the
+/// bound charges the exact serialized FSE table description and each stepped
+/// symbol's minimum transition width (`acc_log` for a one-state symbol,
+/// `acc_log - ceil(log2 prob))` otherwise) plus both final states and the
+/// end marker. The last two weights seed the initial states and emit no
+/// transition word. A hash-collision-free table never makes a symbol
+/// cheaper than its normalized probability's ceil width, so the bound never
+/// exceeds the real description length.
+#[cold]
+#[inline(never)]
+pub(crate) fn desc_length_floor(n: usize, scratch: &mut HuffScratch) -> usize {
+    let m = n - 1;
+    debug_assert!((4..=128).contains(&m));
+    let last_two = [scratch.weights[m - 2], scratch.weights[m - 1]];
+    // Copy the wire weights out of the scratch borrow so the same call can
+    // reuse `desc_fse` for the exact FSE table-description byte count.
+    let mut weights = [0u8; 128];
+    weights[..m].copy_from_slice(&scratch.weights[..m]);
+    desc_len_floor_from_weights(&weights[..m], last_two, &mut scratch.desc_fse)
+}
+
+#[inline(always)]
+fn desc_len_floor_from_weights(weights: &[u8], last_two: [u8; 2], desc_fse: &mut Vec<u8>) -> usize {
+    let m = weights.len();
+    let raw_len = 1 + m.div_ceil(2);
+    let mut counts = [0u32; MAX_CODE_LENGTH + 1];
+    for &w in weights {
+        counts[w as usize] += 1;
+    }
+    let mut max_w = 0usize;
+    let mut max_count = 0u32;
+    for (w, &c) in counts.iter().enumerate() {
+        if c != 0 {
+            max_w = w;
+        }
+        if c > max_count {
+            max_count = c;
+        }
+    }
+    // Both pre-checks that send the serialized form to raw 4-bit weights.
+    if max_count == m as u32 || max_count <= 1 {
+        return raw_len;
+    }
+    let table_log = fse_encoder::optimal_table_log(6, m, max_w);
+    let mut norm = [0i32; MAX_CODE_LENGTH + 1];
+    if !fse_encoder::normalize_count(&mut norm, table_log, &counts, m, max_w, false) {
+        return raw_len;
+    }
+    let acc_log = u32::from(table_log);
+    let mut bits_lb = 0u64;
+    for (w, &c) in counts[..=max_w].iter().enumerate() {
+        if c != 0 {
+            bits_lb += u64::from(c) * min_nb_bits(norm[w], acc_log);
+        }
+    }
+    for w in last_two {
+        bits_lb -= min_nb_bits(norm[w as usize], acc_log);
+    }
+    bits_lb += 2 * u64::from(acc_log) + 1;
+    let stream_bytes = bits_lb.div_ceil(8) as usize;
+    // Exact table-description bytes from the real serializer.
+    desc_fse.clear();
+    {
+        let mut bits = BitWriter::from(&mut *desc_fse);
+        fse_encoder::write_ncount(&norm[..=max_w], table_log, &mut bits);
+        bits.flush();
+    }
+    let fse_floor = 1 + desc_fse.len() + stream_bytes;
+    // A failing FSE gate falls back to the raw form; both outcomes bound the
+    // real length from below.
+    fse_floor.min(raw_len)
+}
+
+/// Minimum bits one transition of a symbol with normalized count `prob`
+/// emits: one-state symbols (`prob == 1` with `use_low_prob == false`) always
+/// emit `acc_log` bits, wider symbols emit either `acc_log - ceil(log2 prob)`
+/// or one bit more.
+#[inline(always)]
+fn min_nb_bits(prob: i32, acc_log: u32) -> u64 {
+    if prob <= 1 {
+        return u64::from(acc_log);
+    }
+    let p = prob as u32;
+    let prob_log = 32 - (p - 1).leading_zeros();
+    u64::from(acc_log - prob_log)
+}
+
 /// Finish the candidate plan in `scratch` as an encoding table (its packed
 /// and aligned boxes come from the scratch pool).
 pub(crate) fn finish_table_from_scratch(n: usize, scratch: &mut HuffScratch) -> HuffmanTable {
@@ -1411,4 +1501,92 @@ fn wide_alphabet_table_desc_stays_fse_addressable() {
     table.write_weights_into(&mut wire);
     wire.pop(); // the decoder's weights lack the inferred last symbol
     assert_eq!(decoded.weights(), &wire[..]);
+}
+
+#[cfg(test)]
+mod desc_length_floor_tests {
+    use alloc::{vec, vec::Vec};
+
+    use super::*;
+
+    fn check_floor(weights: &[u8]) {
+        assert!((4..=128).contains(&weights.len()));
+        let last_two = [weights[weights.len() - 2], weights[weights.len() - 1]];
+        let mut floor_desc_fse = Vec::new();
+        let floor = desc_len_floor_from_weights(weights, last_two, &mut floor_desc_fse);
+        let mut desc = Vec::new();
+        let mut desc_fse = Vec::new();
+        write_weights_desc_from(
+            weights,
+            &mut fse_encoder::FseBuildScratch::default(),
+            &mut desc,
+            &mut desc_fse,
+        );
+        assert!(
+            floor <= desc.len(),
+            "floor {floor} exceeds serialized {} for m={} weights={weights:?}",
+            desc.len(),
+            weights.len()
+        );
+        assert!(floor >= 1);
+    }
+
+    #[test]
+    fn floor_never_exceeds_serialized_description() {
+        for m in [4usize, 5, 6, 7, 8, 12, 32, 57, 63, 64, 99, 125, 128] {
+            // Uniform and single-value streams.
+            check_floor(&vec![0u8; m]);
+            check_floor(&vec![2u8; m]);
+            check_floor(
+                &(0..m as u8)
+                    .map(|i| i % (MAX_CODE_LENGTH + 1) as u8)
+                    .collect::<Vec<_>>(),
+            );
+            // Skewed zero-dominant streams like literal alphabets.
+            let mut weights: Vec<u8> = vec![0; m * 9 / 10];
+            let rest = m - weights.len();
+            for k in 0..rest {
+                weights.push((k % MAX_CODE_LENGTH + 1) as u8);
+            }
+            weights.rotate_left(3 % m);
+            check_floor(&weights);
+            // Deterministic pseudo-random weight streams.
+            let mut state = 0x1234_5678_9abc_def0u64 ^ m as u64;
+            for round in 0..24 {
+                let mut weights = Vec::with_capacity(m);
+                let span = (round % (MAX_CODE_LENGTH + 1)) as u64 + 1;
+                for _ in 0..m {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    weights.push((state % span) as u8);
+                }
+                check_floor(&weights);
+            }
+        }
+    }
+
+    #[test]
+    fn floor_keeps_raw_fallback_exact() {
+        // All-equal and all-distinct streams skip the FSE form: the floor is
+        // the raw 4-bit length.
+        let mut raw = Vec::new();
+        let mut fse = fse_encoder::FseBuildScratch::default();
+        let mut desc = Vec::new();
+        let mut desc_fse = Vec::new();
+        write_weights_desc_from(&[1u8; 9], &mut fse, &mut desc, &mut desc_fse);
+        raw.push(desc.len());
+        let mut floor_desc_fse = Vec::new();
+        assert_eq!(
+            desc_len_floor_from_weights(&[1u8; 9], [1, 1], &mut floor_desc_fse),
+            raw[0]
+        );
+        let distinct: Vec<u8> = (0..12).collect();
+        write_weights_desc_from(&distinct, &mut fse, &mut desc, &mut desc_fse);
+        let last_two = [distinct[10], distinct[11]];
+        assert_eq!(
+            desc_len_floor_from_weights(&distinct, last_two, &mut floor_desc_fse),
+            desc.len()
+        );
+    }
 }

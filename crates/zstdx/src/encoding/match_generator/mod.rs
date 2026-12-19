@@ -4500,7 +4500,7 @@ impl MatchGeneratorDriver {
             self.ldm_dead = false;
             self.ldm_canary = 0;
             let gated = matches!(self.params.strategy, Strategy::Opt(_) | Strategy::BtLazy(_))
-                && sampled_distinct(data, 0, data.len()) < LDM_SYMS_MIN;
+                && sampled_distinct(data, 0, data.len(), LDM_SYMS_MIN) < LDM_SYMS_MIN;
             if data.len() >= super::ldm::MIN_MATCH_LENGTH && !gated {
                 #[cfg(feature = "job_trace")]
                 let trace_ldm = std::time::Instant::now();
@@ -6557,7 +6557,7 @@ impl MatchGeneratorDriver {
         // The window holds the committed block, so the cursor pairs cannot
         // wrap.
         let end = (self.block_end - self.win_base) as usize;
-        if sampled_distinct(win, 0, end) < LDM_SYMS_MIN {
+        if sampled_distinct(win, 0, end, LDM_SYMS_MIN) < LDM_SYMS_MIN {
             // Park, don't drop: the pooled state re-arms the same window
             // next frame, and the re-allocation churned megabytes on
             // low-alphabet shapes (the zeros regression's residue).

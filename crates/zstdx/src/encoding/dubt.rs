@@ -304,13 +304,13 @@ impl Admit {
 /// nothing at ll0-1. The dead form compiles the rep loop's bound to one,
 /// leaving every other path of this body source-identical.
 ///
-/// The remaining const parameters carry the stock Best-row profiles: a
+/// The remaining const parameters carry the compile-time profile rows: a
 /// non-zero `HASH_LOG`, `BT_LOG` or `SEARCH_LOG` folds the corresponding
-/// runtime field to a literal, and `STOCK` folds `min_match` to 4,
-/// `sufficient_len` to 32 and the store gate on. `ZERO_BASE` folds
-/// `win_base` to zero. The 0 / false values are the runtime sentinels; the
-/// dispatcher verifies every profile field against the block parameters, and
-/// the stock rows' search domain equals `1 << bt_log`.
+/// runtime field to a literal, and `STOCK` folds `min_match` to 4 and
+/// `sufficient_len` to 32. `ZERO_BASE` folds `win_base` to zero. The 0 /
+/// false values are the runtime sentinels; the dispatcher verifies every
+/// profile field against the block parameters, and a profiled row's search
+/// domain equals `1 << bt_log`.
 pub(crate) struct DubtFinder<
     'a,
     'b,

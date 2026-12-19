@@ -4,6 +4,10 @@
 
 use super::*;
 
+/// The fast row's hash-table geometry: attached dictionary frames whose
+/// seeded head table carries this log fold the hash shift to an immediate.
+const FAST_ROW_HASH_LOG: u32 = HASH_LOG;
+
 impl MatchGeneratorDriver {
     /// The single-probe `fast` strategy loop (level [`Level::Fastest`]).
     ///
@@ -30,6 +34,23 @@ impl MatchGeneratorDriver {
         literals: &mut Vec<u8>,
         seqs: &mut Vec<SeqWord>,
     ) {
+        // Attached dictionary frames take the constant-log body when the
+        // dictionary fill's head table matches the row geometry (H15),
+        // folding the 5-byte hash shifts to immediates; clamped-window
+        // shapes keep the runtime-log body.
+        if ATTACH && !DENSE && !LDM && HASH_LOG == RUNTIME_LOG {
+            let table_log = self.tables.head_len().trailing_zeros();
+            if table_log == FAST_ROW_HASH_LOG && self.params.hash_log == FAST_ROW_HASH_LOG {
+                return self.start_matching_fast::<
+                    RAMPED,
+                    DENSE,
+                    FAST_ROW_HASH_LOG,
+                    SMALL_WIDE,
+                    LDM,
+                    ATTACH,
+                >(literals, seqs);
+            }
+        }
         // Hot state lives in locals for the whole loop: the emit helpers
         // used to take `&mut self`, which forced a reload of every cursor
         // from memory after each match.
@@ -480,8 +501,8 @@ impl MatchGeneratorDriver {
                                     ml += back;
                                     #[cfg(feature = "scan_census")]
                                     census::add(census::Ev::BackBytes, back as u64);
-                                    anchor = emit.emit::<ATTACH>(win, anchor, start, ml, 1, &mut rep, tag);
-                                    pos = emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag);
+                                    anchor = emit.emit::<ATTACH, HASH_LOG>(win, anchor, start, ml, 1, &mut rep, tag);
+                                    pos = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag);
                                     // The chain's matches advance the cursor too.
                                     anchor = pos;
                                     miss_count = 0;
@@ -541,14 +562,14 @@ impl MatchGeneratorDriver {
                             #[cfg(feature = "scan_census")]
                             census::add(census::Ev::SeedEmit, 1);
                             let of_value = (start - ci + 3) as u32;
-                            anchor = emit.emit::<ATTACH>(win, anchor, start, ml, of_value, &mut rep, tag);
+                            anchor = emit.emit::<ATTACH, HASH_LOG>(win, anchor, start, ml, of_value, &mut rep, tag);
                             rep_pending = rep_pending.saturating_sub(1);
                             seed_hits += 1;
                             if seed_hits >= SEED_MATCHES {
                                 seed_offset = 0;
                             }
                             pos = if rep_pending == 0 {
-                                emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag)
+                                emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag)
                             } else {
                                 anchor
                             };
@@ -659,7 +680,7 @@ impl MatchGeneratorDriver {
                                 #[cfg(feature = "scan_census")]
                                 census::add(census::Ev::HashEmit0, 1);
                                 let of_value = (start - cand0 + 3) as u32;
-                                anchor = emit.emit::<ATTACH>(win, anchor, start, ml, of_value, &mut rep, tag);
+                                anchor = emit.emit::<ATTACH, HASH_LOG>(win, anchor, start, ml, of_value, &mut rep, tag);
                                 // A literal offset shifts the decoder's history
                                 // one slot down; after the third one a job-start
                                 // gate has fully converged and repcode use is
@@ -667,13 +688,13 @@ impl MatchGeneratorDriver {
                                 if $gated {
                                     rep_pending = rep_pending.saturating_sub(1);
                                     pos = if rep_pending == 0 {
-                                        emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag)
+                                        emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag)
                                     } else {
                                         anchor
                                     };
                                 } else {
                                     pos =
-                                        emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag);
+                                        emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag);
                                 }
                                 anchor = pos;
                                 miss_count = 0;
@@ -726,8 +747,8 @@ impl MatchGeneratorDriver {
                         ml += back;
                         #[cfg(feature = "scan_census")]
                         census::add(census::Ev::BackBytes, back as u64);
-                        anchor = emit.emit::<ATTACH>(win, anchor, start, ml, 1, &mut rep, tag);
-                        pos = emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag);
+                        anchor = emit.emit::<ATTACH, HASH_LOG>(win, anchor, start, ml, 1, &mut rep, tag);
+                        pos = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag);
                         anchor = pos;
                         miss_count = 0;
                         continue $restart;
@@ -779,7 +800,7 @@ impl MatchGeneratorDriver {
                             #[cfg(feature = "scan_census")]
                             census::add(census::Ev::HashEmit1, 1);
                             let of_value = (start - cand1 + 3) as u32;
-                            anchor = emit.emit::<ATTACH>(win, anchor, start, ml, of_value, &mut rep, tag);
+                            anchor = emit.emit::<ATTACH, HASH_LOG>(win, anchor, start, ml, of_value, &mut rep, tag);
                             // A literal offset shifts the decoder's history
                             // one slot down; after the third one a job-start
                             // gate has fully converged and repcode use is
@@ -787,12 +808,12 @@ impl MatchGeneratorDriver {
                             if $gated {
                                 rep_pending = rep_pending.saturating_sub(1);
                                 pos = if rep_pending == 0 {
-                                    emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag)
+                                    emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag)
                                 } else {
                                     anchor
                                 };
                             } else {
-                                pos = emit.rep1_chain::<RAMPED, ATTACH>(win, None, anchor, end, &mut rep, ramp, tag);
+                                pos = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(win, None, anchor, end, &mut rep, ramp, tag);
                             }
                             anchor = pos;
                             miss_count = 0;
@@ -867,7 +888,7 @@ impl MatchGeneratorDriver {
                 scan_fast!('restart, false, LDM, true);
             }
             if end >= hash_read && pos == limit {
-                fast_scan_tail::<RAMPED, DENSE, SMALL_WIDE, LDM, ATTACH>(
+                fast_scan_tail::<RAMPED, DENSE, HASH_LOG, SMALL_WIDE, LDM, ATTACH>(
                     win,
                     win_base,
                     end,
@@ -941,8 +962,15 @@ impl MatchGeneratorDriver {
                 start -= 1;
                 ml += 1;
             }
-            anchor =
-                emit.emit::<ATTACH>(win, anchor, start, ml, seq.offset.get() + 3, &mut rep, tag);
+            anchor = emit.emit::<ATTACH, HASH_LOG>(
+                win,
+                anchor,
+                start,
+                ml,
+                seq.offset.get() + 3,
+                &mut rep,
+                tag,
+            );
             self.ldm_won = true;
             // A wholesale emission is a literal-offset sequence: the
             // job-start rep gate counts it.
@@ -958,8 +986,9 @@ impl MatchGeneratorDriver {
                 .map_or(block_end, |s| s.split - shift);
             let mut cursor = anchor;
             if rep_pending == 0 {
-                cursor = emit
-                    .rep1_chain::<RAMPED, ATTACH>(win, None, anchor, bound, &mut rep, ramp, tag);
+                cursor = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(
+                    win, None, anchor, bound, &mut rep, ramp, tag,
+                );
             }
             while self.ldm_i < self.ldm_seqs.len() && self.ldm_seqs[self.ldm_i].split < cursor {
                 self.ldm_i += 1;
@@ -1022,6 +1051,7 @@ impl MatchGeneratorDriver {
 fn fast_scan_tail<
     const RAMPED: bool,
     const DENSE: bool,
+    const HASH_LOG: u32,
     const SMALL_WIDE: bool,
     const LDM: bool,
     const ATTACH: bool,
@@ -1044,6 +1074,11 @@ fn fast_scan_tail<
 ) {
     let hash_read = HASH_READ as u64;
     debug_assert_eq!(*pos + hash_read, end);
+    let hash_log = if HASH_LOG == RUNTIME_LOG {
+        hash_log
+    } else {
+        HASH_LOG
+    };
     let idx0 = (*pos - win_base) as usize;
     let v0 = read8(win, idx0);
     let h0 = hash5_log(v0, hash_log);
@@ -1084,8 +1119,10 @@ fn fast_scan_tail<
                 );
                 let start = pidx - back;
                 let ml = ml + back;
-                *anchor = emit.emit::<ATTACH>(win, *anchor, start, ml, 1, rep, tag);
-                *pos = emit.rep1_chain::<RAMPED, ATTACH>(win, None, *anchor, end, rep, ramp, tag);
+                *anchor = emit.emit::<ATTACH, HASH_LOG>(win, *anchor, start, ml, 1, rep, tag);
+                *pos = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(
+                    win, None, *anchor, end, rep, ramp, tag,
+                );
                 *anchor = *pos;
                 *miss_count = 0;
                 return;
@@ -1146,8 +1183,11 @@ fn fast_scan_tail<
                 || pays_for_offset_lit(win, start, ml, cand0, false, lit_lens);
             if bar_ok {
                 let of_value = (start - cand0 + 3) as u32;
-                *anchor = emit.emit::<ATTACH>(win, *anchor, start, ml, of_value, rep, tag);
-                *pos = emit.rep1_chain::<RAMPED, ATTACH>(win, None, *anchor, end, rep, ramp, tag);
+                *anchor =
+                    emit.emit::<ATTACH, HASH_LOG>(win, *anchor, start, ml, of_value, rep, tag);
+                *pos = emit.rep1_chain::<RAMPED, ATTACH, HASH_LOG>(
+                    win, None, *anchor, end, rep, ramp, tag,
+                );
                 *anchor = *pos;
                 *miss_count = 0;
                 return;

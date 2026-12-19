@@ -60,6 +60,10 @@ Widening the landed post-parse splitter past its `Strategy::Opt` gate was priced
 
 Scanning uniformly, rolling back and rescanning cost text 8%: 47% of bytes are long runs at block starts and rollback re-hashing doubles the cost. The correct semantics are absorb and continue.
 
+### Small-wide fast const-log reroll (R158 lane M)
+
+A const hash-log 15 instantiation of `start_matching_fast`'s small-src wide plain body, selected on the 32-128 KiB clamped row log, was built on base `fe165907` and measured against the saved base binary on pinned core 16 with eight interleaved rounds. Text-64K l1 read 145.3 to 146.6 us (+1.16% median, +0.52% mean), while the untouched json-64K l1 control read -1.38% and text-1K l1 +0.42% from layout. The runtime-log body has no measured shift cost at this cell; refused.
+
 ### AVX-512 insertion loop
 
 AVX-512 `vpmullq` vectorization of the 16-or-fewer full-density insertion loop ran 2.2x faster in the hash microbenchmark with no full-loop gain because random store throughput into the 256 KB table is the store floor. Re-confirmed on 2026-09-11 on outlined `insert_covered` with `vpermb` 16 B load, 8 lanes, `vpmullq`, a stack spill and 8 scalar stores: `+3.4%` instructions against scalar. A leaner `srlv`-built-lane variant (2 u64 loads, `vpsrlvq`, `vpandq`, `vpmullq`, scalar stores) cost `+3.6%` Ir and moved json.fastest wall 532 to 504 MiB/s. With at most 2 batches per call and ml at most 16, the dependent vector chain never amortizes. Do not retry.
@@ -71,6 +75,10 @@ Wider lanes, u64-load extracts or deeper unroll for exact gate-histogram binning
 ### Dfast attached dictionary probe preloads (R158 lane A)
 
 The R157 lane H WIP preloaded the attached dfast dictionary long and short entries (`dict_l0`, `dict_s0`, `dict_l1`) ahead of the repcode and hash probes so the read-only dictionary fallback read overlapped their latency. Pinned-core 16 position-balanced cross-binary A/B, eight interleaved rounds on the 110 KiB formatted dictionary fixture, base `fdf63134`: json 1K L1 +2.6%, json 1K L3 +4.6%, json 4K L1 +0.1%, json 4K L3 +6.1%, text 1K L1 +0.7%, text 1K L3 +5.2%, text 4K L1 +0.1%, text 4K L3 +7.5% (base medians 2.48 to 7.84 us, frame bytes identical). The unconditional dictionary loads add work on live payload slots and the overlap does not pay; refused.
+
+### Fast attached covered-fill prefill skip (R158 lane H)
+
+The attached fast covered fill re-indexes the probed pair's positions that the scan stored just before the probe. Skipping that leading prefix (`prefill` 1 or 2 in dense spans, with the final duplicate store dropped) was built and byte-verified. `perf record` on json 4 KiB level 1 moved the fill function from 16.9% to 15.1% of cycles while the scan rose from 35.9% to 39.5% and total cycles moved from 2.196G to 2.245G. Pinned-core 16 position-balanced cross-binary A/B, eight interleaved rounds on the 110 KiB formatted dictionary fixture, base `dictprobe-cand` (constant-log attach, no prefill) to the prefill build: json 1K L1 2515 to 2531 ns (+1.4% median, +0.8% mean), json 4K L1 7006 to 7162 (+2.1%, +2.1%), text 1K L1 3600 to 3627 (+1.6%, +0.9%), text 4K L1 7254 to 7402 (+2.4%, +3.8%), frame bytes identical. The prefill branch inlined into every scan emit site costs more than the saved stores; refused.
 
 ## Sequence encoding and table selection
 

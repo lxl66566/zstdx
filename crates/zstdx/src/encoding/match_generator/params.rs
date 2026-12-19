@@ -371,16 +371,28 @@ pub(super) enum LdmFill {
 /// Strided distinct-byte count over `win[start..end]`, the incompressibility
 /// gate's sampling idiom: ~2048 samples read a 128-symbol alphabet to ~100,
 /// a 256-symbol one to ~247 — both margins around [`LDM_SYMS_MIN`] are wide.
-pub(super) fn sampled_distinct(win: &[u8], start: usize, end: usize) -> u32 {
+/// Stops once `limit` distinct bytes are counted and returns `limit`, so
+/// threshold comparisons stay exact while wide heads exit early.
+pub(super) fn sampled_distinct(win: &[u8], start: usize, end: usize, limit: u32) -> u32 {
     let stride = ((end - start) >> 11) | 1;
     let mut bitmap = [0u64; 4];
     let mut i = start;
     while i < end {
-        let b = win[i] as usize;
-        bitmap[b >> 6] |= 1 << (b & 63);
-        i += stride;
+        let block_end = i.saturating_add(stride * 64).min(end);
+        while i < block_end {
+            let b = win[i] as usize;
+            bitmap[b >> 6] |= 1 << (b & 63);
+            i += stride;
+        }
+        if bitmap.iter().map(|w| w.count_ones()).sum::<u32>() >= limit {
+            return limit;
+        }
     }
-    bitmap.iter().map(|w| w.count_ones()).sum()
+    bitmap
+        .iter()
+        .map(|w| w.count_ones())
+        .sum::<u32>()
+        .min(limit)
 }
 
 /// The bulk-mt prefix-LDM engagement screen over the frame's first block:
@@ -393,7 +405,7 @@ pub(super) fn sampled_distinct(win: &[u8], start: usize, end: usize) -> u32 {
 /// pass is not bought for frames whose blocks go raw.
 #[cfg(feature = "std")]
 pub(crate) fn ldm_head_parses(head: &[u8]) -> bool {
-    if sampled_distinct(head, 0, head.len()) < LDM_SYMS_MIN {
+    if sampled_distinct(head, 0, head.len(), LDM_SYMS_MIN) < LDM_SYMS_MIN {
         return false;
     }
     let stride = (head.len() >> 11) | 1;
@@ -804,7 +816,7 @@ const SMALL_SRC_SWAP_SYMS: u32 = 48;
 /// Whether a frame head's sampled alphabet clears the btlazy swap's bar
 /// (see [`SmallSrcRow`]). A pure function of the head bytes.
 pub(crate) fn small_src_btlazy_head(head: &[u8]) -> bool {
-    sampled_distinct(head, 0, head.len()) >= SMALL_SRC_SWAP_SYMS
+    sampled_distinct(head, 0, head.len(), SMALL_SRC_SWAP_SYMS) >= SMALL_SRC_SWAP_SYMS
 }
 
 /// The row band's per-frame attempts diet (rows 5-12): the tagged row
@@ -847,7 +859,7 @@ const ROW_ATTEMPTS_LIGHT_SYMS: u32 = 48;
 /// Whether a frame head's sampled alphabet takes [`RowAttempts::Light`]
 /// (see [`RowAttempts`]). A pure function of the head bytes.
 pub(crate) fn row_attempts_light(head: &[u8]) -> bool {
-    sampled_distinct(head, 0, head.len()) < ROW_ATTEMPTS_LIGHT_SYMS
+    sampled_distinct(head, 0, head.len(), ROW_ATTEMPTS_LIGHT_SYMS) < ROW_ATTEMPTS_LIGHT_SYMS
 }
 
 /// The deep ladder rows' (16-22) narrow-alphabet effort class, decided by
@@ -889,7 +901,7 @@ const DEEP_NARROW_SYMS: u32 = 24;
 /// Whether a frame head's sampled alphabet takes [`DeepEffort::Narrow`]
 /// (see [`DeepEffort`]). A pure function of the head bytes.
 pub(crate) fn deep_narrow_head(head: &[u8]) -> bool {
-    sampled_distinct(head, 0, head.len()) < DEEP_NARROW_SYMS
+    sampled_distinct(head, 0, head.len(), DEEP_NARROW_SYMS) < DEEP_NARROW_SYMS
 }
 
 /// The narrow arm's row (see [`DeepEffort`]): the balanced tier's chain row
@@ -1030,7 +1042,7 @@ const BT_DOMAIN_NEAR_SYMS: u32 = 48;
 /// own 8 KiB sample span whatever longer head the caller holds.
 pub(crate) fn bt_domain_near(head: &[u8]) -> bool {
     let span = head.len().min(BT_DOMAIN_HEAD_SPAN);
-    sampled_distinct(head, 0, span) < BT_DOMAIN_NEAR_SYMS
+    sampled_distinct(head, 0, span, BT_DOMAIN_NEAR_SYMS) < BT_DOMAIN_NEAR_SYMS
 }
 
 /// The dense-class scan's sample span: the first block's worth of head
@@ -1201,7 +1213,7 @@ fn ldm_serves_far(
             },
         };
     let head = &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)];
-    live && sampled_distinct(head, 0, head.len()) >= LDM_SYMS_MIN
+    live && sampled_distinct(head, 0, head.len(), LDM_SYMS_MIN) >= LDM_SYMS_MIN
 }
 
 /// Whether a sparse wide head's body promotes its frame to the far
@@ -1360,7 +1372,7 @@ const BALANCED_ROW_HEAD_SYMS: u32 = 96;
 /// The frame head's storage verdict (see [`BalancedStore`]). A pure
 /// function of the head bytes.
 pub(crate) fn balanced_store(head: &[u8]) -> BalancedStore {
-    let syms = sampled_distinct(head, 0, head.len());
+    let syms = sampled_distinct(head, 0, head.len(), BALANCED_ROW_HEAD_SYMS);
     if syms >= BALANCED_ROW_HEAD_SYMS {
         BalancedStore::Row
     } else if syms >= BALANCED_ROW_SYMS {

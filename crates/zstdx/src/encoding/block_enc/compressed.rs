@@ -2414,11 +2414,54 @@ fn literal_desc_min(n: usize) -> usize {
     let weights = n.saturating_sub(1);
     if weights < 4 {
         1 + weights.div_ceil(2)
-    } else if n <= 128 {
+    } else if weights <= 128 {
         3
     } else {
         1
     }
+}
+/// Whether the previous Huffman table provably wins this block's literals,
+/// and the weight-stream description floor when one was computed (0 when the
+/// cheap bound or the raw-form skip decided without it). Outlined from
+/// [`compress_literals`] so the first-block and plain paths keep their shape.
+#[cold]
+#[inline(never)]
+fn literal_reuse_decision(
+    old_cost: usize,
+    new_cost: usize,
+    n: usize,
+    lit_len: usize,
+    huff: &mut huff0_encoder::HuffScratch,
+) -> (bool, usize) {
+    // The last symbol's weight is derived on the wire, so the serialized
+    // stream carries `weights_len = n - 1` weights: the raw 4-bit form is
+    // exactly `1 + ceil(weights_len / 2)` bytes, and the FSE form adds a
+    // length byte to a stream of at least two bytes; past 128 weights only
+    // the FSE form exists, where one byte is the safe floor.
+    let weights_len = n - 1;
+    let raw_desc_len = 1 + weights_len.div_ceil(2);
+    let desc_min = literal_desc_min(n);
+    if old_cost <= new_cost.saturating_add(desc_min) || lit_len <= desc_min + 12 {
+        return (true, 0);
+    }
+    // The two cheap clauses only cover three bytes. Larger alphabets whose
+    // previous table is close to the fresh cost get a weight-stream lower
+    // bound: it charges the exact FSE table description and each stepped
+    // symbol's minimum transition width, so it proves reuse without
+    // serializing the description. Skipped when the previous table loses by
+    // more than the raw form's length, where serialization runs anyway (the
+    // fresh table wins and its description goes on the wire).
+    if (64..=128).contains(&weights_len) {
+        let diff = old_cost.saturating_sub(new_cost);
+        if diff <= raw_desc_len || lit_len <= raw_desc_len + 12 {
+            let floor = huff0_encoder::desc_length_floor(n, huff);
+            if diff <= floor || lit_len <= floor + 12 {
+                return (true, floor);
+            }
+            return (false, floor);
+        }
+    }
+    (false, 0)
 }
 
 fn compress_literals(
@@ -2530,16 +2573,33 @@ fn compress_literals(
         Some(table) if encodable => Some(table.estimate_compressed_size(&counts[..=max_symbol])),
         _ => None,
     };
-    let desc_min = literal_desc_min(n);
-    let reuse_proven = old_cost.is_some_and(|old_cost| {
-        old_cost <= new_cost.saturating_add(desc_min) || literals.len() <= desc_min + 12
-    });
+    let (reuse_proven, floor_bound) = match old_cost {
+        Some(old_cost) => literal_reuse_decision(old_cost, new_cost, n, literals.len(), huff),
+        None => (false, 0),
+    };
     let (desc_len, full_decision) = if reuse_proven {
+        #[cfg(debug_assertions)]
+        if floor_bound != 0 {
+            huff0_encoder::write_weights_desc_scratch(n, fse, huff);
+            debug_assert!(huff.desc.len() >= floor_bound);
+        }
         (0, false)
     } else {
         huff0_encoder::write_weights_desc_scratch(n, fse, huff);
         let desc_len = huff.desc.len();
-        debug_assert!(desc_len >= desc_min);
+        #[cfg(debug_assertions)]
+        {
+            let weights_len = n - 1;
+            let desc_min = if weights_len < 4 {
+                1 + weights_len.div_ceil(2)
+            } else if weights_len <= 128 {
+                3
+            } else {
+                1
+            };
+            debug_assert!(desc_len >= desc_min);
+            debug_assert!(floor_bound == 0 || desc_len >= floor_bound);
+        }
         (desc_len, true)
     };
 
