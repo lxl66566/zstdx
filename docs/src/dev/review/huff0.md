@@ -26,7 +26,7 @@ The loop that skips zero bits and then consumes one was open-coded five times: i
 
 ### X2 table build
 
-The X2 table build is a line-by-line port of `HUF_readDTableX2_wksp` and `HUF_fillDTableX2`. It uses `rescale = targetLog-tableLog-1` and `scaleLog = nbBitsBaseline-targetLog`. It clamps `minWeight` to 1 and fills a single symbol across the span below `rankVal[minWeight]`. Level-2 spans use `1 << (targetLog - totalBits)` at `start + rankVal[w2]`, with a single-symbol else branch. The `eligible_slots` 80% cutoff is a documented zstdx-specific perf gate and is not part of the format.
+The X2 table build is a line-by-line port of `HUF_readDTableX2_wksp` and `HUF_fillDTableX2`. It uses `rescale = targetLog-tableLog-1` and `scaleLog = nbBitsBaseline-targetLog`. It clamps `minWeight` to 1 and fills a single symbol across the span below `rankVal[minWeight]`. Level-2 spans use `1 << (targetLog - totalBits)` at `start + rankVal[w2]`, with a single-symbol else branch. The `eligible_slots` 80% cutoff was a zstdx-specific perf gate and is not part of the format; R152 removed it, so `build_x2_table` builds the table for every section the ratio cost model selects, matching libzstd.
 
 ### X1 table fill
 

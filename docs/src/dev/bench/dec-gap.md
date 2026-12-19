@@ -113,7 +113,7 @@ The X2 fill diet (2026-11-26, R123) took the chain's largest dietable share. `bu
 
 Gungraun against the pre-change baseline credits text −0.687/−0.350/−0.192 percent Ir at l1/l3/l9, dll l1 −0.262 with l3 and l9 exactly flat, own_fastest and own_balanced text −0.512/−0.400, skewed −0.03 to −0.09, and json +0.05 to +0.28 percent on cells the X2 path never touches (codegen drift, sub-gate). The locked interleaved wall A/B — position-balanced driver rounds, the base tree at 3b649be2 — moved textreal.zst1 bulk +1.68 percent and zst3 bulk +0.47/+0.49 percent across two independent runs, jsonreal +0.47 to +0.66 percent on both paths, with textreal.zst9 flat, the stream cells flat inside the ±0.8 percent noise band, and the text, json and skewed controls flat within ±1 percent. The locked matrix moved every textreal cell: bulk x0.977 to 0.975, 0.890 to 0.895, 0.888 to 0.897 and stream 0.985 to 0.982, 0.907 to 0.910, 0.907 to 0.912, with every control inside its recorded band.
 
-The X2-direct build (2026-11-26, R126) closed the chain's structural excess. `prepare_section_table` builds only the table the section decodes through, through `HuffmanTable::build_decoder_selected`: an X2-selected description builds the double-symbol table alone, skipping the X1 materialization exactly as `HUF_readDTableX2_wksp` does, and a pairing-rejected or X1-armed description builds the single-symbol table alone. The decode paths that read the X1 table regardless of the selection — the slow 4-stream fallback and the single-stream path, both through `HuffmanDecoder` — re-derive it lazily through `materialize_x1_table`, an idempotent rank fill over the retained `bits` and `bit_ranks`; on textreal every section passes the interleaved fast gate, so the lazy path never runs there. `reinit_from` copies `bit_ranks` so a pooled clone of an X2-built table can still materialize, and `build_decoder` keeps its two-table contract for the dictionary loader and the huff0 round-trips. The per-decode chain reads 7.28M to 3.87M at zst1 and 6.70M to 3.56M at zst3, both −47 percent, with the whole frame −1.50/−1.05/−0.24 percent Ir at zst1/zst3/zst9 bulk; the zst9 control stays near flat because 957 of its 996 sections are X1. Gungraun against the pre-change baseline credits text −0.861/−0.421/−0.235 percent Ir at l1/l3/l9, json −0.19 to −0.31, dll −0.03, skewed −0.02 to −0.07, with every non-text control inside 0.38 percent. The locked interleaved wall A/B moved textreal.zst1 bulk +1.28 percent and zst3 bulk +0.84 percent, and every X2-bearing control improved — text.zst3 stream +2.59, json.zst3 bulk +1.76, jsonreal bulk +1.19 — with the X2-poor cells flat inside overlapping noise bands and no cell regressed. The locked matrix moved every textreal cell again: bulk x0.975 to 0.956, x0.895 to 0.870 and x0.897 to 0.877 at zst1/zst3/zst9, stream x0.982 to 0.977, x0.910 to 0.900 and x0.912 to 0.906, and jsonreal.zst3 bulk crossed to x0.997, with the core controls inside their recorded bands.
+The X2-direct build (2026-11-26, R126) closed the chain's structural excess. `prepare_section_table` builds only the table the section decodes through, through `HuffmanTable::build_decoder_selected`: an X2-selected description builds the double-symbol table alone, skipping the X1 materialization exactly as `HUF_readDTableX2_wksp` does, and a pairing-rejected or X1-armed description builds the single-symbol table alone (the pairing gate was removed in R152, see "The R152 dll100.zst1 literal-loop selection cut"). The decode paths that read the X1 table regardless of the selection — the slow 4-stream fallback and the single-stream path, both through `HuffmanDecoder` — re-derive it lazily through `materialize_x1_table`, an idempotent rank fill over the retained `bits` and `bit_ranks`; on textreal every section passes the interleaved fast gate, so the lazy path never runs there. `reinit_from` copies `bit_ranks` so a pooled clone of an X2-built table can still materialize, and `build_decoder` keeps its two-table contract for the dictionary loader and the huff0 round-trips. The per-decode chain reads 7.28M to 3.87M at zst1 and 6.70M to 3.56M at zst3, both −47 percent, with the whole frame −1.50/−1.05/−0.24 percent Ir at zst1/zst3/zst9 bulk; the zst9 control stays near flat because 957 of its 996 sections are X1. Gungraun against the pre-change baseline credits text −0.861/−0.421/−0.235 percent Ir at l1/l3/l9, json −0.19 to −0.31, dll −0.03, skewed −0.02 to −0.07, with every non-text control inside 0.38 percent. The locked interleaved wall A/B moved textreal.zst1 bulk +1.28 percent and zst3 bulk +0.84 percent, and every X2-bearing control improved — text.zst3 stream +2.59, json.zst3 bulk +1.76, jsonreal bulk +1.19 — with the X2-poor cells flat inside overlapping noise bands and no cell regressed. The locked matrix moved every textreal cell again: bulk x0.975 to 0.956, x0.895 to 0.870 and x0.897 to 0.877 at zst1/zst3/zst9, stream x0.982 to 0.977, x0.910 to 0.900 and x0.912 to 0.906, and jsonreal.zst3 bulk crossed to x0.997, with the core controls inside their recorded bands.
 
 The band stays open as a cycle-side lead with one named Ir excess, tracked as todo 44: the widened two-pass FSE residue, 1.4x per table. The R130 diet below re-priced the same ratio on dll100 and cut every per-build rate; the residue that stays is per-slot Rust body volume rather than wide-table geometry.
 
@@ -563,6 +563,58 @@ The skewed corpus has 16-symbol alphabets whose weights are all equal, so every 
 | skewed.zst19 stream | 2732 | 3975 | +45.5% | 0.981 to 0.670 |
 
 skewed.zst9 moves 0.7% because its uniform literals are a few percent of the frame. The json and text controls stay within 0.6% on every cell, and both default and paranoid test suites pass with the generic fallback unchanged.
+
+## The R152 dll100.zst1 literal-loop selection cut
+
+The 2026-12-16 R152 lane 20 re-read the single-thread `dec-st` matrix after the R151 uniform-Huffman path, one 500 ms locked serial run over the core three shapes at zst1/3/9/19 and the real axes plus dll100 at zst1/3/9/19. Every core cell now leads: json reads x0.872 to 0.965, text x0.875 to 0.966 and skewed x0.597 to 0.849 over bulk and stream, the skewed cells carried by the uniform flat path and the rest by the accumulated table and copy rounds. The only cells at or above x1 on the base tree 8ef4d717 were the real axis's `jsonreal.zst1.stream` at x1.010 (0.987 bulk) and the dll100 level-1 pair:
+
+<!-- prettier-ignore -->
+| cell | bulk x | stream x |
+|---|---:|---:|
+| jsonreal.zst1 | 0.987 | 1.010 |
+| jsonreal.zst3 | 0.967 | 0.991 |
+| jsonreal.zst9 | 0.967 | 0.997 |
+| textreal.zst1 | 0.933 | 0.946 |
+| textreal.zst3 | 0.859 | 0.867 |
+| textreal.zst9 | 0.848 | 0.880 |
+| dll100.zst1 | 1.002 | 1.012 |
+| dll100.zst3 | 0.946 | 0.968 |
+| dll100.zst9 | 0.935 | 0.965 |
+| dll100.zst19 | 0.924 | 0.958 |
+
+The throwaway two-implementation driver (`dec-driver` rebuilt against this tree, `StreamingDecoder` at 64 KiB pulls against the zstd crate's `stream::read::Decoder`, five decodes a side, the matrix's own libzstd 1.6.0 gcc reference) puts `jsonreal.zst1.stream` at cycle and instruction parity, 58.83M against 58.85M cycles and 192.9M against 193.1M instructions per decode, so its matrix x1.010 is the cell's fixed construction and pull overhead, not a loop gap. The same driver prices `dll100.zst1.stream` at 1.830B against 1.805B cycles (x1.014), 6.179B against 6.059B instructions (x1.020), 540.4M against 459.6M branches (x1.176) and 18.03M against 16.90M branch misses (x1.067).
+
+The callgrind per-function 3-minus-1 diffs name the mechanism on `dll100.zst1.stream` (per decode; valgrind's memcpy counts inflate both sides' copy rows, so the hardware `perf stat` totals are the whole-frame reference here):
+
+<!-- prettier-ignore -->
+| component | ours | libzstd |
+|---|---:|---:|
+| literal X1 loop | 358.3M | 126.8M (asm loop `0x8bc80`) |
+| literal X2 loop | 39.5M | 222.0M (asm loop `0x8c0fd`) |
+| literal X2 finish/wrapper | 4.1M | 6.3M |
+| fused executor | 652.2M | 678.3M (normal plus split-lit-buffer) |
+| fused total, per decode | 1,394.4M | 1,390.7M |
+
+`perf record -F 4000 -e cycles:u` over 20 decodes gives the cycle split: our literal loops hold 29.45 percent of the frame (26.81 in the Rust X1 loop and 2.64 in the asm X2 loop) against the reference's 27.12 percent (25.72 in the two asm loops' raw-address bucket plus 1.40 in the X2 wrapper), a +9.6M cycle deficit on a frame whose whole deficit is 5M cycles. The loop counts overshoot because the table build's selection differs: a throwaway census on the same frame counts 1,146 compressed-literals sections, of which `select_x2_table`'s `HUF_selectDecoder` cost model selects X2 for 554 covering 29.4M literals; the extra 80% pairing gate inside `build_x2_table` then rejects 381 of those 554, covering 23.8M of the frame's 44.9M literal bytes, with eligible-slot fractions 0.55 to 0.79 (p10 0.59, p50 0.75, p90 0.79; 374 at tl=11, six at tl=10 and one at tl=9). Only 173 sections built an X2 table, while libzstd's `HUF_readDTableX2_wksp` builds one for all 554 selected sections. The gate was calibrated while the X2 loop was the Rust body; the asm X2 stretch changed that cost, and the rejected sections spent their cycles in the slower X1 body.
+
+The landed cut removes the 80% gate from `build_x2_table` and its test reference, leaving table selection wholly to `select_x2_table`, and `build_decoder_selected` now takes the X1 fill only when `use_x2` is false. Output is byte-identical by construction, the decoders and output addresses unchanged. On the same throwaway build, callgrind per decode reads 1,397.0M to 1,382.7M instructions, −14.3M or −1.0 percent: X1 loop −217.2M, X2 loop +189.5M, X2 finish +7.6M, `prepare_section_table` (with the inlined X2 build) +8.5M and `fill_decode_tables` −2.65M. Hardware `perf stat` reads 1.236B to 1.222B instructions per decode, −1.1 percent, over three decodes a side.
+
+The locked position-balanced `dec-st` A/B ran 16 alternating invocations, eight per side, at a 250 ms per-side budget and `--parallel 1` over json, text and skewed at every curated level, jsonreal and textreal at zst1/3/9 and dll100 at zst1/3, medians of the per-invocation MiB/s:
+
+<!-- prettier-ignore -->
+| cell | base | candidate | delta | base x | candidate x |
+|---|---:|---:|---:|---:|---:|
+| dll100.zst1 bulk | 1514.0 | 1548.5 | +2.28% | 1.000 | 0.981 |
+| dll100.zst1 stream | 1447.5 | 1477.0 | +2.04% | 1.014 | 0.996 |
+| dll100.zst3 bulk | 1765.5 | 1778.0 | +0.71% | 0.944 | 0.940 |
+| dll100.zst3 stream | 1678.0 | 1697.0 | +1.13% | 0.970 | 0.962 |
+| jsonreal.zst1 stream | 2881.0 | 2892.5 | +0.40% | 1.009 | 1.007 |
+| jsonreal.zst3 stream | 2892.5 | 2910.0 | +0.61% | 0.991 | 0.986 |
+| jsonreal.zst9 stream | 3153.5 | 3174.5 | +0.67% | 1.000 | 0.994 |
+
+Every other control cell stays inside ±1 percent: the largest moves are `skewed.zst19.stream` −0.98, `skewed.zst3.bulk` −0.82 and `json.zst19.bulk` −0.77 percent, with json, text and skewed at zst1/3/9/19 and the real bulk cells inside their noise. The four-invocation pre-run read the target at +2.66 percent bulk and +2.14 percent stream. The gates were byte-identical and clean: `parity` 0 hard divergences (804 oneshot-asymmetry, 374 block-cap), parity forced to both `ZSTDX_DEC_SIMD_TIER=scalar` and `=bmi2`, `tierdiff` over 32 corpus and big frames in 96 cells ALL OK, `mtcheck` over corpus and big ALL OK, corruption smoke 128 rounds on six frames, and the debug, no-default-features and paranoid test suites.
+
+The target cells cross from deficit to lead, x1.014 to x0.996 stream and x1.000 to x0.981 bulk, and the remaining open streaming deficit is `jsonreal.zst1.stream` at x1.007, whose named terms stay with the open `jsonreal-stream-wrap-instantiation` item. The candidate was measured as `/root/programs/fork/zstdx-targets/r152-decst/zstdx-bench-base` and `.../zstdx-bench-cand`, logs `ab-*.log`; the source diff is `.../r152-decst-x2-pairing-threshold.patch`.
 
 ## The per-block entropy table census
 

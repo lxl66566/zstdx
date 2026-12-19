@@ -36,7 +36,7 @@ Restart candidacy has two independent axes: literals, which rebuild, reuse or ig
 
 When a Compressed block selected X1, the x2 table was not cleared. A later Treeless block could pick up the stale table and go through X2, ending in `BitstreamReadMismatch`. The fix is `x2.clear()` at the top of `build_table_from_weights`.
 
-X2 selection also needs an 80% pairwise threshold, because text's tl=11 table is only 55% to 61% pairable, and lacking the threshold once cost 2.7%.
+X2 selection follows libzstd's ratio cost model; a per-table pairing gate is not part of it. An 80% pairwise threshold was carried while the X2 loop was the Rust body, because text's tl=11 table is only 55% to 61% pairable and lacking the threshold then cost 2.7%. The R152 lane 20 re-measurement removed it after the asm X2 loop landed: the low-pairing sections it rejected cost dll100.zst1 26.8 percent of decode cycles in the X1 loop, and building X2 for every cost-model-selected section moved dll100.zst1 bulk +2.28 and stream +2.04 percent with every control inside 1.2 percent.
 ## Four flat-streaming traps
 
 

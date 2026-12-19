@@ -198,11 +198,10 @@ impl HuffmanTable {
 
     /// Read the tree description and build only the decode table the section
     /// will decode through: the double-symbol X2 table when `use_x2` selects
-    /// it and the weight set pairs well enough for it, otherwise the
-    /// single-symbol X1 table. The X2 path skips the X1 materialization,
-    /// mirroring `HUF_readDTableX2_wksp`, which builds the double-symbol
-    /// table straight off the weights; the decode paths that read the X1
-    /// table re-derive it lazily through `materialize_x1_table`.
+    /// it, otherwise the single-symbol X1 table. The X2 path skips the X1
+    /// materialization, mirroring `HUF_readDTableX2_wksp`, which builds the
+    /// double-symbol table straight off the weights; the decode paths that
+    /// read the X1 table re-derive it lazily through `materialize_x1_table`.
     ///
     /// Returns the number of bytes read.
     pub(crate) fn build_decoder_selected(
@@ -217,9 +216,7 @@ impl HuffmanTable {
         if use_x2 {
             self.build_x2_table();
         }
-        // A weight set the X2 pairing threshold rejects falls back to the
-        // single-symbol table, so the table actually present decides.
-        if self.x2.is_empty() {
+        if !use_x2 {
             self.fill_decode_tables();
         }
         Ok(bytes_used)
@@ -697,9 +694,7 @@ impl HuffmanTable {
     /// lookup (level 2), consuming the summed bit count.
     ///
     /// Must be called after `build_table_from_weights`: the rank statistics
-    /// come off the `bit_ranks` that call filled. A weight set the pairing
-    /// threshold rejects clears the X2 table, and the caller falls back to
-    /// the single-symbol table.
+    /// come off the `bit_ranks` that call filled.
     // The rank walks index by `n`, `w` and `s`, and the iterator forms
     // re-roll this per-block rebuild's codegen: the census feeds `n` and
     // `w` into the arithmetic beside the lookup.
@@ -730,25 +725,6 @@ impl HuffmanTable {
         let min_bits = nb_bits_baseline - max_w as i32; // shortest code length
         let scale_log = nb_bits_baseline - TARGET_LOG; // ≤ 0
         let rescale = TARGET_LOG - tl - 1;
-
-        // Only keep the X2 table when pairing actually pays off: the share of
-        // the code space whose codes are short enough for a second code to fit
-        // into the 11-bit lookup window must dominate. Below ~80% the many
-        // single-symbol entries (2x wider than X1 entries, u16 writes with a
-        // garbage second byte, variable output advance) make X2 slower than
-        // the plain single-symbol loop despite the halved chain for the rest.
-        // The sum runs over the weight classes instead of a second pass over
-        // bits: one symbol contributes 2^(w + rescale) slots.
-        let mut eligible_slots = 0u32;
-        for w in 1..=max_w {
-            if TARGET_LOG - (nb_bits_baseline - w as i32) >= min_bits {
-                eligible_slots += rank_stats[w] << (w as i32 + rescale) as u32;
-            }
-        }
-        if eligible_slots * 5 < 4u32 << TARGET_LOG {
-            self.x2.clear();
-            return;
-        }
 
         // sort symbols by weight: starts[w]..ends[w] is the weight-w range.
         // bits.len() caps at 256 (at most 255 written weights plus the
@@ -924,21 +900,6 @@ impl HuffmanTable {
         let min_bits = nb_bits_baseline - max_w as i32; // shortest code length
         let scale_log = nb_bits_baseline - TARGET_LOG; // ≤ 0
         let rescale = TARGET_LOG - tl - 1;
-
-        let mut eligible_slots = 0u32;
-        for &b in &self.bits {
-            if b == 0 {
-                continue;
-            }
-            let w = nb_bits_baseline - b as i32;
-            if TARGET_LOG - (nb_bits_baseline - w) >= min_bits {
-                eligible_slots += 1u32 << (w + rescale) as u32;
-            }
-        }
-        if eligible_slots * 5 < 4u32 << TARGET_LOG {
-            self.x2.clear();
-            return;
-        }
 
         let mut starts = [0u32; 14];
         let mut next = 0u32;
@@ -1276,10 +1237,13 @@ mod tests {
             assert_eq!(fast.x2, reference.x2, "x2 mismatch for {weights:?}");
             eligible += usize::from(!fast.x2.is_empty());
         }
-        // the sweep must exercise the fill itself, not only the empty-table gate
-        assert!(
-            eligible > 300,
-            "only {eligible} eligible sets built a table"
+        // Every valid distribution builds a table: the cost model, not a
+        // per-table pairing gate, decides whether X2 runs.
+        assert_eq!(
+            eligible,
+            sets.len(),
+            "only {eligible} of {} sets built a table",
+            sets.len()
         );
     }
 
@@ -1287,9 +1251,9 @@ mod tests {
     /// an X2-selected description skips the X1 materialization, so `x2` must
     /// be bit-identical to the two-table build's, `packed` must stay empty
     /// while the X2 table is present, and the lazy materialization must
-    /// re-derive the exact `packed` the full build wrote. Pairing-rejected
-    /// and X1-armed descriptions must materialize the single-symbol table
-    /// right away, and a clone of an X2-built table must still be able to.
+    /// re-derive the exact `packed` the full build wrote. X1-armed
+    /// descriptions must materialize the single-symbol table right away, and
+    /// a clone of an X2-built table must still be able to.
     #[test]
     fn selected_build_matches_full_build() {
         let mut state = 0x1357_9bdf_2468_ace0u64;
@@ -1327,36 +1291,28 @@ mod tests {
             let mut clone = HuffmanTable::new();
             clone.reinit_from(&selected);
 
-            if selected.x2.is_empty() {
-                // pairing rejected: the single-symbol table is already there
-                assert_eq!(
-                    selected.packed, full.packed,
-                    "packed mismatch for {weights:?}"
-                );
-            } else {
-                assert!(
-                    selected.packed.is_empty(),
-                    "X2 build kept the X1 table for {weights:?}"
-                );
-                selected.materialize_x1_table();
-                assert_eq!(
-                    selected.packed, full.packed,
-                    "materialized packed mismatch for {weights:?}"
-                );
-                // idempotent on an already-materialized table
-                selected.materialize_x1_table();
-                assert_eq!(selected.packed, full.packed);
-            }
+            assert!(
+                !selected.x2.is_empty(),
+                "X2 table not built for {weights:?}"
+            );
+            assert!(
+                selected.packed.is_empty(),
+                "X2 build kept the X1 table for {weights:?}"
+            );
+            selected.materialize_x1_table();
+            assert_eq!(
+                selected.packed, full.packed,
+                "materialized packed mismatch for {weights:?}"
+            );
+            // idempotent on an already-materialized table
+            selected.materialize_x1_table();
+            assert_eq!(selected.packed, full.packed);
 
-            if clone.x2.is_empty() {
-                assert_eq!(clone.packed, full.packed, "clone mismatch for {weights:?}");
-            } else {
-                clone.materialize_x1_table();
-                assert_eq!(
-                    clone.packed, full.packed,
-                    "clone materialized packed mismatch for {weights:?}"
-                );
-            }
+            clone.materialize_x1_table();
+            assert_eq!(
+                clone.packed, full.packed,
+                "clone materialized packed mismatch for {weights:?}"
+            );
 
             let mut x1_armed = HuffmanTable::new();
             assert_eq!(
