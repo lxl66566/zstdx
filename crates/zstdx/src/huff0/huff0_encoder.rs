@@ -254,9 +254,25 @@ fn write_weights_desc_from(
 /// it is actually adopted.
 pub(crate) fn build_lengths_weights_into(counts: &[usize], scratch: &mut HuffScratch) -> usize {
     assert!(counts.len() <= 256);
-    build_lengths_into(counts, optimal_literal_log(counts), scratch);
+    let mut total = 0usize;
+    let mut max_count = 0usize;
+    let mut max_symbol = 0usize;
+    for (sym, &c) in counts.iter().enumerate() {
+        total += c;
+        if c > max_count {
+            max_count = c;
+        }
+        if c > 0 {
+            max_symbol = sym;
+        }
+    }
+    let max_len = build_lengths_into(
+        counts,
+        optimal_literal_log_for(total, max_symbol),
+        max_count,
+        scratch,
+    );
     let n = counts.len();
-    let max_len = scratch.lengths[..n].iter().copied().max().unwrap_or(1) as usize;
     for i in 0..n {
         let len = scratch.lengths[i] as usize;
         scratch.weights[i] = if len == 0 {
@@ -725,13 +741,19 @@ fn rank_of(count: u32) -> usize {
 /// 5..=11. A depth cap below 11 flattens the tree and shrinks the weight
 /// description (json 4 KiB level 1: desc 34 -> 26 B, text 1 KiB level 19:
 /// 45 -> 32 B).
+#[cfg(test)]
 pub(crate) fn optimal_literal_log(counts: &[usize]) -> u8 {
     let total: usize = counts.iter().sum();
+    let max_symbol = counts.iter().rposition(|&c| c > 0).unwrap_or(0);
+    optimal_literal_log_for(total, max_symbol)
+}
+
+#[inline(always)]
+fn optimal_literal_log_for(total: usize, max_symbol: usize) -> u8 {
     debug_assert!(total > 1);
-    let max_symbol = counts.iter().rposition(|&c| c > 0).unwrap_or(0) as u32;
     let highbit = |x: u32| (u32::BITS - x.leading_zeros()) - 1;
     let max_bits_src = highbit(total as u32 - 1).saturating_sub(1);
-    let min_bits = (highbit(total as u32) + 1).min(highbit(max_symbol) + 2);
+    let min_bits = (highbit(total as u32) + 1).min(highbit(max_symbol as u32) + 2);
     11u32.min(max_bits_src).max(min_bits).clamp(5, 11) as u8
 }
 
@@ -742,7 +764,12 @@ pub(crate) fn optimal_literal_log(counts: &[usize]) -> u8 {
 /// O(n) work per build where boundary package-merge pays max_len levels
 /// of 2(n-1)-wide merges. Zero-count symbols get length 0; the result is
 /// Kraft-exact. Requires at least two used symbols.
-fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScratch) {
+fn build_lengths_into(
+    counts: &[usize],
+    max_nb_bits: u8,
+    max_count: usize,
+    scratch: &mut HuffScratch,
+) -> usize {
     let HuffScratch {
         nodes,
         rank_pos,
@@ -754,7 +781,7 @@ fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScrat
         counts.iter().all(|&c| c < (1 << 30)),
         "the two-queue barrier and uncreated-node markers live above 2^30"
     );
-    let n = huf_sort(counts, &mut nodes[..], &mut rank_pos[..]);
+    let n = huf_sort(counts, max_count, &mut nodes[..], &mut rank_pos[..]);
     debug_assert!(n >= 2, "single-symbol alphabets go through the RLE path");
     debug_assert!(
         usize::from(max_nb_bits) >= n.next_power_of_two().ilog2() as usize,
@@ -762,8 +789,13 @@ fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScrat
     );
     build_tree(&mut nodes[..], n);
     set_max_height(&mut nodes[1..], n - 1, max_nb_bits);
+    let mut max_len = 1usize;
     for node in &nodes[1..=n] {
-        lengths[node.byte as usize] = node.nb_bits;
+        let len = node.nb_bits;
+        lengths[node.byte as usize] = len;
+        if len as usize > max_len {
+            max_len = len as usize;
+        }
     }
     debug_assert_eq!(
         lengths[..counts.len()]
@@ -777,39 +809,57 @@ fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScrat
         1u64 << max_nb_bits,
         "code lengths must be Kraft-exact"
     );
+    max_len
 }
 
 /// Scatter-sort symbols by count descending into `nodes[1..]` (C's
 /// `HUF_sort`): exact-count buckets preserve the ascending-symbol scatter
 /// order, log2 buckets get a descending count sort. Returns the table
 /// index of the last used symbol.
-fn huf_sort(counts: &[usize], nodes: &mut [NodeElt], rank_pos: &mut [(u16, u16)]) -> usize {
+fn huf_sort(
+    counts: &[usize],
+    max_count: usize,
+    nodes: &mut [NodeElt],
+    rank_pos: &mut [(u16, u16)],
+) -> usize {
     // build_lengths_into debug-asserts the count bound this cast relies on.
     debug_assert!(counts.iter().all(|&c| c < (1 << 30)));
-    rank_pos.fill((0, 0));
+    // Only ranks 1..=max_rank+1 are touched: every live count is at or
+    // below max_count, and zero-count symbols are left out of the sort.
+    let max_rank = if max_count == 0 {
+        0
+    } else {
+        rank_of(max_count as u32)
+    };
+    // SAFETY: rank_of returns at most 158 + 29 = 187 for the debug-checked
+    // count bound, so the rank plus its scatter bucket stays below
+    // RANK_TABLE - 1.
+    rank_pos[1..max_rank + 2].fill((0, 0));
     let mut used = 0usize;
     for &c in counts {
         if c > 0 {
             used += 1;
+            // SAFETY: rank_of returns at most 187 for every live count.
+            unsafe { rank_pos.get_unchecked_mut(rank_of(c as u32)).0 += 1 };
         }
-        // SAFETY: rank_of returns at most 158 + 31 = 189 < RANK_TABLE for
-        // every u32 count.
-        unsafe { rank_pos.get_unchecked_mut(rank_of(c as u32)).0 += 1 };
     }
-    // Suffix-sum in one descending pass, seeding each finished slot's
-    // scatter cursor with its prefix sum.
-    for r in (1..RANK_TABLE).rev() {
-        // SAFETY: r stays inside the RANK_TABLE-entry array.
+    // Suffix-sum the live ranks in one descending pass, seeding each
+    // finished slot's scatter cursor with its prefix sum. Bucket 1 (the
+    // zero-count symbols' bucket) is skipped along with the symbols.
+    for r in (2..=max_rank + 1).rev() {
+        // SAFETY: r stays inside the cleared rank prefix.
         unsafe {
             let slot = rank_pos.get_unchecked_mut(r);
             slot.1 = slot.0;
             rank_pos.get_unchecked_mut(r - 1).0 += slot.0;
         }
     }
-    rank_pos[0].1 = rank_pos[0].0;
     for (sym, &c) in counts.iter().enumerate() {
+        if c == 0 {
+            continue;
+        }
         let r = rank_of(c as u32) + 1;
-        // SAFETY: r stays in 1..RANK_TABLE and the scatter cursor stays
+        // SAFETY: r stays in 2..=max_rank+1 and the scatter cursor stays
         // within the used prefix of nodes[1..], never past 256.
         unsafe {
             let slot = rank_pos.get_unchecked_mut(r);
@@ -823,10 +873,14 @@ fn huf_sort(counts: &[usize], nodes: &mut [NodeElt], rank_pos: &mut [(u16, u16)]
             };
         }
     }
-    for slot in &rank_pos[RANK_DISTINCT_CUTOFF as usize..RANK_TABLE - 1] {
-        let (base, curr) = (slot.0 as usize, slot.1 as usize);
-        if curr - base > 1 {
-            nodes[base + 1..=curr].sort_unstable_by_key(|n| core::cmp::Reverse(n.count));
+    let sort_lo = RANK_DISTINCT_CUTOFF as usize;
+    let sort_hi = (max_rank + 2).min(RANK_TABLE - 1);
+    if sort_hi > sort_lo {
+        for slot in &rank_pos[sort_lo..sort_hi] {
+            let (base, curr) = (slot.0 as usize, slot.1 as usize);
+            if curr - base > 1 {
+                nodes[base + 1..=curr].sort_unstable_by_key(|n| core::cmp::Reverse(n.count));
+            }
         }
     }
     used
@@ -1230,6 +1284,34 @@ fn counts() {
     sorted.sort_by_key(|(c, _)| *c);
     for pair in sorted.windows(2) {
         assert!(pair[1].1 <= pair[0].1, "sorted = {sorted:?}");
+    }
+}
+
+#[test]
+fn sparse_alphabet_build_ignores_zero_gaps_and_reused_rank_state() {
+    let cases: &[&[usize]] = &[
+        &[200, 0, 165, 0, 164, 1, 1, 0, 300],
+        &[5, 0, 0, 3, 0, 2],
+        &[1, 0, 1],
+        &[0, 7, 0, 0, 4],
+    ];
+    let mut shared = HuffScratch::default();
+    for counts in cases {
+        let reused = HuffmanTable::build_from_counts_into(counts, &mut shared);
+        let fresh = HuffmanTable::build_from_counts_into(counts, &mut HuffScratch::default());
+        assert_eq!(reused.packed, fresh.packed);
+        let live: Vec<usize> = counts.iter().copied().filter(|&c| c > 0).collect();
+        let dense = HuffmanTable::build_from_counts(&live);
+        let mut k = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c == 0 {
+                assert_eq!(reused.code_of(sym).1, 0);
+                continue;
+            }
+            assert_eq!(reused.code_of(sym).1, dense.code_of(k).1);
+            k += 1;
+        }
+        assert_eq!(k, live.len());
     }
 }
 

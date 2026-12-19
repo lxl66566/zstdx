@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, st, wall]
 created_at: 2026-12-11T16:44:04.652761878Z
-updated_at: 2026-12-18T13:10:00.000000000Z
+updated_at: 2026-12-18T09:51:23.648927564Z
 ---
 State: target. The prose bodies carry the round's slowest single-threaded cells:
 
@@ -92,3 +92,12 @@ Base `b39e9c2a`. This lane captured the plain real-corpus shapes with `ZSTDX_SCA
 Readings: callgrind over eight blocks moves the scan body `textreal` 26,640,233 to 24,534,570 Ir (-7.9%) and `jsonreal` 9,327,353 to 9,137,505 (-1.9%). Hardware counters over 800 blocks read `textreal` instructions -5.3%, L1d loads -24.0%, cycles +0.8%, branch misses +2.0%; `jsonreal` instructions -1.9%, L1d loads -10.0%, cycles +1.3%, branch misses -1.7%. Interleaved replay tsc per block over three 200-iteration sessions reads `textreal` ratios 0.9924/0.9897/0.9907 (medians 0.9926/0.9899/0.9886), `jsonreal` 1.0219/1.0300/1.0317 (medians 1.0212/1.0301/1.0312) and `text` 1.0131/1.0154/1.0179 (medians 1.0140/1.0163/1.0182), with the baseline control at 1.0006.
 
 Refused: the instruction and load cuts land in spill traffic that hides in the shadow of the pair's dependent chain, so cycles stay flat at `textreal` (+0.8%) and rise at `jsonreal` (+1.3%), and the form misses the 2 percent bar while regressing two of three shapes. The whole-loop instruction-volume family is closed. State: target unchanged at the R155 lane L census. Reopen only on a byte-identical spine form that shortens the pair's critical chain, for example an earlier resolve select or candidate word with the second position overlapped ahead of the first branch, clearing 2 percent on `textreal.fastest` and `text.fastest` bulk-st with controls inside the spread. Artifacts: `zstdx-targets/r156-a/` (`r156a-fastest-kernel.patch`, `scanreplay`, `caps/`, `out/`, `replay/`). Records: docs/src/dev/perf/matchers.md `The Fastest row's whole-loop kernel profile (R156 lane A)` and docs/src/dev/negative/matchers.md `R156 lane A: the whole-loop Fastest scan kernel refused on the real prose captures`.
+
+
+## R156 lane M critical-chain probe (2026-12-18)
+
+Base `e71af9a1`. Replayed the R156 lane A harness on current tree; stock scan reproduces all 24 plain capture records bit-exactly. Base textreal hardware counters over 20 iterations read 357.4M cycles, 783.4M instructions, 85.0M branches, 3.95M branch misses, 307.4M L1d loads, 27.2M L1d load misses and 55.9M frontend-stalled cycles. Perf record puts 67.5 percent of cycles in `start_matching_fast`, 34.1 percent of scan samples in the fold block with the two candidate-word chains at 15.2 and 8.6 percent, and 22.9 percent in the pair head.
+
+Two critical-chain forms were built and both reproduce every capture bit-exactly while regressing replay wall. A speculative clamped candidate word that removes the resolve select from the load address chain reads `perf stat` textreal cycles +4.0 percent, instructions +6.1 percent, branches +5.6 percent, branch misses +7.1 percent, and interleaved replay tsc ratios textreal 1.0052/1.0046, jsonreal 1.0059/1.0061, text 0.9939/0.9932. A head-slot candidate word table that removes the dependent candidate window load reads textreal replay tsc/block 682,663 and 686,336 base against 720,031 and 726,690 candidate, +5.5 and +5.9 percent slower; the extra word store per covered insert and the wider live set cost more than the removed L2 load.
+
+Refused, no code lands. The R146 head-slot candidate arm, the R151 lane R single-compare resolve and the speculative clamped candidate load are closed. Artifacts: `/root/programs/fork/zstdx-targets/r156-m/` (`r156m-scan-chain-probe.patch`, `scanreplay-base`, `scanreplay-word`, `scanreplay-word2`, `out/`). Records: docs/src/dev/perf/matchers.md `The Fastest scan's critical-chain probe (R156 lane M)` and docs/src/dev/negative/matchers.md `R156 lane M: the Fastest scan's critical-chain forms refused`. State: target unchanged at the R155 lane L census. Reopen only on a byte-identical form that removes table or candidate load latency without adding per-insert state or live values to the pair loop, for example an L1-resident head geometry at equal frame bytes or an admission layout that lowers the 0.456 misses per pair static-bias floor without touching the pair register allocation.

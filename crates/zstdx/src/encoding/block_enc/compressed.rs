@@ -1577,13 +1577,17 @@ pub(super) fn histogram_literals(literals: &[u8], counts: &mut [usize; 256]) -> 
             && simd::allows(SimdTier::Avx2)
             && std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("popcnt");
-        if literals.len() >= 64 && wide_ok {
+        // The small-alphabet kernel pays a fixed setup and slot-compare
+        // pass per chunk; short literal runs are cheaper in the scalar
+        // pass even when their alphabet fits.
+        const AVX_HIST_MIN: usize = 512;
+        if literals.len() >= AVX_HIST_MIN && wide_ok {
             // SAFETY: the features were just detected; every access stays
             // inside `literals` (the loop guards i + 64 <= len).
             if let Some(max) = unsafe { histogram_small_alpha_avx512(literals, counts) } {
                 return max;
             }
-        } else if literals.len() >= 64 && avx2_ok {
+        } else if literals.len() >= AVX_HIST_MIN && avx2_ok {
             // SAFETY: same bound discipline; the kernel leaves `counts`
             // untouched on a too-wide alphabet.
             if let Some(max) = unsafe { histogram_small_alpha_avx2(literals, counts) } {
@@ -2136,6 +2140,27 @@ fn compress_literals(
 mod tests {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     use alloc::vec::Vec;
+
+    /// The histogram dispatch floor picks between the small-alphabet SIMD
+    /// kernels and the scalar pass; both must return the exact counts.
+    #[test]
+    fn histogram_literals_dispatch_matches_direct_count() {
+        for &len in &[1usize, 63, 64, 149, 511, 512, 513, 590, 1000] {
+            for &width in &[1usize, 10, 17, 64, 200] {
+                let data: alloc::vec::Vec<u8> =
+                    (0..len).map(|i| ((i * 37 + 11) % width) as u8).collect();
+                let mut counts = [0usize; 256];
+                let max = super::histogram_literals(&data, &mut counts);
+                let mut want = [0usize; 256];
+                for &b in &data {
+                    want[b as usize] += 1;
+                }
+                let want_max = (0..256).rev().find(|&s| want[s] > 0).unwrap();
+                assert_eq!(max, want_max, "len {len} width {width}");
+                assert_eq!(counts, want, "len {len} width {width}");
+            }
+        }
+    }
 
     /// AVX2 small-alphabet histogram against the scalar 4-lane pass.
     #[test]

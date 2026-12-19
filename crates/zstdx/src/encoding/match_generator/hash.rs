@@ -17,6 +17,21 @@ pub(super) const RUNTIME_LOG: u32 = 0;
 /// bits of the product feed the slot index.
 pub(super) const HASH_PRIME: u64 = 0xc2b2_ae3d_27d4_eb4f;
 
+/// 8-byte dfast long-table multiply prime (libzstd `prime8bytes`).
+pub(super) const LONG_PRIME: u64 = 0xcf1b_bcdc_b7a5_6463;
+
+/// Dfast long-table hash over an already-loaded window word.
+#[inline(always)]
+pub(super) fn hash8_word(v: u64, log: u32) -> usize {
+    (v.wrapping_mul(LONG_PRIME) >> (64 - log)) as usize
+}
+
+/// Chain/short-table hash over an already-loaded window word.
+#[inline(always)]
+pub(super) fn hash_width_word(v: u64, log: u32, width: ChainHashWidth) -> usize {
+    ((v & width.mask()).wrapping_mul(HASH_PRIME) >> (64 - log)) as usize
+}
+
 /// Hash a window u64 whose low 5 bytes are the hashed prefix (the full u64
 /// load feeds the multiplier directly: bits above the fifth byte only add
 /// input entropy) into a table of `log` bits. Five bytes skip the frequent
@@ -65,10 +80,8 @@ impl ChainHashWidth {
 #[inline(always)]
 pub(super) fn hash_at_width(win: &[u8], idx: usize, log: u32, width: ChainHashWidth) -> usize {
     // SAFETY: see the contract above.
-    unsafe {
-        let v = crate::bit_io::load_le64(win.as_ptr().add(idx)) & width.mask();
-        (v.wrapping_mul(HASH_PRIME) >> (64 - log)) as usize
-    }
+    let v = unsafe { crate::bit_io::load_le64(win.as_ptr().add(idx)) };
+    hash_width_word(v, log, width)
 }
 
 /// Hash the 5 bytes at `idx` into a table of `log` bits. Caller guarantees
@@ -84,10 +97,8 @@ pub(super) fn hash_at_log(win: &[u8], idx: usize, log: u32) -> usize {
 #[inline(always)]
 pub(super) fn hash8_at_log(win: &[u8], idx: usize, log: u32) -> usize {
     // SAFETY: same contract as hash_at_log.
-    unsafe {
-        let v = crate::bit_io::load_le64(win.as_ptr().add(idx));
-        (v.wrapping_mul(0xcf1b_bcdc_b7a5_6463) >> (64 - log)) as usize
-    }
+    let v = unsafe { crate::bit_io::load_le64(win.as_ptr().add(idx)) };
+    hash8_word(v, log)
 }
 
 /// Read 4 window bytes at `idx` as the format's little-endian word, the

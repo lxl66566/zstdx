@@ -6,21 +6,6 @@ use super::*;
 #[cfg(feature = "scan_census")]
 use crate::encoding::match_generator::census;
 
-/// The dfast long-table multiplier (`hash8_at_log`), applied to a window
-/// word the scan loop already loaded for its byte compare.
-const LONG_PRIME: u64 = 0xcf1b_bcdc_b7a5_6463;
-
-#[inline(always)]
-fn hash8_word(v: u64, log: u32) -> usize {
-    (v.wrapping_mul(LONG_PRIME) >> (64 - log)) as usize
-}
-
-/// The dfast short-table hash (`hash_at_width`) on an already-loaded word.
-#[inline(always)]
-fn hash_small_word(v: u64, log: u32, width: ChainHashWidth) -> usize {
-    ((v & width.mask()).wrapping_mul(HASH_PRIME) >> (64 - log)) as usize
-}
-
 /// Word read in place of a candidate whose index fails the upper bound:
 /// bytes a probed window word is unlikely to match, so the unconditional
 /// compare usually misses and the hit path stays cold.
@@ -319,7 +304,7 @@ impl MatchGeneratorDriver {
                 // so this word belongs to the prepared probe only; the rep
                 // probe at `ip_idx + 1` reads its own bytes.
                 let v1 = read8(win, ip1_idx);
-                let hs0 = hash_small_word(v0, small_log, short_width);
+                let hs0 = hash_width_word(v0, small_log, short_width);
                 let entry_s0 = small.get(hs0);
                 let pos_abs = win_base + ip_idx as u64;
                 // Insert after both lookups, before probing (newest-wins).

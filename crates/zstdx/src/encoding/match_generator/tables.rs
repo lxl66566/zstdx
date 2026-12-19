@@ -9,8 +9,8 @@ use super::{
     MIN_MATCH, PREFILL_STRIDE,
     gates::{CoveredFill, RampGate},
     hash::{
-        ChainHashWidth, extend_match, extend_match_gap, hash_at_log, hash_at_width, hash8_at_log,
-        read4, read8,
+        ChainHashWidth, extend_match, extend_match_gap, hash_at_log, hash_at_width,
+        hash_width_word, hash5_log, hash8_at_log, hash8_word, read4, read8,
     },
     parse_row::prefetch_l1,
 };
@@ -650,6 +650,24 @@ pub(super) fn insert_at(
     );
 }
 
+/// Two consecutive head inserts from one window-word load: the second
+/// position's 5-byte hash reads bytes `idx+1..=idx+5`, all inside the
+/// first position's 8-byte word. Caller guarantees both positions are at
+/// or below the insert bound.
+#[inline(always)]
+fn insert_pair_at(win: &[u8], table: TableHandle, win_base: u64, pos: u64, log: u32, bias: u32) {
+    #[cfg(feature = "scan_census")]
+    crate::encoding::match_generator::census::add(
+        crate::encoding::match_generator::census::Ev::CoveredIns,
+        2,
+    );
+    let idx = (pos - win_base) as usize;
+    let v = read8(win, idx);
+    let entry = pack_pos(pos).wrapping_add(bias);
+    table.put(hash5_log(v, log), entry);
+    table.put(hash5_log(v >> 8, log), entry.wrapping_add(1));
+}
+
 /// Dictionary-load backfill of one stride group's skipped positions (the
 /// `[1, PREFILL_STRIDE)` offsets after `idx`): a position claims its slot
 /// only while the slot is still empty, so the stride grid's newest-wins
@@ -1035,8 +1053,7 @@ impl TableEmit<'_> {
                 return;
             }
             while p + 1 < end {
-                put!(p);
-                put!(p + 1);
+                insert_pair_at(win, self.table, self.win_base, p, self.hash_log, 0);
                 p += 2;
             }
             // The unpaired last position on an odd span; on an even span it
@@ -1115,8 +1132,7 @@ impl TableEmit<'_> {
                 return;
             }
             while p + 1 < end {
-                put!(p);
-                put!(p + 1);
+                insert_pair_at(win, self.table, self.win_base, p, self.hash_log, tag);
                 p += 2;
             }
             put!(end - 1);
@@ -1411,8 +1427,9 @@ pub(super) fn put_both(
     bias: u32,
 ) {
     let entry = pack_pos(pos.abs() - shift).wrapping_add(bias);
-    long.put(hash8_at_log(win, pos.idx(), long_log), entry);
-    small.put(hash_at_width(win, pos.idx(), small_log, width), entry);
+    let v = read8(win, pos.idx());
+    long.put(hash8_word(v, long_log), entry);
+    small.put(hash_width_word(v, small_log, width), entry);
 }
 
 impl DfastEmit<'_> {
@@ -1421,9 +1438,10 @@ impl DfastEmit<'_> {
     #[inline(always)]
     pub(super) fn insert_both(&mut self, win: &[u8], idx: usize) {
         let entry = self.entry_base.wrapping_add(idx as u32);
-        self.long.put(hash8_at_log(win, idx, self.long_log), entry);
+        let v = read8(win, idx);
+        self.long.put(hash8_word(v, self.long_log), entry);
         self.small
-            .put(hash_at_width(win, idx, self.small_log, self.width), entry);
+            .put(hash_width_word(v, self.small_log, self.width), entry);
     }
 
     /// Emit one sequence (literals from `anchor_idx`, match at `start`) and
@@ -1473,10 +1491,11 @@ impl DfastEmit<'_> {
         let entry2 = self.entry_base.wrapping_add(me2 as u32);
         if me2 <= self.insert_max_idx {
             self.insert_both(win, curr_idx + 2);
-            self.long.put(hash8_at_log(win, me2, self.long_log), entry2);
+            let v = read8(win, me2);
+            self.long.put(hash8_word(v, self.long_log), entry2);
             if me2 < self.insert_max_idx {
                 self.small.put(
-                    hash_at_width(win, me2 + 1, self.small_log, self.width),
+                    hash_width_word(v >> 8, self.small_log, self.width),
                     entry2.wrapping_add(1),
                 );
             }

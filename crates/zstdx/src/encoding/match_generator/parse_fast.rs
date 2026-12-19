@@ -349,17 +349,14 @@ impl MatchGeneratorDriver {
                 }
                 // Store after both lookups so each probe sees the pre-store
                 // entry (newest-wins).
-                if ATTACH {
-                    heads.put(h0, pack_pos(pos).wrapping_add(tag));
+                let entry0 = if ATTACH {
+                    pack_pos(pos).wrapping_add(tag)
                 } else {
-                    heads.put(h0, pack_pos(pos));
-                }
+                    pack_pos(pos)
+                };
+                heads.put(h0, entry0);
                 if pair_len == 2 {
-                    if ATTACH {
-                        heads.put(h1, pack_pos(pos + 1).wrapping_add(tag));
-                    } else {
-                        heads.put(h1, pack_pos(pos + 1));
-                    }
+                    heads.put(h1, entry0.wrapping_add(1));
                 } else {
                     #[cfg(feature = "scan_census")]
                     census::add(census::Ev::TailPairs, 1);
