@@ -1077,6 +1077,19 @@ const PUMP_STEP_MAX: usize = 1024 * 1024;
 // windows of the same magnitude.
 const BUF_CAP_MAX: usize = 256 * 1024 * 1024;
 
+/// The physical accumulate-buffer ceiling for a hinted deep-row open stream
+/// whose declared length fits one pass here. The Growing grid's job cap
+/// stays [`BUF_CAP_MAX`]-derived, so only buffer placement moves.
+const HINTED_BUF_MAX: usize = 512 * 1024 * 1024;
+
+/// Deep-row open streams whose hint names a 256-512 MiB solid block: one
+/// physical buffer covers the stream instead of wrapping at [`BUF_CAP_MAX`].
+fn hinted_single_pass_cap(overlap: usize, hint: Option<u64>) -> Option<usize> {
+    let hint = hint?;
+    (overlap >= 32 * 1024 * 1024 && hint > BUF_CAP_MAX as u64 && hint <= HINTED_BUF_MAX as u64)
+        .then_some(HINTED_BUF_MAX)
+}
+
 // The pledged schedule's single-pass reserve ceiling. A wrap's compaction may
 // only move the live tail once every posted job has completed (incomplete
 // jobs hold resolved pointers into the buffer), so a stream that laps the cap
@@ -4163,10 +4176,15 @@ impl MtEncoderCore {
 
     /// The accumulate buffer's ceiling for this frame's schedule: a decided
     /// pledged fixed grid may reserve its whole extent (see
-    /// [`PLEDGED_BUF_MAX`]), every other schedule keeps [`BUF_CAP_MAX`].
+    /// [`PLEDGED_BUF_MAX`]), a hinted deep-row open stream inside one
+    /// physical buffer takes [`HINTED_BUF_MAX`], every other schedule keeps
+    /// [`BUF_CAP_MAX`].
     fn buf_max(&self) -> usize {
         match (&self.grid, self.pledged) {
             (JobGrid::Fixed(_), Some(_)) => PLEDGED_BUF_MAX,
+            (_, None) => {
+                hinted_single_pass_cap(self.overlap, self.shape.len).unwrap_or(BUF_CAP_MAX)
+            },
             _ => BUF_CAP_MAX,
         }
     }
@@ -4182,9 +4200,11 @@ impl MtEncoderCore {
     /// 100 of 176 ms and left the last 16 MiB job running alone; the deep
     /// rows' Growing reserve serialized whole epochs the same way). A
     /// pledged stream reserves its exact extent (the whole stream fits,
-    /// zero recycle points) up to [`PLEDGED_BUF_MAX`]; an open stream
-    /// reserves the cap — the untouched tail costs address space only, and
-    /// past it the wrap recycle stands as before.
+    /// zero recycle points) up to [`PLEDGED_BUF_MAX`]. A hinted deep-row
+    /// open stream that fits one physical buffer reserves [`HINTED_BUF_MAX`]
+    /// and skips the first wrap copy and the retirement wait it gates;
+    /// every other open stream reserves the cap, with the untouched tail
+    /// costing address space only and the wrap recycle past it.
     fn reserve_decided(&mut self) {
         // The owned feed holds its whole source: nothing to reserve.
         if self.owned.is_some() {
@@ -4194,6 +4214,7 @@ impl MtEncoderCore {
         // declarations) must not wrap the reserve to a near-zero want.
         let want = match (&self.grid, self.pledged) {
             (JobGrid::Fixed(_), Some(n)) => n.saturating_add(64 * 1024) as usize,
+            (_, None) => self.buf_max(),
             _ => BUF_CAP_MAX,
         }
         .min(self.buf_max());
@@ -4227,9 +4248,15 @@ impl MtEncoderCore {
     /// into (see [`Self::wrap_generation`]) once, at the decided reserve, so
     /// the swap never allocates mid-stream. The pooled buffer arrives with
     /// the pages of the stream that owned it already faulted; a fresh one
-    /// starts cold and the pool amortizes it from the next stream on.
+    /// starts cold and the pool amortizes it from the next stream on. A
+    /// hinted single-pass stream parks none: an overrun allocates one at the
+    /// swap.
     fn prepare_spare(&mut self) {
-        if self.spare.is_some() || self.owned.is_some() || !self.may_lap() {
+        if self.spare.is_some()
+            || self.owned.is_some()
+            || !self.may_lap()
+            || hinted_single_pass_cap(self.overlap, self.shape.len).is_some()
+        {
             return;
         }
         let cap = self.buf_max();
@@ -6874,6 +6901,31 @@ mod tests {
         assert_eq!(open.buf_max(), BUF_CAP_MAX);
         open.reserve_decided();
         assert_eq!(open.buf.capacity(), BUF_CAP_MAX);
+    }
+
+    /// The hinted single-pass cap keys on a deep row's 32+ MiB overlap and a
+    /// declared length inside the physical ceiling's one-pass range.
+    #[test]
+    fn hinted_single_pass_cap_gates_deep_open_streams() {
+        let mib = 1024 * 1024u64;
+        let deep = 64 * 1024 * 1024;
+        assert_eq!(
+            hinted_single_pass_cap(deep, Some(400 * mib)),
+            Some(HINTED_BUF_MAX)
+        );
+        assert_eq!(hinted_single_pass_cap(deep, Some(BUF_CAP_MAX as u64)), None);
+        assert_eq!(hinted_single_pass_cap(deep, Some(600 * mib)), None);
+        assert_eq!(
+            hinted_single_pass_cap(2 * 1024 * 1024, Some(400 * mib)),
+            None
+        );
+        assert_eq!(hinted_single_pass_cap(deep, None), None);
+        let hinted = EncoderOptions::new(Level::Balanced)
+            .workers(4)
+            .with_input_shape(InputShape::default().with_len(400 * mib));
+        let core = MtEncoderCore::new(&hinted);
+        assert_eq!(core.buf_max(), HINTED_BUF_MAX);
+        assert!(core.spare.is_none());
     }
 
     /// The unpledged schedule keeps a burst's jobs equal while a pledged one
