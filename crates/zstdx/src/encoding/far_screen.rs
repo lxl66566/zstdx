@@ -20,7 +20,7 @@
 //! collision-level twin counts (measured: exactly 0 twins on the 32 MiB
 //! corpus random at every sampled span).
 
-use alloc::vec;
+use alloc::{vec, vec::Vec};
 
 // `mt_capture_window`'s geometry constants (that entry is mt-only).
 #[cfg(feature = "std")]
@@ -418,6 +418,350 @@ fn twin_chunk(
     }
     *twins = count;
     false
+}
+
+/// Head sample bytes the body probe reads.
+pub(crate) const BODY_PROBE_SPAN: usize = 16 << 20;
+/// The dense tree domain's reach; twins at or below it stay with the
+/// 4 MiB class.
+const BODY_DENSE_REACH: usize = 1 << 22;
+/// The far tree domain's reach; the band above it is served by neither
+/// the dense nor the body probe.
+const BODY_FAR_REACH: usize = 1 << 23;
+/// Structured-spot sample geometry: 128 spots of 128 bytes across the
+/// probe span (~0.1 percent of the span).
+const BODY_SPOTS: usize = 128;
+const BODY_SPOT_LEN: usize = 128;
+/// A spot whose distinct byte count stays below this bar has a
+/// compressible alphabet: uniform random 128-byte spots read 90 to 111,
+/// prose and tiled text 30 to 47, binary files under 72.
+const BODY_STRUCTURED_DISTINCT: u32 = 75;
+/// The far-share bar's denominator: `far * 128 >= anchors`.
+const BODY_FAR_SHARE_DEN: usize = 128;
+/// The far-class promotion bars: at least 1/128 of sampled anchors in the
+/// band, and at least this many absolute anchors.
+const BODY_FAR_MIN: usize = 16;
+/// Near-periodic exit: after this much of the probe span, a near-repeat
+/// share above 1/4 with no far twin reads the tiled class and stops.
+const BODY_NEAR_EXIT: usize = 4 << 20;
+const BODY_NEAR_DEN: usize = 4;
+
+/// A body probe reading (diagnostics: the class decision reads
+/// [`BodyFar::promotes`]).
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct BodyFar {
+    pub(crate) structured: usize,
+    pub(crate) anchors: usize,
+    pub(crate) near: usize,
+    pub(crate) far: usize,
+    pub(crate) aborted: bool,
+    pub(crate) lane: Option<u8>,
+}
+
+impl BodyFar {
+    /// Whether the reading promotes a sparse wide head to `Far`.
+    pub(crate) fn promotes(&self) -> bool {
+        self.lane.is_some()
+            && !self.aborted
+            && self.far >= BODY_FAR_MIN
+            && self.far * BODY_FAR_SHARE_DEN >= self.anchors
+    }
+}
+
+#[inline(always)]
+fn lane_byte(b: u8) -> u8 {
+    (b ^ (b >> 4)) & 15
+}
+
+/// Exact per-byte zero flag for the lane bytes (values below 0x80, so
+/// the `+0x7f` per byte cannot carry across): 0x80 on zero bytes.
+#[inline(always)]
+fn lane_zero_mask(v: u64) -> u64 {
+    let t = (v & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f);
+    !(t | v) & 0x8080_8080_8080_8080
+}
+
+/// The folded-lane lane value selected from the structured spots, plus
+/// the structured-spot count (0 means every spot looked max-entropy).
+fn pick_body_lane(span: &[u8]) -> (Option<u8>, usize) {
+    let n = span.len();
+    let mut counts = [0u64; 16];
+    let mut total = 0u64;
+    let mut structured = 0usize;
+    for k in 0..BODY_SPOTS {
+        let at = (((n.saturating_sub(BODY_SPOT_LEN)) as u128 * k as u128)
+            / (BODY_SPOTS - 1) as u128) as usize;
+        let spot = &span[at..(at + BODY_SPOT_LEN).min(n)];
+        let mut bitmap = [0u64; 4];
+        for &b in spot {
+            bitmap[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        let distinct: u32 = bitmap.iter().map(|w| w.count_ones()).sum();
+        if distinct < BODY_STRUCTURED_DISTINCT {
+            structured += 1;
+            for &b in spot {
+                counts[lane_byte(b) as usize] += 1;
+                total += 1;
+            }
+        }
+    }
+    if structured == 0 {
+        return (None, 0);
+    }
+    let mut best = 0usize;
+    let mut besterr = u64::MAX;
+    for (v, &c) in counts.iter().enumerate() {
+        let err = (c * 16).abs_diff(total);
+        if err < besterr {
+            besterr = err;
+            best = v;
+        }
+    }
+    (Some(best as u8), structured)
+}
+
+/// Latest-position fingerprint table for the body probe: each entry packs
+/// `(fp << 32) | pos`, zero marks an empty slot (fingerprint 0 never
+/// inserts). Capped so a pathological anchor explosion aborts the probe
+/// instead of growing without bound.
+struct BodyTwinTable {
+    slots: usize,
+    entries: Vec<u64>,
+}
+
+impl BodyTwinTable {
+    fn new(span_len: usize) -> Self {
+        let est = (span_len / 256).max(64);
+        let slots = est.next_power_of_two().min(1 << 18);
+        Self {
+            slots,
+            entries: vec![0u64; slots],
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, fp: u32, pos: u32) -> u8 {
+        if fp == 0 {
+            return 0;
+        }
+        let mask = self.slots - 1;
+        let packed = (fp as u64) << 32 | pos as u64;
+        let mut slot = fp as usize & mask;
+        loop {
+            let e = self.entries[slot];
+            let efp = (e >> 32) as u32;
+            if efp == fp {
+                let dist = pos.wrapping_sub(e as u32);
+                self.entries[slot] = packed;
+                return if (dist as usize) <= BODY_DENSE_REACH {
+                    1
+                } else if (dist as usize) <= BODY_FAR_REACH {
+                    2
+                } else {
+                    0
+                };
+            }
+            if e == 0 {
+                self.entries[slot] = packed;
+                return 0;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
+#[inline(always)]
+fn body_fp(win: &[u8]) -> u32 {
+    let fp = window_fp(win);
+    (fp ^ (fp >> 32)) as u32
+}
+
+/// Portable body scan: SWAR triple-lane matching over 6-byte strides.
+#[allow(clippy::many_single_char_names)]
+fn scan_body_portable(span: &[u8], lane: u8) -> (usize, usize, usize, bool) {
+    let mut tab = BodyTwinTable::new(span.len());
+    let (mut anchors, mut near, mut far) = (0usize, 0usize, 0usize);
+    let end = span.len();
+    let vp = (lane as u64) * 0x0101_0101_0101_0101;
+    let mut next_check = BODY_NEAR_EXIT;
+    let mut i = 0usize;
+    while i + 8 + WIN <= end {
+        let w = u64::from_le_bytes(span[i..i + 8].try_into().unwrap());
+        let lanes = (w ^ (w >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+        let z = lane_zero_mask(lanes ^ vp);
+        let mut tri = z & (z >> 8) & (z >> 16) & 0x0000_ffff_ffff_ffff;
+        while tri != 0 {
+            let j = (tri.trailing_zeros() >> 3) as usize;
+            tri &= tri - 1;
+            let p = i + j;
+            anchors += 1;
+            match tab.insert(body_fp(&span[p..p + WIN]), p as u32) {
+                1 => near += 1,
+                2 => far += 1,
+                _ => {},
+            }
+            if anchors > tab.slots / 2 {
+                return (anchors, near, far, true);
+            }
+        }
+        if i >= next_check {
+            if far == 0 && anchors >= 64 && near * BODY_NEAR_DEN >= anchors {
+                return (anchors, near, far, false);
+            }
+            next_check += 1 << 20;
+        }
+        i += 6;
+    }
+    while i + WIN <= end {
+        let b = &span[i..];
+        if lane_byte(b[0]) == lane && lane_byte(b[1]) == lane && lane_byte(b[2]) == lane {
+            anchors += 1;
+            match tab.insert(body_fp(&b[..WIN]), i as u32) {
+                1 => near += 1,
+                2 => far += 1,
+                _ => {},
+            }
+            if anchors > tab.slots / 2 {
+                return (anchors, near, far, true);
+            }
+        }
+        i += 1;
+    }
+    (anchors, near, far, false)
+}
+
+/// AVX-512BW body scan: one 64-byte lane compare per step, 62-byte
+/// stride so every triple start is covered exactly once.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512f,avx512bw")]
+#[allow(clippy::many_single_char_names)]
+unsafe fn scan_body_avx512(span: &[u8], lane: u8) -> (usize, usize, usize, bool) {
+    // SAFETY: the runtime dispatch checked avx512f and avx512bw; every
+    // load and compare stays inside the slice bounds.
+    unsafe {
+        use core::arch::x86_64::*;
+        let mut tab = BodyTwinTable::new(span.len());
+        let (mut anchors, mut near, mut far) = (0usize, 0usize, 0usize);
+        let end = span.len();
+        let vv = _mm512_set1_epi8(lane as i8);
+        let m0f = _mm512_set1_epi8(0x0f);
+        let mut next_check = BODY_NEAR_EXIT;
+        let mut i = 0usize;
+        while i + 64 + 62 <= end {
+            let w = _mm512_loadu_si512(span.as_ptr().add(i).cast());
+            let hi = _mm512_and_si512(_mm512_srli_epi16(w, 4), m0f);
+            let lo = _mm512_and_si512(w, m0f);
+            let lanes = _mm512_xor_si512(lo, hi);
+            let eq = _mm512_cmpeq_epi8_mask(lanes, vv);
+            let mut tri = eq & (eq >> 1) & (eq >> 2);
+            tri &= (1u64 << 62) - 1;
+            while tri != 0 {
+                let j = tri.trailing_zeros() as usize;
+                tri &= tri - 1;
+                let p = i + j;
+                anchors += 1;
+                match tab.insert(body_fp(&span[p..p + WIN]), p as u32) {
+                    1 => near += 1,
+                    2 => far += 1,
+                    _ => {},
+                }
+                if anchors > tab.slots / 2 {
+                    return (anchors, near, far, true);
+                }
+            }
+            if i >= next_check {
+                if far == 0 && anchors >= 64 && near * BODY_NEAR_DEN >= anchors {
+                    return (anchors, near, far, false);
+                }
+                next_check += 1 << 20;
+            }
+            i += 62;
+        }
+        while i + WIN <= end {
+            let b = &span[i..];
+            if lane_byte(b[0]) == lane
+                && b.len() > 2
+                && lane_byte(b[1]) == lane
+                && lane_byte(b[2]) == lane
+            {
+                anchors += 1;
+                match tab.insert(body_fp(&b[..WIN]), i as u32) {
+                    1 => near += 1,
+                    2 => far += 1,
+                    _ => {},
+                }
+                if anchors > tab.slots / 2 {
+                    return (anchors, near, far, true);
+                }
+            }
+            i += 1;
+        }
+        (anchors, near, far, false)
+    }
+}
+
+/// Dispatch the body scan to the AVX-512 twin when admitted and present.
+fn scan_body(span: &[u8], lane: u8) -> (usize, usize, usize, bool) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    {
+        use crate::common::simd::{self, SimdTier};
+        if simd::allows(SimdTier::Avx512)
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+        {
+            // SAFETY: both required features were just detected.
+            return unsafe { scan_body_avx512(span, lane) };
+        }
+    }
+    scan_body_portable(span, lane)
+}
+
+/// Bounded body sample for the Best rows' frame domain: the frame's
+/// first [`BODY_PROBE_SPAN`] bytes scanned for 64-byte-window twins whose
+/// nearest earlier sampled copy sits in the band beyond `Dense`'s reach
+/// (4, 8] MiB. Such a frame's head can be sparse while its body carries
+/// multi-megabyte duplicated regions, which the 128 KiB head statistic
+/// cannot see.
+///
+/// The scan is contiguous so every twin pair's nearer copies sit inside
+/// the sampled span and the nearest-earlier-distance reading stays exact
+/// on periodic content. Only content-defined anchors are fingerprinted:
+/// three consecutive bytes whose folded low nibble equals the selected
+/// lane. The lane is chosen from structured spots (low-alphabet), so a
+/// uniform random frame reads no structured spots and skips the scan.
+///
+/// Cost: a 16 KiB structured-spot sample plus a vectorised byte scan of
+/// at most 16 MiB; a periodic near-repeat frame exits once near copies
+/// dominate, a sparse frame pays the whole span.
+pub(crate) fn body_far_reading(frame: &[u8]) -> BodyFar {
+    let span_len = frame.len().min(BODY_PROBE_SPAN);
+    if span_len <= BODY_DENSE_REACH + WIN {
+        return BodyFar::default();
+    }
+    let span = &frame[..span_len];
+    let (lane, structured) = pick_body_lane(span);
+    let Some(lane) = lane else {
+        return BodyFar {
+            structured,
+            ..BodyFar::default()
+        };
+    };
+    let (anchors, near, far, aborted) = scan_body(span, lane);
+    BodyFar {
+        structured,
+        anchors,
+        near,
+        far,
+        aborted,
+        lane: Some(lane),
+    }
+}
+
+/// Whether the frame carries enough beyond-Dense repeat mass to promote a
+/// sparse wide head to `Far` (see [`body_far_reading`]).
+pub(crate) fn body_far_repeat(frame: &[u8]) -> bool {
+    body_far_reading(frame).promotes()
 }
 
 #[cfg(test)]

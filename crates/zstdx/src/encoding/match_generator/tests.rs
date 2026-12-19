@@ -755,6 +755,87 @@ fn bt_domain_class_separates_head_classes() {
     assert_eq!(bt_domain_class(&short), BtDomain::Dense);
 }
 
+/// A bounded, non-periodic structured filler for the body-probe fixture:
+/// a small printable alphabet (distinct below the structured-spot bar)
+/// whose 64-byte windows never repeat.
+fn body_probe_filler(len: usize, seed: u64) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 .,;:-_=/";
+    let mut s = seed;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        out.push(ALPHABET[((s >> 32) as usize) % ALPHABET.len()]);
+    }
+    out
+}
+
+/// The sparse-head body fixture: 128 KiB of wide-alphabet sparse bytes
+/// followed by a structured body whose copied 2 MiB region sits 6 MiB
+/// plus an arbitrary misaligning offset later. The head-only class is
+/// Dense; the body probe promotes the copy to Far and leaves the copy-free
+/// control on Dense.
+fn sparse_head_body_fixture(copy: bool) -> Vec<u8> {
+    let len = 12usize << 20;
+    let head_len = 128 << 10;
+    let mut frame = body_probe_filler(len, 0x1234_5678_9abc_def0);
+    let mut s = 0x0fed_cba9_8765_4321u64;
+    for b in &mut frame[..head_len] {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = (s >> 32) as u8;
+    }
+    if copy {
+        let src = 1usize << 20;
+        let dup = 2usize << 20;
+        let dst = src + (6usize << 20) + 1234;
+        let region = frame[src..src + dup].to_vec();
+        frame[dst..dst + dup].copy_from_slice(&region);
+    }
+    frame
+}
+
+/// The body probe separates the sparse-head duplicated-body fixture from
+/// its copy-free control and keeps misaligned copies: the head-only
+/// verdict is Dense for both, the fixture promotes to Far, and the
+/// control stays Dense with an empty far reading.
+#[test]
+fn bt_domain_body_probe_separates_sparse_head_duplicated_body() {
+    let _mem = heavy_mem(HeavyMem::Mid);
+    use super::params::{bt_domain_class, bt_domain_class_frame};
+    use crate::encoding::far_screen::body_far_reading;
+
+    let with_copy = sparse_head_body_fixture(true);
+    let no_copy = sparse_head_body_fixture(false);
+    let head_len = 128 << 10;
+    assert_eq!(bt_domain_class(&with_copy[..head_len]), BtDomain::Dense);
+    assert_eq!(bt_domain_class(&no_copy[..head_len]), BtDomain::Dense);
+    assert_eq!(
+        bt_domain_class_frame(&with_copy[..head_len], &with_copy),
+        BtDomain::Far
+    );
+    assert_eq!(
+        bt_domain_class_frame(&no_copy[..head_len], &no_copy),
+        BtDomain::Dense
+    );
+    let hit = body_far_reading(&with_copy);
+    assert!(
+        hit.structured > 0
+            && hit.near < hit.anchors
+            && hit.far >= 16
+            && hit.far * 128 >= hit.anchors,
+        "fixture reading: structured {} near {} far {} anchors {}",
+        hit.structured,
+        hit.near,
+        hit.far,
+        hit.anchors
+    );
+    let control = body_far_reading(&no_copy);
+    assert_eq!(control.far, 0, "control shares the filler without copies");
+}
+
 /// The opt rows' MT strip tree-fill bound keys on the frame head's
 /// content-aligned twin density: a tiled head takes the whole ring, a
 /// twinless one keeps the stock half reach. Only row 16 pays the head scan
@@ -3272,7 +3353,7 @@ fn small_src_swap_honors_a_forced_window() {
 #[test]
 #[cfg(feature = "std")]
 fn bt_domain_class_reads_the_real_heads() {
-    use super::params::{BT_DOMAIN_DENSE_SPAN, bt_domain_class, head_twins};
+    use super::params::{BT_DOMAIN_DENSE_SPAN, bt_domain_class, bt_domain_class_frame, head_twins};
 
     for (name, want) in [
         ("bench/corpus/textreal.raw", BtDomain::Dense),
@@ -3290,6 +3371,7 @@ fn bt_domain_class_reads_the_real_heads() {
         };
         let head = &raw[..raw.len().min(BT_DOMAIN_DENSE_SPAN)];
         let twins = head_twins(head);
+        let body_checked = bt_domain_class_frame(head, &raw);
         match name {
             // The armed side: the far-repeat bar is cleared with 2x margin.
             "bench/corpus/textreal.raw" | "bench/corpus/text.raw" => assert!(
@@ -3311,6 +3393,19 @@ fn bt_domain_class_reads_the_real_heads() {
             _ => {},
         }
         assert_eq!(bt_domain_class(head), want, "{name}");
+        assert_eq!(body_checked, want, "{name}: frame class moved");
+        if matches!(
+            name,
+            "bench/corpus/textreal.raw" | "bench/corpus/text.raw" | "bench/corpus/random.raw"
+        ) {
+            let reading = crate::encoding::far_screen::body_far_reading(&raw);
+            assert!(
+                reading.far < 16 && reading.far * 128 < reading.anchors.max(1),
+                "{name}: body reading over the promotion bar: far {} anchors {}",
+                reading.far,
+                reading.anchors
+            );
+        }
     }
 }
 

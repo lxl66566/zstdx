@@ -40,8 +40,9 @@ use super::{
     match_generator::{
         BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
         BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
-        OptStripFill, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate, SharedStripPublish,
-        StripSnapshot, await_shared_strip_demand, balanced_store, bt_domain_class, ldm_head_parses,
+        OptStripFill, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate, SharedStripEntry,
+        SharedStripPublish, StripSnapshot, await_shared_strip_demand, balanced_store,
+        bt_domain_class, ldm_head_parses, publish_row_strip_snapshot,
     },
     reach_probe,
 };
@@ -595,7 +596,7 @@ pub fn compress_slice_mt(
         (
             BALANCED_ROW_REACH,
             Some(Arc::new(Monitor::new(SharedStripPublish {
-                snapshots: Vec::new(),
+                published: Vec::new(),
                 demanded: false,
                 aborted: false,
                 finished: 0,
@@ -682,7 +683,11 @@ pub fn compress_slice_mt(
             // Park the abort under the monitor lock so a waiter between its
             // predicate check and its wait cannot sleep through the poison.
             let mut g = gate.lock();
-            if g.snapshots.is_empty() {
+            if !g
+                .published
+                .iter()
+                .any(|e| matches!(e, SharedStripEntry::Snapshot(_)))
+            {
                 g.aborted = true;
             }
             drop(g);
@@ -955,11 +960,7 @@ pub fn compress_slice_mt(
                             );
                         }
                         filled = upto;
-                        let shared = Arc::new(bstate.matcher.row_strip_snapshot(upto));
-                        let mut g = gate.lock();
-                        g.snapshots.push(shared);
-                        drop(g);
-                        gate.notify_all();
+                        publish_row_strip_snapshot(&bstate.matcher, gate, upto);
                     }
                     return_slice_state(bstate);
                 }));

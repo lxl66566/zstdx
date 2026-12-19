@@ -1611,3 +1611,34 @@ Verdict: refused, no code lands. The geometry table, occupancy rows and reopenin
 ## The opt rows' reach head fill refused on its wall (R152)
 
 Recorded 2026-12-16 (R152). The opt rows' remaining 44 KB w8 MT job-head residue sat in the 4 MiB reach below row 17's ring fill bound. A stride-4 head fill over that reach closed 77 and 85 percent of `jsonreal.opt`'s residue at w8 and w4 (2,802,746 to 2,768,638 B and 2,779,685 to 2,762,934) against `textreal.opt`'s 22 and 21 percent (9,453,787 to 9,444,298 and 9,432,531 to 9,427,848), with single-threaded, ultra-row and most corpus frames unchanged. Locked position-balanced pairs read +2.2 to +3.4 percent wall on `textreal.opt` w8 and +1.9 to +2.2 on `jsonreal.opt` w8 against a 0.98 to 1.01 control band, so the form fails the 2 percent bar and lands no code; the full byte and wall tables and the reopening conditions are in [negative MT](../negative/mt-stream.md#the-opt-rows-reach-head-fill-refused-on-its-wall-r152).
+
+## The reach-band shared strip's snapshot ownership (R153)
+
+Recorded 2026-12-16. The prefix snapshots kept two table copies per boundary per frame: the builder cloned its live row tables into a fresh hugepage mapping, and each adopter cloned the snapshot into its own pooled tables before parsing, after which the snapshot mapping was unmapped. On the text 32 MiB frame the summed adopter clone read 5.1 ms and job zero's contended cold parse sat 5 to 6 ms above its 36 to 39 ms solo time; on jsonreal the adopter clone read 6.4 ms and the build span, which ends at the last boundary, set the wall together with the last job's own 20 to 24 ms parse.
+
+The landed form moves the snapshot tables into the adopter and returns the adopter's previous tables to the publication queue as a spare. `SharedStripPublish::published` carries `SharedStripEntry::Snapshot` and `SharedStripEntry::Spare` entries, `MatchGeneratorDriver::row_strip_snapshot` copies the builder's live tables into a waiting spare of matching geometry through `HeadTables::reuse_from` (the derived `Clone::clone_from` allocates a fresh mapping), and `adopt_row_strip_shared` takes the snapshot's `RowStripTables` by value and returns the driver's old pair. The builder's boundary copies reuse resident mappings, the adopters pay no copy, and the snapshot's tables are uniquely owned so no origin or version indirection is needed. `row_fill_grid` also pipelines its lookahead prefetch one 64-position block ahead: the next block's hashes and row-line prefetches issue while the current block's inserts run, with the insertion stream and the resulting tables unchanged.
+
+Byte-neutral: `dump --all-levels --parallel 4` (98 frames, single-threaded), `dump --all-levels --workers 8 --parallel 4` (98 frames), `dump --stream --all-levels --parallel 4` (392 frames) and the 120-cell `ratio --no-ref --parallel 4 --mt-workers 4` sweep all diff empty against the base tree.
+
+**Wall.** Locked position-balanced A/B under `/tmp/myflock.lock` exclusive mode, alternating base and candidate first, `matrix --mode enc-mt --mt-grid --shape <shape> --level <level> --mt-workers 8 --workers 999 --parallel 1 --budget-ms 1000`, six pairs per cell:
+
+| cell | base MiB/s | cand MiB/s | medians | paired median | base-cand MiB/s range |
+|---|---:|---:|---:|---:|---|
+| text.balanced.mt8 | 745.0 | 792.5 | +6.38% | +6.51% | 734-751 / 789-794 |
+| jsonreal.balanced.mt8 | 584.0 | 641.5 | +9.85% | +9.47% | 576-625 / 622-650 |
+| textreal.balanced.mt8 | 212.5 | 221.0 | +4.00% | +4.22% | 208-216 / 216-223 |
+| text.fast.mt8 (control) | 1871.5 | 1885.0 | +0.72% | +0.92% | 1851-1916 / 1868-1892 |
+| json.balanced.mt8 (control) | 424.5 | 421.5 | -0.71% | -2.00% | 414-444 / 413-436 |
+
+The json.balanced control sits inside the box's A/A spread: an eight-pair base/base run on that cell reads -1.44 percent on the medians and -1.55 on the paired median, and a separate eight-pair base/cand run on the same cell reads -0.83 and -1.18. Neither control executes changed code; text.fast is the unarmed fast row and json.balanced the chain storage class, so the remaining spread is the binary-layout class the R141 and R152 gate notes record.
+
+**Spans.** `jobdecomp bench/corpus/<shape>.raw --level balanced --workers 8 --modes bulk-mt --iters 3`, four alternating base/cand rounds, per-iteration medians in ms:
+
+| shape | base wall | cand wall | base row build | cand row build | base row adopt: clone | cand |
+|---|---:|---:|---:|---:|---:|---:|
+| text | 43.13 | 41.53 | 24.80 | 22.43 | 5.08 | 0.00 |
+| jsonreal | 54.35 | 50.59 | 29.27 | 24.95 | 6.42 | 0.00 |
+
+The clone span is the removed adopter copy and the build span falls from the spare reuse and the lookahead prefetch. Job zero's cold 4 MiB parse remains the text wall, 36.1 to 38.7 ms solo with the adopters parked against 41 to 43 ms contended; jsonreal's wall is the 25 ms build plus the last adopter's own 20 to 24 ms parse.
+
+**Suites.** `cargo test -p zstdx` (649 lib tests plus integration and doctests), `cargo test --release -p zstdx` (644), `cargo test --no-default-features -p zstdx` (341) and `cargo test --profile paranoid -p zstdx` (649) are green; `cargo fmt` is clean. The first paranoid pass hit the pre-existing scheduler flake `encoding::ldm::tests::the_fill_registration_spans_the_scan` (its own comment records that descheduled sampling can miss a sub-millisecond fill); the test passes alone and the full suite reran green. Code: `RowStripTables`, `SharedStripEntry`, `publish_row_strip_snapshot`, `row_strip_snapshot`, `adopt_row_strip_shared` and the inline `row_strip_spare_tests::row_strip_snapshot_adopts_owned_tables_and_reuses_spares` in `crates/zstdx/src/encoding/match_generator/mod.rs`, `HeadTables::reuse_from` in `match_generator/tables.rs`, `row_fill_grid` in `match_generator/parse_row.rs`, and the publication loop in `mt.rs`.

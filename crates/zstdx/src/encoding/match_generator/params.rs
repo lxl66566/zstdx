@@ -3,12 +3,13 @@
 //! feed into. Split out of [`super`] so the driver's table machinery does
 //! not carry the strategy tables.
 
-use super::{HASH_LOG, MAX_WINDOW, MIN_MATCH};
+use super::{HASH_LOG, MAX_WINDOW, MIN_MATCH, MatchGeneratorDriver};
 #[cfg(feature = "std")]
 use super::{HASH_READ, read8};
 use crate::{
     InputShape, Level,
     encoding::{
+        far_screen,
         opt::OptKnobs,
         reach_probe::{KEEP_REACH, SHRINK_REACH},
     },
@@ -1143,16 +1144,75 @@ pub(super) fn head_twins(head: &[u8]) -> HeadTwins {
 /// of the head bytes; every resolution path feeds it the same head span
 /// (see [`BT_DOMAIN_DENSE_SPAN`]).
 pub(crate) fn bt_domain_class(head: &[u8]) -> BtDomain {
+    bt_domain_class_parts(head).0
+}
+
+/// [`bt_domain_class`]'s head verdict plus whether it took the sparse wide
+/// `Dense` branch (the only branch the body probe can promote).
+fn bt_domain_class_parts(head: &[u8]) -> (BtDomain, bool) {
     if bt_domain_near(head) {
-        return BtDomain::Near;
+        return (BtDomain::Near, false);
     }
     let twins = head_twins(head);
     if twins.dense() {
-        BtDomain::Dense
+        (BtDomain::Dense, false)
     } else if twins.far() || twins.samples == 0 {
+        (BtDomain::Far, false)
+    } else {
+        (BtDomain::Dense, true)
+    }
+}
+
+/// The frame's domain class from its head and body. A sparse wide head
+/// whose body clears the far-repeat bar ([`far_screen::body_far_repeat`])
+/// promotes to [`BtDomain::Far`]; every other class keeps the head
+/// verdict. The body probe only runs on the sparse wide branch, so the
+/// compare-volume head class, the near alphabet and the far head class
+/// keep their head-only decisions.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn bt_domain_class_frame(head: &[u8], frame: &[u8]) -> BtDomain {
+    let (domain, sparse) = bt_domain_class_parts(head);
+    if sparse && domain == BtDomain::Dense && far_screen::body_far_repeat(frame) {
         BtDomain::Far
     } else {
-        BtDomain::Dense
+        domain
+    }
+}
+
+impl MatchGeneratorDriver {
+    /// Pre-resolve the btlazy rows' frame domain from the frame's body
+    /// before the first block: a sparse wide head whose body clears the
+    /// far-repeat bar keeps `Far` by clearing the pending head resolve;
+    /// every other class stays on that head resolve. No-op outside the
+    /// btlazy band and below a beyond-Dense candidate distance.
+    pub(crate) fn adopt_body_domain(&mut self, frame: &[u8], level: Level) {
+        if !matches!(level.as_i32(), 13..=15) {
+            return;
+        }
+        let head = &frame[..frame.len().min(BT_DOMAIN_DENSE_SPAN)];
+        let (domain, sparse) = bt_domain_class_parts(head);
+        if !(sparse && domain == BtDomain::Dense) {
+            return;
+        }
+        // When the row's own LDM arm is live over this frame's window and
+        // alphabet, the far candidates are already served in the Dense
+        // class; the tree's wider ring only adds compare volume, so the
+        // body promotion stands down there.
+        let ldm_live = self.params.ldm
+            && self.params.chain_reach != Some(SHRINK_REACH)
+            && match self.ldm_mode {
+                crate::LdmMode::Enable => true,
+                crate::LdmMode::Disable => false,
+                crate::LdmMode::Auto => {
+                    ldm_min_window(self.ldm_arming).is_some_and(|bar| self.params.window >= bar)
+                },
+            };
+        if ldm_live && sampled_distinct(head, 0, head.len()) >= LDM_SYMS_MIN {
+            return;
+        }
+        if far_screen::body_far_repeat(frame) {
+            self.set_bt_domain(BtDomain::Far, level);
+        }
     }
 }
 

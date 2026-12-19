@@ -50,6 +50,16 @@ impl HeadTables {
         }
     }
 
+    /// Overwrite from a captured pair, keeping this allocation when the
+    /// lengths match: `Clone::clone_from` on the derived type would clone the
+    /// buffer into a fresh mapping instead of copying in place.
+    #[cfg(feature = "std")]
+    pub(super) fn reuse_from(&mut self, src: &Self) {
+        debug_assert_eq!(self.buf.len(), src.buf.len());
+        self.buf.clone_from(&src.buf);
+        self.second = src.second;
+    }
+
     /// The empty pair (the tree families carry no fused table).
     pub(super) fn empty() -> Self {
         Self {

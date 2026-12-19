@@ -511,6 +511,7 @@ pub(crate) fn compress_slice_shaped_ldm(
         },
     ));
     let mut state = take_slice_state_ldm(level, shape, choice, ldm, ldm_mode);
+    state.matcher.adopt_body_domain(src, level);
     if bal_row {
         state
             .matcher

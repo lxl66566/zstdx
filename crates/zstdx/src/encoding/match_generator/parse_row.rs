@@ -517,8 +517,9 @@ pub(super) fn row_fill_prefetch<const ROW_LOG: u32>(t: RowHandle, hash: u32) {
 /// insert's line prefetched a block ahead: the store is a random row line
 /// of the multi-MiB entry table, so the loop retires on its
 /// write-allocate misses. The hashes of a 64-position block are computed
-/// and prefetched first, then inserted in order — the same insert stream,
-/// one line fetch earlier.
+/// and prefetched while the previous block's inserts run, so every insert
+/// starts with its line already requested — the same insert stream, one
+/// block of lease.
 #[inline(always)]
 pub(super) fn row_fill_grid<const ROW_LOG: u32>(
     t: RowHandle,
@@ -531,23 +532,40 @@ pub(super) fn row_fill_grid<const ROW_LOG: u32>(
     base: u64,
 ) {
     const BLOCK: usize = 64;
-    let mut hashes = [0u32; BLOCK];
+    if from >= last {
+        return;
+    }
+    let mut cur = [0u32; BLOCK];
+    let mut nxt = [0u32; BLOCK];
     let mut idx = from;
-    while idx < last {
-        let end = last.min(idx + BLOCK * stride);
-        let mut n = 0;
-        let mut i = idx;
-        while i < end {
-            let hash = row_hash_at(win, i, hash_log, ROW_LOG, width);
+    let mut end = last.min(idx + BLOCK * stride);
+    let mut cur_n = 0usize;
+    let mut i = idx;
+    while i < end {
+        let hash = row_hash_at(win, i, hash_log, ROW_LOG, width);
+        row_fill_prefetch::<ROW_LOG>(t, hash);
+        cur[cur_n] = hash;
+        cur_n += 1;
+        i += stride;
+    }
+    while cur_n != 0 {
+        let next_end = last.min(end + BLOCK * stride);
+        let mut next_n = 0usize;
+        let mut j = end;
+        while j < next_end {
+            let hash = row_hash_at(win, j, hash_log, ROW_LOG, width);
             row_fill_prefetch::<ROW_LOG>(t, hash);
-            hashes[n] = hash;
-            n += 1;
-            i += stride;
+            nxt[next_n] = hash;
+            next_n += 1;
+            j += stride;
         }
-        for (k, &hash) in hashes[..n].iter().enumerate() {
+        for (k, &hash) in cur[..cur_n].iter().enumerate() {
             row_insert_fill::<ROW_LOG>(t, hash, base + (idx + k * stride) as u64);
         }
         idx = end;
+        end = next_end;
+        cur_n = next_n;
+        core::mem::swap(&mut cur, &mut nxt);
     }
 }
 

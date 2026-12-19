@@ -626,6 +626,15 @@ pub(crate) struct StripSnapshot {
     upto: u64,
 }
 
+/// The row family's packed entry table plus its per-row cycling heads: the
+/// pair a shared-strip prefix snapshot carries and an adopter returns for
+/// the build's next snapshot copy.
+#[cfg(feature = "std")]
+pub(crate) struct RowStripTables {
+    tables: HeadTables,
+    row_heads: Vec<u8>,
+}
+
 /// The reach-band shared strip's captured build state: the row family's
 /// packed entry table plus its per-row cycling heads after a grid fill of
 /// `[0, upto)`. The 24-bit wrap resolves an entry written at any
@@ -634,8 +643,7 @@ pub(crate) struct StripSnapshot {
 /// arithmetic needs no per-job coordinate domain — and entries beyond a
 /// job's window alias to wrapped in-window positions the byte verify
 /// rejects or accepts as real matches, the same class the
-/// frame-continuous row parse runs under past 2^24. A whole-table clone
-/// is therefore a legal strip adoption without origin-carrying entries.
+/// frame-continuous row parse runs under past 2^24.
 ///
 /// A prefix snapshot ending at a job's start holds that job's near
 /// history as its newest entries per row, so the adopter takes the table
@@ -643,8 +651,7 @@ pub(crate) struct StripSnapshot {
 /// has nothing to repair.
 #[cfg(feature = "std")]
 pub(crate) struct RowSharedStrip {
-    tables: HeadTables,
-    row_heads: Vec<u8>,
+    tables: RowStripTables,
     /// Absolute prefix length the fill covered (a job-boundary start).
     upto: u64,
 }
@@ -657,10 +664,10 @@ pub(crate) struct RowSharedStrip {
 /// own prefix is indexed instead of waiting for the whole union.
 #[cfg(feature = "std")]
 pub(crate) struct SharedStripPublish {
-    /// Prefix snapshots published so far, looked up by `upto` (removal by
-    /// `swap_remove` leaves no order to rely on). Each boundary serves one
-    /// job and is removed when that adopter takes it.
-    pub(crate) snapshots: Vec<alloc::sync::Arc<RowSharedStrip>>,
+    /// Published prefix snapshots and returned spare tables, in one queue:
+    /// each snapshot's boundary serves one job and is removed when that
+    /// adopter takes it.
+    pub(crate) published: Vec<SharedStripEntry>,
     /// Set by the first adopter that reaches a table-touching block.
     pub(crate) demanded: bool,
     /// Set when the build panicked or the pool is unwinding: adopters run the
@@ -670,6 +677,17 @@ pub(crate) struct SharedStripPublish {
     pub(crate) finished: usize,
     /// Total adopter jobs (every job after job zero).
     pub(crate) adopters: usize,
+}
+
+/// One item in the shared row strip's publication queue.
+#[cfg(feature = "std")]
+pub(crate) enum SharedStripEntry {
+    /// A prefix snapshot at a job boundary, waiting for its adopter.
+    Snapshot(RowSharedStrip),
+    /// Tables returned by an adopter, reused for a later snapshot: the
+    /// builder copies into a resident mapping instead of allocating,
+    /// first-touching and unmapping a fresh hugepage buffer at every boundary.
+    Spare(RowStripTables),
 }
 
 /// The pool slot a caller-side build panic parks in (see
@@ -691,12 +709,18 @@ impl SharedRowStripGate<'_> {
     /// (the job's own start). `None` when the frame is already unwinding:
     /// the caller then runs the stock strip fill, whose bytes are discarded
     /// with the frame while the ordered assembly drains.
-    fn demand(&self, upto: u64) -> Option<alloc::sync::Arc<RowSharedStrip>> {
+    fn demand(&self, upto: u64) -> Option<RowSharedStrip> {
         let mut g = self.share.lock();
         loop {
-            if let Some(i) = g.snapshots.iter().position(|s| s.upto == upto) {
-                let shared = g.snapshots.swap_remove(i);
-                return Some(shared);
+            if let Some(i) = g
+                .published
+                .iter()
+                .position(|e| matches!(e, SharedStripEntry::Snapshot(s) if s.upto == upto))
+            {
+                return match g.published.swap_remove(i) {
+                    SharedStripEntry::Snapshot(s) => Some(s),
+                    SharedStripEntry::Spare(_) => unreachable!(),
+                };
             }
             if g.aborted {
                 #[cfg(test)]
@@ -755,6 +779,33 @@ pub(crate) fn await_shared_strip_demand(
         }
         g = share.wait(g);
     }
+}
+
+/// Publish the prefix snapshot covering `[0, upto)`: the builder copies its
+/// live row tables into an adopter-returned spare when one waits in the
+/// queue, else into a fresh buffer, then hands the snapshot to the adopter
+/// waiting on this boundary.
+#[cfg(feature = "std")]
+pub(crate) fn publish_row_strip_snapshot(
+    matcher: &MatchGeneratorDriver,
+    share: &crate::common::monitor::Monitor<SharedStripPublish>,
+    upto: u64,
+) {
+    let mut g = share.lock();
+    let spare = g
+        .published
+        .iter()
+        .position(|e| matches!(e, SharedStripEntry::Spare(_)))
+        .map(|i| match g.published.swap_remove(i) {
+            SharedStripEntry::Spare(s) => s,
+            SharedStripEntry::Snapshot(_) => unreachable!(),
+        });
+    drop(g);
+    let snapshot = matcher.row_strip_snapshot(upto, spare);
+    let mut g = share.lock();
+    g.published.push(SharedStripEntry::Snapshot(snapshot));
+    drop(g);
+    share.notify_all();
 }
 
 /// Captured LDM fill state for a shared prefix fill: the LDM table after a
@@ -2808,7 +2859,9 @@ impl MatchGeneratorDriver {
                         // `adopt_window` contract), and the prefill handed
                         // this driver that strip.
                         let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
-                        self.adopt_row_strip_shared(&shared, data);
+                        let spare = self.adopt_row_strip_shared(shared, data);
+                        let mut g = gate.share.lock();
+                        g.published.push(SharedStripEntry::Spare(spare));
                     },
                     None => self.flush_own_strip(p.data, p.len, p.base),
                 }
@@ -2895,15 +2948,30 @@ impl MatchGeneratorDriver {
 
     /// The shared strip's build capture: the row family's whole entry
     /// table plus the cycling heads (the pair a per-job fill clears
-    /// together) after the fill covered `[0, upto)`.
+    /// together) after the fill covered `[0, upto)`. A spare pair of the
+    /// same geometry is copied into in place (its resident mapping keeps
+    /// the copy from faulting fresh pages); `None` allocates a fresh one.
     #[cfg(feature = "std")]
-    pub(crate) fn row_strip_snapshot(&self, upto: u64) -> RowSharedStrip {
+    pub(crate) fn row_strip_snapshot(
+        &self,
+        upto: u64,
+        spare: Option<RowStripTables>,
+    ) -> RowSharedStrip {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        RowSharedStrip {
-            tables: self.tables.clone(),
-            row_heads: self.row_heads.clone(),
-            upto,
-        }
+        let tables = match spare.filter(|s| {
+            s.tables.len() == self.tables.len() && s.row_heads.len() == self.row_heads.len()
+        }) {
+            Some(mut s) => {
+                s.tables.reuse_from(&self.tables);
+                s.row_heads.clone_from_slice(&self.row_heads);
+                s
+            },
+            None => RowStripTables {
+                tables: self.tables.clone(),
+                row_heads: self.row_heads.clone(),
+            },
+        };
+        RowSharedStrip { tables, upto }
     }
 
     /// Arm one shared-strip adopter: the table-independent half runs now (the
@@ -2953,23 +3021,35 @@ impl MatchGeneratorDriver {
     /// ending at this job's start in place of the per-job clear-plus-fill.
     /// The snapshot's newest entries per row are the job's own near history,
     /// so no stock-strip replay follows (see [`RowSharedStrip`]); the seed
-    /// scan still reads the job's stock strip span.
+    /// scan still reads the job's stock strip span. The snapshot is owned
+    /// by this adopter alone, so its tables move in place of a copy and the
+    /// driver's previous pair returns for the build's next snapshot.
     #[cfg(feature = "std")]
-    pub(crate) fn adopt_row_strip_shared(&mut self, shared: &RowSharedStrip, strip_win: &[u8]) {
+    pub(crate) fn adopt_row_strip_shared(
+        &mut self,
+        shared: RowSharedStrip,
+        strip_win: &[u8],
+    ) -> RowStripTables {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
-        debug_assert_eq!(self.tables.len(), shared.tables.len());
         #[cfg(feature = "job_trace")]
         let trace_clone = std::time::Instant::now();
         self.dubt_head = HeadPhase::Off;
         self.bt_step = BtStepPhase::Off;
         self.dict_prefix = false;
-        self.tables.clone_from(&shared.tables);
-        self.row_heads.clone_from_slice(&shared.row_heads);
+        let RowStripTables { tables, row_heads } = shared.tables;
+        debug_assert_eq!(self.tables.len(), tables.len());
+        debug_assert_eq!(self.row_heads.len(), row_heads.len());
+        let old_tables = core::mem::replace(&mut self.tables, tables);
+        let old_heads = core::mem::replace(&mut self.row_heads, row_heads);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Clone, trace_clone);
         if strip_win.len() >= HASH_READ {
             let last = strip_win.len() - HASH_READ;
             self.acquire_seed(strip_win, last);
+        }
+        RowStripTables {
+            tables: old_tables,
+            row_heads: old_heads,
         }
     }
 
@@ -6093,3 +6173,88 @@ pub(in crate::encoding) use price::pays_for_offset_lit;
 use price::*;
 use tables::*;
 pub(in crate::encoding) use tables::{pack_pos, push_seq_packed};
+
+/// The shared row-strip snapshots move into their adopter instead of copying
+/// and the adopter's previous tables return as a builder spare: the moved
+/// snapshot must land the same tables as a stock fill and a reused spare
+/// must carry the next prefix's tables bit for bit.
+#[cfg(all(test, feature = "std"))]
+mod row_strip_spare_tests {
+    use super::*;
+
+    fn wide_frame(len: usize) -> Vec<u8> {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        (0..len).map(|_| (rand() >> 24) as u8).collect()
+    }
+
+    fn row_driver(head: &[u8]) -> MatchGeneratorDriver {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::Job);
+        d.reset(Level::Balanced);
+        d.consider_balanced_store(head, Level::Balanced);
+        assert!(
+            matches!(d.params.strategy, Strategy::Row(_)),
+            "the fixture must resolve the row class"
+        );
+        d
+    }
+
+    fn stock_tables(frame: &[u8], cut: usize, head: &[u8]) -> (Vec<u32>, Vec<u8>) {
+        let mut stock = row_driver(head);
+        stock.prefill_job_strip(&frame[..cut], 0);
+        stock.flush_deferred_strip();
+        (stock.tables.buf().to_vec(), stock.row_heads)
+    }
+
+    #[test]
+    fn row_strip_snapshot_adopts_owned_tables_and_reuses_spares() {
+        let data = wide_frame(1 << 20);
+        let head = data[..8192].to_vec();
+        let cut1 = 384 * 1024usize;
+        let cut2 = 768 * 1024usize;
+
+        let mut builder = row_driver(&head);
+        builder.fill_row_strip_shared_build(&data[..cut1], 0);
+        let snap1 = builder.row_strip_snapshot(cut1 as u64, None);
+        assert_eq!(snap1.upto, cut1 as u64);
+
+        // The adopter takes the snapshot's tables by move and returns its
+        // own pair as the next spare.
+        let mut adopter = row_driver(&head);
+        let old_heads = adopter.row_heads.clone();
+        let spare = adopter.adopt_row_strip_shared(snap1, &data[..cut1]);
+        let (stock_tables1, stock_heads1) = stock_tables(&data, cut1, &head);
+        assert_eq!(adopter.tables.buf(), &stock_tables1[..], "adopted tables");
+        assert_eq!(adopter.row_heads, stock_heads1, "adopted heads");
+        assert_eq!(
+            spare.row_heads, old_heads,
+            "the returned pair is the driver's old one"
+        );
+
+        // A snapshot copied into the returned spare must reproduce the next
+        // prefix, so the reused mapping carries the same bytes as a fresh
+        // buffer.
+        let spare_ptr = spare.tables.buf().as_ptr();
+        let mut builder2 = row_driver(&head);
+        builder2.fill_row_strip_shared_build(&data[..cut2], 0);
+        let snap2 = builder2.row_strip_snapshot(cut2 as u64, Some(spare));
+        let (stock_tables2, stock_heads2) = stock_tables(&data, cut2, &head);
+        assert_eq!(
+            snap2.tables.tables.buf(),
+            &stock_tables2[..],
+            "reused spare tables"
+        );
+        assert_eq!(
+            snap2.tables.tables.buf().as_ptr(),
+            spare_ptr,
+            "reused spare mapping"
+        );
+        assert_eq!(snap2.tables.row_heads, stock_heads2, "reused spare heads");
+    }
+}

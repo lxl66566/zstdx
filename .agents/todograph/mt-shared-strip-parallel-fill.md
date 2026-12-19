@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-11T18:26:11.079177863Z
-updated_at: 2026-12-16T10:32:00.000000000Z
+updated_at: 2026-12-16T14:20:00.000000000Z
 ---
 
 The R138 partition (`r138-k`, `9839e2ba`, unmerged) splits the reach-band shared build across the first wave by position: byte-identical on the whole 392-frame stream grid, and 573 against 610 MiB/s on `text.balanced.mt8` in three alternating pairs, a 7 percent regression. The serial form itself reads the build at 21.0 to 24.1 ms per 32 MiB frame, 23.5 percent of jsonreal w4 and 40.9 percent of text w4, with the first wave parked 16 ms.
@@ -19,3 +19,7 @@ Recorded 2026-12-16. The R132 probe's form is a count-prefix-store, not a shared
 ## R152 lane 17: count-prefix-store on the prefix-snapshot schedule, refused
 
 Recorded 2026-12-16. The count-prefix store was integrated with the landed prefix-snapshot schedule as a per-boundary-segment parallel fill (`/root/programs/fork/zstdx-targets/r152-stripbuild2/prefix-snapshot-count-fill.patch`, binaries `zstdx-bench-cand` and `zstdx-bench-cand-jt`): each segment counts per lane, prefixes the lanes, and stores only its surviving ring ordinals at `head - 1 - ordinal`. The exact prefix-snapshot contract holds (extended `incremental_shared_row_fill_matches_from_scratch_prefixes` at lanes 2/3/5/8; 98-frame bulk ST and bulk w8 dumps, 392-frame stream dump and 120-cell ratio sweep all empty against the landed form), but the form is refused: the balanced row `row(21, 4)` has 131,072 rows of cap 16 and each 4 MiB segment averages only 10.7 inserts per row, so every segment's inserts survive its own snapshot and the fill still issues nearly all 9.8M random row stores, hitting R133's concurrent-store ceiling. `jobdecomp` jsonreal `row build` reads 25.1-30.5 ms at lanes 1 against 35.6-37.8 at 4-8 and 53.9-57.1 at 16; text 23.8-25.8 against 33.7-34.4 and 51.6-53.1. The locked six-pair same-binary A/B (lanes 1 against 8) reads `text.balanced.mt8` 756.0 to 717.5 MiB/s (paired -5.11 percent) and `jsonreal.balanced.mt8` 596.5 to 534.0 (paired -10.78), controls `text.fast.mt8` paired -1.63 and `json.balanced.mt8` 0.00. Reopen with a fill that reduces the random row stores themselves (a count-sort or radix row transpose writing each row's last ring entries as sequential cache-line updates) or with a table working-set cut for job zero's contended parse; numbers and verdict in `docs/src/dev/negative/mt-stream.md` and the prefix-snapshot record in `docs/src/dev/perf/mt-stream.md`.
+
+## R153 note: snapshot clone path closed
+
+Recorded 2026-12-16. The per-boundary snapshot allocation, unmap and adopter clone are closed under `mt-shared-strip-cost` (R153): snapshots move into the adopter and the builder copies into returned resident spares, with `row build` falling to 22.4 ms on text and 25.0 on jsonreal. The parallel-fill reopen conditions stand on the fill itself: the balanced row's 9.78M inserts remain serial and compute bound, and the per-segment survival filter still cannot cut the store count while 4 MiB segments average 10.7 inserts per row against cap 16. A row-order transpose or a table working-set cut for the late adopter's parse or job zero's contended parse is still the reopen.

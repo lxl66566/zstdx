@@ -1,12 +1,12 @@
 ---
 id: mt-shared-strip-cost
-description: "Shared row strip: prefix snapshots landed; parallel fill refused; build serialization is the residue"
+description: "Shared row strip: prefix snapshots and owned snapshot transfer landed; fill serialization is the residue"
 status: open
 priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-16T10:35:00Z
+updated_at: 2026-12-16T14:20:00Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -76,3 +76,11 @@ The union build now fills in job-boundary segments and publishes a prefix snapsh
 ## R152 lane 17: the prefix-schedule parallel fill refused
 
 Recorded 2026-12-16. The count-prefix-store parallel fill was integrated with this prefix-snapshot build in job-boundary segments and measured byte-identical to the landed form on every gate (98-frame bulk ST and bulk w8, 392-frame stream, 120-cell ratio) but refused: each 4 MiB segment averages 10.7 inserts per row against the balanced row's cap 16, so the ring filter cannot cut the ~9.8M random row stores, and spreading them over lanes hits R133's concurrent-store ceiling. `jobdecomp` jsonreal `row build` reads 25.1-30.5 ms at lanes 1 against 35.6-37.8 at 4-8 and 53.9-57.1 at 16; the locked six-pair same-binary A/B (lanes 1 against 8) reads `text.balanced.mt8` 756.0 to 717.5 MiB/s (paired -5.11 percent) and `jsonreal.balanced.mt8` 596.5 to 534.0 (paired -10.78), controls inside 2 percent. The record, patch and reopen direction (row-order transpose or a table working-set cut for job zero's contended parse) are in `docs/src/dev/negative/mt-stream.md` and `mt-shared-strip-parallel-fill`.
+
+## Landed 2026-12-16: snapshot ownership transfer and spare reuse (R153)
+
+The prefix snapshots' two copies per boundary per frame are gone: `RowSharedStrip` carries a `RowStripTables` pair, `SharedStripPublish::published` queues `SharedStripEntry::Snapshot` and `SharedStripEntry::Spare` entries, and `adopt_row_strip_shared` moves the snapshot's tables into the adopter and returns the driver's old pair as the next builder spare. `row_strip_snapshot` copies into a matching spare through `HeadTables::reuse_from`, which keeps the resident hugepage mapping where the derived `Clone::clone_from` allocated a fresh one. `row_fill_grid` pipelines its 64-position prefetch a block ahead. Byte-neutral on every gate: 98-frame bulk ST and bulk w8 dumps, 392-frame stream dump and 120-cell ratio sweep diff empty.
+
+Locked six-pair position-balanced A/B (budget 1000 ms): `text.balanced.mt8` 745.0 to 792.5 MiB/s (paired +6.51 percent), `jsonreal.balanced.mt8` 584.0 to 641.5 (+9.47), `textreal.balanced.mt8` 212.5 to 221.0 (+4.22); controls `text.fast.mt8` +0.92 percent and `json.balanced.mt8` -2.00 paired against an A/A spread of -1.55 paired on that cell. `jobdecomp` per-iteration medians: text wall 43.13 to 41.53 ms, `row build` 24.80 to 22.43, summed `row adopt: clone` 5.08 to 0.00; jsonreal wall 54.35 to 50.59 ms, `row build` 29.27 to 24.95, clone 6.42 to 0.00. Suites green at 649 debug, 644 release, 341 no-default-features and 649 paranoid; pin `row_strip_snapshot_adopts_owned_tables_and_reuses_spares`. Record in `docs/src/dev/perf/mt-stream.md`, 'The reach-band shared strip's snapshot ownership (R153)'.
+
+Residue: the build's 9.78M random row inserts (about 18 ms in the 22 to 25 ms `row build` span) are compute bound and unchanged in count; text's wall is job zero's cold 4 MiB parse, 36.1 to 38.7 ms solo against 41 to 43 ms contended; jsonreal's wall is the build plus the last adopter's own 20 to 24 ms parse. The parallel and transpose fills stay with `mt-shared-strip-parallel-fill`; the fill's store path, job zero's cold parse and the late adopter's parse remain the reopen.
