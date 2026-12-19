@@ -1227,9 +1227,105 @@ fn prefetch_child_nodes(
     }
 }
 
+/// Compile-time parameter profiles for the stock opt ladder rows. Each
+/// profile folds the row's hash width, ring mask, match floor, candidate
+/// budgets and target length to literals; `RUNTIME` reads the block
+/// parameters for clamped, dictionary and MT geometries. The numeric
+/// getters return zero for `RUNTIME`, and the hash3 log is encoded plus one
+/// so its valid value zero stays representable.
+mod profile {
+    pub(super) const RUNTIME: u32 = 0;
+    pub(super) const OPT16: u32 = 1;
+    pub(super) const OPT17: u32 = 2;
+    pub(super) const ULTRA18: u32 = 3;
+    // Rows 19 and 20 carry the same knobs; the search domain stays runtime.
+    pub(super) const ULTRA19: u32 = 4;
+    pub(super) const ULTRA21: u32 = 5;
+    pub(super) const ULTRA22: u32 = 6;
+
+    #[inline(always)]
+    pub(super) const fn table_log(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 | ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 22,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn bt_log(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 22,
+            ULTRA18 | ULTRA19 => 23,
+            ULTRA21 | ULTRA22 => 24,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn mls(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 4,
+            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 3,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn min_match(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 4,
+            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 3,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn sufficient_len(p: u32) -> u32 {
+        match p {
+            OPT16 => 48,
+            OPT17 | ULTRA18 => 64,
+            ULTRA19 => 256,
+            ULTRA21 => 512,
+            ULTRA22 => 999,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn search_log(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 5,
+            ULTRA18 => 6,
+            ULTRA19 | ULTRA21 => 7,
+            ULTRA22 => 8,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn insert_log(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 4,
+            ULTRA18 => 6,
+            ULTRA19 | ULTRA21 => 7,
+            ULTRA22 => 8,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn hash3_log_plus1(p: u32) -> u32 {
+        match p {
+            OPT16 | OPT17 => 1,
+            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 18,
+            _ => 0,
+        }
+    }
+}
+
 /// Binary-tree match finder plus the per-block constants (`ZSTD_insertBt1` /
 /// `ZSTD_insertBtAndGetAllMatches`).
-pub(crate) struct Finder<'a, 'b> {
+pub(crate) struct Finder<'a, 'b, const PROFILE: u32> {
     pub(crate) win: &'a [u8],
     pub(crate) win_base: u64,
     pub(crate) block_end_idx: usize,
@@ -1258,7 +1354,120 @@ pub(crate) struct Finder<'a, 'b> {
     pub(crate) strip_base: u64,
 }
 
-impl Finder<'_, '_> {
+impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
+    #[inline(always)]
+    fn p_table_log(&self) -> u32 {
+        if PROFILE == profile::RUNTIME {
+            self.table_log
+        } else {
+            profile::table_log(PROFILE)
+        }
+    }
+
+    #[inline(always)]
+    fn p_mls(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.mls
+        } else {
+            profile::mls(PROFILE) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn p_min_match(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.min_match
+        } else {
+            profile::min_match(PROFILE) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn p_hash3_log(&self) -> u32 {
+        if PROFILE == profile::RUNTIME {
+            self.hash3_log
+        } else {
+            profile::hash3_log_plus1(PROFILE) - 1
+        }
+    }
+
+    #[inline(always)]
+    fn p_hash3_empty(&self) -> bool {
+        if PROFILE == profile::RUNTIME {
+            self.hash3.is_empty()
+        } else {
+            profile::hash3_log_plus1(PROFILE) == 1
+        }
+    }
+
+    #[inline(always)]
+    fn p_hash3_mask(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.hash3.len() - 1
+        } else {
+            let p = profile::hash3_log_plus1(PROFILE);
+            if p == 1 {
+                0
+            } else {
+                (1usize << (p - 1)) - 1
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn p_bt_mask(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.bt_mask
+        } else {
+            (1usize << profile::bt_log(PROFILE)) - 1
+        }
+    }
+
+    #[inline(always)]
+    fn p_ring_positions(&self) -> u64 {
+        if PROFILE == profile::RUNTIME {
+            (self.bt.len() / 2) as u64
+        } else {
+            1u64 << profile::bt_log(PROFILE)
+        }
+    }
+
+    #[inline(always)]
+    fn p_nb_compares(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.nb_compares
+        } else {
+            1usize << profile::search_log(PROFILE)
+        }
+    }
+
+    #[inline(always)]
+    fn p_insert_compares(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.insert_compares
+        } else {
+            1usize << profile::insert_log(PROFILE)
+        }
+    }
+
+    #[inline(always)]
+    fn p_sufficient_len(&self) -> usize {
+        if PROFILE == profile::RUNTIME {
+            self.sufficient_len
+        } else {
+            profile::sufficient_len(PROFILE) as usize
+        }
+    }
+
+    #[inline(always)]
+    fn p_strip_base(&self) -> u64 {
+        if PROFILE == profile::RUNTIME {
+            self.strip_base
+        } else {
+            0
+        }
+    }
+
     /// Lowest absolute position usable as a candidate when scanning `pos`.
     #[inline]
     fn cand_floor(&self, pos: u64) -> u64 {
@@ -1271,7 +1480,7 @@ impl Finder<'_, '_> {
     /// deficit on the real axis (see dev/perf mt-stream, R140).
     #[inline]
     fn admit_floor(&self, pos: u64) -> usize {
-        if pos < self.strip_base {
+        if pos < self.p_strip_base() {
             FAR_ADMIT_STRIDE
         } else {
             0
@@ -1324,15 +1533,15 @@ impl Finder<'_, '_> {
     /// origin shifts the stored form off the ring key.
     #[inline(always)]
     fn ring_base(&self, abs: u64) -> usize {
-        2 * (abs as usize & self.bt_mask)
+        2 * (abs as usize & self.p_bt_mask())
     }
 
     #[inline(always)]
     fn hash_main(&self, idx: usize) -> usize {
-        match self.mls {
-            3 => hash3_at(self.win, idx, self.table_log),
-            4 => hash4_at(self.win, idx, self.table_log),
-            _ => hash5_at(self.win, idx, self.table_log),
+        match self.p_mls() {
+            3 => hash3_at(self.win, idx, self.p_table_log()),
+            4 => hash4_at(self.win, idx, self.p_table_log()),
+            _ => hash5_at(self.win, idx, self.p_table_log()),
         }
     }
 
@@ -1348,7 +1557,7 @@ impl Finder<'_, '_> {
     #[inline(always)]
     fn prefetch_head_ahead(&self, idx: usize) {
         let ahead = idx + 4;
-        let read = if self.mls == 5 {
+        let read = if self.p_mls() == 5 {
             8
         } else {
             4
@@ -1360,8 +1569,8 @@ impl Finder<'_, '_> {
         // and the hint never dereferences.
         unsafe {
             prefetch_l1(self.table.as_ptr().add(self.hash_main(ahead)));
-            if self.min_match == 3 && !self.hash3.is_empty() {
-                let h3 = hash3_at(self.win, ahead, self.hash3_log) & (self.hash3.len() - 1);
+            if self.p_min_match() == 3 && !self.p_hash3_empty() {
+                let h3 = hash3_at(self.win, ahead, self.p_hash3_log()) & self.p_hash3_mask();
                 prefetch_l1(self.hash3.as_ptr().add(h3));
             }
         }
@@ -1384,8 +1593,8 @@ impl Finder<'_, '_> {
         let mut common_larger = 0usize;
         let mut best_len = 8usize;
         let mut match_end = pos + 9;
-        let mut nb = self.insert_compares;
-        let bt_low = pos.saturating_sub((self.bt.len() / 2) as u64);
+        let mut nb = self.p_insert_compares();
+        let bt_low = pos.saturating_sub(self.p_ring_positions());
         // Insert-side counts cap at the DP window: the parser can only
         // exploit matches up to OPT_NUM positions, so a longer common prefix
         // cannot improve the tree's usefulness here. Without the cap,
@@ -1481,7 +1690,7 @@ impl Finder<'_, '_> {
     }
 
     /// The strip parse's crossing sweep, run ahead of the parse loop (see
-    /// `run_once`'s arm): the same one-sweep fill [`Self::update_tree`]
+    /// `run_once_impl`'s arm): the same one-sweep fill [`Self::update_tree`]
     /// would perform at the block's first search, with the insert
     /// descents on the long compare form — a freshly filled, shallow tree
     /// pays the multi-KiB twin compares of the strip's duplicated regions,
@@ -1543,13 +1752,13 @@ impl Finder<'_, '_> {
         debug_assert!(idx + HASH_READ <= self.block_end_idx);
         let target = self.win_base + idx as u64;
         let mut p = (*cursor).max(self.win_base);
-        let mask = self.hash3.len() - 1;
+        let mask = self.p_hash3_mask();
         #[cfg(feature = "job_trace")]
         let trace = super::job_trace::fill_start(target - p).map(|start| (start, target - p));
         // SAFETY: p is a live window position; the hash masks to the table.
         unsafe {
             while p < target {
-                let h = hash3_at(self.win, (p - self.win_base) as usize, self.hash3_log) & mask;
+                let h = hash3_at(self.win, (p - self.win_base) as usize, self.p_hash3_log()) & mask;
                 *self.hash3.get_unchecked_mut(h) = self.pack(p).slot();
                 p += 1;
             }
@@ -1559,7 +1768,7 @@ impl Finder<'_, '_> {
             super::job_trace::add_hash3(start, bytes);
         }
         *cursor = target;
-        let h = hash3_at(self.win, idx, self.hash3_log) & mask;
+        let h = hash3_at(self.win, idx, self.p_hash3_log()) & mask;
         self.resolve(PackedPos::from_slot(self.hash3[h]), 0, target)
     }
 
@@ -1568,14 +1777,14 @@ impl Finder<'_, '_> {
     /// range for the 3-byte table (see `seed_dict_tree`).
     #[cfg(feature = "std")]
     fn prefill_hash3(&mut self, target: usize) {
-        if self.hash3.is_empty() {
+        if self.p_hash3_empty() {
             return;
         }
-        let mask = self.hash3.len() - 1;
+        let mask = self.p_hash3_mask();
         // SAFETY: p is a live window position; the hash masks to the table.
         unsafe {
             for p in 0..target {
-                let h = hash3_at(self.win, p, self.hash3_log) & mask;
+                let h = hash3_at(self.win, p, self.p_hash3_log()) & mask;
                 *self.hash3.get_unchecked_mut(h) = self.pack(self.win_base + p as u64).slot();
             }
         }
@@ -1628,14 +1837,14 @@ impl Finder<'_, '_> {
                 let cand = (cand_abs - self.win_base) as usize;
                 // `ZSTD_readMINMATCH`: for width 3 both sides compare their
                 // first three bytes (the low 24 bits of the u32 read).
-                let hit = if self.min_match == 3 {
+                let hit = if self.p_min_match() == 3 {
                     hit3(self.win, cand, idx)
                 } else {
                     read4(self.win, cand) == read4(self.win, idx)
                 };
                 if hit {
                     let rep_len =
-                        count_from(self.win, idx, cand, self.min_match, self.block_end_idx);
+                        count_from(self.win, idx, cand, self.p_min_match(), self.block_end_idx);
                     if rep_len > best_len {
                         matches[mnum] = Match {
                             off: rep_code - ll0 + 1,
@@ -1643,7 +1852,8 @@ impl Finder<'_, '_> {
                         };
                         mnum += 1;
                         best_len = rep_len;
-                        if rep_len > self.sufficient_len || idx + rep_len >= self.block_end_idx {
+                        if rep_len > self.p_sufficient_len() || idx + rep_len >= self.block_end_idx
+                        {
                             return mnum;
                         }
                     }
@@ -1652,9 +1862,9 @@ impl Finder<'_, '_> {
         }
 
         // Small-match table (Ultra's min_match == 3 only).
-        if self.min_match == 3
+        if self.p_min_match() == 3
             && best_len < 3
-            && !self.hash3.is_empty()
+            && !self.p_hash3_empty()
             && let Some(cand_abs) = self.find_hash3(idx, next_update3)
             && cand_abs >= floor
             && pos - cand_abs < (1 << 18)
@@ -1668,7 +1878,7 @@ impl Finder<'_, '_> {
                 };
                 mnum += 1;
                 best_len = mlen;
-                if mlen > self.sufficient_len || idx + mlen >= self.block_end_idx {
+                if mlen > self.p_sufficient_len() || idx + mlen >= self.block_end_idx {
                     *self.next_update = pos + 1;
                     return mnum;
                 }
@@ -1686,8 +1896,8 @@ impl Finder<'_, '_> {
         let mut common_smaller = 0usize;
         let mut common_larger = 0usize;
         let mut match_end = pos + 9;
-        let mut nb = self.nb_compares;
-        let bt_low = pos.saturating_sub((self.bt.len() / 2) as u64);
+        let mut nb = self.p_nb_compares();
+        let bt_low = pos.saturating_sub(self.p_ring_positions());
         self.table[h] = self.pack(pos).slot();
         // The trailing EMPTY stores are suppressed when the walk stopped on
         // the ring floor (see `insert_bt1`).
@@ -1719,7 +1929,7 @@ impl Finder<'_, '_> {
                 let node = bt.add(self.ring_base(ca));
                 // The pair load names both children before the compare.
                 let (low_entry, high_entry) = (*node, *node.add(1));
-                prefetch_child_nodes(bt, self.bt_mask, q, pos, low_entry, high_entry);
+                prefetch_child_nodes(bt, self.p_bt_mask(), q, pos, low_entry, high_entry);
                 let (ml, below) = compare_from::<false>(win, idx, cidx, start, self.block_end_idx);
                 // Trace recording as at the rep sites above.
                 #[cfg(feature = "job_trace")]
@@ -1780,6 +1990,66 @@ impl Finder<'_, '_> {
     }
 }
 
+/// Stock ladder knob tuple -> compile-time profile; `RUNTIME` for every
+/// other geometry.
+fn stock_profile<const ULTRA: bool>(knobs: &OptKnobs) -> u32 {
+    if knobs.ultra != ULTRA || knobs.pays_gate {
+        return profile::RUNTIME;
+    }
+    match (
+        knobs.search_log,
+        knobs.insert_log,
+        knobs.sufficient_len,
+        knobs.min_match,
+        knobs.mls,
+        knobs.bt_log,
+        knobs.hash3_log,
+    ) {
+        (5, 4, 48, 4, 4, 22, 0) => profile::OPT16,
+        (5, 4, 64, 4, 4, 22, 0) => profile::OPT17,
+        (6, 6, 64, 3, 3, 23, 17) => profile::ULTRA18,
+        (7, 7, 256, 3, 3, 23, 17) => profile::ULTRA19,
+        (7, 7, 512, 3, 3, 24, 17) => profile::ULTRA21,
+        (8, 8, 999, 3, 3, 24, 17) => profile::ULTRA22,
+        _ => profile::RUNTIME,
+    }
+}
+
+/// Whether the runtime tables have the geometry the profile constants
+/// assume.
+fn profile_geometry_matches(p: u32, table_len: usize, bt_len: usize, hash3_len: usize) -> bool {
+    let hlog = profile::table_log(p);
+    let btlog = profile::bt_log(p);
+    let h3 = profile::hash3_log_plus1(p);
+    let want_h3 = if h3 > 1 {
+        1usize << (h3 - 1)
+    } else {
+        0
+    };
+    table_len == 1usize << hlog && bt_len == 2usize << btlog && hash3_len == want_h3
+}
+
+/// Select the compile-time profile for one block, or `RUNTIME`. MT job
+/// strips and dictionary frames keep the runtime body.
+fn select_profile<const ULTRA: bool>(
+    knobs: &OptKnobs,
+    strip_top: u64,
+    strip_base: u64,
+    dict_prefix: bool,
+    table_len: usize,
+    bt_len: usize,
+    hash3_len: usize,
+) -> u32 {
+    if strip_top != 0 || strip_base != 0 || dict_prefix {
+        return profile::RUNTIME;
+    }
+    let p = stock_profile::<ULTRA>(knobs);
+    if p == profile::RUNTIME || !profile_geometry_matches(p, table_len, bt_len, hash3_len) {
+        return profile::RUNTIME;
+    }
+    p
+}
+
 /// One full block parse. Sequences append to `literals`/`seqs` exactly like
 /// the other strategies; `rep` and `rep_pending` follow the emitted stream.
 /// `ldm_seqs` are this block's long-distance candidates (empty when LDM is
@@ -1815,6 +2085,15 @@ pub(crate) fn run_block<const ULTRA: bool>(
     dict_prefix: bool,
 ) -> bool {
     let block_len = (block_end - block_start) as usize;
+    let profile_id = select_profile::<ULTRA>(
+        knobs,
+        strip_top,
+        strip_base,
+        dict_prefix,
+        table.len(),
+        bt.len(),
+        hash3.len(),
+    );
     // Seed statistics with a throwaway parse before the first real parse of
     // a fresh state (`ZSTD_initStats_ultra`, which libzstd gates to btultra2).
     // At the frame start the seed is the first block itself. At a
@@ -1872,28 +2151,55 @@ pub(crate) fn run_block<const ULTRA: bool>(
             };
             #[cfg(feature = "job_trace")]
             let trace_seed = std::time::Instant::now();
-            run_once::<ULTRA>(
-                knobs,
-                seed_win,
-                seed_win_base,
-                seed_start,
-                seed_end,
-                max_window,
-                seed_win_base,
-                seed_win_base,
-                ldm_seqs,
-                *origin,
-                table,
-                bt,
-                hash3,
-                next_update,
-                state,
-                scratch,
-                rep,
-                rep_pending,
-                literals,
-                seqs,
-            );
+            let _ = if ULTRA {
+                run_once_profile_ultra(
+                    profile_id,
+                    knobs,
+                    seed_win,
+                    seed_win_base,
+                    seed_start,
+                    seed_end,
+                    max_window,
+                    seed_win_base,
+                    seed_win_base,
+                    ldm_seqs,
+                    *origin,
+                    table,
+                    bt,
+                    hash3,
+                    next_update,
+                    state,
+                    scratch,
+                    rep,
+                    rep_pending,
+                    literals,
+                    seqs,
+                )
+            } else {
+                run_once_profile_opt(
+                    profile_id,
+                    knobs,
+                    seed_win,
+                    seed_win_base,
+                    seed_start,
+                    seed_end,
+                    max_window,
+                    seed_win_base,
+                    seed_win_base,
+                    ldm_seqs,
+                    *origin,
+                    table,
+                    bt,
+                    hash3,
+                    next_update,
+                    state,
+                    scratch,
+                    rep,
+                    rep_pending,
+                    literals,
+                    seqs,
+                )
+            };
             #[cfg(feature = "job_trace")]
             super::job_trace::add_seed(trace_seed);
             *rep = saved_rep;
@@ -1916,28 +2222,55 @@ pub(crate) fn run_block<const ULTRA: bool>(
             }
         }
     }
-    let won = run_once::<ULTRA>(
-        knobs,
-        win,
-        win_base,
-        block_start,
-        block_end,
-        max_window,
-        strip_top,
-        strip_base,
-        ldm_seqs,
-        *origin,
-        table,
-        bt,
-        hash3,
-        next_update,
-        state,
-        scratch,
-        rep,
-        rep_pending,
-        literals,
-        seqs,
-    );
+    let won = if ULTRA {
+        run_once_profile_ultra(
+            profile_id,
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            *origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        )
+    } else {
+        run_once_profile_opt(
+            profile_id,
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            *origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        )
+    };
     // libzstd `ZSTD_buildSeqStore`'s "limited update after a very long
     // match": the last improving candidate's end can leave `next_update`
     // lagging far behind the parse (on block-tiled data, one full block
@@ -1992,7 +2325,7 @@ pub(crate) fn seed_dict_tree(
     debug_assert_eq!(*next_update, 0);
     let table_log = table.len().trailing_zeros();
     let bt_mask = bt.len() / 2 - 1;
-    let mut finder = Finder {
+    let mut finder = Finder::<{ profile::RUNTIME }> {
         win,
         win_base: 0,
         // The window end is the count cap: `min(keep, idx + OPT_NUM)`
@@ -2025,13 +2358,249 @@ pub(crate) fn seed_dict_tree(
     finder.prefill_hash3(fill_target);
 }
 
+/// [`run_once_impl`] dispatchers: the opt and ultra wrappers keep each
+/// compile-time profile an independent out-of-line body.
+#[allow(clippy::too_many_arguments)]
+fn run_once_profile_opt(
+    profile_id: u32,
+    knobs: &OptKnobs,
+    win: &[u8],
+    win_base: u64,
+    block_start: u64,
+    block_end: u64,
+    max_window: u64,
+    strip_top: u64,
+    strip_base: u64,
+    ldm_seqs: &[LdmSeq],
+    origin: u64,
+    table: &mut [u32],
+    bt: &mut [u32],
+    hash3: &mut [u32],
+    next_update: &mut u64,
+    state: &mut OptState,
+    scratch: &mut OptScratch,
+    rep: &mut [u32; 3],
+    rep_pending: &mut u8,
+    literals: &mut Vec<u8>,
+    seqs: &mut Vec<SeqWord>,
+) -> bool {
+    match profile_id {
+        profile::OPT16 => run_once_impl::<false, { profile::OPT16 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        profile::OPT17 => run_once_impl::<false, { profile::OPT17 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        _ => run_once_impl::<false, { profile::RUNTIME }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+    }
+}
+
+/// [`run_once_profile_opt`]'s ultra side.
+#[allow(clippy::too_many_arguments)]
+fn run_once_profile_ultra(
+    profile_id: u32,
+    knobs: &OptKnobs,
+    win: &[u8],
+    win_base: u64,
+    block_start: u64,
+    block_end: u64,
+    max_window: u64,
+    strip_top: u64,
+    strip_base: u64,
+    ldm_seqs: &[LdmSeq],
+    origin: u64,
+    table: &mut [u32],
+    bt: &mut [u32],
+    hash3: &mut [u32],
+    next_update: &mut u64,
+    state: &mut OptState,
+    scratch: &mut OptScratch,
+    rep: &mut [u32; 3],
+    rep_pending: &mut u8,
+    literals: &mut Vec<u8>,
+    seqs: &mut Vec<SeqWord>,
+) -> bool {
+    match profile_id {
+        profile::ULTRA18 => run_once_impl::<true, { profile::ULTRA18 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        profile::ULTRA19 => run_once_impl::<true, { profile::ULTRA19 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        profile::ULTRA21 => run_once_impl::<true, { profile::ULTRA21 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        profile::ULTRA22 => run_once_impl::<true, { profile::ULTRA22 }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+        _ => run_once_impl::<true, { profile::RUNTIME }>(
+            knobs,
+            win,
+            win_base,
+            block_start,
+            block_end,
+            max_window,
+            strip_top,
+            strip_base,
+            ldm_seqs,
+            origin,
+            table,
+            bt,
+            hash3,
+            next_update,
+            state,
+            scratch,
+            rep,
+            rep_pending,
+            literals,
+            seqs,
+        ),
+    }
+}
+
 /// The caller guarantees the tables match the knobs' logs, the window covers
 /// `[win_base, block_end]`, and `bt.len() >= 2`.
-#[allow(clippy::too_many_arguments)]
 // One parse/match/emit pass over a dozen pieces of shared state; splitting
 // it would thread that state through every helper signature.
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
-fn run_once<const ULTRA: bool>(
+#[inline(never)]
+fn run_once_impl<const ULTRA: bool, const PROFILE: u32>(
     knobs: &OptKnobs,
     win: &[u8],
     win_base: u64,
@@ -2055,11 +2624,23 @@ fn run_once<const ULTRA: bool>(
 ) -> bool {
     let block_end_idx = (block_end - win_base) as usize;
     let ilimit_idx = block_end_idx.saturating_sub(8);
+    // Profile dispatch selects the stock ST path only, whose strip bounds
+    // are both zero; fold them so the crossing arm drops from the body.
+    let strip_top = if PROFILE == profile::RUNTIME {
+        strip_top
+    } else {
+        0
+    };
+    let strip_base = if PROFILE == profile::RUNTIME {
+        strip_base
+    } else {
+        0
+    };
     state.rescale_freqs::<ULTRA>(&win[(block_start - win_base) as usize..block_end_idx]);
 
     let table_log = table.len().trailing_zeros();
     let bt_mask = bt.len() / 2 - 1;
-    let mut finder = Finder {
+    let mut finder = Finder::<PROFILE> {
         win,
         win_base,
         block_end_idx,
@@ -2116,14 +2697,23 @@ fn run_once<const ULTRA: bool>(
     debug_assert_eq!(prices.len(), OPT_SIZE);
     debug_assert_eq!(matches.len(), OPT_SIZE);
     debug_assert!(block_end_idx <= win.len());
-    let sufficient_len = knobs.sufficient_len as usize;
+    let sufficient_len = if PROFILE == profile::RUNTIME {
+        knobs.sufficient_len as usize
+    } else {
+        profile::sufficient_len(PROFILE) as usize
+    };
     // The scans' mlen lanes price lengths up to `sufficient_len`; the
     // per-length ML mirror must cover them.
     debug_assert!(sufficient_len < ML_LEN_PRICES);
     // The ultra variant scan runs the price-set kernel (the vector form
     // when AVX-2 is up) — resolved once per block, never per node.
     let priceset_avx2 = ULTRA && priceset::avx2_ready();
-    let min_match = knobs.min_match as usize;
+    let min_match_u32 = if PROFILE == profile::RUNTIME {
+        knobs.min_match
+    } else {
+        profile::min_match(PROFILE)
+    };
+    let min_match = min_match_u32 as usize;
     let mut ldm = LdmCursor::new(ldm_seqs);
     let mut ldm_won = false;
 
@@ -2148,7 +2738,7 @@ fn run_once<const ULTRA: bool>(
                 *rep_pending != 0,
             )
         };
-        ldm_won |= ldm.add(matches, &mut nb, pos, knobs.min_match);
+        ldm_won |= ldm.add(matches, &mut nb, pos, min_match_u32);
         if nb == 0 {
             pos += 1;
             continue;
@@ -2338,7 +2928,7 @@ fn run_once<const ULTRA: bool>(
                             *rep_pending != 0,
                         )
                     };
-                    ldm_won |= ldm.add(matches, &mut nb2, pos + cur as u64, knobs.min_match);
+                    ldm_won |= ldm.add(matches, &mut nb2, pos + cur as u64, min_match_u32);
                     if nb2 == 0 {
                         cur += 1;
                         continue;
@@ -2536,7 +3126,7 @@ mod tests {
         let mut bt = [0u32; 2 << 4];
         let mut hash3 = [0u32; 0];
         let mut next_update = 0u64;
-        let mut f = Finder {
+        let mut f = Finder::<{ profile::RUNTIME }> {
             win: &[],
             win_base: 0,
             block_end_idx: 0,
@@ -2566,6 +3156,116 @@ mod tests {
         f.origin = f.origin.wrapping_add(1 << 30);
         assert_eq!(f.resolve(stale, 0, pos), None);
         assert_eq!(f.resolve(EMPTY, 0, pos), None);
+    }
+
+    fn opt_knobs(
+        search_log: u32,
+        insert_log: u32,
+        sufficient_len: u32,
+        min_match: u32,
+        mls: u32,
+        bt_log: u32,
+        hash3_log: u32,
+        ultra: bool,
+    ) -> OptKnobs {
+        OptKnobs {
+            search_log,
+            insert_log,
+            sufficient_len,
+            min_match,
+            mls,
+            bt_log,
+            hash3_log,
+            ultra,
+            pays_gate: false,
+        }
+    }
+
+    /// The dispatch tuple, the profile getters and the table geometry stay
+    /// in lockstep for every stock row, and every other geometry or the
+    /// MT/dictionary gates fall back to the runtime profile.
+    #[test]
+    fn opt_profiles_track_the_stock_rows() {
+        let rows = [
+            (profile::OPT16, 5, 4, 48, 4, 4, 22, 0, false),
+            (profile::OPT17, 5, 4, 64, 4, 4, 22, 0, false),
+            (profile::ULTRA18, 6, 6, 64, 3, 3, 23, 17, true),
+            (profile::ULTRA19, 7, 7, 256, 3, 3, 23, 17, true),
+            (profile::ULTRA21, 7, 7, 512, 3, 3, 24, 17, true),
+            (profile::ULTRA22, 8, 8, 999, 3, 3, 24, 17, true),
+        ];
+        for (id, search, insert, sufficient, min_m, mls, bt, h3, ultra) in rows {
+            let knobs = opt_knobs(search, insert, sufficient, min_m, mls, bt, h3, ultra);
+            if ultra {
+                assert_eq!(stock_profile::<true>(&knobs), id);
+                assert_eq!(stock_profile::<false>(&knobs), profile::RUNTIME);
+            } else {
+                assert_eq!(stock_profile::<false>(&knobs), id);
+                assert_eq!(stock_profile::<true>(&knobs), profile::RUNTIME);
+            }
+            assert_eq!(profile::table_log(id), 22);
+            assert_eq!(profile::bt_log(id), bt);
+            assert_eq!(profile::mls(id), mls);
+            assert_eq!(profile::min_match(id), min_m);
+            assert_eq!(profile::sufficient_len(id), sufficient);
+            assert_eq!(profile::search_log(id), search);
+            assert_eq!(profile::insert_log(id), insert);
+            let encoded = profile::hash3_log_plus1(id);
+            assert_eq!(
+                if encoded == 0 {
+                    0
+                } else {
+                    encoded - 1
+                },
+                h3
+            );
+            let table_len = 1usize << 22;
+            let bt_len = 2usize << bt;
+            let hash3_len = if h3 == 0 {
+                0
+            } else {
+                1usize << h3
+            };
+            assert!(profile_geometry_matches(id, table_len, bt_len, hash3_len));
+            assert!(!profile_geometry_matches(
+                id,
+                table_len / 2,
+                bt_len,
+                hash3_len
+            ));
+            assert!(!profile_geometry_matches(
+                id,
+                table_len,
+                bt_len / 2,
+                hash3_len
+            ));
+            assert!(!profile_geometry_matches(
+                id,
+                table_len,
+                bt_len,
+                if h3 == 0 {
+                    1
+                } else {
+                    hash3_len * 2
+                }
+            ));
+        }
+        let k17 = opt_knobs(5, 4, 64, 4, 4, 22, 0, false);
+        let ok = |strip_top, strip_base, dict, table_len, bt_len, hash3_len| {
+            select_profile::<false>(
+                &k17, strip_top, strip_base, dict, table_len, bt_len, hash3_len,
+            )
+        };
+        assert_eq!(ok(0, 0, false, 1 << 22, 2 << 22, 0), profile::OPT17);
+        assert_eq!(ok(1, 0, false, 1 << 22, 2 << 22, 0), profile::RUNTIME);
+        assert_eq!(ok(0, 1, false, 1 << 22, 2 << 22, 0), profile::RUNTIME);
+        assert_eq!(ok(0, 0, true, 1 << 22, 2 << 22, 0), profile::RUNTIME);
+        assert_eq!(ok(0, 0, false, 1 << 21, 2 << 22, 0), profile::RUNTIME);
+        let mut gated = k17;
+        gated.pays_gate = true;
+        assert_eq!(stock_profile::<false>(&gated), profile::RUNTIME);
+        let shifted = opt_knobs(5, 4, 65, 4, 4, 22, 0, false);
+        assert_eq!(stock_profile::<false>(&shifted), profile::RUNTIME);
     }
 
     /// The strip crossing's split sweep is the stock crossing: crossing
@@ -2611,7 +3311,7 @@ mod tests {
             let mut bt = vec![0u32; 2 << bt_log];
             let mut hash3 = [0u32; 0];
             let mut next_update = 0u64;
-            let mut finder = Finder {
+            let mut finder = Finder::<{ profile::RUNTIME }> {
                 win: &win,
                 win_base: 0,
                 block_end_idx: win.len(),

@@ -744,11 +744,11 @@ impl<const HASH_LOG: u32> RowEmit<'_, HASH_LOG> {
     }
 }
 
-/// Compile-time scan profiles for the `ROW_LOG` 4 band's stock ladder rows
-/// (levels 5-9, the balanced row twin's `L9` and its dieted attempts):
-/// each folds the row-invariant parameters to literals. The runtime
-/// profile keeps the block parameters for clamped, dictionary and dieted
-/// geometries.
+/// Compile-time scan profiles for the stock ladder rows: the `ROW_LOG` 4
+/// band (levels 5-9, the balanced row twin's `L9` and its dieted
+/// attempts) and the `ROW_LOG` 5/6 rows (levels 10-12): each folds the
+/// row-invariant parameters to literals. The runtime profile keeps the
+/// block parameters for clamped, dictionary and dieted geometries.
 mod row_profile {
     pub(super) const RUNTIME: u32 = 0;
     pub(super) const L5: u32 = 1;
@@ -757,6 +757,9 @@ mod row_profile {
     pub(super) const L8: u32 = 4;
     pub(super) const L9: u32 = 5;
     pub(super) const L9_LIGHT: u32 = 6;
+    pub(super) const L10: u32 = 7;
+    pub(super) const L11: u32 = 8;
+    pub(super) const L12: u32 = 9;
 
     // Zero is the runtime sentinel for every field; the lazy depth is
     // encoded plus one so the valid depth 0 stays representable.
@@ -764,6 +767,8 @@ mod row_profile {
     pub(super) const fn attempts(p: u32) -> usize {
         match p {
             L5 | L6 | L9_LIGHT => 8,
+            L10 => 31,
+            L11 | L12 => 63,
             _ => 0,
         }
     }
@@ -773,7 +778,7 @@ mod row_profile {
         match p {
             L5 => 1,
             L6 | L7 => 2,
-            L8 | L9 | L9_LIGHT => 3,
+            L8 | L9 | L9_LIGHT | L10 | L11 | L12 => 3,
             _ => 0,
         }
     }
@@ -781,9 +786,16 @@ mod row_profile {
     #[inline(always)]
     pub(super) const fn min_match(p: u32) -> usize {
         match p {
-            L5 | L6 | L7 | L8 | L9 | L9_LIGHT => 5,
+            L5 | L6 | L7 | L8 | L9 | L9_LIGHT | L10 | L11 | L12 => 5,
             _ => 0,
         }
+    }
+
+    /// Whether the profile folds the dictionary-row flag to false; the
+    /// dispatch already excludes dictionary rows.
+    #[inline(always)]
+    pub(super) const fn folds_dict_row(p: u32) -> bool {
+        matches!(p, L10 | L11 | L12)
     }
 
     #[inline(always)]
@@ -791,6 +803,7 @@ mod row_profile {
         match p {
             L5 | L6 | L7 | L8 => 1 << 21,
             L9 | L9_LIGHT => 1 << 24,
+            L10 | L11 | L12 => 1 << 22,
             _ => 0,
         }
     }
@@ -807,21 +820,25 @@ impl MatchGeneratorDriver {
         literals: &mut Vec<u8>,
         seqs: &mut Vec<SeqWord>,
     ) {
-        if ROW_LOG == 4 && !RAMPED {
+        if !RAMPED && !self.dict_row {
             let attempts = (self.params.search_depth as usize).min((1usize << ROW_LOG) - 1);
             let profile = match (
+                ROW_LOG,
                 self.params.hash_log,
                 attempts,
                 self.params.lazy_depth,
                 self.params.min_match,
                 self.params.chain_reach.unwrap_or(self.params.window) as u64,
             ) {
-                (19, 8, 0, 5, 0x200000) => row_profile::L5,
-                (19, 8, 1, 5, 0x200000) => row_profile::L6,
-                (20, 15, 1, 5, 0x200000) => row_profile::L7,
-                (20, 15, 2, 5, 0x200000) => row_profile::L8,
-                (21, 15, 2, 5, 0x1000000) => row_profile::L9,
-                (21, 8, 2, 5, 0x1000000) => row_profile::L9_LIGHT,
+                (4, 19, 8, 0, 5, 0x200000) => row_profile::L5,
+                (4, 19, 8, 1, 5, 0x200000) => row_profile::L6,
+                (4, 20, 15, 1, 5, 0x200000) => row_profile::L7,
+                (4, 20, 15, 2, 5, 0x200000) => row_profile::L8,
+                (4, 21, 15, 2, 5, 0x1000000) => row_profile::L9,
+                (4, 21, 8, 2, 5, 0x1000000) => row_profile::L9_LIGHT,
+                (5, 21, 31, 2, 5, 0x400000) => row_profile::L10,
+                (6, 21, 63, 2, 5, 0x400000) => row_profile::L11,
+                (6, 22, 63, 2, 5, 0x400000) => row_profile::L12,
                 _ => row_profile::RUNTIME,
             };
             match profile {
@@ -847,6 +864,18 @@ impl MatchGeneratorDriver {
                     ),
                 row_profile::L9_LIGHT => self
                     .start_matching_row_impl::<21, { row_profile::L9_LIGHT }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L10 => self
+                    .start_matching_row_impl::<21, { row_profile::L10 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L11 => self
+                    .start_matching_row_impl::<21, { row_profile::L11 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L12 => self
+                    .start_matching_row_impl::<22, { row_profile::L12 }, ROW_LOG, RAMPED, LDM>(
                         literals, seqs,
                     ),
                 _ => self
@@ -880,7 +909,14 @@ impl MatchGeneratorDriver {
     ) {
         let win = window_slice(&self.win, self.ext.as_ref());
         let win_base = self.win_base;
-        let ramp = self.ramp;
+        // A disarmed frame (`RAMPED == false` at the dispatch) has an off
+        // gate; binding the constant folds every scan-site check. Only the
+        // profile bodies bind it; the runtime body reads the field.
+        let ramp = if RAMPED || PROFILE == row_profile::RUNTIME {
+            self.ramp
+        } else {
+            RampGate::OFF
+        };
         let block_end = self.block_end;
         let hash_log = if HASH_LOG == 0 {
             self.params.hash_log
@@ -899,8 +935,8 @@ impl MatchGeneratorDriver {
             0 => self.params.min_match as usize,
             v => v,
         };
-        let dict_row = self.dict_row;
-        let width = ChainHashWidth::of(dict_row);
+        let dict_row = self.dict_row && !row_profile::folds_dict_row(PROFILE);
+        let width = ChainHashWidth::of(self.dict_row);
         let max_window = match row_profile::max_window(PROFILE) {
             0 => self.params.chain_reach.unwrap_or(self.params.window) as u64,
             v => v,

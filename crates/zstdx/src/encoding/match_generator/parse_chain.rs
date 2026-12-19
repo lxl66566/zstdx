@@ -6,6 +6,70 @@ use super::*;
 #[cfg(feature = "scan_census")]
 use crate::encoding::match_generator::census;
 
+/// [`hash_at_width`] with a compile-time hash log; zero keeps the runtime
+/// width.
+#[inline(always)]
+fn hash_at_width_log<const HASH_LOG: u32>(
+    win: &[u8],
+    idx: usize,
+    log: u32,
+    width: ChainHashWidth,
+) -> usize {
+    if HASH_LOG == 0 {
+        return hash_at_width(win, idx, log, width);
+    }
+    // SAFETY: same read contract as hash_at_width (HASH_READ bytes of
+    // window ahead of idx; the callers bound-check once per loop).
+    unsafe {
+        let v = crate::bit_io::load_le64(win.as_ptr().add(idx)) & width.mask();
+        (v.wrapping_mul(HASH_PRIME) >> (64 - HASH_LOG)) as usize
+    }
+}
+
+/// Compile-time scan profiles for the stock chain row (level 9 and the
+/// balanced chain): the runtime profile keeps the block parameters for
+/// clamped windows, dictionary rows and forced geometries.
+mod chain_profile {
+    pub(super) const RUNTIME: u32 = 0;
+    pub(super) const L9_KEEP: u32 = 1;
+    pub(super) const L9_SHRINK: u32 = 2;
+
+    // Zero is the runtime sentinel for every field; the lazy depth is
+    // encoded plus one so the valid depth 0 stays representable.
+    #[inline(always)]
+    pub(super) const fn search_depth(p: u32) -> usize {
+        match p {
+            L9_KEEP | L9_SHRINK => 8,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn lazy_depth_plus1(p: u32) -> u32 {
+        match p {
+            L9_KEEP | L9_SHRINK => 3,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn min_match(p: u32) -> usize {
+        match p {
+            L9_KEEP | L9_SHRINK => 5,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn max_window(p: u32) -> u64 {
+        match p {
+            L9_KEEP => 1 << 22,
+            L9_SHRINK => 1 << 12,
+            _ => 0,
+        }
+    }
+}
+
 impl MatchGeneratorDriver {
     /// The hash-chain strategy loop (levels above [`Level::Fastest`]):
     /// walk same-hash candidates through the chain table up to the level's
@@ -23,34 +87,95 @@ impl MatchGeneratorDriver {
     /// catches up at most 512 bytes behind the emission. An empty
     /// candidate set (LDM off, gated or far-less shapes) is one segment —
     /// the stock parse, byte-identical.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn start_matching_chain<const LDM: bool>(
         &mut self,
         literals: &mut Vec<u8>,
         seqs: &mut Vec<SeqWord>,
     ) {
+        let max_window = self.params.chain_reach.unwrap_or(self.params.window) as u64;
+        let profile = if !self.dict_row
+            && !self.ramp.is_armed()
+            && self.params.hash_log == 21
+            && self.params.search_depth == 8
+            && self.params.lazy_depth == 2
+            && self.params.min_match == 5
+        {
+            match max_window {
+                0x400000 => chain_profile::L9_KEEP,
+                0x1000 => chain_profile::L9_SHRINK,
+                _ => chain_profile::RUNTIME,
+            }
+        } else {
+            chain_profile::RUNTIME
+        };
+        match profile {
+            chain_profile::L9_KEEP => self
+                .start_matching_chain_impl::<21, { chain_profile::L9_KEEP }, LDM>(literals, seqs),
+            chain_profile::L9_SHRINK => self
+                .start_matching_chain_impl::<21, { chain_profile::L9_SHRINK }, LDM>(literals, seqs),
+            _ => {
+                self.start_matching_chain_impl::<0, { chain_profile::RUNTIME }, LDM>(literals, seqs)
+            },
+        }
+    }
+
+    /// [`Self::start_matching_chain`] body at a fixed hash log and profile;
+    /// hash log 0 and profile 0 read the block parameters. Each profile
+    /// compiles as its own function so the dispatch wrapper's live set does
+    /// not re-roll the fallback body's register allocation.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn start_matching_chain_impl<const HASH_LOG: u32, const PROFILE: u32, const LDM: bool>(
+        &mut self,
+        literals: &mut Vec<u8>,
+        seqs: &mut Vec<SeqWord>,
+    ) {
         let win = window_slice(&self.win, self.ext.as_ref());
-        let (heads, links) = self.tables.chain_pair(self.params.hash_log);
+        let ramp = if PROFILE == chain_profile::RUNTIME {
+            self.ramp
+        } else {
+            RampGate::OFF
+        };
+        let hash_log = if HASH_LOG == 0 {
+            self.params.hash_log
+        } else {
+            HASH_LOG
+        };
+        let (heads, links) = self.tables.chain_pair(hash_log);
         let win_base = self.win_base;
-        let ramp = self.ramp;
         // The chain heads' coordinate origin (see `head_origin`): a
         // loop-invariant shift folded into every head insert and the walk's
         // distance resolve.
         let origin = self.head_origin;
         let block_end = self.block_end;
-        let hash_log = self.params.hash_log;
-        let search_depth = self.params.search_depth as usize;
-        let lazy_depth = self.params.lazy_depth;
-        let min_match = self.params.min_match as usize;
-        let dict_row = self.dict_row;
-        let width = ChainHashWidth::of(dict_row);
+        let search_depth = match chain_profile::search_depth(PROFILE) {
+            0 => self.params.search_depth as usize,
+            v => v,
+        };
+        let lazy_depth = match chain_profile::lazy_depth_plus1(PROFILE) {
+            0 => self.params.lazy_depth,
+            v => v - 1,
+        };
+        let min_match = match chain_profile::min_match(PROFILE) {
+            0 => self.params.min_match as usize,
+            v => v,
+        };
+        let dict_row = if PROFILE == chain_profile::RUNTIME {
+            self.dict_row
+        } else {
+            false
+        };
+        let width = ChainHashWidth::of(self.dict_row);
         // The dictionary-armed greedy row (lazy_depth 0) runs the exact-once
         // insert discipline: its emission start is the scan-inserted position
         // itself, so the covered fill must not re-insert it (a self-reference
         // severs the bucket's older history), and a rep hit's advance must
         // not plant the advanced position under the searched position's hash.
         let greedy_once = dict_row && lazy_depth == 0;
-        let max_window = self.params.chain_reach.unwrap_or(self.params.window) as u64;
+        let max_window = match chain_profile::max_window(PROFILE) {
+            0 => self.params.chain_reach.unwrap_or(self.params.window) as u64,
+            v => v,
+        };
         // The span end is trivially at/after its start; tiny first blocks
         // never reach an emit, so the bound is never consulted when
         // `win.len() < HASH_READ`.
@@ -177,7 +302,7 @@ impl MatchGeneratorDriver {
             // Hash and head read once per position: the search, and the
             // insert below (whose chain link wants the same previous head),
             // share them — nothing writes the table in between.
-            let h = hash_at_width(win, idx, hash_log, width);
+            let h = hash_at_width_log::<HASH_LOG>(win, idx, hash_log, width);
             let entry = heads.get(h);
             // Cross-position pipelining of the hash+head read (the dfast
             // ip0/ip1 pattern): the lazy walk below usually searches pos+1
@@ -194,7 +319,7 @@ impl MatchGeneratorDriver {
             let mut pre1 = (0usize, 0u32);
             let piped = end - pos > hash_read;
             if piped {
-                pre1.0 = hash_at_width(win, idx + 1, hash_log, width);
+                pre1.0 = hash_at_width_log::<HASH_LOG>(win, idx + 1, hash_log, width);
                 pre1.1 = heads.get(pre1.0);
             }
             let (mut best_len, mut best_cand) =
@@ -398,7 +523,7 @@ impl MatchGeneratorDriver {
                         let entry2 = match pipe.take() {
                             Some(pre) => pre,
                             None => {
-                                let hf = hash_at_width(win, idx2, hash_log, width);
+                                let hf = hash_at_width_log::<HASH_LOG>(win, idx2, hash_log, width);
                                 heads.get(hf)
                             }
                         };
@@ -407,7 +532,8 @@ impl MatchGeneratorDriver {
                         // own break condition, so a skipped refresh is
                         // never consumed.
                         if end.saturating_sub(p2 + 1) >= hash_read {
-                            let hn = hash_at_width(win, idx2 + 1, hash_log, width);
+                            let hn =
+                                hash_at_width_log::<HASH_LOG>(win, idx2 + 1, hash_log, width);
                             pipe = Some(heads.get(hn));
                         }
                         // Repcode probe at the stepped position; literals are

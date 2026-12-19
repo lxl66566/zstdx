@@ -4688,3 +4688,93 @@ The branch misses stay flat on the two prose and binary cells and fall 10 to 12 
 **Byte gates.** `dump --all-levels --parallel 3` (98 bulk frames) and `dump --stream --levels 13,14,15 --parallel 4` (84 stream frames) diff empty directly against the base binary. `dump --stream --all-levels --parallel 1` (392 stream frames) diffs empty against the shared R153 base stream dump at `zstdx-targets/r153-entropy/dump-base-stream`, which this lane checked identical to its own base binary on the levels 1, 3, 9 and 13 stream subsets (112 frames). `ratio --no-ref --parallel 3` over the 120-cell tier sweep is identical. The `encoding::` suites pass at 197 tests in debug, 193 in release, 127 with `--no-default-features` and 197 under `--profile paranoid`; `cargo fmt --all -- --check` is clean.
 
 Reproduction. Base and candidate binaries, the perf and A/B logs and the ratio cells are under `zstdx-targets/r153-dubt-const/` (`zstdx-bench-base`, `zstdx-bench-final`, `perf-l13.log`, `ctrl-pf.log`, `ratio-base.cells`, `ratio-final.cells`). Wall: `prof enc <level> <iters> bench/corpus/<shape>.raw` with position-alternating base/final pairs on one pinned core under `flock -x /tmp/myflock.lock`. Gates: `dump <dir> --all-levels --parallel 3`, `dump <dir> --stream --all-levels --parallel 1`, `dump <dir> --stream --levels 13,14,15 --parallel 4`, `ratio --no-ref --parallel 3`, and `cargo test -p zstdx --lib encoding::` in the four profiles.
+## The row and chain bands' compile-time scan profiles (R153 lane 10)
+
+Recorded 2026-12-17 (R153). Base `6bf99432`. The `ROW_LOG` 4 profiles landed in [the lane-5 record](#the-row-bands-compile-time-scan-profiles-r153-lane-5) left row logs 5 and 6 and the stock chain row on the runtime body. `start_matching_row` now also dispatches `ROW_LOG` 5/6 stock rows to profiles: `L10` (`ROW_LOG` 5, `hash_log` 21, attempts 31, lazy 2, min match 5, 4 MiB), `L11` (`ROW_LOG` 6, `hash_log` 21, attempts 63, lazy 2, 4 MiB) and `L12` (`ROW_LOG` 6, `hash_log` 22, attempts 63, lazy 2, 4 MiB). The dispatch tuple carries `ROW_LOG`, excludes dictionary rows and ramped frames, and keeps the runtime body for clamped windows, Light attempts, dictionaries and unknown geometries. `start_matching_chain` dispatches the stock level-9 chain row (`hash_log` 21, search depth 8, lazy 2, min match 5, non-dictionary) to two profiles keyed on the effective search reach: `L9_KEEP` at the stock 4 MiB `chain_reach` and `L9_SHRINK` at the reach probe's 4 KiB `SHRINK_REACH`. Small-dictionary rows, ramp-armed frames and forced geometries stay on the runtime body, and the `#[inline(never)]` impls keep the profile and fallback symbols separate.
+
+**Ramp binding.** Every profile now binds `RampGate::OFF` when the frame is disarmed: the row dispatch only reaches profiles through the `RAMPED == false` arm, and the chain dispatch checks `!self.ramp.is_armed()`. The runtime bodies keep reading the field. The gate's `end != 0` checks were live in the row lazy walk, the emit rep continuation and the inlined `chain_search` candidate loop even on bulk single-threaded frames; deleting them is byte-identical because a disarmed gate returns false at every call site. This fold also improves the landed `ROW_LOG` 4 profiles: `textreal.l5/l6/l7/l8/l9` cut a further 2.69/3.05/0.98/2.10/2.02 percent of instructions over the base profiles. The chain profile additionally folds the dictionary flag false, keeps the runtime `ChainHashWidth` mask per the lane-5 width refusal, and passes the compile-time hash log into the scan's five hash sites.
+
+**Instructions (`perf stat -e instructions:u,branches:u`, one `prof enc <level> 1` encode).**
+
+<!-- prettier-ignore -->
+| cell | base Ir | cand Ir | Δ | base branches | cand branches | Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| `json.l9` (chain shrink) | 3,890.7M | 3,138.3M | -19.34 | 409.99M | 366.18M | -10.68 |
+| `jsonreal.l9` (row) | 1,875.1M | 1,820.3M | -2.92 | 219.53M | 219.39M | -0.07 |
+| `textreal.l9` (row) | 6,692.7M | 6,557.2M | -2.02 | 947.78M | 947.13M | -0.01 |
+| `text.l9` (row) | 485.5M | 482.0M | -2.11 | 66.82M | 66.42M | -0.07 |
+| `textreal.l5` | 3,325.7M | 3,236.1M | -2.69 | 340.00M | 336.26M | -1.10 |
+| `textreal.l6` | 4,469.7M | 4,333.3M | -3.05 | 490.02M | 483.45M | -1.34 |
+| `textreal.l7` | 5,153.5M | 5,103.0M | -0.98 | 686.19M | 688.93M | +0.40 |
+| `textreal.l8` | 6,486.2M | 6,350.1M | -2.10 | 898.85M | 899.03M | +0.02 |
+| `textreal.l10` | 8,791.1M | 8,638.1M | -1.74 | 1,307.54M | 1,294.79M | -0.98 |
+| `textreal.l11` | 11,733.8M | 11,547.7M | -1.59 | 1,846.15M | 1,803.46M | -2.31 |
+| `textreal.l12` | 12,822.0M | 12,637.2M | -1.44 | 2,066.06M | 2,023.81M | -2.05 |
+
+**Wall, position-balanced interleaved `prof enc` under the exclusive lock, two iterations per process.** Six pairs for `json.l9`, four pairs for the rest; the machine carried neighbor jobs during the window, so the pair spreads are wide. Re-running the same pairs moved individual cells by several points; the signs below hold on both the mean and the median except where noted.
+
+<!-- prettier-ignore -->
+| cell (iters) | base mean | cand mean | mean Δ | median pair Δ | pair range |
+|---|---:|---:|---:|---:|---|
+| `json.l9` (2) | 0.4337 s | 0.3433 s | -20.04% | -18.66% | -37.41 .. -10.55% |
+| `jsonreal.l9` (2) | 0.3293 s | 0.3167 s | -3.78% | -4.30% | -7.44 .. +0.91% |
+| `text.l9` (2) | 0.0772 s | 0.0735 s | -4.59% | -4.23% | -12.50 .. +2.60% |
+| `textreal.l9` (2) | 0.9635 s | 0.9158 s | -4.89% | -5.95% | -6.81 .. -0.86% |
+| `textreal.l10` (2) | 1.1772 s | 1.1678 s | -0.80% | -0.33% | -4.39 .. +1.86% |
+| `textreal.l11` (2) | 1.4587 s | 1.4218 s | -2.56% | -2.25% | -6.06 .. +0.33% |
+| `textreal.l12` (2) | 1.9413 s | 1.9078 s | -1.74% | -2.33% | -3.46 .. +1.17% |
+
+**Verdict: landed for the level-9 chain and the row band's ramp binding.** `json.l9`, the only stock cell that takes the balance-chain storage on its narrow head, clears the 2 percent wall bar by a wide margin: the chain profile removes the per-candidate ramp checks, folds the dictionary flag and search depth, and makes the hash shift immediate; every one of the six pairs is negative and the mean is -20.04 percent. The disarmed-ramp binding lifts the row level-9 twin cells `textreal.l9`, `jsonreal.l9` and `text.l9` to -4.89, -3.78 and -4.59 percent mean wall. The `ROW_LOG` 5/6 profiles carry consistent instruction and branch cuts (`textreal.l10/l11/l12` -1.44 to -1.74 percent Ir and -0.98 to -2.31 percent branches) that convert to -2.56 percent mean wall on `textreal.l11`; `l10` and `l12` read positive directionally but sit near or under the 2 percent bar on this noisy window, so their wall verdict is sub-bar rather than a refusal: the profiles share the dispatch and removal is not justified by the instruction evidence. Controls `l1/l3/l13/l17` execute the fast/dfast/btlazy/opt bodies untouched by this change.
+
+**Byte gates.** `dump --levels 5,6,7,8,9,10,11,12` bulk over the seven-shape corpus, one level per base/candidate diff pass, is identical (56 frames); the earlier lane-5 full `dump --all-levels` (98 frames) and 392-frame stream sweep were identical before this change and the ramp binding is a no-op on armed paths because the dispatch excludes armed frames. Post-change stream frames via `emitframe --stream` with `--pledge` at workers 1 and 4 are byte-identical on `json.l9`, `textreal.l9`, `jsonreal.l9`, `textreal.l11`, `jsonreal.l12`, `textreal.l6` and `json.l10` (14 frames, both paths). `cargo test -p zstdx match_generator` passes in debug, release, no-default-features and paranoid; `cargo fmt --all` is clean.
+
+## The opt and ultra rows' compile-time scan profiles (R153 lane 14)
+
+Recorded 2026-12-16 (R153). Base `3712848a`. `opt::Finder` read `table_log`, `mls`, `bt_mask`, `min_match`, `sufficient_len`, `nb_compares`, `insert_compares` and `hash3_log` from the block parameters, so every tree insert and search paid a runtime hash-width dispatch and a variable shift, and the insert descent rebuilt the ring mask and candidate budget per call. On `textreal.l17` `perf record` cycles put 49.7 percent in `get_all_matches`, 29.1 in the inlined fill and descent (`update_tree`) and 20.4 in `run_once`. On `jsonreal.l19` they put 56.5 percent in `get_all_matches`, 15.6 in `run_once`, 12.7 in `update_tree`, 11.3 in `price_set_avx2` and 3.4 in `count_from`; the 8 MiB `textreal.l19` callgrind baseline reads 15.756G instructions, of which `get_all_matches` is 11.639G, `price_set_avx2` 1.889G, `run_once` 1.616G and `update_tree` 0.341G.
+
+**Mechanism.** `run_block` selects one profile per block (`select_profile`) from the exact knob tuple, `ultra`, geometry lengths (`table.len() == 1 << 22`, `bt.len() == 2 << bt_log`, `hash3.len() == (hash3_log > 0) << hash3_log`), the `pays_gate` flag and the MT/dictionary gates (`strip_top == 0 && strip_base == 0 && !dict_prefix`). The profiles cover the six stock knob tuples: `OPT16` and `OPT17` (`mls` 4, `min_match` 4, `bt_log` 22, no hash3, `sufficient_len` 48/64, `search_log` 5, `insert_log` 4), `ULTRA18` (`search_log` 6, `sufficient_len` 64, `bt_log` 23), `ULTRA19` (rows 19 and 20: `search_log` 7, `sufficient_len` 256, `bt_log` 23), `ULTRA21` (`search_log` 7, `sufficient_len` 512, `bt_log` 24) and `ULTRA22` (`search_log` 8, `sufficient_len` 999, `bt_log` 24), all with `table_log` 22 and the ultra rows at `mls` 3, `min_match` 3 and `hash3_log` 17. Clamped, dictionary, small-source and MT-strip frames keep `PROFILE = RUNTIME`, which reads the parameters as before. `Finder` and `run_once_impl` carry the profile as a const generic; `#[inline(never)]` keeps each profile body and the runtime body independent, and the dispatch wrappers `run_once_profile_opt` and `run_once_profile_ultra` are the only profile-id switches. The profile bodies fold the hash width to immediate shifts, the ring mask and ring positions to immediates, `mls` and `min_match` dispatch away, the rep width branch and the hash3 phase on non-ultra rows out, `nb_compares`/`insert_compares` to fixed budgets, `sufficient_len` into the early exits, and the strip crossing check out of the body.
+
+The search domain (`max_window`) stays runtime because the LDM armed class widens it with the source length (`1 << 25` on a 32 MiB source, `1 << 26` on `dll100`), and the ldm feed selection reads it once per call. The profile `get_all_matches` bodies shrink to 0x7cd bytes on `OPT16`/`OPT17` and 0xb36 on the ultra rows against the runtime body's 0xbe4 and the base 0xbb6; the `fill_sweep` bodies read 0x4d6 and 0x4f9 against the base `update_tree` 0x694. The runtime fallback symbols are 0xbe4 (`get_all_matches`) and 0x6d4 (`fill_sweep`) against the base 0xbb6 and 0x694; a 64 KiB clamped `l19` cell (`jsonreal` head) reads +0.45 percent instructions and -1.5 percent wall, and the MT8 cells stay inside 0.6 percent instructions. The unchecked head-slot load/store form was dropped: although it removes the table bounds check, it re-rolled the ultra descent's register allocation and cost +2.6 percent instructions on `textreal.l19` (65.850G to 67.663G on the same profile without the unchecked form), while the checked form keeps that cell at 65.906G against the base 66.683G.
+
+**Instructions and branches (`perf stat -e cycles:u,instructions:u,branches:u,branch-misses:u`, one `prof enc <level> 1` encode per cell).**
+
+<!-- prettier-ignore -->
+| cell | base Ir | cand Ir | Δ | base branches | cand branches | Δ | base cycles | cand cycles | Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `textreal.l16` | 39,961.5M | 38,319.5M | -4.11% | 5,633.52M | 5,235.60M | -7.06% | 23.525G | 22.793G | -3.11% |
+| `textreal.l17` | 40,945.4M | 39,299.5M | -4.02% | 5,778.95M | 5,379.94M | -6.91% | 26.275G | 24.997G | -4.86% |
+| `textreal.l18` | 65,486.8M | 64,693.9M | -1.21% | 9,440.21M | 9,280.58M | -1.69% | 44.951G | 44.545G | -0.90% |
+| `textreal.l19` | 66,683.0M | 65,905.8M | -1.16% | 9,635.92M | 9,474.34M | -1.68% | 45.408G | 45.117G | -0.64% |
+| `textreal.l20` | 67,732.5M | 66,994.3M | -1.09% | 9,795.05M | 9,634.74M | -1.64% | 48.955G | 48.578G | -0.77% |
+| `textreal.l21` | 70,149.2M | 69,431.4M | -1.02% | 10,147.86M | 9,989.35M | -1.56% | 56.882G | 55.472G | -2.48% |
+| `textreal.l22` | 70,422.2M | 69,707.3M | -1.02% | 10,186.03M | 10,027.52M | -1.56% | 56.903G | 55.822G | -1.90% |
+| `jsonreal.l17` | 25,250.4M | 24,204.0M | -4.14% | 3,896.86M | 3,634.41M | -6.74% | 10.216G | 9.932G | -2.78% |
+| `jsonreal.l19` | 47,676.7M | 46,983.2M | -1.46% | 7,244.23M | 7,097.50M | -2.03% | 19.671G | 19.258G | -2.10% |
+| `json.l17` | 42,688.3M | 41,105.0M | -3.71% | 6,122.42M | 5,737.10M | -6.29% | 20.027G | 19.386G | -3.20% |
+| `json.l19` | 116,605.5M | 116,341.5M | -0.23% | 16,618.39M | 16,376.52M | -1.46% | 49.631G | 49.488G | -0.29% |
+| `text.l17` | 3,113.7M | 2,976.4M | -4.41% | 449.96M | 416.25M | -7.49% | 1.359G | 1.306G | -3.92% |
+| `text.l19` | 5,369.7M | 5,290.5M | -1.48% | 792.84M | 774.69M | -2.29% | 2.198G | 2.173G | -1.12% |
+| `dll100.l17` | 59,321.3M | 56,632.7M | -4.53% | 8,710.18M | 7,964.83M | -8.58% | 32.853G | 31.844G | -3.07% |
+| `dll100.l19` | 106,327.1M | 104,579.3M | -1.64% | 15,518.57M | 15,145.88M | -2.40% | 54.542G | 53.884G | -1.21% |
+
+**Wall, position-balanced interleaved `prof enc <level> 1` on one pinned core under the machine lock.** Ratios are candidate over base; the pair range is the full set of per-pair ratios. `l17` clears the 2 percent bar on `textreal`, `jsonreal` and `dll100`, and the ultra row clears it on `jsonreal` and `dll100`; `textreal.l19` stays below the bar at -0.7 percent median.
+
+<!-- prettier-ignore -->
+| cell | pairs | base mean | cand mean | mean Δ | median pair Δ | pair range |
+|---|---:|---:|---:|---:|---:|---:|
+| `textreal.l17` | 6 | 4.958 s | 4.831 s | -2.55% | -2.71% | -4.05 .. -0.57% |
+| `jsonreal.l17` | 6 | 1.938 s | 1.879 s | -3.08% | -3.00% | -3.85 .. -2.64% |
+| `dll100.l17` | 4 | 6.201 s | 6.012 s | -3.04% | -2.98% | -3.40 .. -2.83% |
+| `jsonreal.l19` | 5 | 3.743 s | 3.655 s | -2.33% | -2.24% | -2.81 .. -2.12% |
+| `dll100.l19` | 4 | 10.289 s | 10.088 s | -1.95% | -1.98% | -2.35 .. -1.48% |
+| `textreal.l19` | 5 | 8.711 s | 8.670 s | -0.48% | -0.73% | -1.30 .. +1.03% |
+
+Controls on `textreal` over the same pinned core, candidate over base per-pair medians: `l1` (iters 20, six pairs) +0.66%, `l3` (iters 10, six pairs) -0.20%, `l6` (iters 5, six pairs) +0.27%, `l9` (iters 4, six pairs) -0.27%, `l13` (one iteration, ten pairs) +0.17% median and +0.25% mean with a -3.8 to +3.4 percent layout spread. The clamped 64 KiB fallback cell (`l19`, iters 100, six pairs) reads -1.47% median. The MT fallback cells read `textreal.l19` MT8 +0.58 percent instructions and `jsonreal.l17` MT8 -0.54 percent. Every control is inside the 1.5 percent bar.
+
+**Verdict: landed for the opt and ultra rows.** `textreal.l17`, `jsonreal.l17`, `dll100.l17` and the ultra `jsonreal.l19` and `dll100.l19` cells clear the 2 percent wall bar while the six stock rows all cut instructions 1.0 to 4.5 percent; the runtime fallback carries its recorded +0.45 percent instruction residue and the controls stay flat.
+
+**Gates.** `dump --all-levels` (98 bulk frames), `dump --stream --all-levels --parallel 2` (392 stream frames, covering the stream twin of the 16-22 rows), `dump --levels 16,17,18,19,20,21,22 --parallel 2` (49 bulk frames, plus its stream twin split as 16-19 and 20-22, 196 frames) all diff empty against the base binary. `ratio --no-ref --parallel 4` over the 120-cell tier sweep is identical. `cargo test -p zstdx` (646 library tests plus integration and doctests), `cargo test --release -p zstdx`, `cargo test --profile paranoid -p zstdx` and `cargo test -p zstdx --no-default-features` pass; `cargo fmt --all -- --check` is clean and `cargo clippy --release -p zstdx --all-targets` adds no warning in the touched files.
+
+Reproduction. Binaries are `/root/programs/fork/zstdx-targets/r153-optconst/zstdx-bench-base` and `zstdx-bench-cand`; wall cells use `taskset -c 16 <binary> prof enc <level> 1 <payload>`; counters use `perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u` around the same command. Corpus fingerprints match the J2 section: `textreal.raw` `7b761c83755b8efb`, `jsonreal.raw` `bd4618ad550291b3`, `json.raw` `7630a167b1692a09`, `text.raw` `f6d7f4f79cb4c8ac`, `dll100.raw` `5ef484e5138aa800`.
+
+
