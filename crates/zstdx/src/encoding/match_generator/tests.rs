@@ -4524,7 +4524,8 @@ fn shared_row_strip_gate_abort_poison_and_no_demand_paths() {
 
 /// The AVX-512 row collect must return the same candidate result as the
 /// scalar collection across tag 0, sentinel slots, head positions, attempt
-/// caps, reach rejects and the 16 MiB position wrap.
+/// caps, reach rejects and the 16 MiB position wrap, for the sixteen-lane
+/// and eight-attempt L6 lane geometries.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[test]
 fn avx512_row_collect_matches_scalar() {
@@ -4597,7 +4598,7 @@ fn avx512_row_collect_matches_scalar() {
                         max_window,
                         RampGate::OFF,
                     );
-                    let avx = row_search_avx::<4, false, false>(
+                    let avx = row_search_avx::<4, false, false, false>(
                         &win,
                         handle,
                         pos,
@@ -4608,6 +4609,38 @@ fn avx512_row_collect_matches_scalar() {
                         RampGate::OFF,
                     );
                     assert_eq!(avx, scalar, "head={head} attempts={attempts} tag={tag}");
+                    let avx8 = row_search_avx::<4, false, false, true>(
+                        &win,
+                        handle,
+                        pos,
+                        hash,
+                        pos_abs + 300,
+                        attempts,
+                        max_window,
+                        RampGate::OFF,
+                    );
+                    if attempts <= 8 {
+                        assert_eq!(
+                            avx8, scalar,
+                            "lanes8 head={head} attempts={attempts} tag={tag}"
+                        );
+                    } else {
+                        // The lanes8 collect caps its candidate count at eight.
+                        let scalar8 = row_search::<4, false, false>(
+                            &win,
+                            handle,
+                            pos,
+                            hash,
+                            pos_abs + 300,
+                            8,
+                            max_window,
+                            RampGate::OFF,
+                        );
+                        assert_eq!(
+                            avx8, scalar8,
+                            "lanes8 cap head={head} attempts={attempts} tag={tag}"
+                        );
+                    }
                 }
             }
         }
@@ -4635,7 +4668,7 @@ fn avx512_row_collect_matches_scalar() {
             0x1000000,
             RampGate::OFF,
         );
-        let avx = row_search_avx::<4, false, false>(
+        let avx = row_search_avx::<4, false, false, false>(
             &win,
             handle,
             pos,
@@ -4645,6 +4678,27 @@ fn avx512_row_collect_matches_scalar() {
             0x1000000,
             RampGate::OFF,
         );
+        let avx8 = row_search_avx::<4, false, false, true>(
+            &win,
+            handle,
+            pos,
+            hash,
+            pos_abs + 600,
+            8,
+            0x1000000,
+            RampGate::OFF,
+        );
+        let scalar8 = row_search::<4, false, false>(
+            &win,
+            handle,
+            pos,
+            hash,
+            pos_abs + 600,
+            8,
+            0x1000000,
+            RampGate::OFF,
+        );
         assert_eq!(avx, scalar, "rotated head={head}");
+        assert_eq!(avx8, scalar8, "lanes8 rotated head={head}");
     }
 }

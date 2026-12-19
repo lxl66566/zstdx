@@ -266,14 +266,17 @@ fn row_avx512_ok() -> bool {
     false
 }
 
-/// Collect the row's in-window tag matches (age order, capped at `attempts`)
-/// into `cands` with one AVX-512 tag/distance pass, lane compress and a window
-/// line prefetch per lane. Exact for the packed u32 entry layout, including
-/// the zero sentinel and the `tag == 0` searches.
+/// Collect the row's in-window tag matches (age order) into `cands` with one
+/// AVX-512 tag/distance pass, lane compress and a window line prefetch per
+/// lane, returning the candidate count capped at `attempts`. Exact for the
+/// packed u32 entry layout, including the zero sentinel and the `tag == 0`
+/// searches. `LANES8` stores and prefetches only the first eight compressed
+/// lanes, which the eight-attempt L6 profile cap leaves zero.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[target_feature(enable = "avx512f,bmi2,popcnt")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-unsafe fn row_collect_avx512(
+unsafe fn row_collect_avx512<const LANES8: bool>(
     row: *const u32,
     win_p: *const u8,
     cands: *mut MaybeUninit<u32>,
@@ -295,13 +298,24 @@ unsafe fn row_collect_avx512(
             _mm512_set1_epi32(POS24_MASK as i32),
         );
         let rmask = _mm512_cmp_epu32_mask(dist, _mm512_set1_epi32(reach as i32), _MM_CMPINT_LT);
-        let nzmask = _mm512_cmpneq_epi32_mask(e, _mm512_setzero_si512());
-        let raw: u16 = tmask & rmask & nzmask;
-        let mut vmask = raw.rotate_right(head & 15);
-        if attempts < 16 {
-            let src = (1u32 << attempts) - 1;
-            vmask = _pdep_u32(src, vmask as u32) as u16;
-        }
+        // A zero entry carries tag 0, so `tmask` already excludes the sentinel
+        // on every other tag. The two mask registers reach GP independently
+        // and combine there, keeping the tag compare off the distance chain.
+        let raw: u16 = if tag == 0 {
+            let nzmask = _mm512_cmpneq_epi32_mask(e, _mm512_setzero_si512());
+            tmask & rmask & nzmask
+        } else {
+            let raw: u16;
+            core::arch::asm!(
+                "and {0:x}, {1:x}",
+                inout(reg) tmask => raw,
+                in(reg) rmask,
+                options(pure, nomem, nostack)
+            );
+            raw
+        };
+        let count = raw.count_ones() as usize;
+        let vmask = raw.rotate_right(head & 15);
         let hidx = _mm512_and_si512(
             _mm512_add_epi32(
                 _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
@@ -309,10 +323,9 @@ unsafe fn row_collect_avx512(
             ),
             _mm512_set1_epi32(15),
         );
-        let cand = _mm512_sub_epi32(_mm512_set1_epi32(idxm1 as i32), dist);
-        let cand_age = _mm512_permutexvar_epi32(hidx, cand);
+        let dist_age = _mm512_permutexvar_epi32(hidx, dist);
+        let cand_age = _mm512_sub_epi32(_mm512_set1_epi32(idxm1 as i32), dist_age);
         let packed = _mm512_maskz_compress_epi32(vmask, cand_age);
-        _mm512_storeu_si512(cands.cast(), packed);
         macro_rules! pf4 {
             ($ch:expr) => {{
                 let c0 = _mm_cvtsi128_si32($ch) as u32 as usize;
@@ -325,11 +338,35 @@ unsafe fn row_collect_avx512(
                 prefetch_l1(win_p.add(c3));
             }};
         }
-        pf4!(_mm512_castsi512_si128(packed));
-        pf4!(_mm512_extracti32x4_epi32::<1>(packed));
-        pf4!(_mm512_extracti32x4_epi32::<2>(packed));
-        pf4!(_mm512_extracti32x4_epi32::<3>(packed));
-        (vmask as u32).count_ones() as usize
+        macro_rules! pf4_store {
+            ($ch:expr, $dst:expr) => {{
+                let c0 = _mm_cvtsi128_si32($ch) as u32;
+                let c1 = _mm_extract_epi32::<1>($ch) as u32;
+                let c2 = _mm_extract_epi32::<2>($ch) as u32;
+                let c3 = _mm_extract_epi32::<3>($ch) as u32;
+                // Volatile keeps the four-byte stores from merging into a wide
+                // store whose trailing bytes stall the narrow phase-2 loads.
+                core::ptr::write_volatile($dst.add(0).cast::<u32>(), c0);
+                core::ptr::write_volatile($dst.add(1).cast::<u32>(), c1);
+                core::ptr::write_volatile($dst.add(2).cast::<u32>(), c2);
+                core::ptr::write_volatile($dst.add(3).cast::<u32>(), c3);
+                prefetch_l1(win_p.add(c0 as usize));
+                prefetch_l1(win_p.add(c1 as usize));
+                prefetch_l1(win_p.add(c2 as usize));
+                prefetch_l1(win_p.add(c3 as usize));
+            }};
+        }
+        if LANES8 {
+            pf4_store!(_mm512_castsi512_si128(packed), cands);
+            pf4_store!(_mm512_extracti32x4_epi32::<1>(packed), cands.add(4));
+        } else {
+            _mm512_storeu_si512(cands.cast(), packed);
+            pf4!(_mm512_castsi512_si128(packed));
+            pf4!(_mm512_extracti32x4_epi32::<1>(packed));
+            pf4!(_mm512_extracti32x4_epi32::<2>(packed));
+            pf4!(_mm512_extracti32x4_epi32::<3>(packed));
+        }
+        count.min(attempts)
     }
 }
 /// Row search from the scan position's full hash, returning the longest
@@ -572,9 +609,16 @@ fn row_search_cap<
 
 /// [`row_search`] for the stock `ROW_LOG` 4 profiles that take the AVX-512
 /// collect on capable CPUs. The phase-2 verify mirrors `row_search_cap`.
+/// `LANES8` is the eight-attempt L6 specialization: the collect caps at eight
+/// candidates and prefetches the lower two lane groups.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn row_search_avx<const ROW_LOG: u32, const RAMPED: bool, const LDM: bool>(
+pub(super) fn row_search_avx<
+    const ROW_LOG: u32,
+    const RAMPED: bool,
+    const LDM: bool,
+    const LANES8: bool,
+>(
     win: &[u8],
     t: RowHandle,
     pos: WinPos,
@@ -586,7 +630,7 @@ pub(super) fn row_search_avx<const ROW_LOG: u32, const RAMPED: bool, const LDM: 
 ) -> (usize, usize) {
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     if ROW_LOG == 4 && !LDM {
-        return row_search_cap4_avx::<RAMPED>(
+        return row_search_cap4_avx::<RAMPED, LANES8>(
             win, t, pos, hash, block_end, attempts, max_window, ramp,
         );
     }
@@ -599,7 +643,7 @@ pub(super) fn row_search_avx<const ROW_LOG: u32, const RAMPED: bool, const LDM: 
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn row_search_cap4_avx<const RAMPED: bool>(
+fn row_search_cap4_avx<const RAMPED: bool, const LANES8: bool>(
     win: &[u8],
     t: RowHandle,
     pos: WinPos,
@@ -621,10 +665,17 @@ fn row_search_cap4_avx<const RAMPED: bool>(
     let pos32m1 = (idx as u32).wrapping_add(win_base as u32);
     let idxm1 = (idx as u32).wrapping_sub(1);
     let mut cands = [const { MaybeUninit::<u32>::uninit() }; 16];
+    // The eight-attempt L6 profile fills at most eight lanes; the wide row
+    // profiles keep all sixteen.
+    let cap = if LANES8 {
+        8
+    } else {
+        16
+    };
     // SAFETY: the runtime feature check covers avx512f/bmi2/popcnt, the row
     // holds 16 u32 entries and the buffer carries 16 slots.
     let n = unsafe {
-        row_collect_avx512(
+        row_collect_avx512::<LANES8>(
             row.cast_const(),
             win.as_ptr(),
             cands.as_mut_ptr(),
@@ -633,7 +684,7 @@ fn row_search_cap4_avx<const RAMPED: bool>(
             idxm1,
             reach,
             head as u32,
-            attempts.min(16),
+            attempts.min(cap),
         )
     };
     #[cfg(feature = "scan_census")]
@@ -1038,10 +1089,41 @@ impl MatchGeneratorDriver {
                     .start_matching_row_impl::<19, { row_profile::L5 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
-                row_profile::L6 => self
-                    .start_matching_row_impl::<19, { row_profile::L6 }, ROW_LOG, RAMPED, LDM, false>(
-                        literals, seqs,
-                    ),
+                row_profile::L6 => {
+                    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                    if !LDM && row_avx512_ok() {
+                        // SAFETY: the feature check above enables the wrapper's
+                        // avx512f, bmi2 and popcnt.
+                        unsafe {
+                            self.start_matching_row_impl_avx512::<
+                                19,
+                                { row_profile::L6 },
+                                ROW_LOG,
+                                RAMPED,
+                                LDM,
+                                true,
+                            >(literals, seqs);
+                        }
+                    } else {
+                        self.start_matching_row_impl::<
+                            19,
+                            { row_profile::L6 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            false,
+                        >(literals, seqs);
+                    }
+                    #[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+                    self.start_matching_row_impl::<
+                        19,
+                        { row_profile::L6 },
+                        ROW_LOG,
+                        RAMPED,
+                        LDM,
+                        false,
+                    >(literals, seqs);
+                }
                 row_profile::L7 => {
                     if !LDM && row_avx512_ok() {
                         self.start_matching_row_impl::<
@@ -1137,6 +1219,9 @@ impl MatchGeneratorDriver {
     /// hash width 0 and profile 0 read the block parameters.
     /// Each profile compiles as its own function so the dispatch wrapper's
     /// live set does not re-roll the fallback body's register allocation.
+    /// The scan body lives in `row_scan_body.incl` so the scalar and hosted
+    /// AVX-512 wrappers expand the same source. `LANES8` selects the
+    /// eight-attempt L6 collect geometry in the hosted wrapper.
     #[inline(never)]
     #[allow(clippy::too_many_lines)]
     fn start_matching_row_impl<
@@ -1151,669 +1236,30 @@ impl MatchGeneratorDriver {
         literals: &mut Vec<u8>,
         seqs: &mut Vec<SeqWord>,
     ) {
-        let win = window_slice(&self.win, self.ext.as_ref());
-        let win_base = self.win_base;
-        // A disarmed frame (`RAMPED == false` at the dispatch) has an off
-        // gate; binding the constant folds every scan-site check. Only the
-        // profile bodies bind it; the runtime body reads the field.
-        let ramp = if RAMPED || PROFILE == row_profile::RUNTIME {
-            self.ramp
-        } else {
-            RampGate::OFF
-        };
-        let block_end = self.block_end;
-        let hash_log = if HASH_LOG == 0 {
-            self.params.hash_log
-        } else {
-            HASH_LOG
-        };
-        let attempts = match row_profile::attempts(PROFILE) {
-            0 => (self.params.search_depth as usize).min((1usize << ROW_LOG) - 1),
-            v => v,
-        };
-        let lazy_depth = match row_profile::lazy_depth_plus1(PROFILE) {
-            0 => self.params.lazy_depth,
-            v => v - 1,
-        };
-        let min_match = match row_profile::min_match(PROFILE) {
-            0 => self.params.min_match as usize,
-            v => v,
-        };
-        let dict_row = self.dict_row && !row_profile::folds_dict_row(PROFILE);
-        let width = ChainHashWidth::of(self.dict_row);
-        let max_window = match row_profile::max_window(PROFILE) {
-            0 => self.params.chain_reach.unwrap_or(self.params.window) as u64,
-            v => v,
-        };
-        // The span end is trivially at/after its start; tiny first blocks
-        // never reach an emit, so the bound is never consulted when
-        // `win.len() < HASH_READ`.
-        let insert_max = win_base + win.len().saturating_sub(HASH_READ) as u64;
-        // The scan's table/tag accesses go through the Copy handle (the
-        // fast loop's SROA note); derived here, before the emit context
-        // below takes its borrow, and never resized during the scan. The
-        // emit helpers write through the same pointers at call sites
-        // where the loop holds no conflicting borrow.
-        debug_assert_eq!(self.tables.len(), self.row_heads.len() << ROW_LOG);
-        let tables = RowHandle::at(
-            self.tables.buf_mut().as_mut_ptr(),
-            self.row_heads.as_mut_ptr(),
-            self.row_heads.len(),
-        );
-        let mut emit = RowEmit::<HASH_LOG> {
-            tables,
-            literals,
-            seqs,
-            win_base,
-            insert_max,
-            hash_log,
-            width,
-        };
-        let hash_read = HASH_READ as u64;
-        let mut pos = self.pos;
-        let mut anchor = self.anchor;
-        let mut rep = self.rep;
-        let mut rep_pending = self.rep_pending;
-        let mut miss_count = self.miss_count;
-        let mut seed_offset = self.seed_offset;
-        let mut seed_hits = self.seed_hits;
-        let mut seed_budget = self.seed_budget;
-        let lit_lens = &self.lit_lens;
-        // The lazy walk prices literals at six bits per byte at most; one
-        // clamped table per block replaces four compares per candidate.
-        let mut lit_clamp = [0u8; 256];
-        for (dst, &len) in lit_clamp.iter_mut().zip(lit_lens.iter()) {
-            *dst = len.min(6);
-        }
+        const LANES8: bool = false;
+        include!("row_scan_body.incl");
+    }
 
-        // Long-distance candidates of this block ([`Self::ldm_generate`]):
-        // `ldm_i` is the first unconsumed one, each ending a segment at
-        // its split. The `LDM = false` instantiation binds the empty
-        // slice constant, so the segment loop folds to the stock
-        // single-segment scan (the chain loop's discipline).
-        let ldm_seqs: &[LdmSeq] = if LDM {
-            &self.ldm_seqs[..]
-        } else {
-            &[]
-        };
-        let mut ldm_i = 0usize;
-        let mut ldm_won = false;
-        // The current segment's end: the block end, or the next
-        // long-distance candidate's split (retargeted per segment below).
-        // Declared before the scan macro: macro-internal identifiers
-        // resolve against the definition site's locals.
-        let mut end;
-        // The segment's scan bar in hoisted form: `pos < bar` is exactly
-        // `end.saturating_sub(pos) >= hash_read`. The walk's guards below
-        // spell their own `p2 + hash_read` end compares, which stay exact
-        // in the same sub-HASH_READ corner without the saturate. A
-        // sub-HASH_READ segment saturates to a 0 bar, which admits no
-        // pos (a bare `end - hash_read + 1` would wrap there and
-        // wrongly admit 0).
-        let mut bar;
-
-        // The body exists in two phases (the chain loop's pattern): the
-        // seeded phase carries the job-start state, which only ever winds
-        // down; the steady phase folds it out.
-        macro_rules! scan_row {
-            ($restart:lifetime, $gated:literal, $ldm:expr) => {
-            let idx = (pos - win_base) as usize;
-            #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowSteps, 1);
-            #[cfg(feature = "scan_census")]
-            census::add(
-                census::Ev::RowSpecTailSteps,
-                (end - pos <= SPEC_TAIL_BYTES) as u64,
-            );
-            let h = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, idx, hash_log, width);
-            let pos0 = pos;
-            // The step a store-gate miss takes here: `1 + miss_count >> 2`
-            // after the increment is this value. The ramp prefetch below
-            // and the miss advance share it.
-            let miss_step = 1 + ((miss_count + 1) >> 2).min(255) as u64;
-            // Pipelining of the next position's rows (the chain loop's
-            // pre1): the tag and hash rows of the position the lazy walk
-            // below usually searches first, prefetched under the incumbent
-            // search's shadow (issue placement is load-bearing — the LDM
-            // lesson). The hash is carried into the lazy walk's first probe.
-            let hn = if end - pos > hash_read {
-                let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, idx + 1, hash_log, width);
-                row_prefetch::<ROW_LOG>(tables, hn);
-                // A store-gate miss steps `miss_step` positions, so once
-                // the ramp has grown the next scan position is `pos +
-                // miss_step` and the walk's `pos + 1` is not its only
-                // consumer. The gate's outcome is unknown here, so both rows
-                // are faulted; an emit leaves the ramp target wasted.
-                if miss_step > 1 && pos + miss_step + hash_read <= end {
-                    let hs = row_hash_at_log::<HASH_LOG, ROW_LOG>(
-                        win,
-                        idx + miss_step as usize,
-                        hash_log,
-                        width,
-                    );
-                    row_prefetch::<ROW_LOG>(tables, hs);
-                }
-                hn
-            } else {
-                0
-            };
-            #[cfg(feature = "scan_census")]
-            census::add(
-                census::Ev::RowSpecTailRamp,
-                ((miss_count >= 3) && end - pos <= SPEC_TAIL_BYTES) as u64,
-            );
-            // Row search from the full hash, called directly at both sites (the
-            // chain loop's chain_search discipline: an outlined search pays its
-            // calling convention per position, and the closure form was
-            // outlined by LLVM).
-            let (mut best_len, mut best_cand) = if AVX_ROW {
-                row_search_avx::<ROW_LOG, RAMPED, LDM>(
-                    win,
-                    tables,
-                    WinPos::new(win_base, pos),
-                    h,
-                    end,
-                    attempts,
-                    max_window,
-                    ramp,
-                )
-            } else {
-                row_search::<ROW_LOG, RAMPED, LDM>(
-                    win,
-                    tables,
-                    WinPos::new(win_base, pos),
-                    h,
-                    end,
-                    attempts,
-                    max_window,
-                    ramp,
-                )
-            };
-            // Gap bound (C's per-gap compressor call counts to the gap
-            // end): a row candidate's forward run stops at the split —
-            // the wholesale emission owns the bytes from there.
-            if $ldm {
-                best_len = best_len.min((end - pos) as usize);
-            }
-
-            // Repcode probe first when armed: with literals pending it
-            // runs at the current position, otherwise one byte ahead so
-            // that byte becomes the pending literal and of_value 1 stays
-            // encodable (mirrors the chain loop).
-            let mut rep_hit = false;
-            if !$gated || rep_pending == 0 {
-                let probe = if pos == anchor {
-                    pos + 1
-                } else {
-                    pos
-                };
-                let pidx = (probe - win_base) as usize;
-                // `probe >= win_base` holds, so the offset bound is the
-                // window index against `rep[0]`.
-                if pidx >= rep[0] as usize {
-                    let cand = pidx - rep[0] as usize;
-                    if read4(win, cand) == read4(win, pidx) {
-                        let mut ml = extend_match(win, pidx, cand);
-                        if $ldm {
-                            ml = ml.min((end - probe) as usize);
-                        }
-                        if ml >= MIN_MATCH
-                            && ml + 3 > best_len
-                            && !ramp.blocks(probe, win_base + cand as u64)
-                        {
-                            best_len = ml;
-                            best_cand = cand;
-                            rep_hit = true;
-                            pos = probe;
-                        }
-                    }
-                }
-            }
-
-            // Seed-offset probe (job starts only): the prefill-detected
-            // long-repeat offset as a direct candidate, before the row's
-            // candidates — a period twin can be evicted from its row by
-            // newer same-bucket inserts (the eviction the chain's links
-            // never pay). Mirrors the chain loop's twin block.
-            let mut seed_hit = false;
-            if $gated && seed_offset != 0 {
-                // Wraps huge when the seed offset reaches past pos or below
-                // the window floor; the `ci < idx` compare rejects both.
-                let ci = (pos - seed_offset as u64 - win_base) as usize;
-                // The rep probe may have advanced `pos` one byte past this
-                // iteration's `idx`; a seed offset of exactly one then
-                // resolves the candidate to `idx` itself — a self-compare
-                // whose zero offset the store gate below prices. The
-                // seed's twin must be strictly older than the probed
-                // position.
-                if ci < idx && read4(win, ci) == read4(win, idx) {
-                    let mut ml = extend_match(win, idx, ci);
-                    // Bound against `pos`, not `idx`: the rep probe may
-                    // have advanced pos one byte past this iteration's
-                    // idx, and the emission start is `pos`.
-                    if $ldm {
-                        ml = ml.min((end - pos) as usize);
-                    }
-                    if ml >= 6 && ml + 3 > best_len && !ramp.blocks(pos, win_base + ci as u64) {
-                        best_len = ml;
-                        best_cand = ci;
-                        rep_hit = false;
-                        seed_hit = true;
-                    }
-                }
-                if !seed_hit {
-                    seed_budget -= 1;
-                    if seed_budget == 0 {
-                        seed_offset = 0;
-                    }
-                }
-            }
-
-            // Insert this position behind the probe (the chain's form: the
-            // possibly rep-advanced `pos` is stored at the searched
-            // position's hash).
-            row_insert::<ROW_LOG>(tables, h, pos);
-
-            // Repcode matches stay legal from MIN_MATCH up regardless of
-            // the row's min_match; the offset-pays gate matches the chain
-            // rows (bypassed on dictionary frames, whose far matches are
-            // the dict parse's payload). A rep hit always carries
-            // `best_len >= MIN_MATCH`: the rep probes only record a match
-            // at or above MIN_MATCH, and every candidate that rewrites
-            // `best_len` clears `rep_hit`.
-            if (best_len < min_match && !rep_hit)
-                || (!dict_row
-                    && !pays_for_offset_lit(win, idx, best_len, best_cand, rep_hit, lit_lens))
-            {
-                // Grow the probe step on long literal runs (the chain
-                // loop's policy — deliberately faster-growing than
-                // libzstd's anchor-distance grid: measured again on the
-                // row, libzstd's strength-8 step costs json 1.4-2.9% size
-                // and 12-14% speed for ~0.6% of text's, the ramp's
-                // skipped positions being a ratio win on rep-dense
-                // shapes).
-                miss_count += 1;
-                #[cfg(feature = "scan_census")]
-                census::add(
-                    if miss_step == 1 {
-                        census::Ev::RowSpecStep1
-                    } else {
-                        census::Ev::RowSpecStepN
-                    },
-                    1,
-                );
-                pos += miss_step;
-                continue $restart;
-            }
-            #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowSpecRampEmit, (miss_count >= 3) as u64);
-            #[cfg(feature = "scan_census")]
-            census::add(
-                census::Ev::RowSpecTailRampEmit,
-                ((miss_count >= 3) && end - pos <= SPEC_TAIL_BYTES) as u64,
-            );
-            #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowEmitSteps, 1);
-            miss_count = 0;
-
-            // Lazy evaluation: the chain loop's literal-aware alternating
-            // gain walk, verbatim (see parse_chain's block for the margin
-            // and pricing commentary). The walk keeps its state as the two
-            // thresholds its gain comparisons read: `thr` is `best_v -
-            // best_price` plus the attempt's search margin (4, then 7) and
-            // `rep_thr` is `best_v * rep_mul / 4 - best_price + 1`
-            // (`rep_mul` 3, then 4; the same field tells attempt 1). Every
-            // improvement and the second-attempt transition rewrites them
-            // from `(v, price)`, so the compares read registers directly.
-            let mut best_pos = pos;
-            if lazy_depth > 0 && best_len < 64 {
-                #[cfg(feature = "scan_census")]
-                census::add(census::Ev::RowSpecLazy, 1);
-                // Repcode incumbents price 0.
-                let best_price = if rep_hit {
-                    0
-                } else {
-                    price_of((best_pos - win_base) as usize, best_cand)
-                };
-                let best_v =
-                    lit_value_clamped(win, (best_pos - win_base) as usize, best_len, &lit_clamp);
-                let mut score = best_v - best_price;
-                let mut rep_thr = ((best_v * 3) >> 2) - best_price + 1;
-                let mut thr = score + 4;
-                let two = lazy_depth >= 2;
-                let mut rep_mul = 3i32;
-                // The first probe position needs a full hash window; every
-                // later turn is guarded by the previous turn's `more`. The
-                // scan's one-ahead hash is this first probe's row unless the
-                // rep probe advanced `pos`.
-                if pos + 1 + hash_read <= end {
-                    let mut h_cur = if pos == pos0 {
-                        hn
-                    } else {
-                        row_hash_at_log::<HASH_LOG, ROW_LOG>(
-                            win,
-                            (pos + 1 - win_base) as usize,
-                            hash_log,
-                            width,
-                        )
-                    };
-                    'lazy: loop {
-                        let p2 = pos + 1;
-                        pos = p2;
-                        let idx2 = (p2 - win_base) as usize;
-                        let hash2 = h_cur;
-                        // One more hash window leaves the next position
-                        // searchable: pipeline its row hash and prefetch it
-                        // now, and carry it into the next turn.
-                        let more = p2 + hash_read < end;
-                        if more {
-                            let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(
-                                win,
-                                idx2 + 1,
-                                hash_log,
-                                width,
-                            );
-                            row_prefetch::<ROW_LOG>(tables, hn);
-                            h_cur = hn;
-                        }
-                        // Repcode probe at the stepped position (the chain
-                        // loop's skip-when-incumbent-is-rep form).
-                        if (!$gated || rep_pending == 0) && !rep_hit && idx2 >= rep[0] as usize {
-                            let ci = idx2 - rep[0] as usize;
-                            if !ramp.blocks(p2, win_base + ci as u64)
-                                && read4(win, ci) == read4(win, idx2)
-                            {
-                                let mut ml = extend_match(win, idx2, ci);
-                                if $ldm {
-                                    ml = ml.min((end - p2) as usize);
-                                }
-                                if ml >= MIN_MATCH
-                                    && (6 * ml as i32 * rep_mul) >> 2 > rep_thr
-                                {
-                                    let v = lit_value_clamped(win, idx2, ml, &lit_clamp);
-                                    if (v * rep_mul) >> 2 > rep_thr {
-                                        best_len = ml;
-                                        best_cand = ci;
-                                        best_pos = p2;
-                                        rep_hit = true;
-                                        seed_hit = false;
-                                        if !more {
-                                            break 'lazy;
-                                        }
-                                        score = v;
-                                        rep_thr = ((v * 3) >> 2) + 1;
-                                        thr = score + 4;
-                                        rep_mul = 3;
-                                        continue 'lazy;
-                                    }
-                                }
-                            }
-                        }
-                        // Row search at the stepped position, on the piped
-                        // hash above.
-                        let (mut len2, cand2) = if AVX_ROW {
-                            row_search_avx::<ROW_LOG, RAMPED, LDM>(
-                                win,
-                                tables,
-                                WinPos::new(win_base, p2),
-                                hash2,
-                                end,
-                                attempts,
-                                max_window,
-                                ramp,
-                            )
-                        } else {
-                            row_search::<ROW_LOG, RAMPED, LDM>(
-                                win,
-                                tables,
-                                WinPos::new(win_base, p2),
-                                hash2,
-                                end,
-                                attempts,
-                                max_window,
-                                ramp,
-                            )
-                        };
-                        if $ldm {
-                            len2 = len2.min((end - p2) as usize);
-                        }
-                        if len2 >= min_match {
-                            let price2 = price_of((p2 - win_base) as usize, cand2);
-                            if 6 * len2 as i32 - price2 > thr {
-                                let v2 = lit_value_clamped(win, idx2, len2, &lit_clamp);
-                                if v2 - price2 > thr {
-                                    best_len = len2;
-                                    best_cand = cand2;
-                                    best_pos = p2;
-                                    rep_hit = false;
-                                    seed_hit = false;
-                                    if !more {
-                                        break 'lazy;
-                                    }
-                                    score = v2 - price2;
-                                    rep_thr = ((v2 * 3) >> 2) - price2 + 1;
-                                    thr = score + 4;
-                                    rep_mul = 3;
-                                    continue 'lazy;
-                                }
-                            }
-                        }
-                        // Without an improvement the depth-2 walk spends its
-                        // second attempt on the next position; the depth-1
-                        // walk and the block-end turn end here.
-                        if rep_mul != 3 || !two || !more {
-                            break 'lazy;
-                        }
-                        rep_mul = 4;
-                        rep_thr = score + 1;
-                        thr = score + 7;
-                    }
-                }
-            }
-            let mut start = (best_pos - win_base) as usize;
-
-            // Backward extension into the pending literals; a repcode
-            // emission must keep one literal pending (of_value 1 with a
-            // zero literal length resolves to a repcode swap).
-            let anchor_idx = (anchor - win_base) as usize;
-            let floor = if rep_hit {
-                anchor_idx + 1
-            } else {
-                anchor_idx
-            };
-            let cfl = ramp.ext_floor(best_cand, win_base);
-            let mut cand = best_cand;
-            let mut ml = best_len;
-            while start > floor && cand > cfl && win[cand - 1] == win[start - 1] {
-                cand -= 1;
-                start -= 1;
-                ml += 1;
-            }
-            let of_value = if rep_hit {
-                1
-            } else {
-                (start - cand + 3) as u32
-            };
-            // Prefetch the post-match scan position's rows before the
-            // emit: the top-of-loop pipelining only covers
-            // scan-consecutive positions, and every emission breaks that
-            // chain (the 1-ahead prefetch never ran for the jumped-to
-            // position). The emit's literal copy and covered fill give
-            // the load its shadow. The repcode continuation may extend
-            // past `start + ml`; its own emissions land on fresh hashes
-            // either way, and the scan's top-of-loop prefetch takes over
-            // from the next step.
-            let next = win_base + (start + ml) as u64;
-            if next + hash_read < end {
-                let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, start + ml, hash_log, width);
-                row_prefetch::<ROW_LOG>(tables, hn);
-            }
-            anchor = emit.emit::<ROW_LOG>(win, anchor, start, ml, of_value, &mut rep);
-            if $gated && rep_pending != 0 && of_value > 3 {
-                rep_pending -= 1;
-            }
-            if seed_hit {
-                seed_hits += 1;
-                if seed_hits >= SEED_MATCHES {
-                    seed_offset = 0;
-                }
-            }
-            if $gated && rep_pending != 0 {
-                pos = anchor;
-            } else {
-                pos = emit.rep1_row::<ROW_LOG>(win, anchor, end, &mut rep, ramp);
-            }
-            #[cfg(feature = "scan_census")]
-            census::add(census::Ev::RowEmitRep1Extend, (pos > anchor) as u64);
-            anchor = pos;
-            };
-        }
-        // One segment per long-distance candidate (plus the final one to
-        // the block end): the gap scans run the stock two-phase loop with
-        // every bound retargeted at the segment end (`end`), then the
-        // candidate emits wholesale at its split. Both bars hold `pos`
-        // inside `[win_base, end - HASH_READ]` for the whole body, so
-        // every naked `end - pos` / `pos - win_base` / `anchor - win_base`
-        // derivation below is wrap-free by the bar (pos only grows, from
-        // `self.pos >= win_base`).
-        'segments: loop {
-            let seq = if let Some(s) = ldm_seqs.get(ldm_i) {
-                end = s.split;
-                Some(*s)
-            } else {
-                end = block_end;
-                None
-            };
-            bar = if end >= hash_read {
-                end - hash_read + 1
-            } else {
-                0
-            };
-            // Seeded phase: job starts only; each emit re-checks convergence
-            // at the head, and the values only ever wind down. The phase
-            // spans segments like blocks — the seeded state is the scan's,
-            // not a segment's.
-            'seeded: while (rep_pending != 0 || seed_offset != 0) && pos < bar {
-                scan_row!('seeded, true, LDM);
-            }
-            'restart: while pos < bar {
-                scan_row!('restart, false, LDM);
-            }
-            let Some(seq) = seq else {
-                // Last segment: the stock literals-only tail rule.
-                if !emit.seqs.is_empty() && anchor < end {
-                    let tail = (anchor - win_base) as usize..(end - win_base) as usize;
-                    #[cfg(feature = "scan_census")]
-                    census::add(census::Ev::LitStageBytes, tail.len() as u64);
-                    emit.literals.extend_from_slice(&win[tail]);
-                }
-                break 'segments;
-            };
-            ldm_i += 1;
-            debug_assert_eq!(seq.split, end);
-            // The 4-byte guard only defends a stale candidate (generate
-            // verified the whole span at fill time); the ramp check keeps
-            // the depth guarantee — a candidate whose source sits in the
-            // band below the job start cannot emit wholesale. Either
-            // failure drops the candidate and re-opens the split as gap
-            // bytes of the next segment, the pending literals still
-            // attached.
-            let cand_abs = end.checked_sub(seq.offset.get() as u64);
-            let valid = match cand_abs {
-                Some(c) if c >= win_base && seq.len as usize >= MIN_MATCH => {
-                    read4(win, (c - win_base) as usize) == read4(win, (end - win_base) as usize)
-                        && !ramp.blocks(end, c)
-                },
-                _ => false,
-            };
-            if !valid {
-                pos = end;
-                continue 'segments;
-            }
-            // The wholesale emission: the gap's pending literals become the
-            // candidate's own literal run, the match carries generate's
-            // measured span, and the offset enters the repcode history like
-            // any literal-offset sequence. The split lands where the gear
-            // hash triggered, mid-match for misaligned twins — the
-            // emission backward-extends into the pending gap literals like
-            // every other row emission (the offset stays constant).
-            let mut start = (end - win_base) as usize;
-            let mut cand = (cand_abs.unwrap() - win_base) as usize;
-            let mut ml = seq.len as usize;
-            let floor = (anchor - win_base) as usize;
-            let cfl = ramp.ext_floor(cand, win_base);
-            while start > floor && cand > cfl && win[cand - 1] == win[start - 1] {
-                cand -= 1;
-                start -= 1;
-                ml += 1;
-            }
-            let (_, match_end) = push_seq_packed(
-                win,
-                win_base,
-                anchor,
-                start,
-                ml,
-                seq.offset.get() + 3,
-                &mut rep,
-                emit.literals,
-                emit.seqs,
-            );
-            ldm_won = true;
-            // A wholesale emission is a literal-offset sequence: the
-            // job-start rep gate counts it.
-            rep_pending = rep_pending.saturating_sub(1);
-            let next = win_base + match_end as u64;
-            // libzstd's ZSTD_ldm_limitTableUpdate seam (the chain loop's
-            // measured deviations): the fill starts at the split, short
-            // interiors catch up too, and the row twin of the catch-up
-            // insert is the plain row fill — the rows carry no links.
-            {
-                let to = next.min(insert_max);
-                // NOTE: `next - 512` wraps on a sub-512-byte emission (a
-                // tiny unpledged stream's first LDM candidate), and the
-                // wrapped `p` skips the catch-up fill entirely —
-                // byte-load-bearing residue, do not "fix" it to saturate
-                // without a dump-diff gate.
-                let mut p = (next - 512).max(end).max(win_base);
-                while p < to {
-                    let i = (p - win_base) as usize;
-                    let h = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, i, hash_log, width);
-                    row_insert_fill::<ROW_LOG>(tables, h, p);
-                    p += 1;
-                }
-            }
-            // Offset-2 chain after the emission (the row's convention:
-            // every literal-offset emission rides rep1 while it pays),
-            // bounded at the next candidate's split; a chain that covers a
-            // split drops that candidate (the coverage rule — its span is
-            // emitted content).
-            let bound = ldm_seqs.get(ldm_i).map_or(block_end, |s| s.split);
-            let mut cursor = next;
-            if rep_pending == 0 {
-                cursor = emit.rep1_row::<ROW_LOG>(win, next, bound, &mut rep, ramp);
-            }
-            while ldm_i < ldm_seqs.len() && ldm_seqs[ldm_i].split < cursor {
-                ldm_i += 1;
-            }
-            // Fresh segment, fresh literal-run ramp (the emission reset the
-            // miss streak's meaning across the skipped interior).
-            miss_count = 0;
-            if cursor >= block_end {
-                break 'segments;
-            }
-            pos = cursor;
-            anchor = cursor;
-        }
-        if LDM {
-            self.ldm_note_block(ldm_won);
-        }
-        self.pos = block_end;
-        self.anchor = block_end;
-        self.miss_count = miss_count;
-        self.rep = rep;
-        self.rep_pending = rep_pending;
-        self.seed_offset = seed_offset;
-        self.seed_hits = seed_hits;
-        self.seed_budget = seed_budget;
+    /// [`Self::start_matching_row_impl`] hosted in an AVX-512 function so the
+    /// row collect inlines at both search sites without the per-search call,
+    /// return and `vzeroupper`.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[target_feature(enable = "avx512f,bmi2,popcnt")]
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    unsafe fn start_matching_row_impl_avx512<
+        const HASH_LOG: u32,
+        const PROFILE: u32,
+        const ROW_LOG: u32,
+        const RAMPED: bool,
+        const LDM: bool,
+        const AVX_ROW: bool,
+    >(
+        &mut self,
+        literals: &mut Vec<u8>,
+        seqs: &mut Vec<SeqWord>,
+    ) {
+        const LANES8: bool = true;
+        include!("row_scan_body.incl");
     }
 }

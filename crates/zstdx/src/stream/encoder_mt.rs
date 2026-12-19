@@ -2136,9 +2136,13 @@ impl MtEncoderCore {
         };
         // The capture lattices own their frames' jobs (see
         // `plain_job_balanced_store`), so the canonical engagement
-        // predicate reads the same head the bulk planner screens.
-        let capture =
-            chain_capture_band(self.level, self.shape, self.input(), self.ldm_mode).is_some();
+        // predicate reads the same head the bulk planner screens. Only a
+        // fixed grid can engage the chain capture (`engage_midsize_capture`
+        // returns on every other grid): an unpledged Growing stream keeps
+        // its plain-lattice storage verdict, so a length hint cannot flip
+        // it to the capture class's chain jobs.
+        let capture = matches!(self.grid, JobGrid::Fixed(_))
+            && chain_capture_band(self.level, self.shape, self.input(), self.ldm_mode).is_some();
         let store = plain_job_balanced_store(
             self.level,
             shape,
@@ -6234,6 +6238,54 @@ mod tests {
         // The bar and the row.
         assert!(!gated(Level::Balanced, 64, 8 * mib - 1));
         assert!(!gated(Level::Fast, 64, 8 * mib + 4096));
+    }
+
+    /// An unpledged hinted Growing stream never runs the chain capture
+    /// lattice, so its level-9 wide-head frame resolves the row twin like
+    /// the hint-less open stream instead of the capture class's chain
+    /// storage. The wide fixture's repeated head window makes the capture
+    /// head screen accept the band and the 220-symbol alphabet clear the
+    /// storage verdict's width bar.
+    #[test]
+    fn hinted_growing_stream_resolves_the_row_twin() {
+        let mib = 1024 * 1024;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut data: Vec<u8> = (0..9 * mib)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 33) as u8) % 220
+            })
+            .collect();
+        // One repeated 8-byte head window at the common stride multiple of
+        // the 128 KiB and 2 MiB capture screens; 220 symbols clear both
+        // screens' alphabet bars.
+        let head = data[..8].to_vec();
+        data[13325..13333].copy_from_slice(&head);
+        let hint = EncoderOptions::new(Level::Balanced)
+            .workers(4)
+            .with_input_shape(InputShape {
+                len: Some(64 * mib as u64),
+                window_log: None,
+            });
+        let mut hinted = MtEncoderCore::new(&hint);
+        hinted.write(&data).unwrap();
+        assert!(matches!(hinted.grid, JobGrid::Growing));
+        assert!(
+            hinted.frame_bal_head().is_some(),
+            "the hinted Growing stream must resolve the row twin"
+        );
+        hinted.finish().unwrap();
+        let hinted_frame = undelivered(&hinted);
+        let mut open = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        open.write(&data).unwrap();
+        assert!(open.frame_bal_head().is_some());
+        open.finish().unwrap();
+        let open_frame = undelivered(&open);
+        assert_eq!(hinted_frame, open_frame);
+        assert_eq!(
+            crate::bulk::decompress(&hinted_frame, data.len()).unwrap(),
+            data
+        );
     }
 
     /// A flush below the probe's size bar resolves the chain for the frame

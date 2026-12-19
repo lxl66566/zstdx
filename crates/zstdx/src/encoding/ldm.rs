@@ -777,6 +777,25 @@ pub(super) struct LdmState {
     stale: bool,
 }
 
+/// Copy one LDM bucket table into an adopter through the non-temporal
+/// store kernel: the table streams to the worker's own DRAM copy, so the
+/// destination's read-for-ownership half is dead traffic beside the read
+/// pump and the concurrent parses.
+#[cfg(feature = "std")]
+fn copy_table(dst: &mut [u64], src: &[u64]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let len = size_of_val(src);
+    // SAFETY: both spans are initialized `u64` tables of equal length,
+    // reinterpreted as bytes for the copy kernel; the caller's borrows
+    // make the two spans disjoint.
+    let (s, d) = unsafe {
+        let s = core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len);
+        let d = core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), len);
+        (s, d)
+    };
+    crate::common::nt_copy::copy(s, d);
+}
+
 impl LdmState {
     /// Build a state holding one window of splits: `hash_log` entries at
     /// one split per `2^HASH_RATE_LOG` bytes covers `window` exactly
@@ -883,13 +902,14 @@ impl LdmState {
     /// Adopt another state's fill content in place (the stream core's
     /// shared prefix walk, see `MtEncoderCore::fast_prefix`): the same
     /// exact copy as [`Self::restore`] without taking an
-    /// [`LdmSnapshot`].
+    /// [`LdmSnapshot`]. The table streams through the non-temporal copy
+    /// kernel (see [`copy_table`]).
     pub(super) fn copy_from(&mut self, other: &LdmState) {
         debug_assert_eq!(self.table.len(), other.table.len());
         debug_assert_eq!(self.window, other.window);
         debug_assert_eq!(self.stop_mask, other.stop_mask);
         debug_assert_eq!(self.hash_mask, other.hash_mask);
-        self.table.clone_from(&other.table);
+        copy_table(&mut self.table, &other.table);
         self.bucket_offsets.clone_from(&other.bucket_offsets);
         self.rolling = other.rolling;
         self.fed = other.fed;
@@ -2608,6 +2628,33 @@ mod tests {
             assert_eq!(gated.fed, ser.fed);
             assert_eq!(gated.rolling, ser.rolling);
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn adopt_copy_matches_restore_over_nt_span() {
+        let mut data = rand_bytes(256 * 1024, 0x1234_5678);
+        for (i, b) in data.iter_mut().enumerate() {
+            if i % 64 < 4 {
+                *b ^= ((i >> 6) & 0xff) as u8;
+            }
+        }
+        // Window 64 MiB sizes the bucket table at 8 MiB, above the
+        // non-temporal kernel's span floor.
+        let mut state = LdmState::new(26, 1 << 26);
+        state.restart(0);
+        state.fill(&data, 0, 0, data.len() as u64);
+        let snap = state.snapshot();
+        let mut adopted = LdmState::new(26, 1 << 26);
+        adopted.restart(0);
+        adopted.copy_from(&state);
+        assert!(adopted.snapshot().same_as(&snap));
+        // A dirty destination is fully overwritten, not merged.
+        let mut dirty = LdmState::new(26, 1 << 26);
+        dirty.restart(0);
+        dirty.fill(&[0xa5u8; 4096], 0, 0, 4096);
+        dirty.copy_from(&state);
+        assert!(dirty.snapshot().same_as(&snap));
     }
 
     #[cfg(feature = "std")]
