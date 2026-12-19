@@ -1819,3 +1819,47 @@ Controls, same protocol, byte-identical frames: `json.opt` w8 1.015 median (0.93
 **Determinism gates and moved bytes.** `dump --all-levels` bulk 98 frames diffs empty. `dump --stream --levels 16,17,18,19 --workers 4,8,16` (112 frames per worker count) moves only the open `text.raw` stream-mt cells: at w8 all four levels 16-19, at w16 all four, and at w4 levels 16, 18 and 19 (l17 w4 already runs the 8 MiB grid and is byte-equal); every other cell, including pledged, single-threaded, the other corpus shapes and the deep-band fixture, is byte-identical. The sizes (-29/-49/-49 B at w8 l16/l18/l19, -204 B l17; -751/-1,397/-349/-369 B at w16; -26/-20/-20 B at w4) are all denser. The owned-feed dump at `--levels 16,17,18,19 --workers 8` diffs empty against the plain dump (112 frames); `dll32` and `dll100` open opt/ultra read and owned frames match byte for byte (3,893,358 / 3,742,693 / 17,489,818 / 16,646,292 B) and roundtrip through the zstd CLI. `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. Suites: debug 672, release 667, no-default-features 352, paranoid 672 lib tests, doctests green; `cargo fmt --all -- --check` clean; `todograph doctor` clean.
 
 **Residue.** `dll100.ultra` w8 reads wall-flat at -13.73 percent bytes, and the dense-binary feed's wall gain is 2 to 11 percent (biggest on dll32), so the remaining dll open ultra wall is the body compare volume (`r146-dll100-best-body-wall`/`r139-dll-stream-mt-wall`), not the grid. The open feed keeps the bucket-level near-band gap the per-job model covered within the tree ring: it publishes only `offset > reach`, so a dense-long head whose match mass sits inside reach with no paying far class is not separated from the dll class by the current key; the reopen is a cheaper near-band publish or a paying-far-repeat screen (`r155-g-open-opt-feed-near-guard`).
+
+## The open dense-binary deep band's serial LDM feed (R155 lane M)
+
+Recorded 2026-12-18 (R155 lane M). Base `ed867ced`; the measured binary pair is `zstdx-targets/r155-m/zstdx-bench-base` and `zstdx-bench-final` (raw logs under the same directory). The open Best-row deep band now arms the serial LDM feed on the dense-long binary head class, the key lane G's open opt feed reads: a 128 KiB head resolving `bt_domain_class`'s compare-volume `Dense` branch without `bt_domain_sparse_wide` (`dll100`/`dll32`/`dll400`), with the feed reach taken from the resolved Dense strip (4 MiB). The engagement runs at the deep band's existing staging resolve: the open frame re-grids onto the pinned `Fixed(btlazy_job_size(4 MiB))` (16 MiB) lattice, `overlap` widens to the 64 MiB row window, and `SerialLdmFeed::new_open` publishes the frame-continuous candidates ahead of the jobs, so the per-job 64 MiB windowed LDM fills leave the jobs and only the 4 MiB DUBT tree tail remains per job. Job zero keeps the cold `JobSpf::Windowed` start and the first publication is deferred to job one, so a two-job stream pays no feed start delay; jobs one and later take the published `JobSpf::Feed` spans. The other deep classes (the far-repeat deep fixture, sparse-wide heads) and the pledged/bulk arms keep the per-job windowed schedule. The open dense-binary frames therefore diverge from their pledged/bulk windowed twin by the feed's frame-continuous LDM generation versus the per-job re-arm: `dll100` l13 open 19,597,959 B against pledged 19,579,130 B and `dll400` l13 open 73,018,881 B against pledged 73,083,662 B. The twin-dense Dense pin and the non-dense deep classes keep lane D's bytes; only the dense-binary open deep class moves off its pledged/bulk windowed twin.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode (`prof enc-stream-read`, checksums off), alternating base and final; `ratio = base elapsed / final elapsed`, above 1 means the final binary is faster. Each cell's pair count and spread:
+
+| cell | n | base s | final s | pair median | mean | range |
+|---|---:|---:|---:|---:|---:|---|
+| dll100 l13 w8 | 6 | 1.338 | 1.282 | 1.053 | 1.028 | 0.886..1.089 |
+| dll100 l13 w4 | 4 | 1.344 | 1.307 | 1.035 | 1.049 | 1.022..1.104 |
+| dll100 l13 w16 | 4 | 1.367 | 1.324 | 1.031 | 1.016 | 0.940..1.061 |
+| dll100 l14 w8 | 4 | 1.559 | 1.492 | 1.038 | 1.045 | 1.024..1.078 |
+| dll100 l15 w8 | 4 | 1.691 | 1.639 | 1.033 | 1.025 | 0.987..1.049 |
+| dll32 l13 w8 (3 iters) | 4 | 1.047 | 1.018 | 1.043 | 1.040 | 1.008..1.067 |
+| dll32 l13 w4 (5 iters) | 2 | 1.703 | 1.679 | 1.014 | 1.014 | 0.994..1.035 |
+| dll32 l13 w16 (4 iters) | 2 | 1.457 | 1.432 | 1.018 | 1.018 | 0.991..1.044 |
+| dll400 l13 w8 | 3 | 4.836 | 4.722 | 1.038 | 1.040 | 1.024..1.056 |
+| dll400 l14 w8 | 1 | 5.596 | 5.436 | 1.029 | 1.029 | - |
+| dll400 l15 w8 | 1 | 6.414 | 6.345 | 1.011 | 1.011 | - |
+
+The `dll100` l13 w8 row has one co-tenant outlier pair at 0.886 against five pairs in 1.018..1.089; a same-binary temporary environment latch (removed after pricing) isolates the mechanism at 1.047 median (mean 1.049, range 1.027..1.077) with every pair positive, and reads `dll100` w4 1.069, w16 1.073, l14 1.024, l15 1.033, `dll32` 1.010 and `dll400` 1.050. The controls move no byte and sit inside the host drift: `text` l13 w8 1.011, l14 1.086 (n=2), l15 1.013, w4 0.996, w16 1.009; `textreal` l13 w8 1.020 and w16 1.002; `jsonreal` l13 w8 1.046; `json` l13 w8 1.062; the same-binary latch reads `json` 0.991 and `text` 1.085 on unchanged code paths. In a same-session matrix pair `matrix --mode enc-stream --level best --file bench/big/dll100.raw --mt-workers 8 --budget-ms 150`, `dll100.best.stream-mt8` x moved 1.096 to 1.063 (ours 76 to 78 MiB/s against zstd 83); the cross-session `w16` cell moved 1.025 to 0.973. The cell stays at the body compare-volume residue of `r146-dll100-best-body-wall` under the session's co-tenant spread.
+
+**Bytes.** Open stream-read sizes (checksums off); identical at w4, w8 and w16 on every moved cell, and the checksummed `emitframe --stream` frames add the 4-byte content checksum with the same deltas:
+
+| cell | base B | final B | delta | delta % |
+|---|---:|---:|---:|---:|
+| dll100 l13 w4/w8/w16 | 19,579,126 | 19,597,959 | +18,833 | +0.0962 |
+| dll100 l14 w4/w8/w16 | 19,527,403 | 19,545,501 | +18,098 | +0.0927 |
+| dll100 l15 w4/w8/w16 | 19,508,913 | 19,528,167 | +19,254 | +0.0987 |
+| dll32 l13 w4/w8/w16 | 4,231,905 | 4,232,083 | +178 | +0.0042 |
+| dll32 l14 w4/w8/w16 | 4,226,441 | 4,226,549 | +108 | +0.0026 |
+| dll32 l15 w4/w8/w16 | 4,224,603 | 4,224,827 | +224 | +0.0053 |
+| dll400 l13 w4/w8/w16 | 73,083,661 | 73,018,881 | -64,780 | -0.0886 |
+| dll400 l14 w4/w8/w16 | 72,903,894 | 72,835,507 | -68,387 | -0.0938 |
+| dll400 l15 w4/w8/w16 | 72,834,892 | 72,769,218 | -65,674 | -0.0902 |
+
+Every control frame (`text`, `textreal`, `jsonreal`, `json`) is byte-identical; `dll32` l13 reads +178 B on the 4.23 MB frame while `dll400` reads 0.09 percent denser at every level. The open deep-band grid pin keeps all nine moved cells worker-independent, pinned by the prof sweep at w4/w8/w16 and the new stream test.
+
+**Gates.** `dump --all-levels` bulk 98 frames diffs empty. `dump --stream --levels 13,14,15 --workers 4`, `--workers 8` and `--workers 16` (84 frames each) diff empty: only levels 13-15 reach the changed branch and no corpus head is dense-binary. `emitframe --stream --level 13,14,15 --workers 8` on `dll100`, `dll32` and `dll400` roundtrips all nine checksummed frames through the zstd CLI (and `emitframe`'s own decode), and each moved cell's w4/w8/w16 prof bytes are identical. `mtcheck --workers 2,8 bench/corpus` and `bench/big` read ALL OK. Suites: debug 679, release 674, no-default-features 352, paranoid 679 lib tests green; `cargo fmt --all -- --check` clean. New pins: `open_dense_binary_deep_band_arms_the_serial_ldm_feed` (dense-long head arms the feed and keeps job zero windowed; a parseable wide sparse head stays windowed) and `dense_binary_open_deep_band_feed_is_worker_and_chunk_independent` (34 MiB dense fixture at w2/w4/w8 and 7 KiB..whole writes, roundtrip and owned parity).
+
+The residue is the Best-row body compare volume on `dll100` (`r146-dll100-best-body-wall`/`r139-dll-stream-mt-wall`): the feed removes the per-job windowed LDM fill and its table traffic, and leaves the pinned-grid DUBT body on the dll class; the `dll400` density gain and the `dll100` +0.096 percent byte cost are the frame-continuous versus per-job windowed LDM re-arm difference.
+
+**Integration note (R155).** The merged tree's `post_due` growing arm exempts the dense deep feed's windowed job zero from the covering-chunk gate, so a pooled buffer or a chunked write cannot hold job zero past its epoch, and `dense_binary_open_deep_band_feed_is_worker_and_chunk_independent` takes the shared `DEEP_BAND_SWITCH` mutex its sibling deep-band tests hold. The merged suites read 689 debug, 684 release, 689 paranoid and 354 no-default-features tests green.

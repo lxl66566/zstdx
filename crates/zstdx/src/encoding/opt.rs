@@ -50,6 +50,16 @@ const PREDEF_THRESHOLD: usize = 8;
 /// half the seed cost).
 const SEED_SPAN: u64 = crate::common::MAX_BLOCK_SIZE as u64;
 
+/// Emitted matches longer than this advance the fill cursor to the last
+/// eight bytes of the match, skipping its interior fill. The tree descent
+/// already applies that cursor to improving candidates it finds; emitted
+/// sequences whose offset exceeds the match length, repcode hits and the
+/// hash3 early return leave the cursor behind, so the next fill re-indexes
+/// the whole interior. Long matches dominate the fill on tiled and
+/// repeated content while their interior positions rarely win as
+/// candidates; the threshold is priced in `docs/src/dev/perf/matchers.md`.
+const LONG_MATCH_EMIT_SKIP: usize = 64;
+
 /// Density floor for the far-window admission, the widened adoption's
 /// span below the strip's own fill bound (see [`Finder::strip_base`]): a
 /// far twin region runs multi-KiB, so one admitted position per stride
@@ -3090,6 +3100,10 @@ fn run_once_impl<const ULTRA: bool, const PROFILE: u32>(
                 literals,
                 seqs,
             );
+            if mlen_s as usize > LONG_MATCH_EMIT_SKIP {
+                *finder.next_update =
+                    (*finder.next_update).max((win_base + match_end_idx as u64).saturating_sub(8));
+            }
             if *rep_pending != 0 && off_s > 3 {
                 *rep_pending -= 1;
             }

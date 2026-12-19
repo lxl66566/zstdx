@@ -4178,6 +4178,64 @@ mod mt_dict {
         assert_eq!(back, &data[..16 * MIB], "below-span open deep band");
     }
 
+    /// The open dense-binary deep feed: a dense-long head (1 KiB
+    /// pseudo-random blocks cycled) arms the serial LDM feed on the open
+    /// stream and the frame stays worker- and chunking-independent, with
+    /// the pooled source and the read pump agreeing.
+    #[test]
+    fn dense_binary_open_deep_band_feed_is_worker_and_chunk_independent() {
+        const MIB: usize = 1024 * 1024;
+        let _switch = DEEP_BAND_SWITCH.lock().unwrap();
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mut blocks = Vec::new();
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for _ in 0..8 {
+            let mut block = Vec::with_capacity(1024);
+            while block.len() < 1024 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                block.extend_from_slice(&state.to_le_bytes());
+            }
+            blocks.push(block);
+        }
+        let mut head = Vec::with_capacity(MIB);
+        let mut pick = 0xdead_beef_cafeu64;
+        while head.len() < MIB {
+            pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1);
+            head.extend_from_slice(&blocks[(pick >> 33) as usize % blocks.len()]);
+        }
+        let data: Vec<u8> = head.iter().copied().cycle().take(34 * MIB).collect();
+        let encode = |workers: u32, chunk: usize| {
+            let mut sink = Vec::new();
+            let mut enc = write::Encoder::with_options(
+                &mut sink,
+                EncoderOptions::new(Level::Best)
+                    .workers(workers)
+                    .checksum(true),
+            )
+            .unwrap();
+            for piece in data.chunks(chunk) {
+                enc.write_all(piece).unwrap();
+            }
+            enc.finish().unwrap();
+            sink
+        };
+        let armed = encode(2, usize::MAX);
+        for (workers, chunk) in [(4u32, MIB), (4, 7 * 1024), (8, 256 * 1024)] {
+            assert_eq!(
+                encode(workers, chunk),
+                armed,
+                "workers {workers} chunk {chunk}"
+            );
+        }
+        let back = bulk::decompress_with(&armed, 0, &crate::DecoderOptions::new()).unwrap();
+        assert_eq!(back, data, "open dense-binary deep feed roundtrip");
+        let options = || EncoderOptions::new(Level::Best).workers(4).checksum(false);
+        let (owned, reference) = owned_vs_read_frame(&data, data.clone().into(), options);
+        assert_eq!(owned, reference, "owned feed diverged on the deep feed");
+        let back = bulk::decompress(&owned, 0).unwrap();
+        assert_eq!(back, data, "owned deep-feed roundtrip");
+    }
+
     /// The owned frame and the read-pump reference over the same bytes at
     /// the same options: the armed-band parity tests' pair.
     fn owned_vs_read_frame(

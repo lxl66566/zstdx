@@ -3585,8 +3585,11 @@ impl MtEncoderCore {
     /// the job views follow it) and flips the jobs' prefill. The open
     /// frame re-grids from offset zero (nothing had posted) onto the
     /// pinned bulk job size, so the armed open bytes are worker- and
-    /// length-independent and match the pledged/bulk frame apart from the
-    /// open header.
+    /// length-independent. The dense-long binary head class
+    /// (`bt_domain_class`'s compare-volume `Dense` branch) arms the open
+    /// serial LDM feed instead of per-job windowed fills; the other deep
+    /// classes and the pledged arm keep the per-job windowed schedule and
+    /// the bulk frame.
     fn resolve_deep_ldm(&mut self) {
         if !matches!(self.deep_ldm, DeepLdm::Pending) {
             return;
@@ -3603,6 +3606,7 @@ impl MtEncoderCore {
         else {
             return;
         };
+        let dense_binary = bt_domain_class(head) == BtDomain::Dense && !bt_domain_sparse_wide(head);
         if self.pledged.is_some() {
             if !matches!(self.grid, JobGrid::Fixed(_)) {
                 return;
@@ -3615,14 +3619,31 @@ impl MtEncoderCore {
             // (`btlazy_job_size` at the stock strip, the search domain the
             // constructor set before the widening below), tiling absolute
             // offsets from zero, worker- and length-independent like every
-            // capture lattice and byte-equal to the pledged/bulk frame.
+            // capture lattice.
             self.grid = JobGrid::Fixed(btlazy_job_size(self.overlap));
         } else {
             return;
         }
         self.overlap = window as usize;
         self.deep_ldm = DeepLdm::Engaged;
+        if self.pledged.is_none() && dense_binary {
+            let reach = MatchGeneratorDriver::strip_for_choice(
+                self.level,
+                self.shape,
+                self.choice,
+                BtDomain::Dense,
+            );
+            self.feed = Some(SerialLdmFeed::new_open(window, reach));
+        }
         self.reserve_decided();
+    }
+
+    /// Whether this job keeps the cold windowed start on the open
+    /// dense-binary deep feed: job zero has no history to fill, so the
+    /// feed's first publish only delays it; every later job takes the
+    /// published span.
+    fn deep_feed_windowed_job0(&self, start: u64) -> bool {
+        start == 0 && self.feed.is_some() && matches!(self.deep_ldm, DeepLdm::Engaged)
     }
 
     fn opt_open_feed_stage(&self) -> u64 {
@@ -4511,10 +4532,13 @@ impl MtEncoderCore {
             // fixed grid's, and a growing epoch's last job end can sit off
             // that lattice (the worker-count-keyed cap is not a block
             // multiple): hold the job until the covering chunk is buffered
-            // or its span loses the splits near the boundary.
+            // or its span loses the splits near the boundary. The dense
+            // deep feed's job zero keeps the windowed start and is exempt.
             JobGrid::Growing => {
                 self.pos >= self.growing_epoch_end(self.job_start)
-                    && (self.feed.is_none() || self.pos >= self.feed_cover(end))
+                    && (self.feed.is_none()
+                        || self.deep_feed_windowed_job0(self.job_start)
+                        || self.pos >= self.feed_cover(end))
             },
             // The capture lattice's boundaries are absolute like the fixed
             // grid's (and no pledge exists to hold a final job back), so
@@ -5172,7 +5196,9 @@ impl MtEncoderCore {
         self.resolve_far_class();
         self.resolve_deep_ldm();
         self.resolve_opt_feed();
-        self.advance_feed(self.feed_cover(hi).min(self.pos));
+        if !self.deep_feed_windowed_job0(self.job_start) {
+            self.advance_feed(self.feed_cover(hi).min(self.pos));
+        }
         self.advance_ldm_chain();
         let strip = self.strip_span();
         let strip_lo = self.job_start.saturating_sub(strip as u64);
@@ -5222,6 +5248,7 @@ impl MtEncoderCore {
         let feed_span = self
             .feed
             .as_ref()
+            .filter(|_| !self.deep_feed_windowed_job0(self.job_start))
             .map(|f| (f.span_for(self.job_start, hi, strip_lo), f.window()));
         // The windowed chain's adopter (the posted arm's twin): a belt
         // arm on this pool-less path — an engaged frame has posted
@@ -5313,7 +5340,9 @@ impl MtEncoderCore {
         self.resolve_far_class();
         self.resolve_deep_ldm();
         self.resolve_opt_feed();
-        self.advance_feed(self.feed_cover(end).min(self.pos));
+        if !self.deep_feed_windowed_job0(start) {
+            self.advance_feed(self.feed_cover(end).min(self.pos));
+        }
         // The post cadence is also the assembly and panic-surfacing cadence:
         // per-write calls would burn millions of polls on the pump path.
         self.surface_poison();
@@ -5384,7 +5413,9 @@ impl MtEncoderCore {
             } else {
                 JobSpfStream::None
             }
-        } else if let Some(feed) = &self.feed {
+        } else if let Some(feed) = &self.feed
+            && !self.deep_feed_windowed_job0(start)
+        {
             JobSpfStream::Feed(Arc::new(feed.span_for(start, end, strip_lo)), feed.window())
         } else {
             match spf {
@@ -6763,6 +6794,67 @@ mod tests {
             matches!(core.grid, JobGrid::Fixed(size) if size == btlazy_job_size(strip)),
             "the open deep band must use the pinned bulk job size"
         );
+    }
+
+    /// The open deep band arms the serial LDM feed only on the dense-long
+    /// binary head class (`BtDomain::Dense`, non-sparse compare-volume
+    /// heads): both the dense fixture and a wide sparse head pass the deep
+    /// band's alphabet/repeat screen, and only the dense head arms `feed`;
+    /// job zero keeps the cold windowed start either way.
+    #[test]
+    fn open_dense_binary_deep_band_arms_the_serial_ldm_feed() {
+        let dense = feed_dense_head(MAX_BLOCK_SIZE as usize);
+        assert_eq!(
+            bt_domain_class(&dense[..MAX_BLOCK_SIZE as usize]),
+            BtDomain::Dense
+        );
+        assert!(!bt_domain_sparse_wide(&dense[..MAX_BLOCK_SIZE as usize]));
+        assert!(ldm_head_parses(&dense[..MAX_BLOCK_SIZE as usize]));
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Best).workers(4));
+        core.write(&dense).unwrap();
+        core.pos = DEEP_LDM_STAGE_SPAN;
+        core.resolve_bt_domain();
+        core.resolve_deep_ldm();
+        let strip = MatchGeneratorDriver::strip_for_choice(
+            Level::Best,
+            core.shape,
+            core.choice,
+            BtDomain::Dense,
+        ) as usize;
+        assert!(matches!(core.deep_ldm, DeepLdm::Engaged));
+        assert!(matches!(core.grid, JobGrid::Fixed(size) if size == btlazy_job_size(strip)));
+        assert_eq!(core.overlap, 1 << 26);
+        assert_eq!(
+            core.feed.as_ref().map(|f| f.window()),
+            Some(1 << 26),
+            "the dense-long binary head arms the open serial LDM feed"
+        );
+        assert!(core.deep_feed_windowed_job0(0));
+        assert!(!core.deep_feed_windowed_job0(btlazy_job_size(strip) as u64));
+
+        // A wide sparse head with a short repeat passes the deep band's
+        // head screens but stays outside the dense-long branch: the
+        // windowed per-job fill keeps the frame.
+        let mut sparse = Vec::with_capacity(MAX_BLOCK_SIZE as usize);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while sparse.len() < MAX_BLOCK_SIZE as usize {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            sparse.extend_from_slice(&state.to_le_bytes());
+        }
+        sparse.truncate(MAX_BLOCK_SIZE as usize);
+        let key: [u8; 8] = sparse[..8].try_into().unwrap();
+        sparse[4095..4103].copy_from_slice(&key);
+        assert_eq!(bt_domain_class(&sparse), BtDomain::Dense);
+        assert!(bt_domain_sparse_wide(&sparse));
+        assert!(ldm_head_parses(&sparse));
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Best).workers(4));
+        core.write(&sparse).unwrap();
+        core.pos = DEEP_LDM_STAGE_SPAN;
+        core.resolve_bt_domain();
+        core.resolve_deep_ldm();
+        assert!(matches!(core.deep_ldm, DeepLdm::Engaged));
+        assert!(core.feed.is_none());
+        assert!(matches!(core.grid, JobGrid::Fixed(size) if size == btlazy_job_size(strip)));
     }
 
     /// The Growing grid's job size stops doubling at the buffer-scale cap
