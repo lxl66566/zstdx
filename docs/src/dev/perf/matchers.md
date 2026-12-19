@@ -190,7 +190,7 @@ The same harness timed the whole-loop kernel's upper bound, and the table is the
 | text rep-chain blocks | 0.08 | -0.0% | -0.2% |
 | skewed miss blocks | 0.05 | -5.7% | +13.9% |
 
-The absolute tsc/pos swings with the machine's frequency drift, but the interleaved ratios are stable to a tenth of a percent within a binary. The buy saturates at the spine: 5-6% of the replayed scan on probe-mix and miss-path blocks, nothing on rep-chain blocks where the spine runs once per block. Extending ownership to the prefilter gives the entire buy back on json and turns negative on skewed, because the second per-pair block boundary costs more marshaling than the prefilter's arithmetic saves. The scan symbol holds 54% of the tier's json cycles, so 5-6% of the scan projects to about 3% of the encode. The verdict and the falsification are recorded in the [matcher negative results](../negative/matchers.md).
+The absolute tsc/pos swings with the machine's frequency drift, but the interleaved ratios are stable to a tenth of a percent within a binary. The buy saturates at the spine: 5-6% of the replayed scan on probe-mix and miss-path blocks, nothing on rep-chain blocks where the spine runs once per block. Extending ownership to the prefilter gives the entire buy back on json and turns negative on skewed, because the second per-pair block boundary costs more marshaling than the prefilter's arithmetic saves. The scan symbol holds 54% of the tier's json cycles, so 5-6% of the scan projects to about 3% of the encode. The verdict and the falsification are recorded in the [matcher negative results](../negative/matchers.md). R156 lane A reread the harness on the plain real-corpus captures with a whole-loop kernel that owns the emission fast path, in [the whole-loop kernel profile](#the-fastest-rows-whole-loop-kernel-profile-r156-lane-a).
 
 ### Fast-row stream coordinates
 
@@ -4948,3 +4948,37 @@ The wall sweep shows the knee at 64: `jsonreal.l17` reads -2.84% at T=1024, -15.
 **Gates.** `cargo test -p zstdx` passes 675 debug, 670 release, 352 `--no-default-features` and 675 `--profile paranoid` tests with all doctests green; `cargo fmt --all -- --check` is clean; `mtcheck bench/corpus` reads ALL OK. Bulk `dump --levels 17,19 --parallel 2` (14 frames each arm) differs in exactly six frames (`jsonreal`, `text`, `textreal` at l17 and l19); stream `dump --stream --levels 17,19 --workers 4 --parallel 2` (56 frames each arm) differs in exactly 24 frames (the same three shapes x two levels x four stream forms) with the other four shapes byte-identical; all six changed bulk frames and all 24 changed stream frames decode through the libzstd CLI to byte-identical raw payloads. Off-tier xor checks against the base binary at l16/l18 over all seven shapes and l20/l21/l22 over `json` and `text` move only `text`, `textreal` and `jsonreal` (`json`/`skewed`/`random`/`zeros` identical).
 
 Reproduction. Artifacts under `/root/programs/fork/zstdx-targets/r155-k/`: base binary `zstdx-bench-base`, final candidate `zstdx-bench-cand64` (code identical to the committed source apart from rustfmt whitespace), env-threshold probe binary `zstdx-bench-envskip`, census probe binaries `zstdx-bench-probe2`/`zstdx-bench-census`, A/B driver `ab-env.sh`, final log `ab-final-1.log`, control log `ab-controls.log`, byte logs `bytes-base-opt.txt`/`bytes-cand64-opt.txt`, ratio logs `ratio-base-optfull.log`/`ratio-cand64-optfull.log`, dump trees/logs `dump-{base,cand}-1719` and `dump-stream-{base,cand}-1719`, xor log `xor-l16-22.log`, seqstats logs `seq-*.txt`, and test logs `test-*.log`.
+
+## The Fastest row's whole-loop kernel profile (R156 lane A)
+
+Recorded 2026-12-18 (R156 lane A). Base `b39e9c2a`. The R94 replay priced a spine-only asm island on the json dense captures and never captured the real prose payloads. This lane captured `textreal`, `jsonreal`, `text`, `json` with `ZSTDX_SCAN_CAPTURE=<path>,4194304,8` on a `job_trace` build at level 1 bulk single-thread, giving eight 128 KiB blocks each with a 1,179,648-byte window, `hash_log` 15 and the plain instantiation flags 0 for the three prose shapes. A scratch copy of the crate adds a replay binary that restores each record's entry state, runs the scan body and checks literals, sequences, post table and exit state; the unmodified scan reproduces all 32 records bit-exactly. The whole-loop prototype `fast_plain_kernel` is one `global_asm!` function owning the steady plain loop: pair head, single-load rep prefilter, entry-domain resolve and fold, admission order, miss step, SSE2 forward extend, word backward extend, literal staging, history rotation, `pack_seq` fast path, `SeqWord` store, `insert_covered_fast` call through a C-ABI wrapper and the `rep1_chain` head compare. Helpers cover the rare arms: repcode pair emits, chain hits, slow pack and extend tails. The kernel reproduces the 24 plain capture blocks bit-exactly.
+
+Instruction totals from callgrind, eight blocks, scan body with inlined helpers and excluding the shared outlined `insert_covered_fast` and literal `memcpy`:
+
+| shape | base Ir | kernel Ir | delta |
+|---|---:|---:|---:|
+| `textreal` | 26,640,233 | 24,534,570 | -7.9% |
+| `jsonreal` | 9,327,353 | 9,137,505 | -1.9% |
+
+Hardware counters over 100 interleaved loop iterations, 800 blocks per line:
+
+| shape | side | instructions | cycles | branches | branch misses | L1d loads | L1d load misses |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `textreal` | base | 3.442G | 1.411G | 351.4M | 15.23M | 1.365G | 118.9M |
+| `textreal` | kernel | 3.259G | 1.422G | 355.1M | 15.54M | 1.037G | 120.6M |
+| `jsonreal` | base | 1.311G | 593.9M | 145.6M | 5.88M | 510.4M | 62.87M |
+| `jsonreal` | kernel | 1.286G | 601.7M | 150.5M | 5.78M | 459.1M | 63.45M |
+
+Callgrind branch simulation over the same blocks reads `textreal` branches 2,285,644 to about 2,031,769 and mispredicts 143,256 to 139,732, and `jsonreal` branches 867,408 to about 816,043 and mispredicts 64,334 to 72,081, the growth sitting in the helper calls.
+
+Interleaved replay wall, kernel over base tsc per 128 KiB block, three 200-iteration sessions per shape with the eight records interleaved per iteration:
+
+| shape | base tsc/block | kernel tsc/block | session ratios | session medians |
+|---|---:|---:|---|---|
+| `textreal` | 688,953, 694,844, 691,765 | 683,726, 687,712, 685,342 | 0.9924, 0.9897, 0.9907 | 0.9926, 0.9899, 0.9886 |
+| `jsonreal` | 248,033, 243,624, 247,906 | 253,457, 250,942, 255,760 | 1.0219, 1.0300, 1.0317 | 1.0212, 1.0301, 1.0312 |
+| `text` | 677,901, 670,898, 671,857 | 686,775, 681,256, 683,904 | 1.0131, 1.0154, 1.0179 | 1.0140, 1.0163, 1.0182 |
+
+The baseline-against-baseline session reads 1.0006 with median 1.0000, and the per-iteration ranges on the shared host are wide, 0.86 to 1.19 on textreal and 0.74 to 1.52 on jsonreal. The instruction and load cuts convert to flat-to-negative wall because the pair loop's dependent chain owns the cycles: `textreal` IPC falls from 2.44 to 2.29 at plus 0.8 percent cycles, and `jsonreal` cycles rise 1.3 percent at minus 1.9 percent instructions. The refusal and reopen condition are in [the matcher negative results](../negative/matchers.md#r156-lane-a-the-whole-loop-fastest-scan-kernel-refused-on-the-real-prose-captures); artifacts sit under `/root/programs/fork/zstdx-targets/r156-a/`.
+
+Reproduction. Build the capture binary with `cargo build --release -p zstdx-bench --features job_trace`, record `ZSTDX_SCAN_CAPTURE=caps/<shape>.cap,4194304,8 target/release/zstdx-bench prof enc 1 1 bench/corpus/<shape>.raw`, apply `r156a-fastest-kernel.patch` to a clean `b39e9c2a` source copy, build `cargo build --release -p zstdx --bin scanreplay` in that copy, then run `scanreplay caps/<shape>.cap 200 1` under the exclusive machine lock for interleaved base and kernel timing. Mode 0 is the baseline control, mode 2 times only the kernel and mode 3 only the base for `perf stat`.

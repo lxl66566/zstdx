@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, matchers, dll]
 created_at: 2026-12-14T10:32:06.056627364Z
-updated_at: 2026-12-17T18:59:21.61229352Z
+updated_at: 2026-12-18T06:02:48.000000000Z
 ---
 State: refused, no code. The R146 census's rank-3 cell is `dll100.l13 bulk-st` at x1.079, 0.219 s of 2.270 s. `jobdecomp bench/big/dll100.raw --level best --modes bulk-mt,stream-mt --workers 1,8,16 --hint` on payload fingerprint 5ef484e5138aa800 reads the body at 98.2 to 98.9 percent of job time on every cell (the w1 path has no job machinery at all and reads 98.9 percent of the wall), the per-job LDM ingest at 1.0 to 1.3 percent, gate and reset under 0.4, and the strip fill, publication and retirement wait zero by construction. Deleting the whole LDM ingest buys under 1.5 percent of wall, so no byte-identical schedule or fill change can carry the gap.
 
@@ -31,3 +31,5 @@ R155 lane F (2026-12-17) landed the btlazy finder's long-match fill skip on base
 R155 lane L post-merge census (2026-12-18): `dll100.best.bulk-st` now reads x0.907 [0.905..0.909] n=2 (40 vs 36 MiB/s; 19,596,739 B, -12.74%) and `dll32.best` x0.670 after R155 D/F; the remaining Best-row wall deficit moved to the streaming MT8 cell `dll100.best.stream-mt8` x1.093 [1.074..1.112] n=2 (75 vs 82 MiB/s, 19,579,126 B) while `dll32.best.stream-mt8` reads 0.844. Record: docs/src/dev/bench/r155-census.md.
 
 R155 lane M (2026-12-18): the open Best-row deep band arms the serial LDM feed on the dense-long binary head class (`bt_domain_class` Dense non-sparse, dll class). Job zero keeps the cold windowed start; later jobs take the published frame-continuous spans; pledged/bulk keep the per-job windowed fill. Locked position-balanced A/B base/final with a same-binary latch: dll100 l13 w8 +5.3% median (latch +4.7%, 6/6 pairs positive), w4 +3.5%, w16 +3.1%, l14 +3.8%, l15 +3.3%; dll32 l13 w8 +4.3% (latch +1.0%), w4 +1.4%, w16 +1.8%; dll400 l13 +3.8% at -64,780 B (-0.089%), l14 +2.9%/-68,387 B, l15 +1.1%/-65,674 B. Bytes: dll100 +18,833/+18,098/+19,254 B (+0.09-0.10% at l13-15), dll32 +178/+108/+224 B, worker-independent at w4/w8/w16; controls byte-identical. Gates: debug 679, release 674, no-default 352, paranoid 679, fmt clean, bulk dump 98 diff empty, stream dump levels 13-15 w4/w8/16 diff empty, emitframe/CLI roundtrip of all nine dll cells, mtcheck corpus/big ALL OK. Record: docs/src/dev/perf/mt-stream.md. Matrix same-session w8 dll100.best.stream-mt8 moved x1.096 to 1.063; w16 x1.025 to 0.973 across sessions; body residue stays this item/r146.
+
+R156 lane C (2026-12-18): touched the fastest open capture only (shared gate probe and 4 MiB walk-gap split, record in docs/src/dev/perf/mt-stream.md); the Best-row body compare-volume wall on this item stays open.

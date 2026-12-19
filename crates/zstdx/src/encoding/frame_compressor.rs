@@ -1022,9 +1022,12 @@ pub(crate) enum JobSpf<'a> {
     Windowed(Option<&'a LdmPrefixSnapshot>),
     /// [`Self::Windowed`] with the job's LDM fill state already adopted in
     /// place from the stream core's shared prefix walk (see
-    /// `MatchGeneratorDriver::adopt_ldm_from`): only the chain prefill and
-    /// the job-start screens remain.
-    WindowedAdopted,
+    /// `MatchGeneratorDriver::adopt_ldm_from`): the chain prefill and the
+    /// job-start screens remain. The flag marks the shared prefix walk's
+    /// accumulated gate-probe table already installed
+    /// (`MatchGeneratorDriver::windowed_ldm_adopted_shared`), which replaces
+    /// both the strip gate replay and the window-span replay.
+    WindowedAdopted(bool),
     /// The stream finish tail's LDM-only adoption (see [`LdmPrefixSnapshot`]):
     /// the shared build filled the whole prefix's LDM state once, and the job
     /// runs its own stock table half over the same span and continues the
@@ -1168,15 +1171,21 @@ pub(crate) fn compress_job_blocks_with<S: BlockSink>(
                 );
             }
         },
-        JobSpf::WindowedAdopted => {
+        JobSpf::WindowedAdopted(shared_gate) => {
             if start_cursor <= job.start {
-                state
-                    .matcher
-                    .prefill_job_strip_chain(&src[strip..job.start], strip as u64);
-                let ldm_base = job.start.saturating_sub(overlap) as u64;
-                state
-                    .matcher
-                    .windowed_ldm_adopted(&src[ldm_base as usize..job.start]);
+                if shared_gate {
+                    state
+                        .matcher
+                        .prefill_job_strip_chain_shared_gate(&src[strip..job.start], strip as u64);
+                } else {
+                    state
+                        .matcher
+                        .prefill_job_strip_chain(&src[strip..job.start], strip as u64);
+                    let ldm_base = job.start.saturating_sub(overlap) as u64;
+                    state
+                        .matcher
+                        .windowed_ldm_adopted(&src[ldm_base as usize..job.start]);
+                }
             }
         },
         JobSpf::StripLdm(snap) => {

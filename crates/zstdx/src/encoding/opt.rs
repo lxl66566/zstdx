@@ -67,6 +67,11 @@ const LONG_MATCH_EMIT_SKIP: usize = 64;
 /// the span pays are latency-bound per insert whatever the compare form.
 const FAR_ADMIT_STRIDE: usize = 256;
 
+/// Stride of the head-slot-only fill over the adopted strip's reach band
+/// below the dense tree-fill bound: one table write per eight positions,
+/// no insert descents (see [`Finder::fill_reach_heads`]).
+const REACH_HEAD_STRIDE: usize = 8;
+
 /// A tree-table entry: a position in its stored form
 /// `(position + origin + POS_BIAS) mod 2^32`. Packing, resolving and the
 /// never-valid [`EMPTY`] live on the type, so a raw u32 cannot stand in
@@ -1357,11 +1362,15 @@ pub(crate) struct Finder<'a, 'b, const PROFILE: u32> {
     pub(crate) sufficient_len: usize,
     pub(crate) next_update: &'b mut u64,
     /// Admission boundary of the far-window tier: positions below this
-    /// absolute position — the widened adoption's window span below the
-    /// fill bound an MT job's strip prefill left in the cursor — advance
-    /// at least [`FAR_ADMIT_STRIDE`] per insert. Zero admits nothing at
-    /// the far floor.
+    /// absolute position advance at least [`FAR_ADMIT_STRIDE`] per insert,
+    /// except the adopted strip's reach `[strip_lo, this)` when that band
+    /// spans at least one ring, which takes [`Self::fill_reach_heads`].
+    /// Zero admits nothing at the far floor.
     pub(crate) strip_base: u64,
+    /// Base of the adopted strip (see [`Self::strip_base`]), zero
+    /// everywhere else. Equal to `strip_base` disables the reach head
+    /// fill.
+    pub(crate) strip_lo: u64,
 }
 
 impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
@@ -1473,6 +1482,15 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
     fn p_strip_base(&self) -> u64 {
         if PROFILE == profile::RUNTIME {
             self.strip_base
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    fn p_strip_lo(&self) -> u64 {
+        if PROFILE == profile::RUNTIME {
+            self.strip_lo
         } else {
             0
         }
@@ -1713,6 +1731,50 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
         self.fill_sweep::<true>(target_idx);
     }
 
+    /// Head-slot-only fill over the adopted strip's older reach
+    /// `[strip_lo, strip_base)` at [`REACH_HEAD_STRIDE`], without ring
+    /// writes. The dense tail fill rewrites this band's ring slots before
+    /// any parse search runs, so these positions only root descents.
+    fn fill_reach_heads(&mut self, start: usize, end: usize) {
+        let log = self.p_table_log();
+        let win = self.win;
+        let bias = (self.origin as u32).wrapping_add(POS_BIAS);
+        let mut idx = start;
+        let mut pos = self.win_base + start as u64;
+        let stride = REACH_HEAD_STRIDE;
+        // SAFETY: idx < end <= target_idx and fill_sweep's
+        // `target_idx + HASH_READ <= block_end_idx <= win.len()` bound the
+        // hash reads; `table` masks to `table_log` bits.
+        unsafe {
+            match self.p_mls() {
+                3 => {
+                    while idx < end {
+                        let h = hash3_at(win, idx, log);
+                        *self.table.get_unchecked_mut(h) = (pos as u32).wrapping_add(bias);
+                        idx += stride;
+                        pos += stride as u64;
+                    }
+                },
+                4 => {
+                    while idx < end {
+                        let h = hash4_at(win, idx, log);
+                        *self.table.get_unchecked_mut(h) = (pos as u32).wrapping_add(bias);
+                        idx += stride;
+                        pos += stride as u64;
+                    }
+                },
+                _ => {
+                    while idx < end {
+                        let h = hash5_at(win, idx, log);
+                        *self.table.get_unchecked_mut(h) = (pos as u32).wrapping_add(bias);
+                        idx += stride;
+                        pos += stride as u64;
+                    }
+                },
+            }
+        }
+    }
+
     /// The one-sweep ascending fill both entries run: insert every
     /// admitted position in `[next_update, target)` under
     /// [`Self::admit_floor`], starting from the match window's floor —
@@ -1740,6 +1802,21 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
                 (start, bytes >= super::job_trace::STRIP_MIN_BYTES, bytes)
             })
         };
+        if self.p_strip_base().saturating_sub(self.p_strip_lo()) >= self.p_ring_positions() {
+            let lo_idx = self.p_strip_lo().saturating_sub(self.win_base) as usize;
+            let end = target_idx.min(self.p_strip_base().saturating_sub(self.win_base) as usize);
+            while idx < target_idx && idx < lo_idx {
+                let forward = self
+                    .insert_bt1::<LONG>(idx)
+                    .max(self.admit_floor(self.win_base + idx as u64))
+                    .max(1);
+                idx += forward;
+            }
+            if idx < end {
+                self.fill_reach_heads(idx, end);
+                idx = end;
+            }
+        }
         while idx < target_idx {
             // The far-window tier drops the positions between admitted
             // nodes (see [`Self::admit_floor`]).
@@ -2079,6 +2156,7 @@ pub(crate) fn run_block<const ULTRA: bool>(
     max_window: u64,
     strip_top: u64,
     strip_base: u64,
+    strip_lo: u64,
     ldm_seqs: &[LdmSeq],
     origin: &mut u64,
     table: &mut [u32],
@@ -2172,6 +2250,7 @@ pub(crate) fn run_block<const ULTRA: bool>(
                     max_window,
                     seed_win_base,
                     seed_win_base,
+                    seed_win_base,
                     ldm_seqs,
                     *origin,
                     table,
@@ -2194,6 +2273,7 @@ pub(crate) fn run_block<const ULTRA: bool>(
                     seed_start,
                     seed_end,
                     max_window,
+                    seed_win_base,
                     seed_win_base,
                     seed_win_base,
                     ldm_seqs,
@@ -2243,6 +2323,7 @@ pub(crate) fn run_block<const ULTRA: bool>(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             *origin,
             table,
@@ -2267,6 +2348,7 @@ pub(crate) fn run_block<const ULTRA: bool>(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             *origin,
             table,
@@ -2356,6 +2438,7 @@ pub(crate) fn seed_dict_tree(
         sufficient_len: knobs.sufficient_len as usize,
         next_update,
         strip_base: 0,
+        strip_lo: 0,
     };
     let fill_target = win.len().saturating_sub(OPT_NUM);
     finder.update_tree(fill_target);
@@ -2381,6 +2464,7 @@ fn run_once_profile_opt(
     max_window: u64,
     strip_top: u64,
     strip_base: u64,
+    strip_lo: u64,
     ldm_seqs: &[LdmSeq],
     origin: u64,
     table: &mut [u32],
@@ -2404,6 +2488,7 @@ fn run_once_profile_opt(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2426,6 +2511,7 @@ fn run_once_profile_opt(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2448,6 +2534,7 @@ fn run_once_profile_opt(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2476,6 +2563,7 @@ fn run_once_profile_ultra(
     max_window: u64,
     strip_top: u64,
     strip_base: u64,
+    strip_lo: u64,
     ldm_seqs: &[LdmSeq],
     origin: u64,
     table: &mut [u32],
@@ -2499,6 +2587,7 @@ fn run_once_profile_ultra(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2521,6 +2610,7 @@ fn run_once_profile_ultra(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2543,6 +2633,7 @@ fn run_once_profile_ultra(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2565,6 +2656,7 @@ fn run_once_profile_ultra(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2587,6 +2679,7 @@ fn run_once_profile_ultra(
             max_window,
             strip_top,
             strip_base,
+            strip_lo,
             ldm_seqs,
             origin,
             table,
@@ -2619,6 +2712,7 @@ fn run_once_impl<const ULTRA: bool, const PROFILE: u32>(
     max_window: u64,
     strip_top: u64,
     strip_base: u64,
+    strip_lo: u64,
     ldm_seqs: &[LdmSeq],
     origin: u64,
     table: &mut [u32],
@@ -2669,6 +2763,7 @@ fn run_once_impl<const ULTRA: bool, const PROFILE: u32>(
         sufficient_len: knobs.sufficient_len as usize,
         next_update,
         strip_base,
+        strip_lo,
     };
     let mut next_update3 = *finder.next_update;
     // The strip parse's crossing sweep: a job that adopted a strip crosses
@@ -3159,6 +3254,7 @@ mod tests {
             sufficient_len: 64,
             next_update: &mut next_update,
             strip_base: 0,
+            strip_lo: 0,
         };
         let pos = 1 << 22;
         for delta in [1u64, 64, 4096, 1 << 20] {
@@ -3344,6 +3440,7 @@ mod tests {
                 sufficient_len: 64,
                 next_update: &mut next_update,
                 strip_base,
+                strip_lo: 0,
             };
             if split_sweep {
                 finder.update_tree_strip(split);
@@ -3361,6 +3458,106 @@ mod tests {
         assert_eq!(results[0], results[2]);
         assert_eq!(results[1], results[3]);
         assert_ne!(results[0], results[1]);
+    }
+
+    /// The reach between the strip base and the dense fill bound writes
+    /// only table heads, one per [`REACH_HEAD_STRIDE`] positions, newest
+    /// wins, and leaves the ring untouched.
+    #[test]
+    fn reach_head_fill_densifies_beyond_ring_heads() {
+        use alloc::vec;
+        let mut win = Vec::with_capacity(64 * 1024);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while win.len() < 64 * 1024 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            win.extend_from_slice(&state.to_le_bytes());
+        }
+        let table_log = 12u32;
+        let bt_log = 13usize;
+        let strip_base = 32 * 1024u64;
+        let mut table = vec![0u32; 1 << table_log];
+        let mut bt = vec![0u32; 2 << bt_log];
+        let mut hash3 = [0u32; 0];
+        let mut next_update = 0u64;
+        let mut finder = Finder::<{ profile::RUNTIME }> {
+            win: &win,
+            win_base: 0,
+            block_end_idx: win.len(),
+            origin: 0,
+            max_window: 1 << 20,
+            table: &mut table,
+            table_log,
+            bt: &mut bt,
+            bt_mask: (1 << bt_log) - 1,
+            hash3: &mut hash3,
+            hash3_log: 0,
+            min_match: 4,
+            mls: 4,
+            nb_compares: 8,
+            insert_compares: 8,
+            sufficient_len: 64,
+            next_update: &mut next_update,
+            strip_base,
+            strip_lo: 0,
+        };
+        finder.update_tree_strip(strip_base as usize);
+        let mut expected = vec![0u32; 1 << table_log];
+        let mut pos = 0usize;
+        while pos < strip_base as usize {
+            expected[hash4_at(&win, pos, table_log)] = (pos as u32).wrapping_add(POS_BIAS);
+            pos += REACH_HEAD_STRIDE;
+        }
+        assert_eq!(table, expected);
+        assert!(bt.iter().all(|&link| link == 0));
+        assert!(table.iter().any(|&slot| slot != 0));
+    }
+
+    /// A reach band narrower than one ring keeps the stock far-tier
+    /// sweep, so a narrow span threads the same tree as the span with the
+    /// reach head fill disabled.
+    #[test]
+    fn reach_head_fill_requires_a_ring_wide_band() {
+        use alloc::vec;
+        let mut win = Vec::with_capacity(64 * 1024);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while win.len() < 64 * 1024 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            win.extend_from_slice(&state.to_le_bytes());
+        }
+        let run = |strip_lo: u64| {
+            let table_log = 12u32;
+            let bt_log = 13usize;
+            let mut table = vec![0u32; 1 << table_log];
+            let mut bt = vec![0u32; 2 << bt_log];
+            let mut hash3 = [0u32; 0];
+            let mut next_update = 0u64;
+            let mut finder = Finder::<{ profile::RUNTIME }> {
+                win: &win,
+                win_base: 0,
+                block_end_idx: win.len(),
+                origin: 0,
+                max_window: 1 << 20,
+                table: &mut table,
+                table_log,
+                bt: &mut bt,
+                bt_mask: (1 << bt_log) - 1,
+                hash3: &mut hash3,
+                hash3_log: 0,
+                min_match: 4,
+                mls: 4,
+                nb_compares: 8,
+                insert_compares: 8,
+                sufficient_len: 64,
+                next_update: &mut next_update,
+                strip_base: 4 * 1024,
+                strip_lo,
+            };
+            finder.update_tree_strip(4 * 1024);
+            let mut out = table;
+            out.extend_from_slice(&bt);
+            out
+        };
+        assert_eq!(run(0), run(4 * 1024));
     }
 
     /// The integer weight form with the release wrap semantics, the
@@ -3856,6 +4053,7 @@ mod tests {
             strip as u64,
             (strip + block_len) as u64,
             1 << 20,
+            0,
             0,
             0,
             &[],

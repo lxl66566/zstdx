@@ -6,7 +6,7 @@ priority: 3
 type: task
 tags: [perf, encode, mt, stream, ldm]
 created_at: 2026-12-10T09:46:36.749069295Z
-updated_at: 2026-12-17T14:04:00.711481513Z
+updated_at: 2026-12-18T06:02:48.000000000Z
 ---
 The lane count now divides the machine's cores over the fills running concurrently (R135), which resolves the light rows' six-job burst to three lanes each. What it still cannot see is how long each fill will run: the burst's three eligible fills are 8, 20 and 28 MiB, and a 32-core box under a six-job burst has room for three lanes on more fills than the formula grants at higher concurrency.
 
@@ -38,3 +38,7 @@ The reopen above is answered for the joiner's serial insert run: it is two rando
 ## R155 lane A reading (2026-12-17)
 
 The fastest open capture's worker-ticketed prefix walk fill is not the seed/gate screen term: the walk fill lanes stay as landed, while `windowed_ldm_adopted` now skips the O(window) per-job seed scan (dll100 fastest stream-mt8 +5.35% w8, 1326 to 1401 MiB/s, -4.0% instructions, bytes +393 B). Moving all walk gap scans off the lock under a shared staged-scan form is refused (oversubscribes memory and cores beside the pump; docs/src/dev/negative/mt-stream.md). The span/lane key stays open as recorded.
+
+R156 lane C (2026-12-18): the fastest-row open capture's shared gate probe and 4 MiB walk split landed on base `b39e9c2a`. The ticketed prefix walk accumulates the gate-probe table across block-aligned prefix-window gaps (`SharedGatePrefix`/`SharedGateGap`, installed by `windowed_ldm_adopted_shared`; the strip gate is skipped by `prefill_job_strip_chain_shared_gate`), with a single scan permit keeping the scans off the pump's posting cadence; sliding windows past the 64 MiB window keep the stock early-stopped replay (filtering the accumulated table measured 1.1 percent slower). `LdmState::fill_walk` honors the walk's lanes down to `WALK_PARALLEL_MIN = 4 MiB` without changing the stock `fill` dispatch. Locked position-balanced `prof enc-stream-read` A/B (10 pairs): `dll32` fastest stream-mt8 +12.3% median/+12.4% mean (1.096..1.155, 1220 to 1369 MiB/s), `dll100` fastest stream-mt8 +3.37%/+7.31% (one 1.51 co-tenant outlier; earlier 12-pair run 1.0316/1.0347, 1376 to 1421); controls inside the 2 percent bar (`json` 0.9803, `text` 0.9870, `skewed` 1.0060, `json` ST 0.9979, `text` ST 1.0021). Every frame is byte-identical (`emitframe --stream` dll32/dll100/dll400 l1/l3 w4/w8; full 98-frame bulk and 392-frame stream dumps diff empty). Gates: `mtcheck` corpus/big ALL OK, debug 692, release 687, no-default-features 354, paranoid 692, fmt clean. Record: docs/src/dev/perf/mt-stream.md `## The fast open capture's shared gate probe and 4 MiB walk split (R156 lane C)`.
+
+R156 lane C closes the prefix walk's sub-8 MiB gap lane term (`fill_walk` down to 4 MiB, byte-identical); the concurrent light-row capture burst's span-aware lane reservation remains open as recorded.

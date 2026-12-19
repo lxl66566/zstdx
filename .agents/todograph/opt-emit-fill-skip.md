@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, matchers, opt]
 created_at: 2026-12-17T19:14:55.687518795Z
-updated_at: 2026-12-17T19:14:55.687518795Z
+updated_at: 2026-12-18T05:56:16.000000000Z
 ---
 Current state: R155 lane K landed the opt/ultra emitted-match fill skip at `opt.rs`'s `run_once_impl`; the row/chain/fast families were refused.
 
@@ -15,3 +15,5 @@ R155 lane K (2026-12-17), base `803b8ef2`: `opt::run_once_impl` advances `finder
 Record: `docs/src/dev/perf/matchers.md` 'The optimal finder's emitted-match fill skip (R155 lane K)'. Row/chain/fast interior-fill refusal and reopen: `docs/src/dev/negative/matchers.md` 'R155 lane K: the row, chain and fast-family interior fills refused for the long-match emit skip'.
 
 Next slice: the ratio trade is the operator's call on `jsonreal.opt`/`text.opt` and the `jsonreal.ultra` parity flip; a smaller threshold class (e.g. tier-specific T) would need its own ratio sweep. The row/chain families reopen only on a covered-fill form that lowers cycles (R151's textreal.l6 full-fill ablation bounds a 384+ skip at 2.9% cycles) or a `dll100.l9` fill-ablation showing more than 2% cycles; the MT opt strip fill remains `r154-t-opt-strip-profile-flat`.
+
+R156 lane B (2026-12-18), base `b39e9c2a`: the skip condition split probe shows the byte cost sits in the non-repcode and offset>match-length matches while the wall gain needs them: repcode-only skip recovers 46,257 B on jsonreal l17 bulk-ST (2,811,332 -> 2,765,075 B) at +55.4 percent wall (`prof enc 17 1`), and sparse interior re-insert anchors at stride 32 recover 19,550 B for +9.8 percent wall. Both refused; record in docs/src/dev/negative/matchers.md, 'R156 lane B: the opt fill depth, interior anchors and skip splits refused'.

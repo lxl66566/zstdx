@@ -569,6 +569,99 @@ fn adopted_prefix_skips_the_seed_scan() {
     );
 }
 
+/// The shared prefix walk's gate gap scan plus merge reproduces
+/// `seed_gate_probe`'s whole-window table at every prefix: the forward
+/// sample grid and per-slot last-writer-wins order match by construction,
+/// including the uniform shortcut's table.
+#[cfg(feature = "std")]
+#[test]
+fn shared_gate_gap_merge_matches_window_replay() {
+    let mut acc = MatchGeneratorDriver::new_direct();
+    acc.reset(crate::Level::Fastest);
+    let block = acc.block_size();
+    assert!(block >= 128 * 1024, "the capture block size");
+    let mut data = Vec::with_capacity(3 * block);
+    let mut state = 0x1234_5678_9abc_def0u64;
+    while data.len() < 3 * block {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        data.push((state & 0xff) as u8);
+    }
+    let mut prefix = super::SharedGatePrefix::new();
+    let mut replay = MatchGeneratorDriver::new_direct();
+    replay.reset(crate::Level::Fastest);
+    for (prev, end) in [(0usize, block), (block, 3 * block)] {
+        let gap = acc.shared_gate_scan(&data[prev..end]);
+        prefix.merge(&gap);
+        let mut table = alloc::vec![0u32; 1 << super::GATE_PROBE_LOG];
+        prefix.copy_into(&mut table);
+        replay.seed_gate_probe(&data[..end], false);
+        assert_eq!(table, replay.probe, "prefix end {end}");
+    }
+    let uniform = alloc::vec![0x5au8; 2 * block];
+    let mut uniform_prefix = super::SharedGatePrefix::new();
+    let gap = acc.shared_gate_scan(&uniform[..block]);
+    uniform_prefix.merge(&gap);
+    let gap = acc.shared_gate_scan(&uniform[block..]);
+    uniform_prefix.merge(&gap);
+    let mut table = alloc::vec![0u32; 1 << super::GATE_PROBE_LOG];
+    uniform_prefix.copy_into(&mut table);
+    replay.seed_gate_probe(&uniform, true);
+    assert_eq!(table, replay.probe, "uniform prefix");
+}
+
+/// Installing the walk-accumulated table on an LDM-armed job driver equals
+/// the stock windowed gate replay's table and resets the same job-boundary
+/// flags.
+#[cfg(feature = "std")]
+#[test]
+fn shared_gate_install_matches_window_replay() {
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    let mut data = Vec::with_capacity(384 * 1024);
+    while data.len() < 384 * 1024 {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        data.push((s & 0xff) as u8);
+    }
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::JobPrefix);
+        d.set_ldm_mode(crate::LdmMode::Enable);
+        d.set_input_shape(crate::InputShape {
+            len: Some(data.len() as u64),
+            window_log: None,
+        });
+        d.reset(crate::Level::Fast);
+        assert!(d.ldm.is_some(), "the fixture must arm LDM");
+        d
+    };
+    let mut stock = fresh();
+    stock.windowed_ldm_prefill(&data, 0, data.len() as u64, None, 0);
+    let walk = fresh();
+    let block = walk.block_size();
+    assert_eq!(data.len() % block, 0);
+    let mut prefix = super::SharedGatePrefix::new();
+    for chunk in data.chunks_exact(block) {
+        let gap = walk.shared_gate_scan(chunk);
+        prefix.merge(&gap);
+    }
+    let mut target = fresh();
+    target.windowed_ldm_adopted_shared(&prefix);
+    assert_eq!(target.probe, stock.probe, "installed table");
+    assert_eq!(
+        (
+            target.ldm_quiet,
+            target.ldm_dead,
+            target.ldm_canary,
+            target.ldm_deferred
+        ),
+        (0, false, 0, false),
+        "job-boundary gate flags"
+    );
+}
+
 /// The alphabet gate samples the job's whole fed window, not the committed
 /// block alone: a low-alphabet block opening a job whose window carries the
 /// wide alphabet keeps LDM armed (the dll400 field lattice's two
@@ -1076,6 +1169,24 @@ fn opt_strip_fill_keys_on_the_head_twin_density() {
     assert_eq!(tree(17, OptStripFill::Ring), 4 << 20);
     assert_eq!(tree(17, OptStripFill::HalfReach), 4 << 20);
     assert_eq!(tree(18, OptStripFill::HalfReach), 8 << 20);
+}
+
+/// The opt rows' reach head-fill span: the strip prefill arms it over the
+/// span below the dense tree-fill bound, and the serial LDM feed's
+/// armed jobs set both bounds equal so the fill stands down.
+#[cfg(feature = "std")]
+#[test]
+fn opt_reach_head_fill_stands_down_under_the_serial_feed() {
+    let mut d = MatchGeneratorDriver::new(128 * 1024);
+    d.params = super::params::params_for_level(crate::Level::Opt);
+    d.opt_strip_fill = OptStripFill::Ring;
+    let strip = alloc::vec![0u8; 8 << 20];
+    d.prefill_job_strip(&strip, 0);
+    assert_eq!(d.opt_strip_lo, 0);
+    assert_eq!(d.opt_strip_base, 4 << 20);
+    d.install_ldm_feed(Vec::new());
+    d.prefill_job_strip(&strip, 0);
+    assert_eq!(d.opt_strip_lo, d.opt_strip_base);
 }
 
 /// The domain class's geometry substitution, pinned at the ladder row:

@@ -100,6 +100,11 @@ enum StripFill {
     /// (`windowed_ldm_prefill`); the gate replay and the seed scan stay.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     DeferredLdm,
+    /// [`Self::DeferredLdm`] for a job whose shared prefix walk already
+    /// installed the window-span gate probe: the strip gate replay is
+    /// skipped so it cannot overwrite the accumulated table.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    DeferredLdmSharedGate,
     /// The reach-band shared build (`fill_row_strip_shared_build`): its
     /// consumer is a [`RowSharedStrip`], which carries the tables and the
     /// cycling row heads alone, so the LDM ingest, the gate replay and the
@@ -292,9 +297,16 @@ pub struct MatchGeneratorDriver {
     opt_strip_top: u64,
     /// Far-window admission boundary for the opt rows: the fill bound an
     /// MT job's strip prefill left in the cursor (set by
-    /// `prefill_job_strip`), zero everywhere else. The fill crossing
-    /// below it runs at the far-window density floor (see `opt::Finder`).
+    /// `prefill_job_strip`), zero everywhere else. A ring-wide span between
+    /// `opt_strip_lo` and this bound takes the head-only reach fill; below
+    /// `opt_strip_lo` the fill crossing runs at the far-window density
+    /// floor (see `opt::Finder`).
     opt_strip_base: u64,
+    /// Lower bound of the opt row's reach head-fill span (set by
+    /// `prefill_job_strip`), zero everywhere else. Equals `opt_strip_base`
+    /// on a job whose candidates come from the serial LDM feed, which
+    /// disables the reach head fill.
+    opt_strip_lo: u64,
     /// Earliest absolute position not yet offered to the search tables
     /// (u64::MAX = none pending). An incompressibility-gated block opens
     /// the gap at its start; the next scanning block's dense catch-up
@@ -1812,6 +1824,7 @@ impl MatchGeneratorDriver {
             next_update: 0,
             opt_strip_top: 0,
             opt_strip_base: 0,
+            opt_strip_lo: 0,
             gap_start: u64::MAX,
             // Epoch 0 is the never-valid state of a zeroed table.
             opt_origin: 0,
@@ -1914,6 +1927,7 @@ impl MatchGeneratorDriver {
             next_update: 0,
             opt_strip_top: 0,
             opt_strip_base: 0,
+            opt_strip_lo: 0,
             gap_start: u64::MAX,
             opt_origin: 0,
             head_origin: 0,
@@ -2755,6 +2769,7 @@ impl MatchGeneratorDriver {
         self.dict_prefix = false;
         self.opt_strip_top = 0;
         self.opt_strip_base = 0;
+        self.opt_strip_lo = 0;
         self.apply_level(level);
         if verdict.is_some() {
             // The head sample already resolved the storage verdict: the
@@ -3221,6 +3236,13 @@ impl MatchGeneratorDriver {
             // floor. An empty strip (job zero) leaves both at zero.
             self.opt_strip_base = self.next_update;
             self.opt_strip_top = base + data.len() as u64;
+            // Jobs with the serial LDM feed armed keep the stock far-tier
+            // sweep; the reach head fill stands down there.
+            self.opt_strip_lo = if self.ldm_feed.is_none() {
+                base
+            } else {
+                self.opt_strip_base
+            };
         }
     }
 
@@ -3949,6 +3971,21 @@ impl MatchGeneratorDriver {
         );
     }
 
+    /// [`Self::prefill_job_strip_chain`] for a job whose gate probe was
+    /// installed from the shared prefix walk (see
+    /// [`Self::windowed_ldm_adopted_shared`]): the strip gate replay is
+    /// skipped, leaving the accumulated window table in place.
+    #[cfg(feature = "std")]
+    pub(crate) fn prefill_job_strip_chain_shared_gate(&mut self, data: &[u8], base: u64) {
+        self.fill_window_grid(
+            data,
+            base,
+            FillGrid::Strip,
+            StripFill::DeferredLdmSharedGate,
+            SHARED_PREFILL_STRIDE,
+        );
+    }
+
     /// The windowed capture band's LDM half (see
     /// [`MatchGeneratorDriver::windowed_ldm_capture`]): seed the LDM state
     /// for a job starting at `job_start` whose LDM window is
@@ -4010,10 +4047,7 @@ impl MatchGeneratorDriver {
     #[cfg(feature = "std")]
     fn windowed_ldm_gate(&mut self, ldm_win: &[u8]) {
         debug_assert!(self.ldm.is_some());
-        self.ldm_quiet = 0;
-        self.ldm_dead = false;
-        self.ldm_canary = 0;
-        self.ldm_deferred = false;
+        self.reset_ldm_gate_flags();
         #[cfg(feature = "job_trace")]
         let trace_uniform = std::time::Instant::now();
         let uniform = super::util::is_uniform(ldm_win);
@@ -4066,6 +4100,40 @@ impl MatchGeneratorDriver {
         if self.ldm.is_some() {
             self.windowed_ldm_gate(ldm_win);
         }
+    }
+
+    /// The windowed gate's LDM job-boundary flags, shared by the stock
+    /// replay and the shared-probe adoption.
+    #[cfg(feature = "std")]
+    fn reset_ldm_gate_flags(&mut self) {
+        self.ldm_quiet = 0;
+        self.ldm_dead = false;
+        self.ldm_canary = 0;
+        self.ldm_deferred = false;
+    }
+
+    /// Install the shared prefix walk's gate-probe table in place of the
+    /// window-span replay: the walk accumulated the frame prefix's last
+    /// sample tags gap by gap (see [`SharedGatePrefix`]), and a prefix job's
+    /// window is the whole accumulated span. Resets the same job-boundary
+    /// flags [`Self::windowed_ldm_gate`] does.
+    #[cfg(feature = "std")]
+    pub(crate) fn windowed_ldm_adopted_shared(&mut self, shared: &SharedGatePrefix) {
+        if self.ldm.is_some() {
+            self.reset_ldm_gate_flags();
+            if self.probe.len() != 1 << GATE_PROBE_LOG {
+                self.probe.resize(1 << GATE_PROBE_LOG, 0);
+            }
+            shared.copy_into(&mut self.probe);
+            self.probe_gen = self.probe_gen.wrapping_add(1);
+        }
+    }
+
+    /// Scan one block-aligned gap at the gate's forward sample grid using
+    /// this row's block size (see [`SharedGateGap::scan`]).
+    #[cfg(feature = "std")]
+    pub(crate) fn shared_gate_scan(&self, data: &[u8]) -> SharedGateGap {
+        SharedGateGap::scan(data, self.block_size())
     }
 
     /// Install a published far-candidate feed for one job (the serial LDM
@@ -4125,7 +4193,7 @@ impl MatchGeneratorDriver {
     #[cfg(feature = "std")]
     pub(crate) fn ldm_fill_prefix(&mut self, data: &[u8], win_base: u64, from: u64, to: u64) {
         if let Some(ldm) = self.ldm.as_mut() {
-            ldm.fill(data, win_base, from, to);
+            ldm.fill_walk(data, win_base, from, to);
         }
     }
 
@@ -4339,7 +4407,7 @@ impl MatchGeneratorDriver {
         let uniform = grid == FillGrid::Strip && super::util::is_uniform(data);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_uniform(trace_uniform);
-        if fill != StripFill::Snapshot {
+        if !matches!(fill, StripFill::Snapshot | StripFill::DeferredLdmSharedGate) {
             self.seed_gate_probe(data, uniform);
         }
         if data.len() < HASH_READ {
@@ -5258,6 +5326,7 @@ impl MatchGeneratorDriver {
         self.small_wide_key = (0, 0);
         self.opt_strip_top = 0;
         self.opt_strip_base = 0;
+        self.opt_strip_lo = 0;
         self.ldm_seqs.clear();
         self.small_src_pending = None;
         self.row_attempts_pending = None;
@@ -6666,6 +6735,8 @@ mod tables;
 mod tests;
 
 pub(super) use gates::RampGate;
+#[cfg(feature = "std")]
+pub(crate) use gates::SharedGatePrefix;
 use gates::*;
 use hash::*;
 pub(in crate::encoding) use hash::{

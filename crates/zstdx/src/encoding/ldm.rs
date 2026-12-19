@@ -1120,6 +1120,39 @@ impl LdmState {
         self.fill_serial(win, win_base, base, end);
     }
 
+    /// The shared prefix walk's fill entry (see `encoder_mt`'s
+    /// `LdmPrefixWalk`): like [`Self::fill`] with the walk's lane override
+    /// honored down to [`WALK_PARALLEL_MIN`], so a 4 MiB capture-band gap
+    /// spreads its gear scan across the walk's idle-core budget. The split
+    /// set is position-pure (same contract as [`Self::fill_parallel`]); the
+    /// stock [`Self::fill`] dispatch stays untouched for every other
+    /// caller, and spans below the threshold keep its path.
+    #[cfg(feature = "std")]
+    pub(crate) fn fill_walk(&mut self, win: &[u8], win_base: u64, base: u64, end: u64) {
+        let lanes = prefix_fill_lanes();
+        if lanes > 1 && end - base >= WALK_PARALLEL_MIN {
+            self.ensure_fresh();
+            if self.fed < base {
+                if base >= win_base + MIN_MATCH_LENGTH as u64 {
+                    self.gear_rearm(win, win_base, base);
+                } else {
+                    self.fed = base;
+                    self.arm = base;
+                }
+            }
+            if end - base >= PARALLEL_FILL_MIN {
+                with_fill_in_flight(|| self.fill_parallel(win, win_base, base, end, lanes));
+            } else {
+                // The walk serializes its own fills, so a sub-threshold walk
+                // gap has no concurrent fill to size lanes against and skips
+                // the registration.
+                self.fill_parallel(win, win_base, base, end, lanes);
+            }
+            return;
+        }
+        self.fill(win, win_base, base, end);
+    }
+
     /// [`Self::fill`]'s stock one-lane scan-and-insert loop.
     fn fill_serial(&mut self, win: &[u8], win_base: u64, base: u64, end: u64) {
         #[cfg(feature = "std")]
@@ -1947,6 +1980,12 @@ const MAX_FILL_LANES: usize = 8;
 #[cfg(feature = "std")]
 const PARALLEL_FILL_MIN: u64 = 8 << 20;
 
+/// Smallest span [`LdmState::fill_walk`] splits across the prefix walk's
+/// lanes below [`PARALLEL_FILL_MIN`]: the fastest open capture's 4 MiB
+/// band gaps, whose serial fill sits on the ticket chain's critical path.
+#[cfg(feature = "std")]
+const WALK_PARALLEL_MIN: u64 = 4 << 20;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2452,6 +2491,42 @@ mod tests {
             state.restart(base);
             let inside = with_prefix_fill_lanes(lanes, || {
                 state.fill(win, win_base, base, end);
+                prefix_fill_lanes()
+            });
+            assert_eq!(inside, lanes);
+            assert_eq!(prefix_fill_lanes(), 0);
+            assert!(state.snapshot().same_as(&reference.snapshot()));
+        }
+    }
+
+    /// [`LdmState::fill_walk`] splits a 4 MiB gap across the walk's lanes
+    /// (below [`PARALLEL_FILL_MIN`]) and still lands the exact serial
+    /// table, rolling state and arm; lanes restore their override.
+    #[cfg(feature = "std")]
+    #[test]
+    fn walk_fill_matches_serial_below_parallel_min() {
+        let span = WALK_PARALLEL_MIN;
+        let win_base = 32768u64;
+        let base = 65536u64;
+        let mut data = rand_bytes(
+            win_base as usize + base as usize + span as usize + 123,
+            0x5eed_1a7e,
+        );
+        for (i, b) in data.iter_mut().enumerate() {
+            if i % 64 < 4 {
+                *b ^= ((i >> 6) & 0xff) as u8;
+            }
+        }
+        let win = &data[win_base as usize..];
+        let end = base + span;
+        let mut reference = LdmState::new(20, 1 << 20);
+        reference.restart(base);
+        reference.fill(win, win_base, base, end);
+        for lanes in [2, 3] {
+            let mut state = LdmState::new(20, 1 << 20);
+            state.restart(base);
+            let inside = with_prefix_fill_lanes(lanes, || {
+                state.fill_walk(win, win_base, base, end);
                 prefix_fill_lanes()
             });
             assert_eq!(inside, lanes);

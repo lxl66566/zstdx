@@ -153,8 +153,8 @@ use crate::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
             MatchGeneratorDriver, OptStripFill, PREFILL_STRIDE, PoisonSlot, SPF_MIN_PREFIX,
-            SPF_SEG, SharedRowStripGate, SharedStripEntry, SharedStripPublish, bt_domain_class,
-            bt_domain_class_frame, bt_domain_needs_body, bt_domain_sparse_wide,
+            SPF_SEG, SharedGatePrefix, SharedRowStripGate, SharedStripEntry, SharedStripPublish,
+            bt_domain_class, bt_domain_class_frame, bt_domain_needs_body, bt_domain_sparse_wide,
             far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
             publish_row_strip_snapshot, publish_row_strip_snapshot_move,
         },
@@ -651,6 +651,12 @@ struct LdmPrefixWalk {
     upto: u64,
     /// The next posted walk job's ticket.
     next_ticket: u64,
+    /// The accumulated gate-probe state over the frame prefix the walk's
+    /// tickets have covered so far (see [`SharedGatePrefix`]).
+    gate: SharedGatePrefix,
+    /// Prefix end `gate` covers, or `u64::MAX` once a ticket fell back to
+    /// the stock window replay (a partial prefix cannot serve a later job).
+    gate_upto: u64,
 }
 
 /// [`LdmPrefixWalk`] published to the frame's workers: the mutex guards
@@ -662,6 +668,36 @@ struct SharedPrefixWalk {
     /// Scan lanes for each fill: the walk runs beside the parsing workers,
     /// so it sizes its split from their idle cores.
     fill_lanes: usize,
+    /// Posted ticket starts in ticket order: the gate scan needs each
+    /// ticket's gap start before taking the walk lock, so it runs beside
+    /// the earlier tickets' work instead of on the ticket chain.
+    ticket_starts: Mutex<Vec<u64>>,
+    /// Serializes the gate gap scans: the scans sit inside the tickets'
+    /// walk waits, so one at a time keeps their memory traffic off the
+    /// pump's read path without delaying a ticket's walk turn.
+    scan_gate: Mutex<()>,
+}
+
+impl SharedPrefixWalk {
+    fn record_ticket_start(&self, start: u64) {
+        self.ticket_starts.lock().unwrap().push(start);
+    }
+
+    /// The previous ticket's start for this ticket's gate gap, when the
+    /// ticket list still matches the job's start (a flush's inline tail
+    /// never takes a ticket, so its bytes fold into the next gap).
+    fn previous_ticket_start(&self, ticket: u64, start: u64) -> Option<u64> {
+        let starts = self.ticket_starts.lock().unwrap();
+        let cur = *starts.get(ticket as usize)?;
+        if cur != start {
+            return None;
+        }
+        Some(if ticket == 0 {
+            0
+        } else {
+            *starts.get(ticket as usize - 1)?
+        })
+    }
 }
 
 /// One posted job: the frozen source view (see the recycling rules in
@@ -1407,7 +1443,25 @@ fn run_claimed_job(
                         );
                         let base = *view_base;
                         let start = *first as u64 + base;
+                        // The shared gate table covers whole blocks from the
+                        // frame prefix: scan this ticket's gap before taking
+                        // the walk lock when the window base is zero and both
+                        // ends sit on a block boundary.
+                        let block = state.matcher.block_size() as u64;
+                        let prev_start = if base == 0 && start > 0 && block > 0 {
+                            shared.previous_ticket_start(ticket, start).filter(|&prev| {
+                                prev.is_multiple_of(block) && start.is_multiple_of(block)
+                            })
+                        } else {
+                            None
+                        };
+                        let shared_gap = prev_start.map(|prev| {
+                            let _scan = shared.scan_gate.lock().unwrap();
+                            let data = &src[(prev - base) as usize..*first];
+                            state.matcher.shared_gate_scan(data)
+                        });
                         let mut adopted = false;
+                        let mut shared_gate = false;
                         {
                             let mut walk = shared.inner.lock().unwrap();
                             while walk.next_ticket != ticket {
@@ -1436,7 +1490,19 @@ fn run_claimed_job(
                                 }
                                 state.matcher.adopt_ldm_from(&walk.state.matcher, base);
                                 adopted = true;
+                                if let (Some(prev), Some(gap)) = (prev_start, shared_gap.as_ref())
+                                    && walk.gate_upto == prev
+                                {
+                                    walk.gate.merge(gap);
+                                    walk.gate_upto = start;
+                                    state.matcher.windowed_ldm_adopted_shared(&walk.gate);
+                                    shared_gate = true;
+                                } else {
+                                    walk.gate_upto = u64::MAX;
+                                }
                                 walk.upto = start;
+                            } else {
+                                walk.gate_upto = u64::MAX;
                             }
                             walk.next_ticket += 1;
                             shared.ready.notify_all();
@@ -1458,7 +1524,7 @@ fn run_claimed_job(
                             Vec::new(),
                             chain_overlap,
                             if adopted {
-                                JobSpf::WindowedAdopted
+                                JobSpf::WindowedAdopted(shared_gate)
                             } else {
                                 JobSpf::Windowed(None)
                             },
@@ -3458,6 +3524,8 @@ impl MtEncoderCore {
                 inner: Mutex::new(self.build_fast_prefix()),
                 ready: Condvar::new(),
                 fill_lanes: crate::encoding::ldm::prefix_walk_lanes(self.workers as usize),
+                ticket_starts: Mutex::new(Vec::new()),
+                scan_gate: Mutex::new(()),
             }));
         }
         // The header re-serializes with the far window before any byte of
@@ -3948,6 +4016,7 @@ impl MtEncoderCore {
                 Some(walk) if assign_ticket => {
                     let ticket = self.fast_prefix_ticket;
                     self.fast_prefix_ticket += 1;
+                    walk.record_ticket_start(start);
                     JobSpfStream::FastPrefix(walk.clone(), ticket)
                 },
                 _ => JobSpfStream::Windowed,
@@ -3990,6 +4059,8 @@ impl MtEncoderCore {
             state,
             upto: 0,
             next_ticket: 0,
+            gate: SharedGatePrefix::new(),
+            gate_upto: 0,
         }
     }
 

@@ -4492,7 +4492,10 @@ mod mt_dict {
         const MIB: usize = 1024 * 1024;
         let _mem = heavy_mem(HeavyMem::CapScale);
         let _switch = encoding::mt::FEED_TEST_SWITCH.lock().unwrap();
-        let data = &DEEP_BAND_FAR[..];
+        // The reach head fill covers the per-job strip's outer reach band, so
+        // the feed's far class sits past the 8 MiB reach.
+        let data_owned = deep_band_far_fixture(17 * MIB + 123 * 1024, 9 * MIB);
+        let data = data_owned.as_slice();
         let opts = |level: Level, workers: u32| {
             EncoderOptions::new(level)
                 .workers(workers)

@@ -2,6 +2,11 @@
 //! the incompressibility probe gate, the fast strategy's interior fill
 //! density policy, and the strip-seed scan.
 
+#[cfg(feature = "std")]
+use alloc::{vec, vec::Vec};
+
+#[cfg(feature = "std")]
+use super::HASH_READ;
 use super::hash::read8;
 
 /// Backward bytes that must agree (beyond the 8-byte anchor) before a strip
@@ -130,6 +135,85 @@ pub(super) const GATE_HASH_MUL: u64 = 0xcf1b_bcdc_b7a5_6463;
 /// Blocks below this pay little enough in the matcher that the gate's
 /// sample pass is not worth its own cost.
 pub(super) const GATE_MIN_BLOCK: usize = 16384;
+
+/// One contiguous gap's forward sample table for the shared prefix walk's
+/// gate probe (see `LdmPrefixWalk` in `encoder_mt`): the same block-segment
+/// sample grid and per-slot last-writer-wins tags a from-scratch
+/// `seed_gate_probe` over that gap would leave. `mask` marks the slots the
+/// gap wrote, so a merge never clears an earlier gap's tag with a zero tag.
+#[cfg(feature = "std")]
+pub(crate) struct SharedGateGap {
+    table: Vec<u32>,
+    mask: Vec<u64>,
+}
+
+#[cfg(feature = "std")]
+impl SharedGateGap {
+    /// Scan `data` at the gate's forward sample grid. `data` must start on a
+    /// block boundary and hold whole blocks so the grid matches the
+    /// frame-aligned replay; callers check the alignment first.
+    pub(crate) fn scan(data: &[u8], block: usize) -> Self {
+        const SLOTS: usize = 1 << GATE_PROBE_LOG;
+        debug_assert!(block >= GATE_MIN_BLOCK);
+        debug_assert_eq!(data.len() % block, 0);
+        let mut table = vec![0u32; SLOTS];
+        let mut mask = vec![0u64; SLOTS / 64];
+        let stride = (block >> 11) | 1;
+        for seg in data.chunks_exact(block) {
+            let mut i = 0usize;
+            while i + HASH_READ <= block {
+                let h = read8(seg, i).wrapping_mul(GATE_HASH_MUL);
+                let slot = (h >> (64 - GATE_PROBE_LOG)) as usize;
+                table[slot] = h as u32;
+                mask[slot >> 6] |= 1u64 << (slot & 63);
+                i += stride;
+            }
+        }
+        Self { table, mask }
+    }
+}
+
+/// The shared prefix walk's accumulated gate-probe state (see
+/// [`SharedGateGap`]): every slot's latest forward-sample tag over the
+/// frame prefix scanned so far. Only prefix jobs (`window base == 0`) use
+/// it, so the accumulated table is the job's exact window table.
+#[cfg(feature = "std")]
+pub(crate) struct SharedGatePrefix {
+    table: Vec<u32>,
+}
+
+#[cfg(feature = "std")]
+impl SharedGatePrefix {
+    /// The empty accumulated state at frame zero.
+    pub(crate) fn new() -> Self {
+        const SLOTS: usize = 1 << GATE_PROBE_LOG;
+        Self {
+            table: vec![0u32; SLOTS],
+        }
+    }
+
+    /// Fold one scanned gap into the accumulated prefix: later gaps are the
+    /// later forward samples, so every slot the gap touched takes the gap's
+    /// last tag and untouched slots keep the earlier gap's.
+    pub(crate) fn merge(&mut self, gap: &SharedGateGap) {
+        debug_assert_eq!(self.table.len(), gap.table.len());
+        for (w, &mask) in gap.mask.iter().enumerate() {
+            let mut m = mask;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                let slot = w * 64 + bit;
+                self.table[slot] = gap.table[slot];
+                m &= m - 1;
+            }
+        }
+    }
+
+    /// Write the accumulated probe table.
+    pub(crate) fn copy_into(&self, out: &mut [u32]) {
+        debug_assert_eq!(out.len(), self.table.len());
+        out.copy_from_slice(&self.table);
+    }
+}
 
 /// Short-match interior fill policy of the fast strategy, selected per
 /// block from the previous block's parse density (the field
