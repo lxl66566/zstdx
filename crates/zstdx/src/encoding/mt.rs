@@ -32,17 +32,19 @@ use super::{
     compress_fastest, far_screen,
     frame_compressor::{
         CompressState, JobSpf, compress_job_blocks_with, new_owned_state, new_slice_state,
-        reset_slice_state_mode, return_pooled_slice_state, return_slice_state,
-        take_pooled_slice_state, take_slice_state,
+        reset_slice_state_mode, reset_slice_state_mode_bal, return_pooled_slice_state,
+        return_slice_state, take_pooled_slice_state, take_pooled_slice_state_unreset,
+        take_slice_state, take_slice_state_unreset,
     },
     frame_header::FrameHeader,
     ldm::{LdmSeq, LdmState},
     match_generator::{
         BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
         BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
-        OptStripFill, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate, SharedStripEntry,
-        SharedStripPublish, StripSnapshot, await_shared_strip_demand, balanced_store,
-        bt_domain_class_frame, ldm_head_parses, publish_row_strip_snapshot,
+        OptStripFill, RowStripTables, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate,
+        SharedStripEntry, SharedStripPublish, StripSnapshot, await_shared_strip_demand,
+        balanced_store, bt_domain_class_frame, ldm_head_parses, publish_row_strip_snapshot,
+        publish_row_strip_snapshot_move,
     },
     reach_probe,
 };
@@ -54,6 +56,21 @@ use crate::{
 /// Below this size the thread spawn and the ordered assembly cost more than
 /// the parallelism saves.
 const MIN_MT_INPUT: usize = 2 * 1024 * 1024;
+
+// The calling thread's resident row-strip snapshot spare (see
+// `RowStripTables`): the last frame's unused spare pair, kept so the next
+// armed frame's first boundary snapshot reuses its faulted mapping.
+std::thread_local! {
+    static SHARED_ROW_SPARE: core::cell::RefCell<Option<RowStripTables>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// Release the calling thread's resident snapshot spare (test pool gate).
+#[cfg(test)]
+pub(crate) fn clear_row_strip_spare_for_tests() {
+    SHARED_ROW_SPARE.with(|s| s.borrow_mut().take());
+}
+
 /// Job size floor: smaller jobs multiply the strip duplication without
 /// improving load balance.
 pub(crate) const MIN_JOB_SIZE: usize = 1024 * 1024;
@@ -620,11 +637,17 @@ pub fn compress_slice_mt(
     let (job_overlap, shared_gate) = if shared_row_strip {
         // The twin's chain reach (see `balanced_row_params`: the row's
         // search domain, one step under the 24-bit entry wrap). The gate
-        // stays unpublished until an adopter demands a table touch.
+        // stays unpublished until an adopter demands a table touch. The
+        // resident snapshot spare from the previous frame seeds the queue so
+        // the first boundary reuses its faulted mapping.
+        let mut published = Vec::new();
+        if let Some(spare) = SHARED_ROW_SPARE.with(|s| s.borrow_mut().take()) {
+            published.push(SharedStripEntry::Spare(spare));
+        }
         (
             BALANCED_ROW_REACH,
             Some(Arc::new(Monitor::new(SharedStripPublish {
-                published: Vec::new(),
+                published,
                 demanded: false,
                 aborted: false,
                 finished: 0,
@@ -955,7 +978,7 @@ pub fn compress_slice_mt(
                 // adopters fall back to the stock strip fill; the
                 // unwinding caller then resumes the payload.
                 let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut bstate = take_slice_state(level, shape, choice, LdmArming::Job);
+                    let mut bstate = take_slice_state_unreset();
                     prepare_job_state(
                         &mut bstate,
                         level,
@@ -988,7 +1011,11 @@ pub fn compress_slice_mt(
                             );
                         }
                         filled = upto;
-                        publish_row_strip_snapshot(&bstate.matcher, gate, upto);
+                        if k + 1 == n_jobs {
+                            publish_row_strip_snapshot_move(&mut bstate.matcher, gate, upto);
+                        } else {
+                            publish_row_strip_snapshot(&bstate.matcher, gate, upto);
+                        }
                     }
                     return_slice_state(bstate);
                 }));
@@ -1070,6 +1097,22 @@ pub fn compress_slice_mt(
             bytes.append_to(src, &mut output);
         }
     });
+    if let Some(gate) = &shared_gate {
+        let spare = {
+            let mut g = gate.lock();
+            let i = g
+                .published
+                .iter()
+                .position(|e| matches!(e, SharedStripEntry::Spare(_)));
+            i.map(|i| match g.published.swap_remove(i) {
+                SharedStripEntry::Spare(s) => s,
+                SharedStripEntry::Snapshot(_) => unreachable!(),
+            })
+        };
+        if let Some(spare) = spare {
+            SHARED_ROW_SPARE.with(|s| *s.borrow_mut() = Some(spare));
+        }
+    }
     if let Some(payload) = poison.into_inner().unwrap() {
         std::panic::resume_unwind(payload);
     }
@@ -2591,15 +2634,7 @@ pub(crate) fn prepare_job_state(
     bt_domain: BtDomain,
     opt_fill: OptStripFill,
 ) {
-    reset_slice_state_mode(state, level, shape, choice, ldm, ldm_mode);
-    // The plain jobs' storage verdict (see `plain_job_balanced_store`): a
-    // non-empty sample resolves the balanced row's twin exactly as the
-    // ST entry does, after the reset restored the chain default; an
-    // empty one keeps the chain, so no job inherits another frame's
-    // row parse through the pool.
-    if !bal_head.is_empty() {
-        state.matcher.consider_balanced_store(bal_head, level);
-    }
+    reset_slice_state_mode_bal(state, level, shape, choice, ldm, ldm_mode, bal_head);
     // The btlazy rows' domain class: the frame's own head resolved it (see
     // `compress_slice_mt`'s resolution and the stream core's own), so the
     // job never re-resolves from its strip window — a strip tail samples
@@ -2754,7 +2789,7 @@ pub(crate) fn run_job(
     bt_domain: BtDomain,
     opt_fill: OptStripFill,
 ) -> JobOut {
-    let mut state = take_pooled_slice_state(level, shape, choice, ldm);
+    let mut state = take_pooled_slice_state_unreset();
     let output = run_job_sink(
         &mut state,
         src,

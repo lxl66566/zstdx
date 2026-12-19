@@ -213,7 +213,10 @@ pub(crate) fn reset_with_dictionary_mode<M: Matcher>(
 /// size change misses. Restores are exact by construction: the image is
 /// the full overwrite of everything seeding wrote (see
 /// `match_generator::DriverSeedImage` for the deliberate exceptions and
-/// their neutrality arguments).
+/// their neutrality arguments), with the window content and gate-probe
+/// table copies elided while the driver's identity tokens show the live
+/// bytes still carry the captured content (see
+/// `match_generator::MatchGeneratorDriver::win_gen` and `probe_gen`).
 #[cfg(feature = "std")]
 pub(crate) struct SeedCache {
     /// Pins the key's address (see the type doc).

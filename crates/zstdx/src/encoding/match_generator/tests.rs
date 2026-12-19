@@ -47,6 +47,150 @@ fn level_down_releases_kept_window_capacity() {
     assert_eq!(d.win.capacity(), fast_need, "same-row reset never re-homes");
 }
 
+/// The seed-image identity tokens must advance on every writer that can
+/// change the window prefix or the gate-probe table: a token match is the
+/// restore's only evidence that the live bytes still carry the captured
+/// content, so a missed bump would skip a needed copy and leave stale
+/// dictionary or probe bytes in the frame.
+#[cfg(feature = "std")]
+#[test]
+fn seed_image_tokens_advance_on_window_and_probe_writers() {
+    fn lcg(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = seed;
+        while out.len() < len {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+    let dict = lcg(32 * 1024, 0x1234_5678);
+    let level = crate::Level::from_zstd(1);
+    let shape = crate::InputShape {
+        len: Some((dict.len() + 4096) as u64),
+        window_log: None,
+    };
+    let mut d = MatchGeneratorDriver::new(128 * 1024);
+    d.set_ldm_mode(crate::LdmMode::Auto);
+    d.set_input_shape(shape);
+    d.reset(level);
+    d.load_dictionary(&dict, [1, 4, 8], level);
+    d.canonicalize_for_seed_capture();
+    d.seed_fill_dictionary_tree();
+    let image = d.capture_seed_image();
+    let image_win = image.win.clone();
+    let image_probe = image.probe.clone();
+    assert!(
+        !image_probe.is_empty(),
+        "the fixture dictionary must seed the gate probe"
+    );
+    let restore = |d: &mut MatchGeneratorDriver| {
+        d.restore_seed_image(&image);
+        assert_eq!(super::window_slice(&d.win, None), &image_win[..]);
+        assert_eq!(d.probe, image_probe);
+        assert_eq!(d.win_gen, image.win_gen);
+        assert_eq!(d.probe_gen, image.probe_gen);
+    };
+    // reset_frame
+    restore(&mut d);
+    let tokens = (d.win_gen, d.probe_gen);
+    d.reset(level);
+    assert_ne!(d.win_gen, tokens.0, "reset must bump win_gen");
+    assert_ne!(d.probe_gen, tokens.1, "reset must bump probe_gen");
+    // load_dictionary
+    restore(&mut d);
+    d.reset(level);
+    let g = d.win_gen;
+    d.load_dictionary(&dict, [1, 4, 8], level);
+    assert_ne!(d.win_gen, g, "load_dictionary must bump win_gen");
+    assert_ne!(
+        d.probe_gen, image.probe_gen,
+        "load_dictionary seeds the probe"
+    );
+    // block_tail compaction
+    restore(&mut d);
+    let g = d.win_gen;
+    let block = alloc::vec![0x5a; 128 * 1024];
+    let mut compacted = false;
+    for _ in 0..64 {
+        let tail = d.block_tail();
+        tail[..block.len()].copy_from_slice(&block);
+        d.commit_block(block.len());
+        if d.win_gen != g {
+            compacted = true;
+            break;
+        }
+    }
+    assert!(
+        compacted,
+        "the staged fixture must trigger a compacting block_tail"
+    );
+    // Window capacity grow and shrink.
+    restore(&mut d);
+    let g = d.win_gen;
+    d.set_input_shape(crate::InputShape {
+        len: Some(32 << 20),
+        window_log: None,
+    });
+    d.apply_level(crate::Level::from_zstd(10));
+    assert_ne!(d.win_gen, g, "a window capacity grow must bump win_gen");
+    let g = d.win_gen;
+    d.apply_level(level);
+    assert_ne!(d.win_gen, g, "a window capacity shrink must bump win_gen");
+    d.set_input_shape(shape);
+    // seed_gate_probe
+    restore(&mut d);
+    let g = d.probe_gen;
+    let probe_data = lcg(32 * 1024, 0x9e37_79b9);
+    d.seed_gate_probe(&probe_data, false);
+    assert_ne!(d.probe_gen, g, "the gate replay must bump probe_gen");
+    // skip_if_incompressible
+    restore(&mut d);
+    let g = d.probe_gen;
+    let block = lcg(32 * 1024, 0x55aa_55aa);
+    let tail = d.block_tail();
+    tail[..block.len()].copy_from_slice(&block);
+    d.commit_block(block.len());
+    let _ = d.skip_if_incompressible();
+    assert_ne!(d.probe_gen, g, "one gate pass must bump probe_gen");
+    // restart_shrunk
+    restore(&mut d);
+    let tokens = (d.win_gen, d.probe_gen);
+    d.restart_shrunk(level);
+    assert_ne!(d.win_gen, tokens.0, "restart_shrunk must bump win_gen");
+    assert_ne!(d.probe_gen, tokens.1, "restart_shrunk must bump probe_gen");
+    restore(&mut d);
+}
+
+#[cfg(feature = "std")]
+#[test]
+fn reset_balanced_keeps_the_row_tables_across_frames() {
+    let (_, _, wide) = balanced_store_heads();
+    let level = crate::Level::from_zstd(9);
+    let mut d = MatchGeneratorDriver::new_direct();
+    d.set_input_shape(crate::InputShape {
+        len: Some(32 << 20),
+        window_log: None,
+    });
+    d.reset_balanced(level, &wide);
+    assert!(matches!(d.params.strategy, super::Strategy::Row(_)));
+    assert_eq!(d.bal_store, BalancedStore::Row);
+    assert_eq!(d.row_attempts, RowAttempts::Light);
+    assert!(d.row_attempts_pending.is_none());
+    let tables = d.tables.buf().as_ptr();
+    let heads = d.row_heads.as_ptr();
+    d.reset_balanced(level, &wide);
+    assert_eq!(d.tables.buf().as_ptr(), tables, "row tables re-homed");
+    assert_eq!(d.row_heads.as_ptr(), heads, "row heads re-homed");
+    // An empty sample keeps the stock chain default and drops the row pair.
+    d.reset(level);
+    assert_eq!(d.bal_store, BalancedStore::Chain);
+    assert!(matches!(d.params.strategy, super::Strategy::Chain(_)));
+}
+
 #[cfg(feature = "std")]
 #[test]
 fn strip_snapshot_adopt_is_exact() {
@@ -146,8 +290,8 @@ fn strip_snapshot_adopt_is_exact() {
 /// else: its consumer is a [`RowSharedStrip`] (the packed row table plus
 /// the cycling heads), and each adopter runs its own stock-span LDM
 /// ingest, gate replay and seed scan. The grid fill must therefore land the
-/// exact tables a stock job's strip fill lands, while the build leaves the
-/// per-job state (the seed offset and the gate probe) untouched.
+/// exact tables the shared grid's from-scratch fill lands, while the build
+/// leaves the per-job state (the seed offset and the gate probe) untouched.
 #[cfg(feature = "std")]
 #[test]
 fn row_strip_build_fills_the_snapshot_tables_only() {
@@ -174,10 +318,7 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
         d
     };
     let mut stock = fresh();
-    stock.prefill_job_strip(&data, 0);
-    // The job entry defers the row strip's table half to the first
-    // table-touching block; the comparison below is about the tables.
-    stock.flush_deferred_strip();
+    stock.row_grid_fill_shared(&data, 0, 0, data.len() - super::HASH_READ);
 
     let mut build = fresh();
     build.fill_row_strip_shared_build(&data, 0);
@@ -185,11 +326,11 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
     assert_eq!(
         stock.tables.buf(),
         build.tables.buf(),
-        "the build's row grid diverges from a stock fill"
+        "the build's row grid diverges from a from-scratch fill"
     );
     assert_eq!(
         stock.row_heads, build.row_heads,
-        "the build's cycling heads diverge from a stock fill"
+        "the build's cycling heads diverge from a from-scratch fill"
     );
     assert_eq!(
         build.seed_offset, 0,

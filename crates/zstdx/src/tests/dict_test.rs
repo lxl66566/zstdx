@@ -1518,3 +1518,82 @@ fn formatted_dictionary_frames_decode_in_sequence_on_one_decoder() {
     expected.extend_from_slice(payload);
     assert_eq!(&out[..n], &expected[..]);
 }
+
+/// The small-src BtLazy dictionary fill cache: the seeding skips the tree
+/// capture there (the tree hash width is screened over dictionary plus
+/// block), so the frame fills the dictionary prefix itself and caches it.
+/// Same-length payloads of the two screen classes share one seed key and
+/// flip the width (narrow json keeps the row's 5, wide text drops to 4);
+/// every frame must stay byte-identical to the uncached fresh seeding.
+#[cfg(feature = "std")]
+#[test]
+fn dict_btlazy_small_src_fill_cache_matches_fresh_seeding() {
+    extern crate std;
+    use alloc::{string::String, vec::Vec};
+    use core::fmt::Write as _;
+
+    let Some(f) = seed_cache_fixtures() else {
+        return;
+    };
+    // Narrow dictionary content: a small repeated alphabet, so the combined
+    // window stays under the wide screen bar for the json payload and
+    // clears it for the text payload.
+    let dict_content: Vec<u8> = b"abcdefghijklmnop"
+        .iter()
+        .copied()
+        .cycle()
+        .take(8 * 1024)
+        .collect();
+    // Narrow-alphabet json payload.
+    let mut json = String::new();
+    while json.len() < 8192 {
+        let i = json.len();
+        write!(
+            json,
+            "{{\"unit\":{i},\"state\":\"active\",\"path\":\"/system slice {}\",\"score\":{}}}",
+            i % 7,
+            i * 31
+        )
+        .unwrap();
+    }
+    let json = json.into_bytes()[..8192].to_vec();
+    // Wide-alphabet dictionary-shaped payload.
+    let text = f.payloads[1][..8192].to_vec();
+
+    let parsed = crate::EncoderDictionary::raw_content(&dict_content);
+    let shared = parsed.shared();
+    let level = crate::Level::from_zstd(9);
+    let mut state = crate::encoding::frame_compressor::new_owned_state();
+    for (payload, want_mls) in [(&json, 5usize), (&text, 4), (&json, 5)] {
+        let shape = crate::InputShape {
+            len: Some((payload.len() + shared.content.len()) as u64),
+            window_log: None,
+        };
+        for round in 0..2 {
+            crate::encoding::dictionary::seed_with_cache(
+                &mut state,
+                &shared,
+                level,
+                shape,
+                crate::LdmMode::Auto,
+            );
+            let frame = crate::encoding::frame_compressor::compress_with_state_dictionary(
+                &mut state,
+                payload,
+                parsed.header_id(),
+                false,
+                None,
+            );
+            assert_eq!(
+                frame,
+                seed_cache_fresh_frame(&parsed, level, payload),
+                "frame bytes at width {want_mls} round {round}"
+            );
+            assert_eq!(
+                state.matcher.dict_btlazy_fill_mls(),
+                Some(want_mls),
+                "cached prefix fill width at round {round}"
+            );
+        }
+    }
+}

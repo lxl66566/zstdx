@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-11T18:26:11.079177863Z
-updated_at: 2026-12-17T00:15:00.000000000Z
+updated_at: 2026-12-17T09:18:22.538471584Z
 ---
 
 The R138 partition (`r138-k`, `9839e2ba`, unmerged) splits the reach-band shared build across the first wave by position: byte-identical on the whole 392-frame stream grid, and 573 against 610 MiB/s on `text.balanced.mt8` in three alternating pairs, a 7 percent regression. The serial form itself reads the build at 21.0 to 24.1 ms per 32 MiB frame, 23.5 percent of jsonreal w4 and 40.9 percent of text w4, with the first wave parked 16 ms.
@@ -28,3 +28,6 @@ Recorded 2026-12-16. The per-boundary snapshot allocation, unmap and adopter clo
 ## R153 lane 6: transpose and staging fills refused
 
 Recorded 2026-12-17. The row-order transpose candidate is falsified at staging cost: a per-segment bucketed count-sort/row-major table write matches the stock tables and heads but reads 31.9 to 38.4 ms against 19.2 ms on `jsonreal` and 34.3 to 34.9 against 26.3 on `text` (probe, 28 MiB union). A chunked hash-then-insert fill (1024 positions to stack, DIST 64 prefetch) wins the single-thread probe (17.2 against 19.7 ms; 16.2 with full-segment scratch) but regresses the real `jsonreal.balanced.mt8` wall +3.1 to +4.6 percent in three same-process toggled sessions with byte-identical frames. Head-prefetch/block-size rewrites are single-core placement effects and regress `jsonreal` at block 32; spare pre-donation and cached snapshot clear are flat. No code lands; record in `docs/src/dev/negative/mt-stream.md`. Reopen remains a fill grouping row writes without the staged passes, a table working-set cut, or a byte-identical schedule cutting the build-plus-late-adopter chain.
+## R154 lane M note
+
+Recorded 2026-12-17. The shared build now keeps row tables resident across frames, keeps one calling-thread snapshot spare across frames, moves the last boundary pair instead of copying, and fills the union at `SHARED_PREFILL_STRIDE = 4` (7.34M inserts); the serial build span is about 12 to 13 ms of fill plus six copies. The parallel refusals stand: the shared-table store ceiling, the second whole-span pass and the staged bucket passes remain priced. Reopen with a fill that divides the 7.34M serial stores without extra whole-span passes or staged buckets, or a table working-set cut for job zero and the adopters.

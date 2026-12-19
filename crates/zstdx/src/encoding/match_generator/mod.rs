@@ -54,6 +54,8 @@ const HASH_LOG: u32 = 15;
 /// chain slots simply read as dead or stale entries, which the walk's
 /// domain check already discards.
 const PREFILL_STRIDE: usize = 3;
+/// Shared row-strip builder's grid spacing (see `row_fill_grid`).
+const SHARED_PREFILL_STRIDE: usize = 4;
 /// Tail fraction of a [`Strategy::Fast`] strip that the grid fill covers, in
 /// units of `slots * PREFILL_STRIDE` bytes. The strategy's table holds one
 /// candidate per slot, newest-wins, and a full-window strip contributes
@@ -156,6 +158,38 @@ pub struct MatchGeneratorDriver {
     /// directly into the spare tail. Hugepage-backed once a far window
     /// grows it past [`HugeBuf`]'s threshold.
     win: HugeBuf<u8>,
+    /// Identity token for the content currently sitting in `win`'s prefix:
+    /// bumped by every write or move that can change `win` at or below a
+    /// seeded dictionary's length (reset, dictionary load, compaction,
+    /// capacity moves). The dictionary seed image stores its value at
+    /// capture, and a restore skips the window copy when the token still
+    /// matches -- the pooled dictionary state then stops re-copying the
+    /// dictionary content on every frame.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    win_gen: u64,
+    /// Identity token for the incompressibility gate's `probe` table
+    /// content: bumped by every write to it (replay, clear, per-block
+    /// sampling). The seed image stores its value at capture and a restore
+    /// skips the 128 KiB table copy while the token matches, which holds
+    /// for frames whose blocks all sit below [`GATE_MIN_BLOCK`] (the gate
+    /// returns before touching the table there).
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    probe_gen: u64,
+    /// Cached dictionary prefix fill for small-src BtLazy dictionary frames
+    /// (see [`Self::adopt_dict_btlazy_fill`]); cleared by reset and every
+    /// dictionary load so it only ever serves the key it was built for.
+    #[cfg(feature = "std")]
+    dict_btlazy_fill: Option<BtlazyDictFill>,
+    /// Whether this state may build and adopt [`Self::dict_btlazy_fill`]:
+    /// set by the seed-image capture and restore for the BtLazy skip
+    /// shapes only, so plain, multithreaded and uncached states keep the
+    /// stock lazy fill.
+    #[cfg(feature = "std")]
+    dict_btlazy_allowed: bool,
+    /// Length of the dictionary content seeded into `win` (its end in
+    /// window coordinates); `u64::MAX` outside dictionary frames.
+    #[cfg(feature = "std")]
+    dict_keep: u64,
     /// Debug poison wall over `win`'s slack: the staged length whose
     /// [`poison::MARGIN`]-wide past-the-end span is walled (see
     /// [`Self::win_poison_fill`]); `usize::MAX` while no wall is up
@@ -808,6 +842,33 @@ pub(crate) fn publish_row_strip_snapshot(
     share.notify_all();
 }
 
+/// [`publish_row_strip_snapshot`] at the last boundary: the builder has no
+/// later segment to fill, so its live tables move into the snapshot and a
+/// waiting matching spare becomes the builder's resident pair instead of
+/// paying one copy.
+#[cfg(feature = "std")]
+pub(crate) fn publish_row_strip_snapshot_move(
+    matcher: &mut MatchGeneratorDriver,
+    share: &crate::common::monitor::Monitor<SharedStripPublish>,
+    upto: u64,
+) {
+    let mut g = share.lock();
+    let spare = g
+        .published
+        .iter()
+        .position(|e| matches!(e, SharedStripEntry::Spare(_)))
+        .map(|i| match g.published.swap_remove(i) {
+            SharedStripEntry::Spare(s) => s,
+            SharedStripEntry::Snapshot(_) => unreachable!(),
+        });
+    drop(g);
+    let snapshot = matcher.row_strip_snapshot_move(upto, spare);
+    let mut g = share.lock();
+    g.published.push(SharedStripEntry::Snapshot(snapshot));
+    drop(g);
+    share.notify_all();
+}
+
 /// Captured LDM fill state for a shared prefix fill: the LDM table after a
 /// sequential fill of `[0, upto)` stopped at a batch-freeze point. Two
 /// builds publish it, the windowed capture band's publisher and the stream
@@ -826,6 +887,37 @@ pub(crate) struct LdmPrefixSnapshot {
     pub(super) ldm: LdmSnapshot,
     /// Absolute stream offset the fill covered (the freeze point).
     pub(crate) upto: u64,
+}
+
+/// Cached dictionary prefix fill for the small-src BtLazy dictionary
+/// frames (see [`MatchGeneratorDriver::adopt_dict_btlazy_fill`]): the
+/// seeding skips the tree capture for those shapes because the tree hash
+/// width is screened over dictionary plus block, so the frame fills the
+/// `[0, keep - HASH_READ)` prefix once per width and caches the tables
+/// here; later frames with the same width adopt the cached fill instead of
+/// re-indexing the dictionary.
+#[cfg(feature = "std")]
+pub(super) struct BtlazyDictFill {
+    /// Tree hash width the prefix was filled with (the screen's 4 or the
+    /// row's searchLength).
+    mls: usize,
+    /// Fill bound (the dictionary length minus [`HASH_READ`]).
+    target: usize,
+    /// The filled DUBT head table and tree ring.
+    table: Vec<u32>,
+    bt: Vec<u32>,
+}
+
+#[cfg(feature = "std")]
+impl BtlazyDictFill {
+    /// Whether this fill covers `(mls, target)` over tables of the given
+    /// geometry.
+    fn covers(&self, mls: usize, target: usize, table_len: usize, bt_len: usize) -> bool {
+        self.mls == mls
+            && self.target == target
+            && self.table.len() == table_len
+            && self.bt.len() == bt_len
+    }
 }
 
 /// Captured post-seed state of a [`MatchGeneratorDriver`] for the
@@ -870,7 +962,10 @@ pub(crate) struct LdmPrefixSnapshot {
 ///   swaps it in.
 /// - `win` beyond `pos`: never read below `pos`; `ext`: `None` after seeding. `slice_size`/`win`
 ///   capacity: the image is only ever restored into the very state it was captured on (the cache
-///   slot rides the state), so allocation identity is preserved by construction.
+///   slot rides the state), so allocation identity is preserved by construction. The content copy
+///   itself is skipped when the live window's `win_gen` still matches the captured token (see
+///   [`MatchGeneratorDriver::win_gen`]), since the pooled dictionary state then still holds the
+///   captured prefix bytes.
 // The bool set mirrors the driver's own sticky-flag family (see its
 // `struct_excessive_bools` note): independent latches with distinct
 // clear points, not one state machine.
@@ -879,6 +974,10 @@ pub(crate) struct LdmPrefixSnapshot {
 pub struct DriverSeedImage {
     /// Seeded window content, `win[..pos]` at capture time.
     win: Vec<u8>,
+    /// The driver's window identity token at capture (see
+    /// [`MatchGeneratorDriver::win_gen`]): a restore skips the content
+    /// copy when the live window still carries this token.
+    win_gen: u64,
     /// The fused head/second/row table (`tables[..]`) with its `second`
     /// split; empty for the opt/btlazy rows (their seeding writes none of
     /// it -- see the type doc).
@@ -886,6 +985,10 @@ pub struct DriverSeedImage {
     second: usize,
     row_heads: Vec<u8>,
     probe: Vec<u32>,
+    /// The driver's gate-probe identity token at capture (see
+    /// [`MatchGeneratorDriver::probe_gen`]): a restore skips the table
+    /// copy when the live table still carries this token.
+    probe_gen: u64,
     /// The opt family's filled tree tables (see the type doc); empty
     /// outside the family or on the lazy-fill skip shapes.
     opt_table: Vec<u32>,
@@ -1570,6 +1673,14 @@ impl MatchGeneratorDriver {
         // ~1x data volume instead of once per block.
         Self {
             win: HugeBuf::with_capacity(2 * MAX_WINDOW + slice_size),
+            win_gen: 0,
+            probe_gen: 0,
+            #[cfg(feature = "std")]
+            dict_btlazy_fill: None,
+            #[cfg(feature = "std")]
+            dict_btlazy_allowed: false,
+            #[cfg(feature = "std")]
+            dict_keep: u64::MAX,
             #[cfg(debug_assertions)]
             win_poison_at: usize::MAX,
             ext: None,
@@ -1659,6 +1770,14 @@ impl MatchGeneratorDriver {
     pub fn new_direct() -> Self {
         Self {
             win: HugeBuf::new(),
+            win_gen: 0,
+            probe_gen: 0,
+            #[cfg(feature = "std")]
+            dict_btlazy_fill: None,
+            #[cfg(feature = "std")]
+            dict_btlazy_allowed: false,
+            #[cfg(feature = "std")]
+            dict_keep: u64::MAX,
             #[cfg(debug_assertions)]
             win_poison_at: usize::MAX,
             ext: None,
@@ -2066,6 +2185,7 @@ impl MatchGeneratorDriver {
                 let need = 2 * params.window + self.slice_size;
                 if self.win.capacity() < need {
                     self.win.reserve(need - self.win.len());
+                    self.win_gen = self.win_gen.wrapping_add(1);
                     // A reallocation moves the walled span; the next
                     // staging re-establishes it.
                     #[cfg(debug_assertions)]
@@ -2086,6 +2206,7 @@ impl MatchGeneratorDriver {
                     // fresh DUBT tables). The one-hugepage slack keeps
                     // same-class re-homes from thrashing.
                     self.win.shrink_capacity_to(need);
+                    self.win_gen = self.win_gen.wrapping_add(1);
                     #[cfg(debug_assertions)]
                     self.win_poison_drop();
                 }
@@ -2428,13 +2549,7 @@ impl MatchGeneratorDriver {
     /// Stock, and the resolved Light keeps the pending row-band verdict
     /// from re-arming on the twin's first matching entry.
     pub(crate) fn consider_balanced_store(&mut self, head: &[u8], level: Level) {
-        let span = head.len().min(BALANCED_STORE_HEAD_SPAN);
-        let store = balanced_store(&head[..span]);
-        let attempts = if store == BalancedStore::Row {
-            RowAttempts::Light
-        } else {
-            RowAttempts::Stock
-        };
+        let (store, attempts) = Self::balanced_verdict(head);
         if store == self.bal_store && attempts == self.row_attempts {
             return;
         }
@@ -2450,6 +2565,159 @@ impl MatchGeneratorDriver {
         self.strategy_phase_reset();
         #[cfg(feature = "cfg_dump")]
         self.cfg_flip("balanced_store");
+    }
+
+    /// The head sample's storage verdict and its attempt budget: the plain
+    /// `Row` class takes the Light budget, every other class Stock.
+    fn balanced_verdict(head: &[u8]) -> (BalancedStore, RowAttempts) {
+        let span = head.len().min(BALANCED_STORE_HEAD_SPAN);
+        let store = balanced_store(&head[..span]);
+        let attempts = if store == BalancedStore::Row {
+            RowAttempts::Light
+        } else {
+            RowAttempts::Stock
+        };
+        (store, attempts)
+    }
+
+    /// Reset a state for a frame whose storage verdict the frame head
+    /// already resolved (see [`Self::balanced_verdict`]): applying the final
+    /// geometry directly keeps the row family's resident tables across
+    /// frames instead of rebuilding the chain default and the row twin in
+    /// two resizes. The job's strip table half clears or adopts before any
+    /// read (see [`DeferredStrip`]), so the kept tables carry no residue.
+    pub(crate) fn reset_balanced(&mut self, level: Level, head: &[u8]) {
+        let verdict = Self::balanced_verdict(head);
+        self.reset_frame(level, Some(verdict));
+    }
+
+    /// The frame reset shared by `reset` and `reset_balanced`; `verdict`
+    /// pre-resolves the balanced-row storage and attempt budget.
+    fn reset_frame(&mut self, level: Level, verdict: Option<(BalancedStore, RowAttempts)>) {
+        // Teardown of the ended frame's window first: `apply_level`'s
+        // capacity policy (grow, and the level-down shrink) runs against
+        // an empty buffer, so a shrink never copies the dead prefix.
+        self.ext = None;
+        self.win.clear();
+        self.win_gen = self.win_gen.wrapping_add(1);
+        #[cfg(feature = "std")]
+        {
+            self.dict_btlazy_fill = None;
+            self.dict_btlazy_allowed = false;
+            self.dict_keep = u64::MAX;
+        }
+        // The cleared backing's wall span is stale; the frame's first
+        // staging re-establishes it.
+        #[cfg(debug_assertions)]
+        self.win_poison_drop();
+        // Every frame starts at the small-src row default (R8's swap): the
+        // head verdict is per-frame state, resolved at the first matching
+        // entry (see `resolve_small_src_row`).
+        self.small_src_row = SmallSrcRow::Btlazy;
+        self.dict_frame = false;
+        // Every frame starts at the stock deep-row effort: the verdict is
+        // per-frame state, resolved at the first matching entry.
+        self.deep_effort = DeepEffort::Stock;
+        let (bal_store, row_attempts) = match verdict {
+            Some(v) => v,
+            // The stock default: a frame without a head sample never
+            // resolves the storage verdict and cannot inherit another
+            // frame's row parse.
+            None => (BalancedStore::Chain, RowAttempts::Stock),
+        };
+        self.row_attempts = row_attempts;
+        self.bal_store = bal_store;
+        // Every frame starts at the stock domain class (see [`BtDomain`]);
+        // the verdict is per-frame state, resolved at the first matching
+        // entry like the small-src and attempts verdicts.
+        self.bt_domain = BtDomain::Far;
+        self.opt_strip_fill = OptStripFill::Ring;
+        self.dict_prefix = false;
+        self.opt_strip_top = 0;
+        self.opt_strip_base = 0;
+        self.apply_level(level);
+        if verdict.is_some() {
+            // The head sample already resolved the storage verdict: the
+            // pending re-resolution would sample a job's strip bytes below
+            // its start (see `consider_balanced_store`).
+            self.row_attempts_pending = None;
+        }
+        // Stale opt-table entries from previous frames decode below the
+        // window floor once the origin advances past them (read before the
+        // cursor zeroes below); the u32 tables need no reset. The DUBT
+        // finder carries no origin either, but its clear is deferred to
+        // the first searching block (`dubt_stale`): frame positions
+        // restart at zero and old absolute positions would alias the new
+        // window, while RLE/raw-only frames never read the tables at all.
+        // The deferred clear covers the heads only — the ring is
+        // unreachable residue once the heads are zeroed (see the BtLazy
+        // arm's provenance note).
+        self.opt_origin += self.pos + 1;
+        // Stash the chain heads' write high-water before the cursor zeroes
+        // (see `strip_mark`): the next strip prefill advances `head_origin`
+        // past it.
+        self.strip_mark = self.strip_mark.max(self.pos);
+        // A rolled chain epoch leaves the origin at a negated floor of the
+        // ended frame, and fresh frame positions would resolve below it.
+        // That regime only arises past the roll bar — where the residue is
+        // beyond every reach anyway — so the epoch restarts outright;
+        // un-rolled origins keep the don't-clear residue semantics
+        // bit-exact.
+        if matches!(self.params.strategy, Strategy::Chain(_)) && (self.head_origin as i64) < 0 {
+            clear_table(self.tables.heads_mut());
+            self.head_origin = 0;
+        }
+        self.win_base = 0;
+        self.pos = 0;
+        self.block_end = 0;
+        self.anchor = 0;
+        self.block_start = 0;
+        // Frame positions restart at zero; the fast/dfast tables' residue
+        // stays in the documented don't-clear semantics, re-read against
+        // the fresh frame's unshifted coordinates.
+        self.fast_shift = 0;
+        self.strategy_phase_reset();
+        self.miss_count = 0;
+        self.covered_fill = CoveredFill::Dense;
+        self.scan_density = ScanDensity::Plain;
+        self.ramp = RampGate::OFF;
+        // Matches the decoder's per-frame offset_hist reset.
+        self.rep = [1, 4, 8];
+        self.rep_pending = 0;
+        // The repcode-probe verdict is per-frame evidence (see
+        // `btlazy::RepProbes`): a pooled driver must not carry a dead
+        // verdict into a frame whose head may be repcode-live.
+        self.rep_probes = RepProbes::Full;
+        self.lit_lens = DEFAULT_LIT_LENS;
+        self.seed_offset = 0;
+        self.seed_hits = 0;
+        self.seed_budget = 0;
+        // The opt parser re-seeds its statistics and re-fills its tree.
+        self.next_update = 0;
+        self.gap_start = u64::MAX;
+        self.gate_hold = false;
+        if let Some(ldm) = &mut self.ldm {
+            ldm.restart(0);
+        }
+        self.ldm_deferred = false;
+        // The gate's repeat probe is history, not capacity: a pooled state
+        // starts each frame as a fresh one (see `seed_gate_probe`).
+        if !self.probe.is_empty() {
+            self.probe.fill(0);
+            self.probe_gen = self.probe_gen.wrapping_add(1);
+        }
+        self.ldm_seqs.clear();
+        self.ldm_feed = None;
+        self.ldm_quiet = 0;
+        self.ldm_dead = false;
+        self.ldm_canary = 0;
+        self.ldm_checked = false;
+        self.strip_parse = false;
+        // A pending job strip dies with the frame: its bytes' owner is gone.
+        self.deferred_strip = None;
+        self.dict_row = false;
+        self.chain_filled = u64::MAX;
+        self.opt_state.reset();
     }
 
     /// Point the window at caller-owned memory: `data` holds the bytes at
@@ -2513,9 +2781,19 @@ impl MatchGeneratorDriver {
         }
         let dict_len = content.len() as u64;
         let keep = content.len().min(self.params.window);
+        #[cfg(feature = "std")]
+        {
+            // A load always ends any cached tree fill: the tables' prefix
+            // content is the previous dictionary's until the frame's own
+            // fill runs.
+            self.dict_btlazy_fill = None;
+            self.dict_btlazy_allowed = false;
+            self.dict_keep = keep as u64;
+        }
         let content = &content[content.len() - keep..];
         self.win.clear();
         self.win.extend_from_slice(content);
+        self.win_gen = self.win_gen.wrapping_add(1);
         // Borrowed window: no staging happens while ext is set, and the
         // re-extension above moved the walled span.
         #[cfg(debug_assertions)]
@@ -2880,6 +3158,9 @@ impl MatchGeneratorDriver {
         #[cfg(feature = "job_trace")]
         let trace_clear = std::time::Instant::now();
         clear_table(self.tables.heads_mut());
+        // A kept row table (`reset_balanced`) carries its previous head bytes
+        // into the shared-abort fallback that skips `fill_window_grid`'s clear.
+        self.row_heads.fill(0);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_clear(trace_clear);
         // SAFETY: the job view outlives the job (the `adopt_window`
@@ -2947,7 +3228,58 @@ impl MatchGeneratorDriver {
             return;
         }
         let last = data.len() - HASH_READ;
-        self.row_grid_fill(data, base, from, last);
+        self.row_grid_fill_shared(data, base, from, last);
+    }
+
+    /// [`Self::row_grid_fill`] at the shared builder's grid spacing.
+    #[cfg(feature = "std")]
+    fn row_grid_fill_shared(&mut self, data: &[u8], base: u64, from: u64, last: usize) {
+        let idx = (from as usize)
+            .saturating_sub(HASH_READ)
+            .div_ceil(SHARED_PREFILL_STRIDE)
+            * SHARED_PREFILL_STRIDE;
+        let hash_log = self.params.hash_log;
+        let width = ChainHashWidth::of(self.dict_row);
+        let tables = RowHandle::at(
+            self.tables.buf_mut().as_mut_ptr(),
+            self.row_heads.as_mut_ptr(),
+            self.row_heads.len(),
+        );
+        let Strategy::Row(row_log) = self.params.strategy else {
+            unreachable!();
+        };
+        match row_log {
+            4 => row_fill_grid::<4>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                SHARED_PREFILL_STRIDE,
+                base,
+            ),
+            5 => row_fill_grid::<5>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                SHARED_PREFILL_STRIDE,
+                base,
+            ),
+            _ => row_fill_grid::<6>(
+                tables,
+                data,
+                hash_log,
+                width,
+                idx,
+                last,
+                SHARED_PREFILL_STRIDE,
+                base,
+            ),
+        }
     }
 
     /// The shared strip's build capture: the row family's whole entry
@@ -2976,6 +3308,35 @@ impl MatchGeneratorDriver {
             },
         };
         RowSharedStrip { tables, upto }
+    }
+
+    /// [`Self::row_strip_snapshot`] for the last boundary: the builder's
+    /// live pair moves into the returned snapshot and a matching spare
+    /// becomes the builder's resident pair; a spare of another geometry
+    /// falls back to the copy form.
+    #[cfg(feature = "std")]
+    pub(crate) fn row_strip_snapshot_move(
+        &mut self,
+        upto: u64,
+        spare: Option<RowStripTables>,
+    ) -> RowSharedStrip {
+        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        match spare.filter(|s| {
+            s.tables.len() == self.tables.len() && s.row_heads.len() == self.row_heads.len()
+        }) {
+            Some(spare) => {
+                let old_tables = core::mem::replace(&mut self.tables, spare.tables);
+                let old_heads = core::mem::replace(&mut self.row_heads, spare.row_heads);
+                RowSharedStrip {
+                    tables: RowStripTables {
+                        tables: old_tables,
+                        row_heads: old_heads,
+                    },
+                    upto,
+                }
+            },
+            None => self.row_strip_snapshot(upto, None),
+        }
     }
 
     /// Arm one shared-strip adopter: the table-independent half runs now (the
@@ -3228,6 +3589,7 @@ impl MatchGeneratorDriver {
     /// earlier jobs sampled, so the gate's verdicts (and the frame bytes)
     /// depended on which worker ran which job.
     fn seed_gate_probe(&mut self, data: &[u8], uniform: bool) {
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         if self.probe.is_empty() {
             if data.len() < GATE_MIN_BLOCK {
                 return;
@@ -4046,7 +4408,11 @@ impl MatchGeneratorDriver {
                 // only reach a row has — a strided dict fill would leave
                 // two thirds of it unreachable).
                 let stride = if grid == FillGrid::Strip {
-                    PREFILL_STRIDE
+                    if fill == StripFill::Snapshot {
+                        SHARED_PREFILL_STRIDE
+                    } else {
+                        PREFILL_STRIDE
+                    }
                 } else {
                     1
                 };
@@ -4143,6 +4509,25 @@ impl MatchGeneratorDriver {
         self.small_wide = None;
         self.small_wide_key = (0, 0);
         self.opt_state = OptState::new();
+        // The small-src BtLazy skip shape (see `dict_tree_filled`) builds
+        // and caches its dictionary prefix fill inside the first frame (the
+        // width is screened over dictionary plus block); every other shape
+        // restores its tree from the image.
+        self.dict_btlazy_fill = None;
+        self.dict_btlazy_allowed =
+            matches!(self.params.strategy, Strategy::BtLazy(_)) && !self.dict_tree_filled();
+    }
+
+    /// Test gate for the small-src BtLazy dictionary fill cache: the tree
+    /// hash width of the cached prefix fill, `None` when nothing is cached
+    /// or the state may not adopt one.
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) fn dict_btlazy_fill_mls(&self) -> Option<usize> {
+        if self.dict_btlazy_allowed {
+            self.dict_btlazy_fill.as_ref().map(|v| v.mls)
+        } else {
+            None
+        }
     }
 
     /// Whether the eager dictionary tree fill applies to this seeded
@@ -4254,10 +4639,12 @@ impl MatchGeneratorDriver {
         let filled = self.dict_tree_filled();
         DriverSeedImage {
             win: self.win.to_vec(),
+            win_gen: self.win_gen,
             tables: self.tables.buf().to_vec(),
             second: self.tables.head_len(),
             row_heads: self.row_heads.clone(),
             probe: self.probe.clone(),
+            probe_gen: self.probe_gen,
             // The skip shapes capture no tree bytes: their live content is
             // pooled residue the frame retires (R57 semantics), so an
             // image-sized copy per restore would be pure waste.
@@ -4421,11 +4808,18 @@ impl MatchGeneratorDriver {
             } else {
                 image.opt_origin
             };
-        // Buffers: length-checked in-place copies. A same-key hit on the
-        // capturing state always matches lengths; the reallocation branch
-        // is the never-taken safety net.
-        self.win.clear();
-        self.win.extend_from_slice(&image.win);
+        // Window content: the live buffer already holds the image's bytes
+        // whenever nothing rewrote or moved the window since the capture
+        // (`win_gen` match), so only its length is restored; any other
+        // state takes the captured copy. Both leave `win[..pos]` equal to
+        // the image's prefix.
+        if self.win_gen == image.win_gen && self.win.len() >= image.win.len() {
+            self.win.truncate(image.win.len());
+        } else {
+            self.win.clear();
+            self.win.extend_from_slice(&image.win);
+            self.win_gen = image.win_gen;
+        }
         #[cfg(debug_assertions)]
         self.win_poison_drop();
         self.tables.restore(&image.tables, image.second);
@@ -4434,10 +4828,15 @@ impl MatchGeneratorDriver {
         } else {
             self.row_heads.clone_from(&image.row_heads);
         }
-        if self.probe.len() == image.probe.len() {
+        if self.probe_gen == image.probe_gen && self.probe.len() == image.probe.len() {
+            // The live table still carries the captured content (no gate
+            // pass rewrote it since the capture): nothing to copy.
+        } else if self.probe.len() == image.probe.len() {
             self.probe.copy_from_slice(&image.probe);
+            self.probe_gen = image.probe_gen;
         } else {
             self.probe.clone_from(&image.probe);
+            self.probe_gen = image.probe_gen;
         }
         // Tree families: a filled image overwrites the tables wholesale
         // (length-checked in-place copies; a same-key hit on the capturing
@@ -4552,6 +4951,17 @@ impl MatchGeneratorDriver {
         self.ramp = image.ramp;
         self.chain_filled = image.chain_filled;
         self.opt_state = image.opt_state.clone();
+        // The image's seeded position is the dictionary length; the small-src
+        // BtLazy skip shape rebuilds and reuses its cached tree fill (see
+        // `adopt_dict_btlazy_fill`), every other shape either carries its
+        // tree in the image or retires the live residue.
+        let btlazy_skip =
+            matches!(image.params.strategy, Strategy::BtLazy(_)) && image.dubt_table.is_empty();
+        self.dict_btlazy_allowed = btlazy_skip;
+        self.dict_keep = image.pos;
+        if !btlazy_skip {
+            self.dict_btlazy_fill = None;
+        }
         // Canonical fresh forms for the deliberately-uncaptured fields
         // (see [`DriverSeedImage`]'s doc).
         self.ext = None;
@@ -4634,6 +5044,7 @@ impl Matcher for MatchGeneratorDriver {
             self.tables.second_mut().fill(0);
         }
         self.probe.clear();
+        self.probe_gen = self.probe_gen.wrapping_add(1);
     }
 
     fn consider_balanced_store(&mut self, head: &[u8], level: Level) {
@@ -4706,116 +5117,7 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     fn reset(&mut self, level: Level) {
-        // Teardown of the ended frame's window first: `apply_level`'s
-        // capacity policy (grow, and the level-down shrink) runs against
-        // an empty buffer, so a shrink never copies the dead prefix.
-        self.ext = None;
-        self.win.clear();
-        // The cleared backing's wall span is stale; the frame's first
-        // staging re-establishes it.
-        #[cfg(debug_assertions)]
-        self.win_poison_drop();
-        // Every frame starts at the small-src row default (R8's swap): the
-        // head verdict is per-frame state, resolved at the first matching
-        // entry (see `resolve_small_src_row`).
-        self.small_src_row = SmallSrcRow::Btlazy;
-        // Every frame starts at the stock attempts: the verdict is
-        // per-frame state, resolved at the first matching entry.
-        self.row_attempts = RowAttempts::Stock;
-        self.dict_frame = false;
-        // Every frame starts at the stock deep-row effort: the verdict is
-        // per-frame state, resolved at the first matching entry.
-        self.deep_effort = DeepEffort::Stock;
-        // Every frame starts at the stock chain storage: the verdict is
-        // per-frame state, resolved by the frame-continuous entry points
-        // (see `consider_balanced_store`). MT jobs and entries without a
-        // head sample never resolve one, so they cannot inherit another
-        // frame's row parse.
-        self.bal_store = BalancedStore::Chain;
-        // Every frame starts at the stock domain class (see [`BtDomain`]);
-        // the verdict is per-frame state, resolved at the first matching
-        // entry like the small-src and attempts verdicts.
-        self.bt_domain = BtDomain::Far;
-        self.opt_strip_fill = OptStripFill::Ring;
-        self.dict_prefix = false;
-        self.opt_strip_top = 0;
-        self.opt_strip_base = 0;
-        self.apply_level(level);
-        // Stale opt-table entries from previous frames decode below the
-        // window floor once the origin advances past them (read before the
-        // cursor zeroes below); the u32 tables need no reset. The DUBT
-        // finder carries no origin either, but its clear is deferred to
-        // the first searching block (`dubt_stale`): frame positions
-        // restart at zero and old absolute positions would alias the new
-        // window, while RLE/raw-only frames never read the tables at all.
-        // The deferred clear covers the heads only — the ring is
-        // unreachable residue once the heads are zeroed (see the BtLazy
-        // arm's provenance note).
-        self.opt_origin += self.pos + 1;
-        // Stash the chain heads' write high-water before the cursor zeroes
-        // (see `strip_mark`): the next strip prefill advances `head_origin`
-        // past it.
-        self.strip_mark = self.strip_mark.max(self.pos);
-        // A rolled chain epoch leaves the origin at a negated floor of the
-        // ended frame, and fresh frame positions would resolve below it.
-        // That regime only arises past the roll bar — where the residue is
-        // beyond every reach anyway — so the epoch restarts outright;
-        // un-rolled origins keep the don't-clear residue semantics
-        // bit-exact.
-        if matches!(self.params.strategy, Strategy::Chain(_)) && (self.head_origin as i64) < 0 {
-            clear_table(self.tables.heads_mut());
-            self.head_origin = 0;
-        }
-        self.win_base = 0;
-        self.pos = 0;
-        self.block_end = 0;
-        self.anchor = 0;
-        self.block_start = 0;
-        // Frame positions restart at zero; the fast/dfast tables' residue
-        // stays in the documented don't-clear semantics, re-read against
-        // the fresh frame's unshifted coordinates.
-        self.fast_shift = 0;
-        self.strategy_phase_reset();
-        self.miss_count = 0;
-        self.covered_fill = CoveredFill::Dense;
-        self.scan_density = ScanDensity::Plain;
-        self.ramp = RampGate::OFF;
-        // Matches the decoder's per-frame offset_hist reset.
-        self.rep = [1, 4, 8];
-        self.rep_pending = 0;
-        // The repcode-probe verdict is per-frame evidence (see
-        // `btlazy::RepProbes`): a pooled driver must not carry a dead
-        // verdict into a frame whose head may be repcode-live.
-        self.rep_probes = RepProbes::Full;
-        self.lit_lens = DEFAULT_LIT_LENS;
-        self.seed_offset = 0;
-        self.seed_hits = 0;
-        self.seed_budget = 0;
-        // The opt parser re-seeds its statistics and re-fills its tree.
-        self.next_update = 0;
-        self.gap_start = u64::MAX;
-        self.gate_hold = false;
-        if let Some(ldm) = &mut self.ldm {
-            ldm.restart(0);
-        }
-        self.ldm_deferred = false;
-        // The gate's repeat probe is history, not capacity: a pooled state
-        // starts each frame as a fresh one (see `seed_gate_probe`).
-        if !self.probe.is_empty() {
-            self.probe.fill(0);
-        }
-        self.ldm_seqs.clear();
-        self.ldm_feed = None;
-        self.ldm_quiet = 0;
-        self.ldm_dead = false;
-        self.ldm_canary = 0;
-        self.ldm_checked = false;
-        self.strip_parse = false;
-        // A pending job strip dies with the frame: its bytes' owner is gone.
-        self.deferred_strip = None;
-        self.dict_row = false;
-        self.chain_filled = u64::MAX;
-        self.opt_state.reset();
+        self.reset_frame(level, None);
     }
 
     fn window_size(&self) -> u64 {
@@ -4883,6 +5185,7 @@ impl Matcher for MatchGeneratorDriver {
             }
             self.win.copy_within(drop.., 0);
             self.win.truncate(keep);
+            self.win_gen = self.win_gen.wrapping_add(1);
             self.win_base += drop as u64;
         }
         let old = self.win.len();
@@ -5000,6 +5303,7 @@ impl Matcher for MatchGeneratorDriver {
         if self.probe.is_empty() {
             self.probe.resize(1 << GATE_PROBE_LOG, 0);
         }
+        self.probe_gen = self.probe_gen.wrapping_add(1);
         let probe = &mut self.probe;
         // Strided repeat probe: a hit means a colliding 47-bit content hash
         // exists somewhere in the history sampled so far — near-certainly
@@ -5587,8 +5891,12 @@ impl MatchGeneratorDriver {
                 // positions no this-frame link can ever name (see
                 // `dubt.rs`'s provenance note).
                 if self.dubt_stale {
-                    self.dubt_table.fill(0);
-                    self.dubt_stale = false;
+                    #[cfg(feature = "std")]
+                    self.adopt_dict_btlazy_fill(knobs);
+                    if self.dubt_stale {
+                        self.dubt_table.fill(0);
+                        self.dubt_stale = false;
+                    }
                 }
                 let step = self.bt_lazy_step();
                 self.ldm_alphabet_gate();
@@ -6228,8 +6536,7 @@ mod row_strip_spare_tests {
 
     fn stock_tables(frame: &[u8], cut: usize, head: &[u8]) -> (Vec<u32>, Vec<u8>) {
         let mut stock = row_driver(head);
-        stock.prefill_job_strip(&frame[..cut], 0);
-        stock.flush_deferred_strip();
+        stock.row_grid_fill_shared(&frame[..cut], 0, 0, cut - HASH_READ);
         (stock.tables.buf().to_vec(), stock.row_heads)
     }
 
@@ -6277,5 +6584,84 @@ mod row_strip_spare_tests {
             "reused spare mapping"
         );
         assert_eq!(snap2.tables.row_heads, stock_heads2, "reused spare heads");
+    }
+
+    #[test]
+    fn row_strip_snapshot_move_swaps_the_live_and_spare_pairs() {
+        let data = wide_frame(1 << 20);
+        let head = data[..8192].to_vec();
+        let cut = 512 * 1024usize;
+        let mut builder = row_driver(&head);
+        builder.fill_row_strip_shared_build(&data[..cut], 0);
+        let live_ptr = builder.tables.buf().as_ptr();
+
+        let mut donor = row_driver(&head);
+        donor.tables.buf_mut()[3] = 0xdead_beef;
+        donor.row_heads[5] = 9;
+        let spare_ptr = donor.tables.buf().as_ptr();
+        let spare = RowStripTables {
+            tables: donor.tables,
+            row_heads: donor.row_heads,
+        };
+
+        let snap = builder.row_strip_snapshot_move(cut as u64, Some(spare));
+        let (stock_tables, stock_heads) = stock_tables(&data, cut, &head);
+        assert_eq!(snap.tables.tables.buf(), &stock_tables[..], "moved tables");
+        assert_eq!(snap.tables.row_heads, stock_heads, "moved heads");
+        assert_eq!(
+            snap.tables.tables.buf().as_ptr(),
+            live_ptr,
+            "snapshot owns live"
+        );
+        assert_eq!(
+            builder.tables.buf().as_ptr(),
+            spare_ptr,
+            "builder owns spare"
+        );
+        assert_eq!(builder.tables.buf()[3], 0xdead_beef, "spare content kept");
+        assert_eq!(builder.row_heads[5], 9, "spare heads kept");
+    }
+
+    /// The shared-strip abort fallback clears the kept row table and cycling
+    /// heads before its own grid fill: a reset state carries the previous
+    /// frame's pair into `arm_job_strip_shared`, which skips
+    /// `fill_window_grid`'s clear. The fallback must land the fresh driver's
+    /// stock fill byte for byte.
+    #[test]
+    fn shared_abort_fallback_clears_stale_row_tables_and_heads() {
+        let data = wide_frame(1 << 20);
+        let head = data[..8192].to_vec();
+        let cut = 512 * 1024usize;
+        let mut d = row_driver(&head);
+        d.fill_row_strip_shared_build(&data, 0);
+        assert!(
+            d.row_heads.iter().any(|&h| h != 0),
+            "the fixture must leave cycling heads behind"
+        );
+        d.reset_balanced(Level::Balanced, &head);
+        assert!(
+            d.row_heads.iter().any(|&h| h != 0),
+            "reset_balanced keeps the previous frame's heads"
+        );
+        let share = crate::common::monitor::Monitor::new(SharedStripPublish {
+            published: Vec::new(),
+            demanded: false,
+            aborted: true,
+            finished: 0,
+            adopters: 1,
+        });
+        let poison: PoisonSlot = std::sync::Mutex::new(None);
+        d.arm_job_strip_shared(&data[..cut], 0, SharedRowStripGate {
+            share: &share,
+            poison: &poison,
+        });
+        d.flush_deferred_strip();
+
+        let mut fresh = row_driver(&head);
+        fresh.prefill_job_strip(&data[..cut], 0);
+        fresh.flush_deferred_strip();
+        assert_eq!(d.tables.buf(), fresh.tables.buf(), "abort fallback tables");
+        assert_eq!(d.row_heads, fresh.row_heads, "abort fallback heads");
+        assert_eq!(d.seed_offset, fresh.seed_offset, "abort fallback seed");
     }
 }

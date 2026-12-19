@@ -1,12 +1,12 @@
 ---
 id: mt-shared-strip-cost
-description: "Shared row strip: prefix snapshots and owned snapshot transfer landed; fill serialization is the residue"
+description: "Shared row strip: resident row tables, spare reuse, last-boundary move and stride-4 grid landed; serial fill is the residue"
 status: open
 priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-17T00:15:00Z
+updated_at: 2026-12-17T09:18:22.532186871Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -88,3 +88,12 @@ Residue: the build's 9.78M random row inserts (about 18 ms in the 22 to 25 ms `r
 ## R153 lane 6: row-order transpose and staging fills refused
 
 Recorded 2026-12-17. The row-order transpose (6/7/8-bit row-high buckets per 4 MiB segment, local counting sort, row-major last-16 ring writes) matched the stock tables and heads but cost more than the random stores: `jsonreal` probe fill 31.87 to 38.37 ms against 19.21, `text` 34.32 to 34.90 against 26.27, with 5.3 ms hash/count/prefix, 8.2 scatter and 19.6 bucket processing on `jsonreal`. A chunked hash-then-insert fill won the single-thread probe (17.23 against 19.70 ms on `jsonreal`; full scratch 16.23) but regressed the real `jsonreal.balanced.mt8` wall in three same-process toggled sessions (+3.1 to +4.6 percent; `text` +1.8, -9.6, -2.9) with byte-identical frames and balanced w8 dump. Head-line prefetch and block-size rewrites (block 32/64/128/256, `prefetchw`) moved only standalone probes; the real paired A/B is flat at block 64 and -7.5 percent paired at block 32 on `jsonreal`. Adopter spare pre-donation and cached snapshot clear are flat (publish 11.3 against 12.0 ms under load; same-process encode +1.1 percent on `jsonreal`, +0.6 on `text`). Baseline timing puts `text`'s wall at job zero's cold parse 41.2 to 44.5 ms with build ending 23.3 to 23.9 and adopters done by 25; `jsonreal`'s wall at job seven 50.5 to 51.0 ms after build end 24.9 to 25.1 and a 25 ms parse; quiet fill 17.4 to 18.9 ms plus seven 8 MiB copies 5.7 to 7.1 ms. No code lands; the record is in `docs/src/dev/negative/mt-stream.md`, 'The shared row strip's row-order transpose and staging fills (R153 lane 6)'. Reopen: a fill grouping row writes without the staged passes or extra hash pass, priced on the in-process encode toggle; a table working-set cut for job zero or the adopter tables; or a pull-copy/schedule form cutting the build-plus-late-adopter chain while byte-identical.
+## R154 lane M landing: resident row tables, spare reuse, last-boundary move and stride-4 grid
+
+Recorded 2026-12-17. The build's per-frame fixed costs were the chain-default reset detour, the boundary-one snapshot allocation, the snapshot copies and the grid inserts. `MatchGeneratorDriver::reset_balanced` resolves the frame head's balanced-store verdict before `apply_level`, and `prepare_job_state` passes it through `reset_slice_state_mode_bal`; `take_pooled_slice_state_unreset` and `take_slice_state_unreset` skip the chain-default pre-reset in `run_job` and the shared builder, so a pooled bulk-MT or stream-MT job state on a repeated row geometry keeps its packed row table and cycling heads across frames. `SHARED_ROW_SPARE` keeps the calling thread's unused snapshot spare across frames; `publish_row_strip_snapshot_move` and `row_strip_snapshot_move` move the live builder pair into the last prefix snapshot and swap in a matching spare; `SHARED_PREFILL_STRIDE = 4` and `row_grid_fill_shared` cut the 28 MiB union's grid inserts from 9.78M to 7.34M. `flush_own_strip` clears the kept head bytes for the abort fallback.
+
+Strace over four jsonreal encodes reads the 8 MiB hugepage mappings 40 to 10 and the 12 MiB mappings 36 to 0. `perf` over 20 jobdecomp iterations before the stride cut reads total cycles 22.86G to 20.90G and `clear_highpages_kasan_tagged` 1.94 to below 0.7 percent. Alternating `jobdecomp --level balanced --workers 8 --modes bulk-mt --iters 3` per-frame `row build` spans read text 23.0 to 15.9 ms, jsonreal 22.1 to 16.8 and textreal 23.4 to 17.2.
+
+Locked six-pair position-balanced A/B (`matrix --mode enc-mt --mt-grid --mt-workers 8 --workers 999 --parallel 1 --budget-ms 1000`): text.balanced.mt8 827.7 to 879.5 MiB/s (pair median +6.03 percent), jsonreal 667.5 to 761.0 (+14.24), textreal 231.8 to 239.7 (+3.68); controls text.fast.mt8 -0.13 paired and json.balanced.mt8 -0.42 paired. The 98-frame bulk w8 dump moves exactly jsonreal l9 2,835,507 to 2,842,022 B (+0.230 percent) and textreal l9 10,411,288 to 10,433,940 B (+0.218 percent); the 98-frame ST dump, the 28-frame stream l9 w4 and w8 dumps and the 120-cell core ratio sweep diff empty. Suites green at 660 debug, 655 release, 347 no-default-features and 660 paranoid.
+
+Residue: the serial 7.34M grid inserts (about 12 to 13 ms) and the six 8 MiB snapshot copies plus the last-boundary move (about 4 ms under concurrent parses). The parallel fill and row-order transpose stay refused; the stride-4 grid is a settled +0.230 and +0.218 percent size cost on the two armed real-axis frames for the wall gain.

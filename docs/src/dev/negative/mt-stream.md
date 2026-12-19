@@ -1636,3 +1636,32 @@ Same-binary latch A/B on `zstdx-bench memat --file bench/big/dll400.raw` (two ru
 The retired-arm peak drops 75 to 135 MiB, the base in-place arm moves 1 percent or is unchanged, and the latch arm is flat. The wall does not hold: the same-binary latch on `matrix --mode enc-feed --file bench/big/dll400.raw --budget-ms 100 --parallel 1 --shape zeros` (five position-alternating rounds per cell, our MiB/s medians and spreads) reads l1 w16 2307 (2235 to 2348) base against 2382 (2343 to 2422) latch, l1 w8 2103 (1788 to 2198) against 2010 (1980 to 2043), l3 w8 1880 (1856 to 1929) against 1800 (1767 to 1836), and l3 w16 a bimodal base (1437 to 2175) against 2168 to 2403 latch. The w8 field cells regress 4.4 and 4.3 percent, beyond the same-binary noise, while the w16 cells are flat to faster. The W2 profile control on the no-hint `prof enc-stream 1 2 bench/big/dll400.raw 16` cell reads 1396 MiB/s base against 1220 latch, so the wider variant's no-hint narrow-overlap cells regress too.
 
 **Verdict: refused, no code lands.** The live input interval and the fixed Growing schedule leave no dead input for a sliding or ring store to drop, the store-cap and sliding latches raise or fail to bound the resident set, and the only form that cuts the peak substantially trades the pump wait for 4 to 5 percent wall on the w8 field cells plus a no-hint profile regression. Patches and binaries: `/root/programs/fork/zstdx-targets/r154-b/wait-recycle.patch` (W1), `wait-recycle-w2.patch` (W2), `wait-recycle-latch.patch` (same-binary latch), `zstdx-bench-{base,wait,wait2,latch}`, and the logs under `out/`. Reopening needs a form that bounds the resident set without a pump wait or a released-page re-fault, on the byte gates and the w8 wall bar.
+
+## The opt rows' MT strip profile fold keeps the fill's cycles flat (R154 lane T)
+
+Recorded 2026-12-17 (R154 lane T). The opt and ultra rows keep the runtime profile body on MT job strips because the compile-time profile bodies fold `strip_top` and `strip_base` to zero, which removes the strip crossing arm and the far admission floor. R153's const profiles cut the single-threaded deep cells by about 3 percent of wall, so this lane built strip variants that keep the same folded geometry (`table_log`, `bt_log`, ring positions, `mls`, `min_match`, `sufficient_len`, search and insert budgets, hash3 log) while passing the strip bounds through at runtime.
+
+**Baseline decomposition.** `jobdecomp` on the `job_trace` build over `bench/big/dll100.raw` at workers 8, stream-mt, one iteration: level 17 runs 16 jobs over 15 strip fills of 120 MiB, with strip fill at 39.2 percent of summed job time against parse plus emit 56.6 percent; level 19 reads strip fill 58.9 percent against parse plus emit 39.9. The trace build's per-compare atomics stretch the opt fills, so the shares are upper bounds; the fill volume and job count are exact.
+
+**Byte identity.** `emitframe --workers 8` on `bench/big/dll32.raw` matches the baseline binary byte for byte at levels 17 and 19, bulk and open stream: 3,892,441 and 4,607,365 B at level 17, 3,741,024 and 4,434,414 B at level 19. The profile fold and the runtime body leave the same tables and cursor after the strip crossing.
+
+**Measurements.** `perf stat -e instructions,cycles` over `prof enc-stream-read` on `bench/big/dll100.raw` and `bench/big/dll400.raw`, owned source, position-balanced alternating pairs under the exclusive lock. The 3-pair block uses two iterations per invocation; the 2-pair block uses one.
+
+<!-- prettier-ignore -->
+| cell | base time | cand time | time ratio, base over cand | instructions ratio | cycles ratio |
+|---|---:|---:|---:|---:|---:|
+| dll100 l17 w8, 3 pairs | 4.842 s | 4.848 s | 1.018 | 0.946 | 0.995 |
+| dll100 l19 w8, 3 pairs | 9.551 s | 9.869 s | 0.974 | 0.975 | 1.040 |
+| dll100 l17 w16, 3 pairs | 3.841 s | 3.800 s | 1.008 | 0.947 | 0.988 |
+| dll100 l19 w16, 3 pairs | 8.308 s | 8.250 s | 1.016 | 0.975 | 0.992 |
+| dll100 l13 w16, control | 2.535 s | 2.549 s | 0.994 | 1.002 | 0.999 |
+| dll100 l17 w8, 2 pairs | 2.347 s | 2.412 s | 0.979 | 0.946 | 1.009 |
+| dll100 l19 w8, 2 pairs | 5.041 s | 4.931 s | 1.022 | 0.974 | 0.990 |
+| dll100 l19 w16 pledged, 2 pairs | 4.143 s | 4.104 s | 1.010 | 0.969 | 0.997 |
+| dll400 l19 w16, 2 pairs | 11.301 s | 11.132 s | 1.015 | 0.974 | 0.996 |
+
+The instructions fall 2.5 to 5.4 percent on the armed cells and the level-13 control stays flat at 1.002 and 0.999. Cycles stay inside a -1.2 to +4.0 percent band that follows the host noise, and every target cell sits under the 2 percent wall bar: level 19 reads 1.016 at w16 and 0.974 to 1.022 at w8 across the two sessions, the pledged bulk-equivalent cell reads 1.010, dll400 level 19 w16 reads 1.015, and level 17 reads 0.979 to 1.018. The 2-pair level-17 wall pair spread is 0.859 to 1.099 under co-tenant load, so timing resolution cannot separate a 1 percent wall delta here.
+
+**Why cycles do not follow.** The opt strip fill and parse are latency-bound on two dependent load lines per descent step: the candidate ring's child link and the compare's first window word. R153 measured those lines at 34.6 and 34.5 percent of `update_tree_strip`'s cycles on the ultra cell. Folding the geometry constants removes instructions outside those two load chains, so the instruction cut converts to about 1 percent of wall at best. The `dll100 l17 w8` cycle ratio of 1.009 shows the additional switch over the profile strip variants can also cost a little cycle headroom on the smaller opt row.
+
+**Verdict: refused, no code lands.** The strip profile fold is byte-identical and cuts instructions 2.5 to 5.4 percent, while cycles and wall stay flat inside the 2 percent bar on every measured opt and ultra stream cell. The patch is `/root/programs/fork/zstdx-targets/r154-t/r154-t-opt-strip-profile.patch`, the binaries are `zstdx-bench-base` and `zstdx-bench-strip`, and the raw numbers are in `r154-t-measurements.txt` beside it. Reopening needs a byte-identical form that cuts the strip fill's cycle term: fewer admitted inserts at the same candidate state, a node or index layout that merges the link pair and the leading word without doubling the ring, or a schedule that shares a strip fill between jobs. It must clear 2 percent of wall on real 8 and 16-worker dll opt and ultra stream cells with the same-binary control inside noise and the dump ladders byte-identical. The profile fold itself stays available for instruction-bound cells outside the MT strip path.

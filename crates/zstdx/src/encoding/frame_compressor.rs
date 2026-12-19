@@ -219,11 +219,30 @@ pub(crate) fn reset_slice_state_mode(
     ldm: LdmArming,
     mode: crate::LdmMode,
 ) {
+    reset_slice_state_mode_bal(state, level, shape, choice, ldm, mode, &[]);
+}
+
+/// [`reset_slice_state_mode`] with the frame head sample's storage verdict
+/// pre-resolved (see `MatchGeneratorDriver::reset_balanced`); an empty
+/// sample keeps the reset's stock chain default.
+pub(crate) fn reset_slice_state_mode_bal(
+    state: &mut CompressState<MatchGeneratorDriver>,
+    level: Level,
+    shape: crate::InputShape,
+    choice: reach_probe::ReachChoice,
+    ldm: LdmArming,
+    mode: crate::LdmMode,
+    bal_head: &[u8],
+) {
     state.matcher.set_ldm_mode(mode);
     state.matcher.set_input_shape(shape);
     state.matcher.set_reach_choice(choice);
     state.matcher.set_ldm_arming(ldm);
-    state.matcher.reset(level);
+    if bal_head.is_empty() {
+        state.matcher.reset(level);
+    } else {
+        state.matcher.reset_balanced(level, bal_head);
+    }
     state.dict_entropy = DictEntropy::plain(level, shape.len);
     reset_entropy_state(state);
     #[cfg(feature = "cfg_dump")]
@@ -343,6 +362,23 @@ pub(crate) fn take_pooled_slice_state(
 #[cfg(feature = "std")]
 pub(crate) fn return_pooled_slice_state(state: Box<CompressState<MatchGeneratorDriver>>) {
     push_state_pool(state);
+}
+
+/// Take a pooled state or a fresh one without the chain-default reset: the
+/// bulk job's own [`prepare_job_state`] resets the state with the frame's
+/// head-resolved storage verdict, so the pre-reset would build and drop the
+/// chain tables ahead of the row twin's.
+#[cfg(feature = "std")]
+pub(crate) fn take_pooled_slice_state_unreset() -> Box<CompressState<MatchGeneratorDriver>> {
+    pop_state_pool().unwrap_or_else(|| Box::new(new_slice_state()))
+}
+
+/// [`take_pooled_slice_state_unreset`] on the calling thread's slice state.
+#[cfg(feature = "std")]
+pub(crate) fn take_slice_state_unreset() -> Box<CompressState<MatchGeneratorDriver>> {
+    SLICE_STATE
+        .with(|p| p.borrow_mut().take())
+        .unwrap_or_else(|| Box::new(new_slice_state()))
 }
 
 /// Take the per-thread pooled slice state, reset for a fresh frame at

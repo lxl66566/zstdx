@@ -270,14 +270,17 @@ fn sampled_distinct(win: &[u8], samples: usize) -> u32 {
     let (mut w0, mut w1, mut w2, mut w3) = (0u64, 0u64, 0u64, 0u64);
     let mut i = 0usize;
     while i < win.len() {
+        // Branchless bucket fold: the byte alphabet spreads over all four
+        // words, so a bucket match mispredicts on every sample of a wide
+        // window (the pooled dictionary path recomputes the screen per
+        // call and the samples land in L2).
         let b = win[i];
         let bit = 1u64 << (b & 63);
-        match b >> 6 {
-            0 => w0 |= bit,
-            1 => w1 |= bit,
-            2 => w2 |= bit,
-            _ => w3 |= bit,
-        }
+        let sh = b >> 6;
+        w0 |= bit & 0u64.wrapping_sub(u64::from(sh == 0));
+        w1 |= bit & 0u64.wrapping_sub(u64::from(sh == 1));
+        w2 |= bit & 0u64.wrapping_sub(u64::from(sh == 2));
+        w3 |= bit & 0u64.wrapping_sub(u64::from(sh == 3));
         i += stride;
     }
     w0.count_ones() + w1.count_ones() + w2.count_ones() + w3.count_ones()

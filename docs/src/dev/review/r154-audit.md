@@ -68,4 +68,80 @@ This audit changes only `crates/zstdx/src/decoding/flat_buffer.rs` and `crates/z
 
 ## Commits
 
-- `80f65063` fix(decoding): harden the mirrored ring and Vec window fallback
+- `80f65063` fix(decoding): harden the mirrored ring and Vec window fallback<<<<<<< ours
+
+## R154 lane R: lane M's resident row tables and shared strip build
+
+Recorded 2026-12-17 (R154 lane R). This pass audits `c64dcec6` (`perf(encoding): keep MT row tables resident and cheapen shared strip build`) against the encoder invariants and the hardening checklist: `reset_balanced` / `reset_frame`, the unreset state takes, `SHARED_ROW_SPARE`, `publish_row_strip_snapshot_move` / `row_strip_snapshot_move`, `row_grid_fill_shared` at `SHARED_PREFILL_STRIDE = 4`, and `flush_own_strip`'s head clear.
+
+**Verdict: clean, with one regression pin and a doc wording fix.** No memory-safety or pooled-residue defect was found in the landing.
+
+The kept row pair is cleared, adopted, or rebuilt before every read. A plain row job arms `DeferredKind::Own`, whose `flush_own_strip` clears the full row table and the cycling heads before `row_grid_fill_at` and `acquire_seed`. A shared adopter replaces both through `adopt_row_strip_shared`, and an aborted or poisoned shared job falls back to the same `flush_own_strip`. A job whose blocks all gate never touches a table, and its deferred borrow dies at `reset_frame`. Frame resets keep the row pair only when the previous and incoming parameters share the same row strategy, hash log, and window; a chain frame, another strategy family, a level change, or any other resize goes through `HeadTables`' paired resize entries and starts from a zeroed buffer. `reset_balanced` applies the frame-head verdict once, matching the old reset-then-`consider_balanced_store` parameters and clearing the pending attempts verdict as the resolve did. The `Row` strategy's invariant that `HeadTables::second == buf.len()` holds on every allocation, rebuild, `rehead`, and restore path, so `clear_table(self.tables.heads_mut())` covers the whole packed table.
+
+The snapshot ownership paths are sound. `row_strip_snapshot_move` swaps the builder's live `HeadTables` and `row_heads` into the snapshot and takes the spare pair into the builder, so each allocation has one owner and moves without a copy or double free. The spare filter checks both table length and head length, which fixes the row layout for a power-of-two hash log; a mismatched spare falls back to the copy form and the old pair drops. `publish_row_strip_snapshot_move` drops the queue lock around the move, so no adopter can hold a reference into either pair. `SHARED_ROW_SPARE` is one thread-local spare pair seeded into the next armed frame's queue; the spare is fully overwritten by `reuse_from` and `clone_from_slice` before an adopter can read it, or becomes the builder's resident pair and is cleared by the next frame's fill. Timing only chooses whether the last boundary moves or copies; every boundary's bytes depend only on the prefix grid. `clear_row_strip_spare_for_tests` is wired into the memory gate's `release_pinned_pools`, and a thread's spare drops with the thread.
+
+`SHARED_PREFILL_STRIDE = 4` keeps the incremental boundary contract: `row_grid_fill_shared` resumes at the smallest multiple of four at or above `from - HASH_READ`, the next index a from-scratch fill of the longer prefix would take. The existing incremental-prefix test pins cuts against from-scratch fills and the level-9 stream and bulk gates confirm worker-count determinism where the grid is fixed. The recorded size trade reproduces exactly: the 98-frame bulk w8 dump moves only `jsonreal.raw.l9.zst` 2,835,507 to 2,842,022 B (+0.230 percent) and `textreal.raw.l9.zst` 10,411,288 to 10,433,940 B (+0.218 percent), the other 96 frames diff empty against base, the 98-frame single-threaded dump diffs empty, the 120-cell core ratio sweep and the real-shape w4/w8 cells are unchanged, and the stream level-9 dumps at w4 and w8 diff empty against base.
+
+No new unsafe block is added. The new items are std-gated where they touch `thread_local` or the shared monitor; `reset_frame` and `reset_balanced` compile on the no-default surface. Table buffers and the head vector are exactly sized, so no new slack poison wall applies; the owned-window wall is unchanged. Cross-target checks pass on s390x, aarch64, i686, Windows, and Darwin.
+
+**Fix.** `flush_own_strip`'s added head clear had no direct regression test. `shared_abort_fallback_clears_stale_row_tables_and_heads` seeds a reset-balanced driver with a filled row pair, arms an aborted shared gate, and checks the fallback lands the fresh driver's tables, heads, and seed. The perf and todograph wording was tightened from "every bulk and stream pooled state" to a pooled bulk-MT or stream-MT job state on a repeated row geometry; the single-threaded slice and stream cores still reset through the chain default.
+
+**Gates.**
+
+| gate | result |
+|---|---|
+| `cargo test -p zstdx --lib -j 4` | 666 passed |
+| `cargo test --profile paranoid -p zstdx --lib -j 4` | 665 passed, 1 failed (`encoding::ldm::tests::the_fill_registration_spans_the_scan`, pre-existing scheduler flake); solo rerun 1/1 pass |
+| `cargo test -p zstdx --no-default-features -j 4` | 352 lib + 2 integration + 23 doctests pass |
+| release targeted filters `row_strip`, `shared_row_strip`, `pooled_job_strip_deferral` | 8 + 3 + 1 passed |
+| `cargo fmt --all -- --check` | clean |
+| `cargo check -p zstdx` cross targets | s390x, aarch64, i686, x86_64-pc-windows-gnu, x86_64-apple-darwin exit 0 |
+| 98-frame `dump --all-levels --workers 8` vs base `zstdx-bench-base` | only jsonreal/textreal l9 moved; sizes match the recorded trade |
+| 98-frame `dump --all-levels` single-threaded vs base | diff empty |
+| `dump --stream --levels 9 --workers 4` and `--workers 8` vs base | both 28-frame sets diff empty |
+| `ratio --no-ref --parallel 4 --mt-workers 4` | 120 cells identical to base |
+| `ratio --no-ref --shape jsonreal,textreal --level balanced --mode bulk-mt` | w4 and w8 both 2,842,022 / 10,433,940 B |
+| `emitframe --level balanced` jsonreal/textreal w4/w8/w16/w8 repeat | sha256 `0259c989...` and `5431b8f2...` stable |
+
+**Residual notes.** The serial 7.34M grid inserts and six snapshot copies plus the last move remain the build's wall residue, as recorded in the landing. The full release lib suite was cut by the command timeout during this audit; the paranoid profile covers the same release codegen with every debug wall enabled, and the targeted release filters above pass.
+||||||| original
+
+=======
+
+## Lane S: dictionary restore diet integration audit
+
+Scope: the merged lane P landing `600dbe00` (original `cae4a595`) on top of lane M's resident row tables `c64dcec6`. The audit checks the token and fill-cache integration against the encoder invariants, the pooled-state sequences and the dictionary and small-payload gates.
+
+Verdict: clean. Lane P's `gates.rs`, `parse_btlazy.rs`, `dictionary.rs` and `dict_test.rs` files are byte-identical to `cae4a595`. The merge moved P's reset hunks into lane M's `reset_frame`, which serves both `reset` and `reset_balanced`, so no bump or cache reset was lost. No product code changed in this audit; the new test `seed_image_tokens_advance_on_window_and_probe_writers` pins the writer coverage.
+
+### Token coverage
+
+`win_gen` advances on every writer that can change the captured window prefix: `reset_frame`, `load_dictionary`, both `apply_level` capacity branches, `block_tail` compaction and the copy branch of `restore_seed_image`. `probe_gen` advances on every gate-probe writer: the `reset_frame` zero fill, `seed_gate_probe` (including the dictionary-load replay), one `skip_if_incompressible` pass and `restart_shrunk`, and the copy branches of the restore. Remaining `win` and `probe` mutations are tail staging past the captured prefix, debug poison margins and the restore copies themselves. `adopt_window` only sets the borrowed view; no seed-cache state enters a borrowed-window path, and `restore_seed_image` restores `ext` to `None`.
+
+### BtLazy fill cache
+
+`reset_frame` and `load_dictionary` clear `dict_btlazy_fill` with `dict_btlazy_allowed` and `dict_keep`; `canonicalize_for_seed_capture` sets the allowance only for the BtLazy small-src skip shape. A restore sets `dict_btlazy_allowed` and `dict_keep = image.pos` and keeps the cache only for that skip shape. `BtlazyDictFill::covers` checks the tree width, target, head-table length and ring length, and the fill reads only `win[..keep]` at positions below `keep - HASH_READ`, so the cached bytes are a pure function of the restored dictionary prefix and table geometry. The pooled dictionary, stream-core plain interludes, `FrameCompressor` reuse, key-length class and width-flip tests all pass.
+
+### Gates
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `cargo test -p zstdx -j 4` | 665 lib pass, 1 failed: the recorded pre-existing `encoding::ldm::tests::the_fill_registration_spans_the_scan` scheduler flake; solo rerun 1/1 pass; the new token test passes debug and release targets |
+| `cargo test --release -p zstdx -j 4` | 661 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 25 doctests pass; `giant_stream` 1 ignored |
+| `cargo test --profile paranoid -p zstdx -j 4` | 666 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 25 doctests pass; `giant_stream` 1 ignored |
+| `cargo test -p zstdx --no-default-features -j 4` | 352 lib + 2 `decoder_alloc` + 23 doctests pass |
+| 1,898-cell dictionary fixture sweep vs base `b98ac112` binary | 1,898 cells; 0 mismatches |
+| `zstdx-bench dump --all-levels` vs base `b98ac112` build | 98/98 frames; `diff -rq` empty |
+| `zstdx-bench dump --stream --all-levels` vs base stream hashes | 357/357 emitted frames match the base SHA-256 set; the run was killed at 357/392 under co-tenant memory pressure, leaving 35 deep real-shape and late-level frames unemitted |
+| dictionary probe 4 KiB json over 110 KiB formatted dict, 5 position-balanced rounds on core 16 vs base `b98ac112` | L1 14,948 to 9,922 ns (-33.6%), L3 26,100 to 22,275 (-14.7%), L9 154,255 to 92,442 (-40.1%), L13/L15/L19 flat within 1% |
+| plain `small` 1K and 4K json/text at levels 1 and 9, 3 alternating rounds on core 16 | base and merged medians within 1.4% on every cell |
+
+The recorded lane P gains hold on the merged tree: L1 -33.6% against the recorded -35%, L3 -14.7% against -15%, L9 -40.1% against -41%. The level 13, 15 and 19 cells stay at the swapped opt row's parse cost as P recorded.
+
+Residuals: the merged stream dump did not complete its last 35 frames because of the co-tenant kill; P's own base and candidate stream dumps matched on all 392 frames. The pre-existing `mt.rs` `unused_mut` and the lane M `super::HASH_READ` qualification warning sit outside this audit's diff.
+
+## Lane S commit
+
+- `test(dict): pin seed-image token writer coverage`
+>>>>>>> theirs
