@@ -152,7 +152,7 @@ use crate::{
         match_generator::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
-            MatchGeneratorDriver, OptStripFill, PREFILL_STRIDE, PoisonSlot, SPF_MIN_PREFIX,
+            MatchGeneratorDriver, OptStripFill, PoisonSlot, SHARED_PREFILL_STRIDE, SPF_MIN_PREFIX,
             SPF_SEG, SharedGatePrefix, SharedRowStripGate, SharedStripEntry, SharedStripPublish,
             bt_domain_class, bt_domain_class_frame, bt_domain_needs_body, bt_domain_sparse_wide,
             far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
@@ -486,8 +486,8 @@ enum JobSpfStream {
     /// The serial LDM feed's published span for this job (the opt rows'
     /// far class, see [`MtEncoderCore::resolve_opt_feed`]): computed on
     /// the posting thread at post time, so the worker consumes it
-    /// without waiting. `window` is the feed's reach (the gate replay's
-    /// span and the job's adopted match window).
+    /// without waiting. `window` is the feed's row window (the gate
+    /// replay's span and the job's adopted match window).
     Feed(Arc<Vec<LdmSeq>>, u64),
     /// The open row-twin finish tail's shared row-strip adoption (see
     /// [`StreamRowBuild`]): the worker waits for the prefix snapshot ending
@@ -3745,9 +3745,14 @@ impl MtEncoderCore {
     /// content key admits only the dense-long binary head class (the
     /// `BtDomain::DenseCompare` class, not the sparse-wide tiled
     /// prose class and not the Far repeat class, which keeps its per-job
-    /// LDM for the within-reach mass the feed's beyond-reach filter
-    /// drops), and its wrapped buffer carries the feed's full window
-    /// behind the published extent (`movable_lo`). An owned source is
+    /// LDM for the within-ring mass the feed's retain bar drops), and its
+    /// wrapped buffer carries the feed's full window
+    /// behind the published extent (`movable_lo`). The retain bar is the
+    /// consumer's dense tree ring (see `opt_ldm_feed_reach`), so row 17's
+    /// 4 to 8 MiB near band publishes from the frame-continuous pass, and
+    /// a job whose published span carries no candidate keeps the per-job
+    /// model (see `post_job`), holding the near-band coverage a
+    /// dense-local-only head would otherwise lose. An owned source is
     /// resident for the frame's lifetime by construction — no buffer, no
     /// recycle — so the cap keys on the feed shape and not the pledge: a
     /// resident-source frame past the cap arms the feed and walks the
@@ -3788,8 +3793,7 @@ impl MtEncoderCore {
             // dll-class heads).
             // The sparse-wide tiled prose class takes the grid pin instead,
             // and the Far repeat class keeps its per-job LDM, which serves
-            // the within-reach match mass the feed's beyond-reach filter
-            // drops.
+            // the within-ring match mass the feed's retain bar drops.
             let head = &self.input()[..self.input_len().min(BT_DOMAIN_DENSE_SPAN)];
             if bt_domain_class(head) != BtDomain::DenseCompare {
                 self.opt_feed = OptFeed::Off;
@@ -3802,7 +3806,7 @@ impl MtEncoderCore {
                 self.opt_feed = OptFeed::Off;
                 return;
             };
-            let reach = MatchGeneratorDriver::strip_for_choice(
+            let reach = MatchGeneratorDriver::opt_ldm_feed_reach(
                 self.level,
                 self.shape,
                 self.choice,
@@ -3848,9 +3852,10 @@ impl MtEncoderCore {
         else {
             return;
         };
-        // The retain's bar is the stock strip — the same reach the bulk
-        // gate filters with — captured before the widening below.
-        let reach = MatchGeneratorDriver::strip_for_choice(
+        // The retain's bar is the consumer's dense tree domain (one ring),
+        // the same bar the bulk gate filters with, captured before the
+        // widening below.
+        let reach = MatchGeneratorDriver::opt_ldm_feed_reach(
             self.level,
             self.shape,
             self.choice,
@@ -4818,13 +4823,13 @@ impl MtEncoderCore {
         let trace_row = std::time::Instant::now();
         let matcher = &mut build.builder.as_mut().unwrap().matcher;
         if build.next == 0 {
-            matcher.fill_row_strip_shared_build(&data[..upto as usize], 0, PREFILL_STRIDE);
+            matcher.fill_row_strip_shared_build(&data[..upto as usize], 0, SHARED_PREFILL_STRIDE);
         } else {
             matcher.fill_row_strip_shared_segment(
                 &data[..upto as usize],
                 0,
                 build.filled,
-                PREFILL_STRIDE,
+                SHARED_PREFILL_STRIDE,
             );
         }
         build.filled = upto;
@@ -5429,11 +5434,49 @@ impl MtEncoderCore {
         // A shared-row adopter parses in frame-absolute coordinates (the
         // snapshot's entries are frame-absolute), so its view starts at
         // the frame head; the build arms only with `buf_base == 0`.
-        let strip_lo = if row_gate.is_some() {
+        let mut job_overlap = self.strip_span();
+        let mut strip_lo = if row_gate.is_some() {
             debug_assert_eq!(self.buf_base, 0);
             0
         } else {
-            start.saturating_sub(self.strip_span() as u64)
+            start.saturating_sub(job_overlap as u64)
+        };
+        // The opt feed's per-job model fallback geometry: a job whose
+        // published span is empty uses the plain strip window instead.
+        let per_job_strip = if row_gate.is_none()
+            && self.ldm_chain.is_none()
+            && matches!(self.opt_feed, OptFeed::Engaged)
+        {
+            MatchGeneratorDriver::strip_for_choice(
+                self.level,
+                self.shape,
+                self.choice,
+                self.frame_bt_domain(),
+            ) as usize
+        } else {
+            job_overlap
+        };
+        let feed_span = if let Some(feed) = &self.feed
+            && !self.deep_feed_windowed_job0(start)
+        {
+            let span = feed.span_for(start, end, strip_lo);
+            if span.is_empty()
+                && row_gate.is_none()
+                && self.ldm_chain.is_none()
+                && matches!(self.opt_feed, OptFeed::Engaged)
+            {
+                // A job whose published span carries no candidate keeps the
+                // per-job model: its own LDM and the tree's reach band serve
+                // the near history a dense-local-only head would otherwise
+                // lose.
+                job_overlap = per_job_strip;
+                strip_lo = start.saturating_sub(job_overlap as u64);
+                None
+            } else {
+                Some((span, feed.window()))
+            }
+        } else {
+            None
         };
         debug_assert!(self.buf_base <= strip_lo);
         let first = (start - strip_lo) as usize;
@@ -5485,10 +5528,8 @@ impl MtEncoderCore {
             } else {
                 JobSpfStream::None
             }
-        } else if let Some(feed) = &self.feed
-            && !self.deep_feed_windowed_job0(start)
-        {
-            JobSpfStream::Feed(Arc::new(feed.span_for(start, end, strip_lo)), feed.window())
+        } else if let Some((span, window)) = feed_span {
+            JobSpfStream::Feed(Arc::new(span), window)
         } else {
             match spf {
                 Some(snap) => JobSpfStream::Whole(snap),
@@ -5512,7 +5553,7 @@ impl MtEncoderCore {
             kind: JobKind::Encode {
                 src: frozen,
                 first,
-                overlap: self.strip_span(),
+                overlap: job_overlap,
                 ldm: self.job_ldm,
                 last_frame_block,
                 spf: Mutex::new(spf),

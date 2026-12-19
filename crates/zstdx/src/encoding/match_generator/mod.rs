@@ -1617,6 +1617,28 @@ impl MatchGeneratorDriver {
             .then_some(p.window as u64)
     }
 
+    /// The opt family's serial-LDM feed beyond-reach retain: the consumer's
+    /// dense tree domain (one ring, `1 << bt_log`) rather than the strip
+    /// reach. Row 17's strip reaches 8 MiB while its ring holds 4 MiB, so a
+    /// retain keyed to the strip drops the 4 to 8 MiB near band the dense
+    /// tree fill never covers; rows whose ring equals their reach keep the
+    /// strip bar. [`Self::prefill_job_strip`] leaves that near band at the
+    /// far admission stride when the feed arms, so publishing it from the
+    /// frame-continuous pass is its only dense candidate source.
+    #[cfg(feature = "std")]
+    pub(crate) fn opt_ldm_feed_reach(
+        level: Level,
+        shape: InputShape,
+        choice: ReachChoice,
+        bt_domain: BtDomain,
+    ) -> u64 {
+        let strip = Self::strip_for_choice(level, shape, choice, bt_domain);
+        match params_for(level, shape).strategy {
+            Strategy::Opt(knobs) => strip.min(1u64 << knobs.bt_log),
+            _ => strip,
+        }
+    }
+
     /// Whether the shape-adaptive reach probe (see `super::reach_probe`)
     /// may decide this frame's reach: only the Balanced chain row with its
     /// stock reach still in place — the opt rows share the `chain_reach`

@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-11T18:26:11.079177863Z
-updated_at: 2026-12-17T09:18:22.538471584Z
+updated_at: 2026-12-18T08:30:00.087746656Z
 ---
 
 The R138 partition (`r138-k`, `9839e2ba`, unmerged) splits the reach-band shared build across the first wave by position: byte-identical on the whole 392-frame stream grid, and 573 against 610 MiB/s on `text.balanced.mt8` in three alternating pairs, a 7 percent regression. The serial form itself reads the build at 21.0 to 24.1 ms per 32 MiB frame, 23.5 percent of jsonreal w4 and 40.9 percent of text w4, with the first wave parked 16 ms.
@@ -31,3 +31,7 @@ Recorded 2026-12-17. The row-order transpose candidate is falsified at staging c
 ## R154 lane M note
 
 Recorded 2026-12-17. The shared build now keeps row tables resident across frames, keeps one calling-thread snapshot spare across frames, moves the last boundary pair instead of copying, and fills the union at `SHARED_PREFILL_STRIDE = 4` (7.34M inserts); the serial build span is about 12 to 13 ms of fill plus six copies. The parallel refusals stand: the shared-table store ceiling, the second whole-span pass and the staged bucket passes remain priced. Reopen with a fill that divides the 7.34M serial stores without extra whole-span passes or staged buckets, or a table working-set cut for job zero and the adopters.
+
+## R156 lane G note
+
+Recorded 2026-12-18. The stream shared row tail's build cuts landed as the stride-4 grid and streaming snapshot copies, not a parallel partition (`docs/src/dev/perf/mt-stream.md`, R156 lane G). The far-alive row frames' serial LDM prefix build was also refused: the lone-fill lane cap of 3 and the serial insert join put an 87.5 MiB `dll100` build at 25 to 30 ms against the late job's own 64 MiB fill span of 32.8 ms, and a 28 MiB `dll32` build at the late job's own fill time (`docs/src/dev/negative/mt-stream.md`, `#the-far-alive-row-tail-refused-r156-lane-g`). The parallel-fill reopen still needs a fill that divides the insert join without extra whole-span passes.

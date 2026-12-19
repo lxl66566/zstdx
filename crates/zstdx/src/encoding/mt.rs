@@ -737,6 +737,11 @@ pub fn compress_slice_mt(
     let poison: Mutex<Option<alloc::boxed::Box<dyn std::any::Any + Send>>> = Mutex::new(None);
 
     let feed_window = opt_feed.unwrap_or(0);
+    let feed_reach = if opt_feed.is_some() {
+        MatchGeneratorDriver::opt_ldm_feed_reach(level, shape, choice, bt_domain)
+    } else {
+        strip as u64
+    };
     let feed_gate = opt_feed.map(|window| {
         Monitor::new(LdmFeedGate {
             window,
@@ -813,13 +818,23 @@ pub fn compress_slice_mt(
                     // a below-base snapshot's re-arm is phase-visible, so
                     // the pick is pinned to the publish lattice, never
                     // to which snapshot the claim race found).
+                    let mut job_overlap = job_overlap;
                     let snapshot = if let Some(gate) = &feed_gate {
                         if let Some(span) =
-                            take_feed_span(gate, start as u64, end as u64, strip as u64)
+                            take_feed_span(gate, start as u64, end as u64, feed_reach)
                         {
-                            JobSpfOwned::Feed {
-                                span,
-                                window: feed_window,
+                            // A job whose published span carries no candidate
+                            // runs the per-job model: its own LDM and the tree's
+                            // reach band keep the near-history coverage a
+                            // dense-local-only head would otherwise lose.
+                            if span.is_empty() {
+                                job_overlap = strip;
+                                JobSpfOwned::None
+                            } else {
+                                JobSpfOwned::Feed {
+                                    span,
+                                    window: feed_window,
+                                }
                             }
                         } else {
                             // The feed panicked (its poison is already
@@ -2062,7 +2077,8 @@ pub(crate) struct SerialLdmFeed {
     /// The row window: the jobs' adopted match window (the R95 widened
     /// adoption) and the gate replay's span.
     window: u64,
-    /// The beyond-reach retain's bar (the stock strip) — the same filter
+    /// The beyond-reach retain's bar: the opt consumer's dense tree domain
+    /// (see `MatchGeneratorDriver::opt_ldm_feed_reach`), the same filter
     /// `take_feed_span` applies on the bulk side.
     reach: u64,
     /// The declared frame end, or `None` for an open stream until its

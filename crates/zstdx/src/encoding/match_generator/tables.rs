@@ -56,7 +56,21 @@ impl HeadTables {
     #[cfg(feature = "std")]
     pub(super) fn reuse_from(&mut self, src: &Self) {
         debug_assert_eq!(self.buf.len(), src.buf.len());
-        self.buf.clone_from(&src.buf);
+        if self.buf.len() == src.buf.len() {
+            let bytes = self.buf.len() * size_of::<u32>();
+            // SAFETY: both buffers hold `bytes` initialized bytes and are
+            // disjoint (the live builder pair and a returned spare). The
+            // streaming copy keeps the snapshot write out of the cache the
+            // adopters' parses are using.
+            unsafe {
+                crate::common::nt_copy::copy(
+                    core::slice::from_raw_parts(src.buf.as_ptr().cast::<u8>(), bytes),
+                    core::slice::from_raw_parts_mut(self.buf.as_mut_ptr().cast::<u8>(), bytes),
+                );
+            }
+        } else {
+            self.buf.clone_from(&src.buf);
+        }
         self.second = src.second;
     }
 

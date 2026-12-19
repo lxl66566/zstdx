@@ -4742,4 +4742,91 @@ mod mt_dict {
             assert_eq!(back, data, "owned opt feed roundtrip");
         }
     }
+
+    /// The open opt feed's near-band guard: a job whose published feed span
+    /// carries no candidate keeps the per-job model (its own LDM and the
+    /// tree's reach band) instead of losing the 4 to 8 MiB near history to
+    /// the feed's beyond-reach filter. The fixture's head arms the open
+    /// dense-long key and its body carries 32-byte twins at a 6 MiB lag,
+    /// below the LDM's 64-byte minimum match, so every feed span stays
+    /// empty and the feed-armed frame equals the feed-off per-job frame.
+    #[test]
+    fn opt_feed_empty_span_keeps_the_per_job_near_band() {
+        const MIB: usize = 1024 * 1024;
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let _switch = encoding::mt::FEED_TEST_SWITCH.lock().unwrap();
+        let mut block = Vec::with_capacity(1024);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while block.len() < 1024 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            block.extend_from_slice(&state.to_le_bytes());
+        }
+        block.truncate(1024);
+        let mut data = vec![0u8; 11 * MIB];
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for chunk in data.chunks_mut(8) {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let word = s.to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+        for i in 0..(MIB / 1024) {
+            data[i * 1024..(i + 1) * 1024].copy_from_slice(&block);
+        }
+        let mut t = 8 * MIB + MIB / 2;
+        while t + 32 + 128 < 11 * MIB {
+            let src = t - 6 * MIB;
+            let copy: [u8; 32] = data[src..src + 32].try_into().unwrap();
+            data[t..t + 32].copy_from_slice(&copy);
+            t += 96;
+        }
+        assert_eq!(
+            encoding::match_generator::bt_domain_class(&data[..8 * 1024]),
+            encoding::match_generator::BtDomain::DenseCompare,
+            "the head must arm the open dense-long key"
+        );
+        assert!(
+            encoding::match_generator::ldm_head_parses(
+                &data[..crate::common::MAX_BLOCK_SIZE as usize]
+            ),
+            "the head must pass the feed screen"
+        );
+        let stream_frame = |feed_on: bool| {
+            encoding::set_ldm_feed_for_tests(feed_on);
+            let mut sink = Vec::new();
+            let mut enc = write::Encoder::with_options(
+                &mut sink,
+                EncoderOptions::new(Level::Opt).workers(4).checksum(true),
+            )
+            .unwrap();
+            for piece in data.chunks(256 * 1024) {
+                enc.write_all(piece).unwrap();
+            }
+            enc.finish().unwrap();
+            sink
+        };
+        let armed = stream_frame(true);
+        let stock = stream_frame(false);
+        let bulk_armed = bulk::compress_with(
+            &data,
+            &EncoderOptions::new(Level::Opt).workers(4).checksum(true),
+        )
+        .unwrap();
+        encoding::set_ldm_feed_for_tests(false);
+        let bulk_stock = bulk::compress_with(
+            &data,
+            &EncoderOptions::new(Level::Opt).workers(4).checksum(true),
+        )
+        .unwrap();
+        encoding::set_ldm_feed_for_tests(true);
+        assert_eq!(
+            armed, stock,
+            "empty-span jobs keep the per-job near-band coverage"
+        );
+        assert_eq!(
+            bulk_armed, bulk_stock,
+            "bulk empty-span jobs keep the per-job near-band coverage"
+        );
+        let back = bulk::decompress(&armed, 0).unwrap();
+        assert_eq!(back, data, "open opt fallback roundtrip");
+    }
 }

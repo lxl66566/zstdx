@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-17T13:59:53.62957923Z
+updated_at: 2026-12-18T08:30:00.078974911Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -101,3 +101,7 @@ Residue: the serial 7.34M grid inserts (about 12 to 13 ms) and the six 8 MiB sna
 ## R155 lane B: the open stream row tail arms a shared build (2026-12-17)
 
 The bulk reach-band shared strip is joined on the streaming side by the open far-dead row-twin finish tail (`StreamRowBuild` in `stream/encoder_mt.rs`): the caller posts tail jobs, the finish drain advances a demand-gated builder after the first adopter table touch and publishes per-job-start `RowSharedStrip` snapshots through the same `row_strip_snapshot`/`row_strip_snapshot_move`/spare machinery, at stream `PREFILL_STRIDE` 3 rather than bulk stride 4. It removes the 88 MiB per-job reach fills on the 32 MiB cells for a 20.8 ms serial `row build`: text l9 read w8 +12.9 percent, write w8 +10.9 percent, w16 +34.2 percent; textreal w8 +4.3 percent read and +3.0 percent write; jsonreal w8 -1.9 percent median (priced delay). Adopters parse in frame-absolute views; the level-9 w4/w8 stream dumps move three frames by at most +245 B and the bulk 98-frame dump and 120-cell sweep are unchanged. The serial fill remains the residue on both sides; see `docs/src/dev/perf/mt-stream.md` `## The open row twin's shared tail strip (R155 lane B)`.
+
+## R156 lane G note
+
+Recorded 2026-12-18. The stream row-tail build now uses `SHARED_PREFILL_STRIDE` 4 instead of 3, cutting the 28 MiB union's inserts from 9.78M to 7.34M, and snapshot spares copy through `common::nt_copy::copy` streaming stores (`HeadTables::reuse_from`), keeping the 8 MiB boundary copies out of the parse working set. Stream `jsonreal` l9 w8 reads +5.74 percent paired median, `textreal` +2.0 to +3.1 and `text` +2.54; the bytes move to the recorded bulk armed class (+0.230 / +0.218 / +0.119 percent). The serial fill remains the bulk row-strip residue and the per-adopter 8 MiB working set stays the reopen. Record: `docs/src/dev/perf/mt-stream.md`, `## The open row tail's shared grid and streaming snapshot copies (R156 lane G)`.

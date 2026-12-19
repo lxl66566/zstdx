@@ -1225,6 +1225,38 @@ fn opt_reach_head_fill_stands_down_under_the_serial_feed() {
     assert_eq!(d.opt_strip_lo, d.opt_strip_base);
 }
 
+/// The opt feed's beyond-reach retain is the consumer's dense tree ring:
+/// row 17's strip reaches 8 MiB while its ring holds 4 MiB, so the 4 to
+/// 8 MiB near band publishes from the frame-continuous pass; rows whose
+/// ring equals their reach keep the strip bar.
+#[cfg(feature = "std")]
+#[test]
+fn opt_ldm_feed_reach_keys_on_the_tree_ring() {
+    let shape = crate::InputShape::default();
+    let reach = |lvl: i32| {
+        MatchGeneratorDriver::opt_ldm_feed_reach(
+            crate::Level::from_zstd(lvl),
+            shape,
+            ReachChoice::Keep,
+            BtDomain::Far,
+        )
+    };
+    assert_eq!(reach(16), 4 << 20);
+    assert_eq!(reach(17), 4 << 20);
+    assert_eq!(reach(18), 8 << 20);
+    assert_eq!(reach(19), 8 << 20);
+    assert_eq!(
+        MatchGeneratorDriver::strip_for_choice(
+            crate::Level::from_zstd(17),
+            shape,
+            ReachChoice::Keep,
+            BtDomain::Far,
+        ),
+        8 << 20,
+        "the row-17 strip keeps its 8 MiB search reach"
+    );
+}
+
 /// The domain class's geometry substitution, pinned at the ladder row:
 /// Far keeps the far repeat class's stock ring and reach (the 8 MiB
 /// knee), Dense re-keys the row to the stock domain (the pre-domain-verdict

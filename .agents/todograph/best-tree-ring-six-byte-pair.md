@@ -1,15 +1,18 @@
 ---
 id: best-tree-ring-six-byte-pair
-description: 24-bit ring-local link pair fits 6 B for the current <=2^23 domains, cutting the ring 32 to 24 MiB byte-identically
-status: open
+description: 24-bit ring-local link pair priced on the 6 B ring: byte-identical footprint cut refused on +23 to +34 percent instructions and flat cache fills
+status: done
 priority: 2
 type: task
 tags: [perf, encode, matchers, tree-rows]
 created_at: 2026-12-18T08:03:07.984803989Z
-updated_at: 2026-12-18T08:03:07.984803989Z
+updated_at: 2026-12-18T17:05:00.000000000Z
+done_at: 2026-12-18T17:05:00.000000000Z
 ---
 R156 lane E closed the compare-volume class's dll wall by narrowing its tree domain to 2 MiB (`BtDomain::DenseCompare`, record in docs/src/dev/perf/matchers.md). The byte-identical footprint route remains unbuilt.
 
 The re-encoding: the DUBT ring stores two u32 slots per position, but only the low `bt_log` bits of each slot name the ring position; a live candidate is within one ring period of its owner, so a slot can store the ring index plus an explicit null code (`0`) and, in slot 1, an explicit unsorted mark. For every current class `bt_log` is at most 23 (Far 23, Dense 22, DenseCompare 21, Near 12, the small-src and row-9 rows lower), so each slot needs at most 23 position bits + null + unsorted = 24 bits: 48 bits, or 6 bytes per position, with 3 spare bits. The R133 49-bit floor was derived at the retired 2^24 domain and does not bind after R135's 8 MiB knee and this landing. A 6-byte pair takes the DenseCompare ring from 16 to 12 MiB and the Dense ring from 32 to 24 MiB at the same candidate set and bytes; the ring read is the dominant miss term (16.5 percent of stream-mt8 cycles at the 8-byte layout).
 
 The work: encode each link relative to its owning ring index in `fill_range`, the chain walk and both descents, reconstruct the candidate index from the parent plus the masked ring difference, re-derive the sentinel proofs (null code 0, unsorted 0xFF_FFFF), and handle the unaligned 6-byte pair load (one in eleven straddles a 64-byte line). Measure first on `dll100` stream-mt8 and `textreal` bulk-st since the decode arithmetic lands on the dependent step chain; if the ring-byte cut converts, it also halves the difference the 2 MiB domain bought without moving any byte.
+
+R156 lane H built and priced the 6-byte ring pair at base `ae9eb86a`. The encoding stores `(abs & 0x7f_ffff) + 1` per slot with zero for the null link and `0xff_ffff` for the slot-1 unsorted mark. The +1 rotates the ring mapping so a position code's ring base is one mask (`code & bt_mask`), and admission runs on 23-bit distances with `d.wrapping_sub(1) < lim`; stale fill links clamp to null outside `[1, 0x7f_ffff]`. Output stayed byte-identical on `json`, `text`, `skewed`, `random`, `zeros`, `jsonreal` and `textreal` level 13, `dll32` and `dll100` level 13, the row 9 DUBT-head cells at level 9 and the 16 KiB and 128 KiB small-src cells. The 6-byte stride loses power-of-two scaled addressing, 24-bit slot writes take two stores and the unaligned 8-byte pair read splits a cache line at three of 32 phases. Perf stat instructions rose +23.5 to +34.1 percent across the four priced cells, L2 miss and CCX fill counters stayed flat to +4 percent, and six-pair locked walls read `textreal` bulk-st +0.4 percent, `dll100` bulk-st +4.3 percent, `dll32` bulk-st flat and `dll100` stream-mt8 -0.8 percent. Refused, no encoder code lands. Record: docs/src/dev/negative/matchers.md ("R156 lane H: the 6-byte DUBT link-pair ring refused on its arithmetic cost") and docs/src/dev/perf/matchers.md ("The DUBT ring's 6-byte pair (R156 lane H)"). Patch and binaries sit under `/root/programs/fork/zstdx-targets/r156-h/` as `r156h-six-byte-ring.patch`, `zstdx-bench-base` and `zstdx-bench-cand`. Reopen with a layout that keeps power-of-two ring addressing and a single-line pair load, or a cell whose working set fits L3 after the cut with the decode arithmetic under the ring-line miss share.

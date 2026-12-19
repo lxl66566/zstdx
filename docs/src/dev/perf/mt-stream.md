@@ -1965,3 +1965,159 @@ The `dll400` cells move the same direction and scale (+0.95 to +1.12 percent): l
 **Refused sub-forms.** The sparse-wide 2 MiB domain (textreal/text/random) measured +1.68 percent bytes on textreal (10,066,571 -> 10,235,906 B, 1.58 percent sparser than zstd-13) for +13 to +19 percent wall, so the compare-volume class is the whole landing. An 8 MiB open grid at the 4 MiB domain read 2.30x base wall on `dll100` stream-mt8 (37.45G against 15.90G instructions) despite -10,554 B, so the grid follows the class reach. An unslid job window slice was byte-identical at -3.0 percent instructions but read 1.0134 cand/base median over eight `dll100` stream-mt8 pairs, refused. The records are in [negative matchers](../negative/matchers.md#the-sparse-wide-2-mib-domain-the-8-mib-open-grid-and-the-unslid-window-r156-lane-e) and the geometry record in [matchers](matchers.md#the-compare-volume-dense-classs-2-mib-tree-domain-r156-lane-e).
 
 The residual follow-up is a byte-identical 6-byte ring: 24-bit ring-local links with explicit null and unsorted codes fit every current domain (`bt_log` at most 23) with 47 bits, taking the ring to 24 MiB and the tree to 40 MiB without moving bytes; it is not built here and rides todograph `best-tree-ring-six-byte-pair`.
+
+## The open row tail's shared grid and streaming snapshot copies (R156 lane G)
+
+Recorded 2026-12-18 (R156 lane G). Base `2ed7cbf9`; the measured binary pair is `/root/programs/fork/zstdx-targets/r156-g/zstdx-bench-base` and `zstdx-bench-cand`, with the raw logs under the same directory.
+
+**Decomposition.** The far-dead row-tail cells are parse-bound with a serial build term. `perf record -e cycles:u` over `prof enc-stream-read 9 8 bench/corpus/<shape>.raw 8` attributes base cycles as: `text` row parse 51.9 percent, `fill_row_strip_shared_segment` 20.2, `seed_gate_probe` 9.1, `memmove` 8.4 and `fill_window_grid` 4.3; `jsonreal` row parse 80.6, build fill 6.2, `seed_scan_avx512` 3.0, gate 2.9 and `memmove` 2.5; `textreal` row parse 93.3, build 1.7 and gate 1.2. `jobdecomp --modes stream-mt --workers 8` puts the per-frame caller `row build` at 21.5 ms on `text`, 21.8 ms on `jsonreal` and 26.4 ms on `textreal`, against walls of 42.6, 51.6 and 141.9 ms. The build is the 9.78M-insert stride-3 fill over the 28 MiB union plus six 8 MiB snapshot copies and the last-boundary move.
+
+The far-alive row cells (`dll100.balanced.stream-mt8`, `dll32.balanced.stream-mt8`) are untouched by the shared row tail. On `dll100` (`100 MiB`, eight 12.5 MiB jobs), `jobdecomp --modes stream-mt --iters 1` reads a 290.2 ms wall and a 1407.2 ms job sum with prefill 218.4 ms (15.5 percent) split as LDM 194.4 ms (13.8), seed 29.5, gate 23.6 and head clear 4.0, while parse plus emit is 1188.6 ms (84.5). `perf` on the same base build puts row parse at 57.7 percent of cycles, `row_grid_fill_at` 13.1 and the LDM scan, fill and generate group at 17.1. `dll32` reads a 109.7 ms wall, 576.0 ms job sum and 108.7 ms prefill (18.9 percent, LDM 95.3, LDM insert run 38.9) against 467.3 ms parse plus emit. `jobdecomp --modes bulk-mt` shows the bulk level-9 `dll100` frame takes the declared-length windowed prefix plan (`spf build` 78.0 ms), while the open stream stays a far-alive row frame because `chain_capture_band` requires a declared length. The far-alive tail probe and refusal are in [negative MT](../negative/mt-stream.md#the-far-alive-row-tail-refused-r156-lane-g).
+
+**Mechanism.** Two build-side changes land. First, the open row-tail build fills at the bulk shared grid stride `SHARED_PREFILL_STRIDE = 4` instead of the stream's `PREFILL_STRIDE = 3`, cutting the union's grid inserts from 9.78M to 7.34M. The frame bytes move to the already-recorded bulk armed class: `jsonreal` stream-mt8 +0.230 percent, `textreal` +0.218 and textreal stream-mt4 +0.119, with `text` byte-identical. Second, `HeadTables::reuse_from` copies the builder's live row tables into a snapshot spare through `common::nt_copy::copy`, the existing streaming-store kernel (AVX-512 or AVX2 with scalar head and tail), so the 8 MiB boundary copies do not read-allocate into the cache the adopters' parses are using. The copy is byte-preserving and both bulk and stream snapshot spares use it.
+
+A temporary same-binary latch priced the build forms on position-balanced pairs (`prof enc-stream-read 9 iters file 8`). Relative to the landed stride-3 cached-copy build: full stride 4 with cached copies read 1.010 median on `text` and 1.009-1.052 on `jsonreal`; stride 3 with streaming copies read 1.018 on `text` and 1.057 on `jsonreal`; stride 4 with streaming copies read 1.030 on `text` (range 1.004..1.075) and 1.072 on `jsonreal` (mean 1.067, range 0.988..1.167); the R155-B prefix-only hybrid read 0.956 on `text`, 1.051 on `jsonreal` and 1.005 on `textreal`, and the same filter at stride 4 read 0.946 on `text` and 1.031 on `jsonreal`. The streaming copy keeps the build's copy term out of the parse working set: `perf` on `jsonreal` shows `memmove` falling from 2.54 to 1.24 percent of cycles and total cycles from 7.76G to 7.59G over six frames.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode against the base binary, `prof enc-stream-read 9 <iters> <file> 8`, alternating the first arm; ratio is base elapsed over candidate elapsed, above 1 means the candidate is faster:
+
+| cell (iters) | pairs | base median s | cand median s | paired median | paired mean | pair range |
+|---|---:|---:|---:|---:|---:|---|
+| `jsonreal.l9.read.w8` (3) | 10 | 0.1783 | 0.1676 | 1.0574 | 1.0708 | 1.0131..1.1486 |
+| `textreal.l9.read.w8` (2) | 12 | 0.3052 | 0.2975 | 1.0203 | 1.0231 | 0.8797..1.1937 |
+| `textreal.l9.read.w8` (2) | 16 | 0.3077 | 0.2951 | 1.0309 | 1.0705 | 0.9397..1.2300 |
+| `dll100.balanced.w8` (3) | 8 | 0.9470 | 0.9373 | 1.0187 | 1.0124 | 0.9889..1.0299 |
+| `text.l9.read.w8` (10) | 10 | 0.4499 | 0.4360 | 1.0254 | 1.0205 | 0.9404..1.0679 |
+| `json.l9.read.w8` control (5) | 8 | 0.3817 | 0.3831 | 0.9980 | 1.0107 | 0.9083..1.1496 |
+| `dll32.balanced.w8` control (5) | 8 | 0.5360 | 0.5468 | 0.9620 | 1.0063 | 0.9101..1.2812 |
+
+The `dll100` and `dll32` cells execute no changed code and their frames stay byte-identical (19,596,403 and 4,228,586 B). At one iteration per invocation the `dll100` 0.35 s cells carried 2.7 to 4.8 percent median spread across sessions with paired means flat (0.9725, 0.9852, 0.9983), and the three-iteration run above removes that invocation-scale noise. `textreal` carries a bimodal 0.26 to 0.31 s invocation spread under co-tenant load, so its two sessions are listed together.
+
+**Bytes.** The stride change moves only the open unpledged level-9 row-tail frames. The 98-frame bulk `dump --all-levels --parallel 4` diffs empty. The 392-frame `dump --stream --all-levels --workers 4` ladder, run in level windows, moves one frame: `textreal.raw.stream-mt4.l9.zst` 10,404,226 to 10,416,590 B (+12,364 B, +0.119 percent). The level-9 `--workers 8` stream dump moves `jsonreal.raw.stream-mt8.l9.zst` 2,835,503 to 2,842,018 B (+6,515 B, +0.230 percent) and `textreal.raw.stream-mt8.l9.zst` 10,411,284 to 10,433,936 B (+22,652 B, +0.218 percent); `text.raw.stream-mt8.l9.zst` stays byte-identical at 642,469 B. The three moved frames decode byte-exact through the zstd CLI, the 120-cell core ratio sweep `ratio --no-ref --parallel 4 --mt-workers 4` is identical, and the targeted real sweep moves only the same cells (`textreal.balanced.stream-mt` at w4 and w8, `jsonreal.balanced.stream-mt` at w8), with every bulk-mt cell identical.
+
+**Gates.** `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. Suites: debug 697 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 25 doctests, release 692 lib + 2 + 14 + 25 doctests, no-default-features 357 lib + 2 + 23 doctests, paranoid 697 lib + 2 + 14 + 25 doctests. The first paranoid pass reported 696 passed and one failure without a captured name, and two full reruns passed 697 lib tests. `cargo fmt --all -- --check` is clean and clippy reports the base warning set with none in the touched lines. The snapshot copy path is covered byte for byte by the existing `row_strip_snapshot_adopts_owned_tables_and_reuses_spares` pin (8 MiB row table through `reuse_from`) and by `common::nt_copy`'s kernel tests.
+
+**Residue.** The serial fill and the per-adopter 8 MiB table working set remain (`mt-shared-strip-cost`, `mt-shared-strip-parallel-fill`). The far-alive row tail keeps the stock per-job reach strip and 64 MiB LDM strip; its reopen and the priced forms are in [negative MT](../negative/mt-stream.md#the-far-alive-row-tail-refused-r156-lane-g).
+
+## The current deep-band cost field and the band-head work estimator (R156 lane J)
+
+Recorded 2026-12-18 (R156 lane J). Base `9d57f02f`; binaries, probe sources, patches and raw logs are under `/root/programs/fork/zstdx-targets/r156-j/`. R156 lane E pinned the compare-volume Best class (`BtDomain::DenseCompare`, 2 MiB tree domain) to `btlazy_job_size` 8 MiB jobs, so the cost field was re-measured first on the current tree. The payloads are the pinned `bench/big/dll100.raw` (104,857,600 B, md5 `35a58256745716600e868ef10cb214be`) and `bench/big/dll32.raw` (33,554,432 B, its first 32 MiB, md5 `0d6f5b0301e6ddc3fc4ff8881be9937a`), at Best levels 13, 14 and 15 with Opt 17 and Ultra 19 as controls, bulk-mt, stream-mt open and stream-mt pledged, at w8 and w16. The decomposition build (`r156-j-probe-tools.patch`) disables the job trace's per-compare atomics: those two relaxed RMWs per DUBT compare, over 125M calls, doubled `jobdecomp` walls (dll100 l13 w8 bulk 2007 ms against 948 ms). Its remaining trace overhead is 5 to 8 percent, so the tables below are cost fields and same-binary paired ratios, and the release binary is the wall tool.
+
+**Per-band wall cost on the 8 MiB lattice.** Per-job wall in ms from `jobdecomp --modes bulk-mt` with `ZSTDX_TRACE_TIMELINE`, post-claim to done. The `[96,100)` column is the 4 MiB tail job.
+
+| cell | [0,8) | [8,16) | [16,24) | [24,32) | [32,40) | [40,48) | [48,56) | [56,64) | [64,72) | [72,80) | [80,88) | [88,96) | [96,100) | wall | job_sum |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| dll100 l13 w8 | 331 | 486 | 362 | 135 | 111 | 646 | 937 | 699 | 650 | 489 | 191 | 585 | 368 | 947 | 5990 |
+| dll100 l13 w16 | 431 | 517 | 457 | 228 | 192 | 633 | 931 | 768 | 775 | 631 | 327 | 753 | 515 | 935 | 7158 |
+| dll100 l14 w8 | 421 | 499 | 406 | 140 | 115 | 724 | 1081 | 821 | 703 | 548 | 203 | 643 | 428 | 1081 | 6733 |
+| dll100 l14 w16 | 445 | 549 | 503 | 226 | 211 | 787 | 1100 | 884 | 831 | 661 | 350 | 868 | 611 | 1101 | 8025 |
+| dll100 l15 w8 | 365 | 472 | 400 | 131 | 94 | 734 | 1161 | 928 | 733 | 547 | 202 | 726 | 536 | 1163 | 7028 |
+| dll100 l15 w16 | 471 | 568 | 523 | 239 | 188 | 707 | 1133 | 959 | 837 | 703 | 341 | 950 | 642 | 1135 | 8262 |
+| dll32 l13 w8 | 217 | 274 | 245 | 59 | - | - | - | - | - | - | - | - | - | 274 | 795 |
+| dll32 l13 w16 | 225 | 281 | 226 | 57 | - | - | - | - | - | - | - | - | - | 281 | 789 |
+| dll32 l14 w8 | 240 | 288 | 251 | 65 | - | - | - | - | - | - | - | - | - | 288 | 844 |
+| dll32 l15 w8 | 226 | 302 | 274 | 66 | - | - | - | - | - | - | - | - | - | 302 | 867 |
+
+The makespan at l13 w8 is `[48,56)` at 937 ms and the `[16,24)` job claims `[88,96)` at 362 ms and finishes at 947 ms. w16 raises summed work 20 percent (7158 against 5990) and keeps the 935 ms wall. The 8 MiB bands span 111 to 937 ms at l13 w8, an 8.4x per-byte range from `[32,40)` at 13.9 ms/MiB to `[48,56)` at 117.2 ms/MiB. The profile shifts with the row level: the l14/l13 band ratios run from 1.03 to 1.27 and the l15/l13 ratios from 0.85 to 1.46, with `[56,64)` at 1.18 and 1.33 and `[96,100)` at 1.16 and 1.46 against `[32,40)` at 1.04 and 0.85. The 4 MiB lattice (25 jobs) reads wall 1076 ms and job_sum 7255 ms with band walls `[0,4)`425 `[4,8)`65 `[8,12)`130 `[12,16)`496 `[16,20)`201 `[20,24)`359 `[24,28)`148 `[28,32)`115 `[32,36)`68 `[36,40)`63 `[40,44)`151 `[44,48)`553 `[48,52)`558 `[52,56)`614 `[56,60)`483 `[60,64)`267 `[64,68)`365 `[68,72)`425 `[72,76)`364 `[76,80)`181 `[80,84)`132 `[84,88)`106 `[88,92)`312 `[92,96)`328 `[96,100)`347. The 16 MiB lattice (7 jobs) reads wall 1110 ms and job_sum 4662 ms with band walls `[0,16)`650 `[16,32)`380 `[32,48)`527 `[48,64)`1110 `[64,80)`912 `[80,96)`571 `[96,100)`513. Splitting the pinned grid to 4 MiB raises summed work 21 percent and wall 14 percent; merging it to 16 MiB cuts summed work 22 percent and raises wall 17 percent because `[48,64)` becomes the makespan.
+
+**Stream and pledged walls.** Per-cell wall in ms for bulk-mt, stream-mt open and stream-mt pledged at w8 and w16, with the size in bytes for bulk and open. The best rows keep the same 8 MiB worker-independent lattice in all three entries; the open dense-binary frame runs the serial LDM feed and is 19,767 to 20,082 B larger than its bulk twin across l13 to l15.
+
+| cell | w8 bulk/open/pledged | w16 bulk/open/pledged | bulk B / open B |
+|---|---:|---:|---:|
+| dll100 l13 | 948.5 / 916.6 / 985.2 | 940.4 / 848.6 / 954.0 | 19,787,900 / 19,807,982 |
+| dll100 l14 | 1086.3 / 996.0 / 1094.7 | 1106.1 / 997.2 / 1123.9 | 19,743,105 / 19,762,872 |
+| dll100 l15 | 1167.8 / 1118.4 / 1183.7 | 1140.0 / 1082.0 / 1209.5 | 19,726,612 / 19,746,388 |
+| dll32 l13 | 275.3 / 267.5 / 253.7 | 282.9 / 271.0 / 284.5 | 4,298,469 / 4,300,471 |
+| dll32 l14 | 289.9 / 283.4 / 295.0 | 289.5 / 290.5 / 300.5 | 4,292,711 / 4,294,721 |
+| dll32 l15 | 303.3 / 298.9 / 298.0 | 293.8 / 299.9 / 320.6 | 4,291,055 / 4,293,024 |
+
+The Opt and Ultra controls keep their own schedules: `dll100` l17 bulk runs 13 jobs at 2063.5 ms w8 and 1842.6 ms w16 (17,554,236 B), open runs 16 jobs at 2109.7 and 1763.2 ms (17,557,171 and 17,562,666 B), pledged w8 runs 2088.0 ms; `dll32` l17 bulk runs 4 jobs at 615.9 ms w8 and 592.8 ms w16 (3,898,594 B), open runs 8 and 16 jobs at 534.8 and 522.4 ms (3,897,465 and 3,904,480 B), pledged w8 638.1 ms. `dll100` l19 bulk runs 13 jobs at 3755.2 ms w8 and 3864.1 ms w16 (16,666,720 B), open runs 16 jobs at 4789.7 and 3793.6 ms (16,663,561 and 16,660,987 B), pledged 4069.5 and 3748.4 ms; `dll32` l19 bulk runs 4 jobs at 1212.7 ms w8 and 1123.3 ms w16 (3,742,374 B), open runs 8 and 16 jobs at 1360.4 and 1399.6 ms (3,743,282 and 3,742,546 B), pledged 1370.6 and 1286.1 ms.
+
+**Head-statistic predictive power.** Candidate statistics over the first 128 or 256 KiB of each band were correlated against the measured 4 MiB and 8 MiB band walls. The emission probes ran the installed encoder at levels 1, 3, 9 and 13 over the head standalone and over the preceding 2 MiB history plus the head (the marginal byte count is the history-plus-head frame less the history frame). The C probe (`probe.c`, `probe2.c`) walks a greedy 4-byte hash match over the head with a 2 MiB or 64 MiB history window and reports coverage, sequence count and mean match length. Spearman rank correlation against the band wall:
+
+| statistic (head span, probe) | 8 MiB bands | 4 MiB bands |
+|---|---:|---:|
+| standalone emission, level 1 / 3 / 9 | -0.242 / -0.302 / -0.302 | -0.008 / -0.013 / -0.013 |
+| marginal emission with 2 MiB history, level 1 / 3 / 9 | -0.181 / +0.005 / +0.005 | +0.039 / +0.436 / +0.472 |
+| standalone emission, level 13 | - | +0.020 |
+| marginal emission with 2 MiB history, level 13 | - | +0.418 |
+| greedy history coverage, 64 MiB window | -0.148 | -0.727 |
+| greedy history sequence count, 64 MiB window | +0.346 | +0.704 |
+| greedy history mean match, 64 MiB window | -0.313 | -0.717 |
+| greedy self coverage, 256 KiB head | +0.429 | +0.056 |
+| entropy / zero fraction | -0.297 / -0.258 | +0.053 / -0.408 |
+
+The 4 MiB bands are the first granularity where the 64 MiB history statistics reach 0.7 rank correlation, and that statistic is not a first-block cheap probe on a stream because it indexes the whole 64 MiB history at every boundary. At the 8 MiB band boundaries the same statistic falls to -0.148 because several bands start on a repeat and cross a discontinuity. Counterexamples in the measured field: `[4,8)` and `[12,16)` have near-identical first-block emissions (l9 standalone 63 and 69 KiB, l9 marginal with 2 MiB history 62 and 69 KiB, l13 59 and 65 KiB standalone) and 7.6x different band walls (65 and 496 ms); the 256 KiB, 64 MiB-window history coverage separates this pair at 1.000 and 0.844. The 8 MiB band `[40,48)` has a 256 KiB head with 57 marginal bytes at l9 against 646 ms of band wall, `[88,96)` has 145 marginal bytes against 585 ms, and `[24,32)` has 106,604 marginal bytes against 135 ms. The cost is set by repeats inside the band and not by the head: `[4,8)` is three copies of the 1.657 MiB group-0 chunk, `[24,32)` is four copies of it, and `[44,76)` is the unique 31.543 MiB group-27 slice; a band head can sit inside a repeat while the rest of the band crosses into the unique slice.
+
+**Boundary policy probes.** A temporary bulk boundary latch (`ZSTDX_BOUNDS_MIB`, `r156-j-probe-tools.patch`) measured candidate boundary lists on the same binary with an environment switch. Policies B, D and F read the 128 KiB standalone level-9 row emission ratio `r` of the block at the current boundary and pick the next job length from 4, 8 or 16 MiB; policies A, A2, C and G read the 256 KiB, 64 MiB-history coverage `c` and mean match length. All lengths and offsets are a pure function of the bytes. Walls are the timed `jobdecomp` encode; the jt-tools build carries the 5 to 8 percent trace overhead, so paired ratios and byte deltas are the evidence.
+
+| policy (l13 bulk-mt w8 unless noted) | jobs | wall ms | base wall ms | bytes | byte delta |
+|---|---:|---:|---:|---:|---:|
+| pinned 8 MiB lattice | 13 | 947 (paired median 895.7) | - | 19,787,900 | - |
+| A: coverage tiers 16/8/4 MiB at >=0.98/>=0.92/else; 0,4,20,28,44,48,52,60,68,72,76,84,100 | 12 | 975.1 | 904.8 | 19,750,607 | -37,293 (-0.189%) |
+| A2: coverage >=0.98 and mean match >=30 bytes gives 16 MiB, coverage >=0.90 gives 8 MiB, else 4 MiB; 0,4,20,28,44,52,60,68,72,76,84,100 | 11 | 951.2 | 904.8 | 19,747,970 | -39,930 (-0.202%) |
+| C: coverage >=0.99 gives 16 MiB, <0.90 gives 4 MiB, else 8 MiB; 0,4,20,28,44,52,60,68,72,76,84,100 | 11 | 947.0 | 904.8 | 19,747,970 | -39,930 (-0.202%) |
+| B: `r < 0.10` 16 MiB, `r > 0.35` 4 MiB, else 8 MiB; 0,8,24,28,44,52,56,60,68,72,80,84,92,96,100 | 14 | 868.7 | 904.8 | 19,807,055 | +19,155 (+0.097%) |
+| D: `r > 0.35` 4 MiB, else 8 MiB; 0,8,16,24,28,36,44,52,56,60,68,72,80,84,92,96,100 | 16 | 873.7 (median of 3) | 886.2 (median of 3) | 19,807,157 | +19,257 (+0.097%) |
+| F: D with a 16 MiB tier past 32 MiB for `r < 0.10`; 0,8,16,24,28,36,52,56,60,68,72,80,84,92,96,100 | 15 | 882.4 | 886.2 | 19,807,167 | +19,267 (+0.097%) |
+| G: coverage <0.95 splits 4 MiB, else 8 MiB; 0,4,12,16,24,32,40,48,52,56,60,64,72,76,84,92,96,100 | 17 | 906.4 (median of 3) | 891.2 (median of 3) | 19,805,509 | +17,609 (+0.089%) |
+| oracle candidate 6: 0,16,20,48,52,56,64,68,84,96,100 | 10 | 847.0 | 904.8 | 19,760,837 | -27,063 (-0.137%) |
+
+Policy B paired position-balanced A/B on dll100 (same binary, environment switch, 4 pairs per l13-l15 w8 cell and 3 per w16 cell; base/policy-B median walls and base/candidate ratio): l13 w8 895.7/862.8 ms ratio 1.038; l14 w8 1084.5/1032.8 ratio 1.050; l15 w8 1161.3/1123.5 ratio 1.026; l13 w16 851.7/843.7 ratio 1.009; l14 w16 1069.1/998.8 ratio 1.070; l15 w16 1133.0/1058.2 ratio 1.067. Its byte cost is +19,155 B l13, +19,818 B l14 (+0.100%) and +18,862 B l15 (+0.096%). Policy D reads 827.3 ms against 861.9 ms at l13 w16 (+4.2%). Policy G's three w8 runs read 877.4, 910.2 and 906.4 ms against the base 910.1, 891.2 and 889.1 ms (median 906.4 against 891.2, 1.7 percent slower), while its w16 run reads 796.6 against the batch base 924.3 ms; its dll32 prefix w8 run is flat at 267.9 against 268.8 ms and 3,563 B denser (4,294,906 against 4,298,469 B).
+
+The same content-keyed policy fails on the 32 MiB frame whose bytes are the first 32 MiB of dll100. Policy B over the dll32 prefix (boundaries 0,8,24,28,32) reads l13 w8 271.0 to 342.8 ms (+26.5%) and w16 262.4 to 351.7 ms (+34.0%), l14 w8 289.4 to 422.8 (+46.1%) and w16 296.7 to 425.4 (+43.4%), l15 w8 301.4 to 459.1 (+52.3%) and w16 285.8 to 442.1 (+54.7%), with +1,020/+1,020/+438 B. Policy D over the same prefix is flat to faster at l13 w8 (270.8 to 266.3 ms, +1.7%, 4,298,469 to 4,298,583 B) because it only splits. The oracle candidate 6 prefix (0,16,20,32) regresses dll32 l13 w8 263.8 to 357.8 ms (+35.6%, 4,298,469 to 4,264,103 B, -0.800%) and l14 297.5 to 432.1 ms (+45.2%, 4,292,711 to 4,258,633 B, -0.794%). Every policy encode passed `jobdecomp`'s roundtrip gate through the zstd crate decoder and the zstdx decoder; no code landed, so the dump, ratio and suite gates did not run.
+
+**Outcome.** No first-block statistic predicts the current deep-band cost field well enough to place the useful cuts, and the policies that clear the 2 percent wall bar on dll100 l13-l15 need 16 MiB merges over the first 32 MiB that double the wall on dll32 (the same content prefix) or split at the measured discontinuity boundaries, while costing +0.09 to +0.10 percent of frame. The open stream has no declared length to gate the policy and must keep its grid worker-independent, so the length gate that would protect dll32 cannot transfer to it. The refusal record is in [negative MT](../negative/mt-stream.md#the-mt-job-grid-work-estimator-refused-on-current-main-r156-lane-j).
+
+## The open opt feed's near-band publish and per-job fallback (R156 lane I)
+
+Recorded 2026-12-18 (R156 lane I). Base `40690170`; the measured binary pair is `/root/programs/fork/zstdx-targets/r156-i/zstdx-bench-base` and `zstdx-bench-cand`, with raw logs, dumps and roundtrip frames under the same directory. The R155 census bytes pre-date R155 lane K (`f5348944`), whose emitted-match fill skip trades bytes for wall (dll100 opt +0.410 percent recorded): current-main `emitframe --stream --workers 8` reads dll100 opt 17,557,175 B, dll100 ultra 16,663,565 B, dll32 opt 3,897,469 B and dll32 ultra 3,743,286 B against the census 17,489,818 / 16,646,292 / 3,893,358 / 3,742,693 B. Every delta below is against current main.
+
+**Decomposition.** `offhist` over the open frames puts the 4 to 8 MiB offset bucket at 8,099,340 B (8.50 percent of matched) on dll100 opt and 18,116,552 B (18.50) on ultra, with the 8 to 64 MiB buckets at 15.05 and 15.42 MB. Both bands carry mass; the near band is already served by the tree's own heads. The feed's published spans at the strip retain (8 MiB) hold about 2,000 candidates in (4, 8] MiB across the twelve open dll100 jobs (1,062 in job 16 to 24 MiB, 759 in 48 to 56 MiB, the rest spread), so publishing that band alone buys hundredths of a percent. The guard's substantive failure is the dense-local-only head. An 18 MiB fixture with a periodic 1 KiB-block head and 3 MiB exact copies at a 6 MiB lag reads 9,135,510 B feed-armed against 9,134,280 B feed-off, and one with 16 to 40 byte twins at the same lag reads 16,051,387 B against 16,048,514 B. The feed's empty publication had parked the per-job LDM and its widened window left the reach band at the far stride.
+
+**Mechanism.** `MatchGeneratorDriver::opt_ldm_feed_reach` keys the feed's beyond-reach retain on the consumer's dense tree domain, one ring `1 << bt_log`, instead of the strip reach. Row 17 retains table entries beyond 4 MiB instead of 8 MiB, so its 4 to 8 MiB near band publishes from the frame-continuous pass; rows 16, 18 and 19 have overlapping ring and reach bars and keep their bytes. The bulk `take_feed_span` and the stream `SerialLdmFeed` (open and pledged) all take the same helper. A job whose published span is empty runs the per-job model instead of the feed: `compress_slice_mt` and `MtEncoderCore::post_job` fall back to `JobSpf::None` with the job overlap at the strip, restoring the tree reach head fill and the driver's own LDM for dense-local-only heads. The fallback is a pure function of the published span and the job bounds, so fixed-worker frames stay deterministic and bulk and pledged frames stay byte-identical.
+
+**Refused densification dials.** Enabling lane B's stride-8 reach head fill on feed jobs read dll100 opt 17,557,175 to 17,551,644 B (-5,531) and dll32 opt 3,897,469 to 3,900,011 B (+2,542). A full 8 MiB dense tree fill on feed jobs read -8,976 on dll100 and +1,608 on dll32. The stride sweep 4, 8, 16, 32, 64, 128 and 256 regressed dll32 at every stride (+175 to +3,805 B). All three are refused on the dll32 byte regression and recorded in [negative MT](../negative/mt-stream.md#the-open-opt-feeds-near-band-densification-dials-r156-lane-i).
+
+**Bytes.** `emitframe` checksums on, base against final. The open cells run the Growing grid, so w4 and w8 differ; bulk and pledged-stream are byte-identical at each cell.
+
+| cell | base B | final B | delta B |
+|---|---:|---:|---:|
+| open w8 dll100 l17 | 17,557,175 | 17,556,285 | -890 |
+| open w8 dll100 l19 | 16,663,565 | 16,663,565 | 0 |
+| open w8 dll32 l17 | 3,897,469 | 3,897,228 | -241 |
+| open w8 dll32 l19 | 3,743,286 | 3,743,286 | 0 |
+| open w4 dll100 l17 | 17,547,829 | 17,547,102 | -727 |
+| open w4 dll100 l19 | 16,667,738 | 16,667,738 | 0 |
+| open w4 dll32 l17 | 3,898,422 | 3,898,205 | -217 |
+| open w4 dll32 l19 | 3,742,377 | 3,742,377 | 0 |
+| bulk / pledged w8 dll100 l17 | 17,554,240 | 17,553,228 | -1,012 |
+| bulk / pledged w8 dll100 l19 | 16,666,724 | 16,666,724 | 0 |
+| bulk / pledged w8 dll32 l17 | 3,898,598 | 3,898,474 | -124 |
+| bulk / pledged w8 dll32 l19 | 3,742,378 | 3,742,378 | 0 |
+
+The fixtures close the guard: the long-twin 18 MiB fixture moves 9,135,510 to 9,134,054 B (226 B under feed-off 9,134,280), and the short-twin fixture 16,051,387 to 16,048,514 B, exactly feed-off. The 11 MiB short-twin test fixture reads open w4 9,634,527 to 9,634,315 B (feed-off 9,634,315) and w8 9,635,055 to 9,634,399 B (feed-off 9,634,399); bulk reads 9,634,319 B on both arms.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode, base and final alternating per pair, six pairs per cell with the first arm alternating. Stream cells use `prof enc-stream-read` at w8, bulk cells time `emitframe` to `/dev/null` (encode plus its in-process roundtrip), paired ratio is base over final so above 1 means the final binary is faster:
+
+| cell (pairs) | base median s | final median s | paired median | paired range |
+|---|---:|---:|---:|---|
+| dll100 l17 open (6) | 2.3151 | 2.2864 | 1.0199 | 0.9428-1.0299 |
+| dll100 l19 open (6) | 5.1313 | 4.9925 | 1.0319 | 0.9929-1.1437 |
+| dll32 l17 open (6) | 1.2178 | 1.1925 | 1.0192 | 0.9922-1.0276 |
+| dll32 l19 open (6) | 2.8338 | 2.8372 | 0.9923 | 0.9574-1.1045 |
+| dll100 l17 pledged (6) | 2.2121 | 2.2241 | 0.9905 | 0.8983-1.0207 |
+| dll100 l19 pledged (6) | 4.4643 | 4.4364 | 1.0062 | 0.9917-1.0145 |
+| dll32 l17 pledged (6) | 1.3185 | 1.2544 | 1.0377 | 0.9994-1.0843 |
+| dll32 l19 pledged (6) | 2.7305 | 2.6942 | 0.9894 | 0.9053-1.0525 |
+| dll100 l17 bulk (6) | 2.1796 | 2.1881 | 0.9946 | 0.9440-1.0098 |
+| dll100 l19 bulk (6) | 4.4554 | 4.4265 | 1.0141 | 0.9882-1.1405 |
+| dll32 l17 bulk (6) | 0.6639 | 0.6597 | 1.0236 | 0.9286-1.0904 |
+| dll32 l19 bulk (6) | 1.3524 | 1.3483 | 1.0046 | 0.9082-1.1104 |
+| text.opt open control (8) | 1.0527 | 1.0367 | 1.0141 | 0.9423-1.0798 |
+| json.opt open control (8) | 2.8862 | 2.9590 | 0.9902 | 0.9007-1.0222 |
+| jsonreal.opt open control (6) | 0.6340 | 0.6368 | 1.0153 | 0.9660-1.0925 |
+| text.ultra open control (6) | 1.8145 | 1.8131 | 0.9967 | 0.9889-1.0771 |
+
+The cell medians sit inside the 2 percent bar on both sides; the spreads carry the host's 4 to 10 percent pair noise, and the controls are byte-identical.
+
+**Gates.** `dump --all-levels` bulk 98 frames diff empty; `dump --stream --all-levels --workers 4` 392 frames diff empty, both emitted per level in short shared windows. The `ratio --no-ref --level opt` and `--level ultra` sweeps over json, text, skewed, random, zeros, jsonreal and textreal (56 cells per run) read identical sizes on base and final. `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. The dll100 and dll32 level-17/19 open, pledged and bulk frames at w8 and the open w4 frames roundtrip byte-exact through the zstd CLI. Suites: debug 699 lib + 2 + 14 + 25 doctests, release 694 lib + 2 + 14 + 25, no-default-features 357 lib + 2 + 23, paranoid 699 lib + 2 + 14 + 25; `cargo fmt --all -- --check` clean. New tests: `opt_ldm_feed_reach_keys_on_the_tree_ring` pins the ring retain on rows 16-19, and `opt_feed_empty_span_keeps_the_per_job_near_band` pins the open dense-long key, the empty-span fallback's equality with the feed-off frame on the short-twin fixture for stream and bulk, and the roundtrip.
