@@ -2121,3 +2121,105 @@ The fixtures close the guard: the long-twin 18 MiB fixture moves 9,135,510 to 9,
 The cell medians sit inside the 2 percent bar on both sides; the spreads carry the host's 4 to 10 percent pair noise, and the controls are byte-identical.
 
 **Gates.** `dump --all-levels` bulk 98 frames diff empty; `dump --stream --all-levels --workers 4` 392 frames diff empty, both emitted per level in short shared windows. The `ratio --no-ref --level opt` and `--level ultra` sweeps over json, text, skewed, random, zeros, jsonreal and textreal (56 cells per run) read identical sizes on base and final. `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. The dll100 and dll32 level-17/19 open, pledged and bulk frames at w8 and the open w4 frames roundtrip byte-exact through the zstd CLI. Suites: debug 699 lib + 2 + 14 + 25 doctests, release 694 lib + 2 + 14 + 25, no-default-features 357 lib + 2 + 23, paranoid 699 lib + 2 + 14 + 25; `cargo fmt --all -- --check` clean. New tests: `opt_ldm_feed_reach_keys_on_the_tree_ring` pins the ring retain on rows 16-19, and `opt_feed_empty_span_keeps_the_per_job_near_band` pins the open dense-long key, the empty-span fallback's equality with the feed-off frame on the short-twin fixture for stream and bulk, and the roundtrip.
+
+## The fast open capture's worker-keyed lattice split (R156 lane K)
+
+Recorded 2026-12-18 (R156 lane K). Base `1c4f91ac` (R156 lanes A-H). The measured binary pair is `zstdx-targets/r156-k/zstdx-bench-base` and `zstdx-bench-cand`, with the raw logs under the same directory. The R156-C shared gate probe and 4 MiB walk split leave the open capture lattice and the shared prefix walk chain as the fastest-row dll residue, so this lane re-probed the post-C schedule and refined the lattice at the two hot dll-class spans.
+
+**Post-C decomposition.** `jobdecomp bench/big/dll100.raw --level fastest --modes stream-mt --workers 8` on the base tree reads 10 jobs and a 72.82 ms mean wall (1373 MiB/s) in the paired window, against 72.22 ms in the standalone probe. The warm per-ticket timeline (first post at +5.8 ms, finish end at +75.1 ms) puts the critical `[52,68)` job at 56.7 ms from claim to done: 2.18 ms gate scan, 3.26 ms walk wait, 3.19 ms gap fill, 1.08 ms adopt copy and 46.85 ms parse body. The other 16 MiB jobs' bodies read 40.0 ms (`[36,52)`), 35.7 ms (`[68,84)`) and 31.0 ms (`[84,100)`), and the serialized prefix walk fill plus adopt costs 17 to 18 ms per frame. On `bench/big/dll32.raw` (the first 32 MiB of `dll100`), the 6-job lattice reads 23.70 to 24.29 ms at w8 and 23.73 ms at w4; its critical `[12,20)` job takes 18.96 ms at w8 (15.25 ms body, 2.76 wait, 0.50 gate, 0.52 fill, 0.70 adopt) and 20.6 ms at w4. Both hot spans therefore sit inside jobs the lattice cuts at `[12,20)` and `[52,68)`.
+
+**Mechanism.** `JobGrid::Capture` now resolves its boundaries through `capture_boundary(start, workers)` instead of the three-jobs-per-band doubling formula. Below the 16 MiB grid the boundaries are `CAPTURE_OPEN_BOUNDS`: 4, 8, 14 MiB + 3 blocks (14.375 MiB, 115 blocks, block aligned for the shared gate probe's gap scan), 20, 28 and 36 MiB; from 36 MiB the lattice runs the fixed 16 MiB capture cap grid. The 14.375 MiB boundary replaces the old 12 MiB band edge, splitting the hot `[12,20)` span across `[8,14.375)` and `[14.375,20)` with the same job count as the stock lattice. When `workers` reaches `OPEN_CAPTURE_SPLIT_WORKERS` (8), a worker-keyed boundary at 60 MiB splits the first 16 MiB grid job `[52,68)` into `[52,60)` and `[60,68)`; the 4-worker schedule keeps the unsplit `[52,68)` job. Off-lattice starts (a flush-regridded job) end on the next boundary. Every schedule input is an absolute offset or the worker threshold, so frames stay deterministic at a fixed worker count and independent of write chunking; the open mt cells are worker-keyed above 60 MiB as the Growing grid is keyed on worker count at its epochs. `open_capture_lattice_bounds` pins the boundaries at workers 1, 4, 8 and 16, the off-lattice re-align and the early cut's block alignment.
+
+**Decomposition after.** The paired `jobdecomp` window reads `dll100` w8 72.82 to 65.28 ms (1373 to 1532 MiB/s, 11 jobs), `dll32` w8 23.70 to 20.03 ms (1350 to 1598 MiB/s, 6 jobs) and `dll32` w4 23.73 to 19.70 ms (1348 to 1625 MiB/s). On the warm `dll100` w8 timeline the split jobs run 39.6 ms (`[52,60)`) and 32.9 ms (`[60,68)`) from claim to done, and the finish boundary is set by `[84,100)` at 60.28 ms after the first post (finish end +63.0 ms) alongside `[36,52)` at 59.6 ms, so the critical `[52,68)` ticket's 56.7 ms span leaves the wall. The trace build reads 17.2 to 18.0 ms of prefix walk and 4.0 to 4.4 ms of sliding-job gate replay per frame. On `dll32` w8 the new critical job is `[20,28)` at 18.0 ms while the split `[8,14.375)` and `[14.375,20)` jobs read 16.2 and 14.0 ms, so the `[12,20)` body no longer sets the wall.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode (`prof enc-stream-read`, checksums off), base against final production binary; 10 pairs per target cell, 8 per corpus control and 6 for the 400 MiB cell. `ratio = base elapsed / candidate elapsed` (>1 = candidate faster):
+
+<!-- prettier-ignore -->
+| cell | n | base s | cand s | base MiB/s | cand MiB/s | pair median | mean | range |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| dll32 fastest stream-mt8 | 10 | 0.6503 | 0.5602 | 1280 | 1501 | 1.1602 | 1.2028 | 1.0950..1.5809 |
+| dll32 fastest stream-mt4 | 10 | 0.6203 | 0.5151 | 1338 | 1624 | 1.1988 | 1.2066 | 1.1462..1.3062 |
+| dll100 fastest stream-mt8 | 10 | 0.8070 | 0.7362 | 1350 | 1484 | 1.0936 | 1.0913 | 1.0503..1.1136 |
+| dll100 fastest stream-mt4 | 10 | 0.7612 | 0.7562 | 1424 | 1434 | 1.0081 | 1.0089 | 0.9768..1.0425 |
+| json fastest stream-mt8 control | 8 | 0.2410 | 0.2485 | 4330 | 4204 | 0.9842 | 0.9949 | 0.9478..1.0882 |
+| text fastest stream-mt8 control | 8 | 0.4151 | 0.4070 | 2434 | 2484 | 1.0299 | 1.0252 | 0.9588..1.0854 |
+| skewed fastest stream-mt8 control | 8 | 0.1512 | 0.1511 | 7343 | 7308 | 1.0185 | 1.0198 | 0.9375..1.1410 |
+| json fastest stream-st control | 8 | 1.4182 | 1.4212 | 687 | 686 | 0.9970 | 0.9976 | 0.9840..1.0100 |
+| text fastest stream-st control | 8 | 2.6791 | 2.6725 | 362 | 362 | 1.0028 | 1.0025 | 0.9949..1.0085 |
+| dll400 fastest stream-mt8 | 6 | 2.6583 | 2.6834 | 1644 | 1632 | 1.0007 | 0.9876 | 0.9421..1.0221 |
+
+One `dll32` w8 pair reads 1.5809; the median and the range's remaining pairs are the verdict. `dll100` w4 is flat at 1.0081 median (mean 1.0089) because the 4-worker schedule keeps the unsplit `[52,68)` job and the 14.375 MiB split leaves its wall on the 56 ms body. The controls stay inside the host spread: the corpus shapes do not arm the open fast capture and their frames are byte-identical, and the 400 MiB open capture cell reads 1.0007 median on 10 iterations per invocation. The dll100 w16 cell reads 1.0696 median (mean 1.0672, range 1.0336..1.1049) on the same-schedule eight-pair probe.
+
+**Bytes.** `emitframe --stream` checksummed frames; `prof` checksum-off bytes read 4 B smaller. Every moved frame is denser than the base:
+
+<!-- prettier-ignore -->
+| payload | level | w4 base B | w4 cand B | w4 delta | w8 base B | w8 cand B | w8 delta |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| dll32 | 1 | 5,434,166 | 5,426,208 | -7,958 (-0.146%) | 5,434,166 | 5,426,208 | -7,958 (-0.146%) |
+| dll32 | 3 | 4,609,911 | 4,598,987 | -10,924 (-0.237%) | 4,609,911 | 4,598,987 | -10,924 (-0.237%) |
+| dll100 | 1 | 24,083,857 | 24,075,899 | -7,958 (-0.033%) | 24,083,857 | 24,075,868 | -7,989 (-0.033%) |
+| dll100 | 3 | 21,041,556 | 21,030,632 | -10,924 (-0.052%) | 21,041,556 | 21,030,342 | -11,214 (-0.053%) |
+| dll400 | 1 | 88,485,658 | 88,477,700 | -7,958 (-0.009%) | 88,485,658 | 88,477,669 | -7,989 (-0.009%) |
+| dll400 | 3 | 77,424,567 | 77,413,643 | -10,924 (-0.014%) | 77,424,567 | 77,413,353 | -11,214 (-0.014%) |
+
+The worker-keyed split moves `dll100` and `dll400` between w4 and w8 (`-31 B` at l1, `-290 B` at l3); `dll32` sits below 60 MiB and stays equal at w4 and w8. `prof` checksum-off sizes confirm the A/B out fields: `dll32` 5,434,162 to 5,426,204 B, `dll100` 24,083,853 to 24,075,864 B at w8 and 24,075,895 B at w4, `dll400` 88,485,654 to 88,477,665 B at w8.
+
+**Gates and pins.** The 98-frame bulk `dump --all-levels` diffs empty against the base binary. The full 392-frame `dump --stream --all-levels --workers 4` gate diffs empty, run in per-level windows (levels 1 and 3, 56 frames; levels 9-13 and 16-22, 28 frames each); the corpus shapes never arm the open fast capture, so the byte change is confined to armed dll-class cells outside the dump corpus. The 12 changed `emitframe` frames (dll32/dll100/dll400 at l1 and l3, w4 and w8) decode byte-exact through the zstd CLI, and repeated fixed-worker runs emit identical hashes. `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. Suites pass: debug 697 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 25 doctests, release 692 lib + 2 + 14 + 25 doctests, no-default-features 357 lib + 2 + 23 doctests, paranoid 697 lib + 2 + 14 + 25 doctests; `cargo fmt --all -- --check` is clean. The ratio sweep is unchanged because every corpus cell is byte-identical (the moved frames are `bench/big` payloads outside the corpus sweep). The updated pin is `open_capture_lattice_bounds` (formerly `open_capture_lattice_bands`). Artifacts and raw logs live under `/root/programs/fork/zstdx-targets/r156-k/` (`zstdx-bench-base`, `zstdx-bench-cand`, `zstdx-bench-cand-jt`, `ab-final-prod.log`, `cand-jd-*.log`).
+
+**Residue.** The sliding `[68,84)` and `[84,100)` jobs keep the stock early-stopped strip gate replay (4.0 to 4.4 ms summed on dll100) and the prefix walk keeps its serial fill and 8 MiB adopt copies (17 to 18 ms per frame); those terms set the post-split wall alongside the 16 MiB bodies, and `dll100` w4 stays flat. Splitting the sliding jobs at 76 and 92 MiB, splitting the first 8 MiB job into an extra 16 MiB job, the 4-worker `[52,68)` split and a narrower fill-lane budget were priced and refused in [negative MT](../negative/mt-stream.md#the-fast-open-captures-lattice-arms-and-worker-thresholds-r156-lane-k). The item remains open as `fastest-open-capture-grid` and `r139-dll-stream-mt-wall`.
+
+## The shared row strip's builder and adopter decomposition (R156 lane O)
+
+Recorded 2026-12-18 (R156 lane O). Base `6f7dd8c2`. Patches, binaries and raw logs are under `/root/programs/fork/zstdx-targets/r156-o/`: `probe-timing.patch`, `eager-demand.patch`, `zstdx-bench-base`, `zstdx-bench-jt-probe` and `zstdx-bench-eager`. The base binary is a fresh default-feature release build of the base tree. The probe binary adds temporary job-trace fill and snapshot spans plus timeline events.
+
+**Build split.** `jobdecomp --level balanced --workers 8 --modes bulk-mt --iters 3` with the probe binary splits the 28 MiB union build into fill, six boundary snapshot copies and the last-boundary move:
+
+| cell | frame | row build ms | fill ms | snap ms | move ms | wall ms |
+|---|---:|---:|---:|---:|---:|---:|
+| text.balanced.mt8 | 3 | 13.61 to 14.36 | 12.30 to 12.76 | 1.31 to 1.60 | 0.00 | 35.75 mean |
+| jsonreal.balanced.mt8 | 3 | 14.75 to 16.36 | 12.69 to 14.32 | 2.03 to 2.22 | 0.00 | 42.17 mean |
+| textreal.balanced.mt8 | 2 | 15.05 to 15.41 | 13.09 to 13.26 | 1.95 to 2.14 | 0.00 | 111.37 mean |
+
+The fill is 86 to 90 percent of the build and costs about 1.7 ns per insert across 7.34M stride-4 inserts, including the segment-one 8 MiB head clear. The six snapshot copies total 1.3 to 2.2 ms and the last-boundary move reads 0.00 ms. `row adopt: clone` reads 0.00 ms on all three cells because adoption moves the snapshot pair by swap. The adopters' gate replay reads 4.0 to 6.4 ms summed on jsonreal and 3.3 to 4.7 ms on text, the seed scan reads 2.3 to 2.6 ms summed on jsonreal and 1.4 ms on text, and the per-job head clear reads 0.6 to 1.1 ms summed across the eight jobs.
+
+**Timeline.** `ZSTDX_TRACE_TIMELINE` with the probe's bulk events puts the builder start 0.8 to 1.5 ms after the worker claims. The gap is the calling thread's worker-spawn loop before `run_caller_builds`, not the demand wait. Each segment fills in 1.5 to 2.8 ms and each snapshot copy costs 0.2 to 0.6 ms. On jsonreal job zero takes 28 to 31 ms and job seven finishes at 41 to 47 ms, so the wall is the build end plus the late adopter's 25 to 26 ms parse. On text job zero takes 35.5 to 38.8 ms against adopters done by 18.8 ms, so the wall is job zero's cold parse. A synthetic frame with text's 4 MiB head and an incompressible random tail, which gates every adopter and runs no build, reads 34.1 ms for job zero on the second iteration and 36.1 ms on the first. The contention ceiling from builder and adopter traffic is therefore 1.4 to 2.8 ms. On textreal the wall is parse-bound: job zero takes 105.6 ms and job seven 136.5 ms on the second timed frame with its prefix wait.
+
+**Working set.** Same-harness `jobdecomp` with `perf stat` on the Zen 4 PMU fill events. The counts cover the process's correctness encode and roundtrip decode plus the timed encodes, so only the same-harness ratios are comparable.
+
+| cell | cycles MT / ST | instructions MT / ST | demand fills from DRAM MT / ST | all fills from DRAM MT / ST |
+|---|---:|---:|---:|---:|
+| jsonreal.balanced.mt8 (iters 3) | 5.11G / 3.13G | 8.53G / 7.69G | 7.49M / 3.31M | 15.6M / 4.71M |
+| text.balanced.mt8 (iters 2) | 1.31G / 0.895G | 2.36G / 1.65G | 3.26M / 3.15M | 5.42M / 4.64M |
+
+Jsonreal pays 2.26 times demand DRAM fills and 3.32 times all DRAM fills for 11 percent more instructions, and its cycles rise 63 percent. The same-CCX L3 fill event `ls_dmnd_fills_from_sys.local_ccx` reads 13.6M MT against 17.7M ST on jsonreal while the DRAM misses double, the signature of the table working set spilling the CCX L3. The local L2 fill event reads 125.4M against 108.6M. The eight jobs hold eight 8 MiB row tables, 64 MiB against 64 MiB of L3 split over two 32 MiB CCXs, plus the shared 32 MiB source. Text pays 43 percent more instructions and 46 percent more cycles with DRAM fills up only 17 percent, matching its job-zero contention reading rather than a table-miss surge. Its same-CCX L3 fills stay flat at 2.67M against 2.68M and its local L2 fills rise 35.3M against 14.1M, following the extra adopter gate scans and instructions.
+
+**dll controls.** Bulk `dll32.balanced.mt8` and `dll100.balanced.mt8` take the declared-length prefix plan with `spf build` at 43.8 and 145.9 ms per frame and `row build` at 0.00 ms, so the shared row strip does not execute on them. Their perf counters record the prefix-plan path, not this build.
+
+## The field-shape LDM carrier with a recycled snapshot pool (R156 lane Q)
+
+Recorded 2026-12-18 (R156 lane Q). Base `6ba2ca51`; binaries, patch and raw logs live under `/root/programs/fork/zstdx-targets/r156-q/` (`zstdx-bench-base`, `zstdx-bench-carry`, `zstdx-bench-jt-base`, `zstdx-bench-jt-carry`, `r156-q-ldm-carry-refused.patch`). The full refusal record is in [negative MT](../negative/mt-stream.md#the-field-shape-ldm-carrier-refused-on-the-bytes-and-the-w8-open-stream-wall-r156-lane-q).
+
+**Current-main decomposition.** On `jobdecomp --modes stream-mt --hint bench/big/dll400.raw --level balanced --iters 1`, the w16 cell reads a 1426.42 ms wall, 17749.27 ms job sum over 48 jobs and a 369.78 ms mean job. Prefill is 4291.89 ms (24.2 percent): grid fill 1082.03, seed scan 411.58, gate 399.14, LDM 2396.54 (13.5 percent) with 835.05 ms in the insert run. Parse plus emit is 13455.10 ms (75.8 percent). The write loop is 1184.79 ms: 287.31 chunk copies, 71.56 live-tail copies and 821.98 ms in one quiesce wait, with a 213.22 ms finish span. At w8 the cell reads a 1484.15 ms wall, 10317.20 ms job sum over 24 jobs, a 429.88 ms mean job and a 979.74 ms prefill split 278.14 grid, 89.40 seed, 75.58 gate and 536.15 ms LDM (5.2 percent), with a 1206.70 ms write loop, 160.30 chunk copies and 1007.44 ms quiesce wait. The unhinted open read cell reads a 1026.87 ms wall, 14042.76 ms job sum and 2552.84 ms LDM (18.2 percent).
+
+**Publish and adoption spans.** The probe form adds a per-frame `LdmCarry` that fills the frame prefix continuously on the posting thread, publishes `LdmPrefixSnapshot`s into a length-keyed pool of retired mappings with `common::nt_copy`, keeps only the newest snapshot and lets workers adopt the shifted state through `StripFill::LdmAdopted` and the stock table half. On the w16 hinted cell at cadence 1 the caller publish reads 160.24 ms (131.66 fill, 28.59 copy), the adopter restore and remainder span 195.46 ms over 48 jobs, and the job sum falls to 14942.96 ms. Without latest-only retention the copy pass read 593.02 ms, because 48 live snapshots exhausted the pool and forced fresh mappings. Cadence 2 and 4 read 179.84 and 173.69 ms of caller publish and 361.45 and 548.46 ms of adopter remainder work. At w8 cadence 1 the caller publish is 108.47 ms (97.11 fill, 11.36 copy), the adopter span 40.50 ms and the job sum 10202.65 ms.
+
+**Wall A/B.** Locked position-balanced interleaved runs under `/tmp/myflock.lock` exclusive mode, same-binary latch on `zstdx-bench-carry` (`ZSTDX_LDM_CARRY=0` against `1`) and cross-binary against `zstdx-bench-base`. Ratios are candidate over base throughput.
+
+<!-- prettier-ignore -->
+| cell | pairs | base | candidate | paired median | paired mean | paired range |
+|---|---:|---:|---:|---:|---:|---|
+| write-feed `dll100` l9 w16, repeat 4, latch | 4 | 273.0 MiB/s | 294.0 MiB/s | 1.0769 | 1.0800 | 1.0712..1.0951 |
+| write-feed `dll100` l9 w8, repeat 4, latch | 4 | 251.5 MiB/s | 262.5 MiB/s | 1.0443 | 1.0405 | 0.9588..1.1148 |
+| write-feed `mixed` l9 w16 control, latch | 4 | 664.5 MiB/s | 655.5 MiB/s | 1.0038 | 0.9835 | 0.8536..1.0727 |
+| write-feed `dll100` l9 w16, cross-binary | 6 | 269.0 MiB/s | 295.0 MiB/s | 1.1283 | 1.1061 | 1.0255..1.1591 |
+| write-feed `dll100` l9 w8, cross-binary | 6 | 258.0 MiB/s | 263.0 MiB/s | 1.0288 | 1.0229 | 0.9846..1.0482 |
+| open read `dll400` l9 w16, `prof enc-stream-read`, latch | 6 | 322.5 MiB/s | 366.0 MiB/s | 1.1208 | 1.1343 | 1.0856..1.2050 |
+| open read `dll400` l9 w8, `prof enc-stream-read`, latch | 6 | 388.0 MiB/s | 385.5 MiB/s | 0.9923 | 0.9977 | 0.9852..1.0323 |
+| open read `dll400` l9 w16, cross-binary | 6 | 338.0 MiB/s | 366.0 MiB/s | 1.0615 | 1.0738 | 1.0356..1.1331 |
+| open read `dll400` l9 w8, cross-binary | 6 | 427.0 MiB/s | 435.0 MiB/s | 1.0188 | 0.9957 | 0.8277..1.0941 |
+
+The unarmed `text` and `json` w8 controls read 0.9987 and 1.0126 in the cross-binary sweep with identical frames. The cross-binary `mixed` w16 control reads 0.9557 while byte-identical, and the same-binary latch puts it at 1.0038, which identifies the binary-layout drift class.
+
+**Bytes.** The carried state at a job start is the frame-continuous fill at that start for every cadence and every covering snapshot boundary, so the publish form does not move the frame toward the ST parse. The field write cells read 72,756,630 B at w16 (+19,253 B) and 72,570,390 B at w8 (+28,403 B) against 72,737,377 and 72,541,987 B base, both farther from the 72,119,855 B ST frame. The open read row cells read 72,138,064 B at w16 (+79,704) and 71,884,171 B at w8 (-164,554), the same deltas as R154-J's worker-ticket walk. All three cadences read 72,756,630 B on the field cell. The carrier roundtripped every measured cell and the level-9 w4 stream dump (28 frames) diffed empty against base.
+
+**Verdict.** Refused. The recycled pool with latest-only retention and the NT copy kernel closes the publish term and clears the w16 write-feed and open-stream cells by 7.7 to 12.1 percent, and w8 write-feed by 4.4 percent. The byte axis fails on the field write cells and the w8 open-stream cell reads 0.9923 median, so no code lands. The reopening conditions are in [negative MT](../negative/mt-stream.md#the-field-shape-ldm-carrier-refused-on-the-bytes-and-the-w8-open-stream-wall-r156-lane-q).

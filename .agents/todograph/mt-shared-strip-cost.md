@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-18T08:30:00.078974911Z
+updated_at: 2026-12-18T11:30:00.000000000Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -105,3 +105,7 @@ The bulk reach-band shared strip is joined on the streaming side by the open far
 ## R156 lane G note
 
 Recorded 2026-12-18. The stream row-tail build now uses `SHARED_PREFILL_STRIDE` 4 instead of 3, cutting the 28 MiB union's inserts from 9.78M to 7.34M, and snapshot spares copy through `common::nt_copy::copy` streaming stores (`HeadTables::reuse_from`), keeping the 8 MiB boundary copies out of the parse working set. Stream `jsonreal` l9 w8 reads +5.74 percent paired median, `textreal` +2.0 to +3.1 and `text` +2.54; the bytes move to the recorded bulk armed class (+0.230 / +0.218 / +0.119 percent). The serial fill remains the bulk row-strip residue and the per-adopter 8 MiB working set stays the reopen. Record: `docs/src/dev/perf/mt-stream.md`, `## The open row tail's shared grid and streaming snapshot copies (R156 lane G)`.
+
+## R156 lane O note
+
+Recorded 2026-12-18. Re-decomposed the bulk build on base `6f7dd8c2` (`docs/src/dev/perf/mt-stream.md`, `## The shared row strip's builder and adopter decomposition (R156 lane O)`). The build splits into fill 12.3 to 14.3 ms (86 to 90 percent) plus six streaming snapshot copies 1.3 to 2.2 ms and zero-cost last-boundary move; the builder starts 0.8 to 1.5 ms after the worker claims because of the calling thread's worker-spawn loop, not the demand wait. Eager builder demand was built and priced flat on six-pair locked A/B (`text.balanced.mt8` paired 1.0011, `jsonreal.balanced.mt8` 1.0013, `textreal.balanced.mt8` 0.9892, unarmed controls 0.9764 and 0.9708), byte-identical on the three balanced frames; patch and binary are in `/root/programs/fork/zstdx-targets/r156-o/`. The named working-set forms are refused in `docs/src/dev/negative/mt-stream.md`, `## The shared row strip's build and working-set forms refused (R156 lane O)`: lazy/CoW is ruled out by seven distinct prefix states, the near-full per-segment row touch and the zero-cost swap adoption, the 32-bit entry leaves no compact form, and a shared base plus per-job delta merges every row while the private parse table stays 8 MiB. Jsonreal pays 2.26 times demand DRAM fills and 3.32 times all DRAM fills against ST; text pays instructions and builder contention instead. Reopen with a fill that divides the 7.34M inserts without a whole-span pass or staged buckets, a table layout that cuts the 8 MiB per-job footprint at equal frame bytes without splitting the search and insert line, or a builder start off the calling thread's spawn loop that clears 2 percent on text and textreal as well as jsonreal.

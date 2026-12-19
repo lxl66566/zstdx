@@ -83,11 +83,11 @@
 //! does. An open-ended stream arms the same way (R24): no length exists
 //! to band-check, so the far screen's verdict over the staged sample is
 //! the evidence — the ST core's own rule — and the engaged frame re-grids
-//! onto a pinned capture lattice (see [`JobGrid::Capture`]) whose bands
-//! derive from absolute offsets alone, so the armed bytes stay
-//! deterministic across worker counts, write chunkings and run-to-run. A
-//! stream that ends or flushes inside the staging span keeps the stock
-//! fast-row schedule.
+//! onto a pinned capture lattice (see [`JobGrid::Capture`]) keyed on
+//! absolute offsets and the worker-count split threshold, so the armed
+//! bytes stay deterministic across write chunkings and run-to-run at a
+//! fixed worker count. A stream that ends or flushes inside the staging
+//! span keeps the stock fast-row schedule.
 //!
 //! The frame's explicit LDM switch (see [`crate::LdmMode`], the R58
 //! stream-side port of the R57 bulk dispatch) rides every state the core
@@ -195,31 +195,54 @@ enum JobGrid {
     /// so the queue never straddles an epoch.
     Growing,
     /// An engaged open-length fast-row capture (see [`FastCapture`]): the
-    /// growing grid's length-free replacement, pinned bands of
-    /// [`CAPTURE_BAND_JOBS`] equal jobs with the size doubling per band
-    /// from the staging span's scale to the bulk capture cap (see
-    /// [`Self::capture_band`]). Set mid-stream at the engagement, with
-    /// `job_start == 0` still (the staging gate held every post), so the
-    /// lattice tiles the whole frame from offset zero. The band count is a
-    /// constant — never `burst_jobs` — so the armed bytes cannot depend on
-    /// the worker count the way the Growing grid's epochs do, and no
-    /// schedule input reads `pos` (how much is buffered when the verdict
-    /// lands is timing, not input). The bulk capture lattice it mirrors
-    /// (`capture_job_size`) is `len/8` clamped to the same cap: the bands
-    /// track that density locally — a stream of length L runs its last
-    /// band at the lattice a pledged twin within 2x of L would pin.
+    /// growing grid's length-free replacement, a pinned lattice of
+    /// absolute-offset boundaries (see [`Self::capture_boundary`]). The
+    /// early boundaries split the hot dll-class spans inside the 8 MiB
+    /// band and the `[52, 68)` MiB job when the worker count reaches
+    /// [`OPEN_CAPTURE_SPLIT_WORKERS`]; past [`CAPTURE_GRID_BASE`] the
+    /// lattice runs the bulk capture cap ([`CAPTURE_JOB_CAP`]) grid. Set
+    /// mid-stream at the engagement, with `job_start == 0` still (the
+    /// staging gate held every post), so the lattice tiles the whole
+    /// frame from offset zero. Every schedule input is an absolute offset
+    /// or the worker-count split threshold — never the buffered extent
+    /// or the write cadence — so the armed bytes are deterministic at a
+    /// fixed worker count. The bulk capture lattice it mirrors
+    /// (`capture_job_size`) is `len/8` clamped to the same cap: a stream
+    /// of length L runs its tail grid at the density a pledged twin
+    /// within 2x of L would pin.
     Capture,
 }
 
-/// Jobs per band on the [`JobGrid::Capture`] lattice. The count is a
-/// measured trade, not a derivation: the armed dll cells sit inside the
-/// ST-body ±0.5% class at three (dll100 l1 +0.14%, l3 -0.03%; dll32
-/// +0.16%/-0.42%) while four and five band jobs land up to +24% outside
-/// it — the per-job LDM refills' bucket flooding is boundary-coupled to
-/// the content, so the constant is pinned by the gate cells (a wider
-/// band count also floods the small-job erosion `capture_grid` measures
-/// on dll100).
-const CAPTURE_BAND_JOBS: u64 = 3;
+/// The open capture lattice's boundaries below the 16 MiB grid: the
+/// staging span, the next band boundary, the refined boundary splitting
+/// the hot `[12, 20)` MiB span, the rest of the 8 MiB band and the grid
+/// base. The refined boundary sits three blocks past 14 MiB, block
+/// aligned for the shared gate probe's block-grid gap scan. The early
+/// offsets are measured schedule trades pinned by the open capture
+/// cells: the armed dll frames gain from splitting the two hot spans
+/// while the byte deltas stay at or under the stock lattice's.
+const CAPTURE_OPEN_BOUNDS: [u64; 6] = [
+    4 * 1024 * 1024,
+    8 * 1024 * 1024,
+    14 * 1024 * 1024 + 3 * MAX_BLOCK_SIZE as u64,
+    20 * 1024 * 1024,
+    28 * 1024 * 1024,
+    36 * 1024 * 1024,
+];
+
+/// First boundary of the open capture lattice's 16 MiB grid.
+const CAPTURE_GRID_BASE: u64 = 36 * 1024 * 1024;
+
+/// The open capture lattice's worker-keyed split offset: the first
+/// 16 MiB grid job `[52, 68)` is cut here when `workers` reaches
+/// [`OPEN_CAPTURE_SPLIT_WORKERS`]. The worker threshold keeps the
+/// 4-worker schedule without this split, where the extra job lengthens
+/// the prefix walk chain without shortening the makespan.
+const CAPTURE_SPLIT_OFFSET: u64 = 60 * 1024 * 1024;
+
+/// Minimum worker count for the `[52, 68)` capture split (see
+/// [`CAPTURE_SPLIT_OFFSET`]).
+const OPEN_CAPTURE_SPLIT_WORKERS: u32 = 8;
 
 /// The frame's far-class screen verdict (see `MtEncoderCore::far_class`):
 /// whether the chain rows' whole-window cross-job strip carries a paying
@@ -3506,7 +3529,8 @@ impl MtEncoderCore {
                 (JobGrid::Fixed(job_size), med)
             },
             // The open-length lattice (see [`JobGrid::Capture`]): pinned
-            // bands in absolute offsets, worker- and cadence-free. The
+            // absolute-offset boundaries, keyed on the worker count for
+            // the `[52, 68)` split and free of the write cadence. The
             // median boundary is zero — below the window bar the SelfFill
             // split's two arms are byte-identical, so the cheap one (the
             // scan-domain dense fill) serves every nonzero job.
@@ -4327,41 +4351,37 @@ impl MtEncoderCore {
         match self.grid {
             JobGrid::Fixed(size) => start + size as u64,
             JobGrid::Growing => start + self.growing_epoch(start).1,
-            // The band edge clamp fires only on a flush-regridded start
-            // (a job never straddles a size doubling); an on-lattice
-            // start ends exactly on the next boundary.
-            JobGrid::Capture => {
-                let (size, edge) = Self::capture_band(start);
-                (start + size).min(edge)
-            },
+            // An off-lattice start (a flush-regridded job) ends on the
+            // next boundary, so the lattice re-aligns at the flush point.
+            JobGrid::Capture => Self::capture_boundary(start, self.workers),
         }
     }
 
-    /// The Capture lattice's band at absolute offset `o`: the band's job
-    /// size and the next size-doubling edge above `o` (`u64::MAX` once the
-    /// cap is reached — the lattice is a fixed grid from there). Bands of
-    /// [`CAPTURE_BAND_JOBS`] equal jobs double the size from the staging
-    /// span's own scale ([`far_screen::SCREEN_SPAN`], the least length the
-    /// verdict could have seen) to the bulk capture cap ([`CAPTURE_JOB_CAP`]
-    /// — the density huge capture-class sources pin). A pure function of
-    /// the offset alone: no worker count, no buffered extent, no write
-    /// cadence reaches it.
-    fn capture_band(o: u64) -> (u64, u64) {
-        let cap = CAPTURE_JOB_CAP;
-        let mut size = far_screen::SCREEN_SPAN as u64;
-        let mut edge = CAPTURE_BAND_JOBS * size;
-        while o >= edge && size < cap {
-            size = (size * 2).min(cap);
-            edge = edge.saturating_add(CAPTURE_BAND_JOBS * size);
+    /// The next boundary above `start` on the [`JobGrid::Capture`]
+    /// lattice: [`CAPTURE_OPEN_BOUNDS`] below the 16 MiB grid, then the
+    /// fixed [`CAPTURE_JOB_CAP`] grid from [`CAPTURE_GRID_BASE`], with
+    /// the worker-keyed cut at [`CAPTURE_SPLIT_OFFSET`] when the worker
+    /// count reaches [`OPEN_CAPTURE_SPLIT_WORKERS`]. A pure function of
+    /// the offset and the worker count: no buffered extent or write
+    /// cadence reaches it, so the armed frame is deterministic at a fixed
+    /// worker count.
+    fn capture_boundary(start: u64, workers: u32) -> u64 {
+        let mut next = if start < CAPTURE_GRID_BASE {
+            *CAPTURE_OPEN_BOUNDS
+                .iter()
+                .find(|&&boundary| boundary > start)
+                .expect("CAPTURE_OPEN_BOUNDS ends at CAPTURE_GRID_BASE")
+        } else {
+            CAPTURE_GRID_BASE
+                + ((start - CAPTURE_GRID_BASE) / CAPTURE_JOB_CAP + 1) * CAPTURE_JOB_CAP
+        };
+        if workers >= OPEN_CAPTURE_SPLIT_WORKERS
+            && start < CAPTURE_SPLIT_OFFSET
+            && next > CAPTURE_SPLIT_OFFSET
+        {
+            next = CAPTURE_SPLIT_OFFSET;
         }
-        (
-            size,
-            if size < cap {
-                edge
-            } else {
-                u64::MAX
-            },
-        )
+        next
     }
 
     /// The Growing grid's job-size ceiling: `post_due` stages a whole epoch
@@ -7342,7 +7362,7 @@ mod tests {
         }
         assert_eq!(
             frames[0], frames[1],
-            "the pinned capture grid is worker-count free"
+            "the capture lattice is worker-count free below the 60 MiB split"
         );
     }
 
@@ -8029,28 +8049,42 @@ mod tests {
         assert_eq!(core.shared.n_incomplete.load(Ordering::Acquire), 0);
     }
 
-    /// The open-length capture lattice's bands: three doubling steps from
-    /// the staging span's scale to the bulk capture cap, then a fixed grid.
+    /// The open-length capture lattice's boundaries: the early refined
+    /// offsets, then the 16 MiB grid, with the worker-keyed `[52, 68)`
+    /// split at 60 MiB.
     #[test]
-    fn open_capture_lattice_bands() {
+    fn open_capture_lattice_bounds() {
         let mib = 1024 * 1024u64;
-        assert_eq!(MtEncoderCore::capture_band(0), (4 * mib, 12 * mib));
-        assert_eq!(MtEncoderCore::capture_band(4 * mib), (4 * mib, 12 * mib));
-        assert_eq!(MtEncoderCore::capture_band(11 * mib), (4 * mib, 12 * mib));
-        assert_eq!(MtEncoderCore::capture_band(12 * mib), (8 * mib, 36 * mib));
-        assert_eq!(MtEncoderCore::capture_band(35 * mib), (8 * mib, 36 * mib));
-        for o in [36 * mib, 512 * mib, 1 << 40] {
-            assert_eq!(MtEncoderCore::capture_band(o), (16 * mib, u64::MAX));
+        let early = 14 * mib + 3 * MAX_BLOCK_SIZE as u64;
+        assert_eq!(early % MAX_BLOCK_SIZE as u64, 0, "block-aligned early cut");
+        for workers in [1u32, 4, OPEN_CAPTURE_SPLIT_WORKERS, 16] {
+            assert_eq!(MtEncoderCore::capture_boundary(0, workers), 4 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(4 * mib, workers), 8 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(7 * mib, workers), 8 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(8 * mib, workers), early);
+            assert_eq!(MtEncoderCore::capture_boundary(10 * mib, workers), early);
+            assert_eq!(MtEncoderCore::capture_boundary(early, workers), 20 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(20 * mib, workers), 28 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(28 * mib, workers), 36 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(36 * mib, workers), 52 * mib);
+            let split = if workers >= OPEN_CAPTURE_SPLIT_WORKERS {
+                60 * mib
+            } else {
+                68 * mib
+            };
+            assert_eq!(MtEncoderCore::capture_boundary(52 * mib, workers), split);
+            assert_eq!(
+                MtEncoderCore::capture_boundary(56 * mib, workers),
+                split,
+                "an off-lattice start re-aligns on the next boundary"
+            );
+            assert_eq!(MtEncoderCore::capture_boundary(60 * mib, workers), 68 * mib);
+            assert_eq!(MtEncoderCore::capture_boundary(68 * mib, workers), 84 * mib);
+            assert_eq!(
+                MtEncoderCore::capture_boundary(512 * mib, workers),
+                516 * mib
+            );
         }
-        // An on-lattice start ends exactly on the next boundary; an
-        // off-lattice one (a flush-regridded grid) clamps at the band edge
-        // so the walk re-aligns — a job never straddles a size doubling
-        // (the clamp arithmetic `job_end` applies, checked on the band
-        // function directly: the Capture grid exists only mid-stream).
-        let (size, edge) = MtEncoderCore::capture_band(10 * mib);
-        assert_eq!(((10 * mib) + size).min(edge), 12 * mib);
-        let (size, edge) = MtEncoderCore::capture_band(34 * mib);
-        assert_eq!(((34 * mib) + size).min(edge), 36 * mib);
     }
 
     /// dll-shaped synthetic: wide-alphabet fragments, one 4 KiB near pair
@@ -8126,7 +8160,8 @@ mod tests {
     /// The unpledged fast-row stream arms the far-class capture: the
     /// header declares the far window, the armed size stays in the armed
     /// ST body's class (the accepted job-split cost), and the armed bytes
-    /// are identical across worker counts and write chunkings.
+    /// are identical across worker counts (the fixture stays below the
+    /// worker-keyed split) and write chunkings.
     #[test]
     fn open_capture_arms_deterministically() {
         let _mem = heavy_mem(HeavyMem::Mid);
