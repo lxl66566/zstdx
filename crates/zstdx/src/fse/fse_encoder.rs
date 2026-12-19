@@ -68,26 +68,86 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     pub fn encode_interleaved(&mut self, data: &[u8]) {
         self.write_table();
 
-        let acc_log = self.acc_log() as u32;
+        let acc_log = self.acc_log() as usize;
         let mask = (1u32 << acc_log) - 1;
+        let parts = self.table.tab_parts();
+        let (tt, st) = (parts.tt, parts.st);
         let mut state_1 = self.table.start_index(data[data.len() - 1]);
         let mut state_2 = self.table.start_index(data[data.len() - 2]);
+
+        // Each pair of transitions emits at most `2 * acc_log` bits, so
+        // flushing all full bytes when the pending width reaches
+        // `64 - 2 * acc_log` keeps the accumulator below 64 bits with one
+        // register-resident carry chain.
+        let flush_at = 64 - 2 * acc_log;
+        let max_bytes = (data.len() * acc_log) / 8 + 16;
+        let mut hot = self.writer.hot();
+        let (mut acc, mut bits, mut pos) = hot.enter();
+        // Pending full bytes from the table description land before the
+        // stream body: the writer stays byte aligned across `write_table`.
+        let pending = bits / 8;
+        if pending > 0 {
+            hot.reserve(pos, max_bytes);
+            // SAFETY: the reserve covers the store; the bytes past the
+            // semantic prefix are rewritten by the body stores below or
+            // snapped off by the final publish.
+            unsafe { hot.store_u64(pos, acc) };
+            pos += pending;
+            acc >>= 8 * pending;
+            bits -= 8 * pending;
+        }
+        hot.reserve(pos, max_bytes);
+        let base = hot.base();
+        // SAFETY: `pos` starts at the buffer length and the upfront
+        // reserve covers every store below plus one store overshoot.
+        let mut cur = unsafe { base.add(pos) };
+        macro_rules! push {
+            ($v:expr, $nb:expr) => {{
+                let nb: usize = $nb;
+                if bits >= flush_at {
+                    let k = bits >> 3;
+                    // SAFETY: `cur` advances only over reserved bytes.
+                    unsafe {
+                        cur.cast::<u64>().write_unaligned(acc.to_le());
+                        cur = cur.add(k);
+                    }
+                    acc >>= 8 * k;
+                    bits -= 8 * k;
+                }
+                acc |= ($v) << bits;
+                bits += nb;
+            }};
+        }
+        // One arithmetic step on the hoisted transition table, matching
+        // [`FSETable::step`].
+        macro_rules! step {
+            ($sym:expr, $state:expr) => {{
+                // SAFETY: `$sym` is a u8 indexing the 256-entry tt array;
+                // the state arithmetic lands inside this table's state row
+                // (the [`FSETable::step`] invariant).
+                let t = unsafe { *tt.get_unchecked($sym as usize) };
+                let nb = $state.wrapping_add(t as u32) >> 16;
+                let emit = $state & ((1 << nb) - 1);
+                let idx = ($state >> nb).wrapping_add((t >> 32) as u32);
+                // SAFETY: the biased state cycles below twice the table
+                // size and delta finds the symbol's row inside the state
+                // table (`FSETable::step`).
+                $state = unsafe { *st.get_unchecked(idx as usize) } as u32;
+                debug_assert!(nb as usize <= acc_log);
+                (nb, emit)
+            }};
+        }
 
         // The first two symbols are represented by the start states
         // Then encode the state transitions for two symbols at a time
         let mut idx = data.len() - 4;
         loop {
-            {
-                let (nb, emit, next) = self.table.step(data[idx + 1], state_1);
-                self.writer.write_bits(emit as u64, nb as usize);
-                state_1 = next;
-            }
-            {
-                let (nb, emit, next) = self.table.step(data[idx], state_2);
-                self.writer.write_bits(emit as u64, nb as usize);
-                state_2 = next;
-            }
-
+            let (nb1, emit1) = step!(data[idx + 1], state_1);
+            let (nb2, emit2) = step!(data[idx], state_2);
+            push!(
+                (emit1 as u64) | ((emit2 as u64) << nb1),
+                (nb1 + nb2) as usize
+            );
             if idx < 2 {
                 break;
             }
@@ -98,27 +158,36 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         // If odd we need to encode the last states transition and encode the final states in the
         // flipped order
         if idx == 1 {
-            let (nb, emit, next) = self.table.step(data[0], state_1);
-            self.writer.write_bits(emit as u64, nb as usize);
-            state_1 = next;
-
-            self.writer
-                .write_bits((state_2 & mask) as u64, acc_log as usize);
-            self.writer
-                .write_bits((state_1 & mask) as u64, acc_log as usize);
+            let (nb, emit) = step!(data[0], state_1);
+            push!(emit as u64, nb as usize);
+            push!((state_2 & mask) as u64, acc_log);
+            push!((state_1 & mask) as u64, acc_log);
         } else {
-            self.writer
-                .write_bits((state_1 & mask) as u64, acc_log as usize);
-            self.writer
-                .write_bits((state_2 & mask) as u64, acc_log as usize);
+            push!((state_1 & mask) as u64, acc_log);
+            push!((state_2 & mask) as u64, acc_log);
         }
 
-        let bits_to_fill = self.writer.misaligned();
-        if bits_to_fill == 0 {
-            self.writer.write_bits(1u32, 8);
+        let bits_to_fill = if bits.is_multiple_of(8) {
+            8
         } else {
-            self.writer.write_bits(1u32, bits_to_fill);
+            8 - (bits & 7)
+        };
+        push!(1u64, bits_to_fill);
+        let full = bits >> 3;
+        if full > 0 {
+            // SAFETY: the reserve covers this store and the semantic prefix
+            // ends at `cur + full`.
+            unsafe {
+                cur.cast::<u64>().write_unaligned(acc.to_le());
+                cur = cur.add(full);
+            }
+            acc >>= 8 * full;
+            bits -= 8 * full;
         }
+        debug_assert_eq!(bits, 0);
+        // SAFETY: `cur` advanced only over bytes covered by the reserve.
+        let end = unsafe { cur.offset_from(base) } as usize;
+        hot.publish(acc, bits, end);
     }
 
     fn write_table(&mut self) {
@@ -169,11 +238,12 @@ pub(crate) struct FseBuildScratch {
     /// sub-histograms per LL/ML/OF channel). Pooled, and only the
     /// [`SEQ_CODE_SPACE`]-entry prefix of each lane is cleared per use:
     /// wire codes never reach 64, so no increment can touch and no merge
-    /// can read the stale tail — the per-block clear covers 3 KB, not the
-    /// 12 KB a fresh 256-wide array costs. The lanes stay 256-wide so the
-    /// per-sequence increments with unmasked u8 wire codes remain
-    /// bounds-check-free.
-    seq_lanes: Box<[[u32; 256]; 12]>,
+    /// can read the stale tail. A 128 KiB block holds fewer than 43,691
+    /// sequences (each carries a match of at least three bytes), so a u16
+    /// lane cannot overflow; the lane path is gated on that bound. The
+    /// lanes stay 256-wide so the per-sequence increments with unmasked u8
+    /// wire codes remain bounds-check-free.
+    seq_lanes: Box<[[u16; 256]; 12]>,
     /// Serialization probe for [`ncount_cost_bytes`] (selection-side
     /// description measuring).
     ncount_probe: Vec<u8>,
@@ -198,7 +268,7 @@ impl Default for FseBuildScratch {
 impl FseBuildScratch {
     /// Borrow the lane histograms with every lane's touched prefix
     /// (the code space, < 64 entries) cleared; see [`Self::seq_lanes`].
-    pub(crate) fn take_seq_lanes(&mut self) -> &mut [[u32; 256]; 12] {
+    pub(crate) fn take_seq_lanes(&mut self) -> &mut [[u16; 256]; 12] {
         let lanes = self.seq_lanes.as_mut();
         for lane in lanes.iter_mut() {
             lane[..SEQ_CODE_SPACE].fill(0);
@@ -267,9 +337,16 @@ pub struct FSETable {
     /// Precomputed [`Self::symbol_bit_cost`] per symbol for tables built from
     /// fixed probabilities (dictionary tables and the predefined defaults),
     /// which serve as repeat candidates on every block; fresh per-block
-    /// tables leave this `None` and compute the cost on demand.
+    /// tables leave this `None` and compute the cost on demand. Symbols the
+    /// table cannot code carry [`INVALID_REPEAT_COST`].
     bit_cost: Option<Box<[f64; 256]>>,
 }
+
+/// Cost sentinel for symbols a fixed-probability table cannot code: any
+/// live occurrence adds at least this much to the repeat cost sum, far above
+/// every valid cost (12 bits times a 128 KiB block's sequences), so the
+/// post-loop check disqualifies the table.
+pub(crate) const INVALID_REPEAT_COST: f64 = 1.0e30;
 
 /// The fixed per-symbol regions of [`FSETable::tab`], in build order.
 /// `#[repr(C)]` pins the field order, so the trailing state table starts at
@@ -311,6 +388,7 @@ impl FSETable {
     /// One tANS encode step: `(nb_bits, emitted value, next state)` for
     /// encoding `code` while in the biased running state `state`. The
     /// emitted value is already masked to `nb_bits`.
+    #[cfg(any(test, feature = "fuzz_exports"))]
     #[inline(always)]
     pub(crate) fn step(&self, code: u8, state: u32) -> (u32, u32, u32) {
         let t = self.head().tt[code as usize];
@@ -401,9 +479,11 @@ impl FSETable {
     }
 
     /// Fill [`Self::bit_cost`] with the exact per-symbol repeat costs (same
-    /// expression as [`Self::symbol_bit_cost`]).
+    /// expression as [`Self::symbol_bit_cost`]). Symbols the table cannot
+    /// code keep [`INVALID_REPEAT_COST`], so the cost sum disqualifies the
+    /// table without a per-symbol coverage branch.
     fn precompute_bit_cost(mut self) -> Self {
-        let mut costs = Box::new([0.0f64; 256]);
+        let mut costs = Box::new([INVALID_REPEAT_COST; 256]);
         let probs = &self.head().probs;
         for s in 0..self.nsym as usize {
             let p = probs[s];
@@ -413,6 +493,40 @@ impl FSETable {
         }
         self.bit_cost = Some(costs);
         self
+    }
+
+    /// [`Self::symbol_bit_cost`] summed over `counts[..=max_symbol]`, using
+    /// the fixed-probability tables' precomputed costs directly: the
+    /// absent-symbol sentinel carries into the sum, so one branch after the
+    /// loop rejects any uncovered live symbol. `None` when the table cannot
+    /// code the histogram.
+    pub(crate) fn repeat_cost_bits(&self, counts: &[u32], max_symbol: usize) -> Option<f64> {
+        if let Some(costs) = &self.bit_cost {
+            if max_symbol >= self.nsym as usize {
+                return None;
+            }
+            let mut bits = 0.0f64;
+            // SAFETY: `max_symbol < nsym <= 256` and the cost array holds
+            // 256 entries.
+            for s in 0..=max_symbol {
+                let c = unsafe { *counts.get_unchecked(s) };
+                let cost = unsafe { *costs.get_unchecked(s) };
+                bits += c as f64 * cost;
+            }
+            if bits >= INVALID_REPEAT_COST {
+                None
+            } else {
+                Some(bits)
+            }
+        } else {
+            let mut bits = 0.0f64;
+            for (s, &c) in counts[..=max_symbol].iter().enumerate() {
+                if c > 0 {
+                    bits += c as f64 * self.symbol_bit_cost(s as u8)?;
+                }
+            }
+            Some(bits)
+        }
     }
 
     /// libzstd's `FSE_getMaxNbBits`: the widest bit draw decoding `symbol`
@@ -1281,6 +1395,25 @@ mod predefined_tests {
         assert_eq!(default_ml_table().acc_log(), 6);
         assert_eq!(default_of_table().acc_log(), 5);
     }
+
+    #[test]
+    fn repeat_cost_sentinel_covers_and_rejects() {
+        let table = default_of_table();
+        let mut counts = [0u32; SEQ_CODE_SPACE];
+        counts[28] = 5;
+        let expected = 5.0 * table.symbol_bit_cost(28).unwrap();
+        assert_eq!(table.repeat_cost_bits(&counts, 28), Some(expected));
+        // A live symbol past the coverage bound rejects the table; zero
+        // counts at uncovered symbols do not.
+        counts[29] = 1;
+        assert_eq!(table.repeat_cost_bits(&counts, 29), None);
+        let mut counts = [0u32; SEQ_CODE_SPACE];
+        counts[0] = 3;
+        assert_eq!(
+            table.repeat_cost_bits(&counts, 28),
+            Some(3.0 * table.symbol_bit_cost(0).unwrap())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1480,6 +1613,93 @@ mod soa_tests {
                     );
                 }
             }
+        }
+    }
+    #[test]
+    fn encode_interleaved_matches_scalar_writer() {
+        use crate::bit_io::BitWriter;
+
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let acc_log = 5 + (rand() % 4) as u8;
+            let table_size = 1usize << acc_log;
+            let nsym = 2 + (rand() % 20) as usize;
+            let mut probs = vec![0i32; nsym];
+            let mut remaining = table_size as i32;
+            for s in 0..nsym {
+                let left = (nsym - s - 1) as i32;
+                probs[s] = if s + 1 == nsym {
+                    remaining
+                } else {
+                    let max = remaining - left;
+                    let v = 1 + (rand() % max.max(1) as u64) as i32;
+                    remaining -= v;
+                    v
+                };
+            }
+            let table = build_table_from_probabilities(&probs, acc_log);
+            let len = 4 + (rand() % 220) as usize;
+            let mut data = vec![0u8; len];
+            for b in &mut data {
+                *b = (rand() % nsym as u64) as u8;
+            }
+
+            let mut got = Vec::new();
+            {
+                let mut bw = BitWriter::from(&mut got);
+                let mut enc = FSEEncoder::new(table.clone(), &mut bw);
+                enc.encode_interleaved(&data);
+                let mut scratch = FseBuildScratch::default();
+                enc.finish(&mut scratch);
+                bw.flush();
+            }
+
+            let mut expect = Vec::new();
+            {
+                let mut bw = BitWriter::from(&mut expect);
+                table.write_table(&mut bw);
+                let acc_log = table.acc_log() as u32;
+                let mask = (1u32 << acc_log) - 1;
+                let mut state_1 = table.start_index(data[len - 1]);
+                let mut state_2 = table.start_index(data[len - 2]);
+                let mut idx = len - 4;
+                loop {
+                    let (nb, emit, next) = table.step(data[idx + 1], state_1);
+                    bw.write_bits(emit as u64, nb as usize);
+                    state_1 = next;
+                    let (nb, emit, next) = table.step(data[idx], state_2);
+                    bw.write_bits(emit as u64, nb as usize);
+                    state_2 = next;
+                    if idx < 2 {
+                        break;
+                    }
+                    idx -= 2;
+                }
+                if idx == 1 {
+                    let (nb, emit, next) = table.step(data[0], state_1);
+                    bw.write_bits(emit as u64, nb as usize);
+                    state_1 = next;
+                    bw.write_bits((state_2 & mask) as u64, acc_log as usize);
+                    bw.write_bits((state_1 & mask) as u64, acc_log as usize);
+                } else {
+                    bw.write_bits((state_1 & mask) as u64, acc_log as usize);
+                    bw.write_bits((state_2 & mask) as u64, acc_log as usize);
+                }
+                let bits_to_fill = bw.misaligned();
+                if bits_to_fill == 0 {
+                    bw.write_bits(1u32, 8);
+                } else {
+                    bw.write_bits(1u32, bits_to_fill);
+                }
+                bw.flush();
+            }
+            assert_eq!(got, expect, "case {case} len {len} probs {probs:?}");
         }
     }
 }

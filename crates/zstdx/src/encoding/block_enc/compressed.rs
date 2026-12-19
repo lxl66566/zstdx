@@ -570,7 +570,9 @@ fn choose_tables_fast<'a>(
     let mut ll_counts = [0u32; SEQ_CODE_SPACE];
     let mut ml_counts = [0u32; SEQ_CODE_SPACE];
     let mut of_counts = [0u32; SEQ_CODE_SPACE];
-    if nb_seq >= 128 {
+    let mut max_codes = [0usize; 3];
+    let mut most_codes = [0u32; 3];
+    if nb_seq >= 128 && nb_seq <= u16::MAX as usize {
         // Four lane-split sub-histograms per channel: runs of one repeated
         // code (common in ll/ml) otherwise serialize on store-forward
         // latency. Small blocks keep the direct pass below — the lane
@@ -593,24 +595,64 @@ fn choose_tables_fast<'a>(
             lanes[2][(packed >> 16) as usize] += 1;
         }
         for i in 0..SEQ_CODE_SPACE {
-            ll_counts[i] = lanes[0][i] + lanes[3][i] + lanes[6][i] + lanes[9][i];
-            ml_counts[i] = lanes[1][i] + lanes[4][i] + lanes[7][i] + lanes[10][i];
-            of_counts[i] = lanes[2][i] + lanes[5][i] + lanes[8][i] + lanes[11][i];
+            let ll =
+                lanes[0][i] as u32 + lanes[3][i] as u32 + lanes[6][i] as u32 + lanes[9][i] as u32;
+            let ml =
+                lanes[1][i] as u32 + lanes[4][i] as u32 + lanes[7][i] as u32 + lanes[10][i] as u32;
+            let of =
+                lanes[2][i] as u32 + lanes[5][i] as u32 + lanes[8][i] as u32 + lanes[11][i] as u32;
+            ll_counts[i] = ll;
+            ml_counts[i] = ml;
+            of_counts[i] = of;
+            if ll != 0 {
+                max_codes[0] = i;
+            }
+            if ml != 0 {
+                max_codes[1] = i;
+            }
+            if of != 0 {
+                max_codes[2] = i;
+            }
+            most_codes[0] = most_codes[0].max(ll);
+            most_codes[1] = most_codes[1].max(ml);
+            most_codes[2] = most_codes[2].max(of);
         }
     } else {
         // 0x3f masks make the u8 codes provably in range for the 64-wide
         // histograms (identity on real codes, which never reach 64).
         for &word in seqs {
             let packed = word.codes;
-            ll_counts[(packed & 0x3f) as usize] += 1;
-            ml_counts[((packed >> 8) & 0x3f) as usize] += 1;
-            of_counts[((packed >> 16) & 0x3f) as usize] += 1;
+            let ll = (packed & 0x3f) as usize;
+            let ml = ((packed >> 8) & 0x3f) as usize;
+            let of = ((packed >> 16) & 0x3f) as usize;
+            ll_counts[ll] += 1;
+            ml_counts[ml] += 1;
+            of_counts[of] += 1;
+            max_codes[0] = max_codes[0].max(ll);
+            max_codes[1] = max_codes[1].max(ml);
+            max_codes[2] = max_codes[2].max(of);
         }
     }
     let first = seqs[0].codes;
     let last = seqs[nb_seq - 1].codes;
+    let direct = nb_seq < 128 || nb_seq > u16::MAX as usize;
+    let ll_hint = if direct {
+        (max_codes[0], most_frequent_of(&ll_counts, max_codes[0]))
+    } else {
+        (max_codes[0], most_codes[0])
+    };
+    let ml_hint = if direct {
+        (max_codes[1], most_frequent_of(&ml_counts, max_codes[1]))
+    } else {
+        (max_codes[1], most_codes[1])
+    };
+    let of_hint = if direct {
+        (max_codes[2], most_frequent_of(&of_counts, max_codes[2]))
+    } else {
+        (max_codes[2], most_codes[2])
+    };
     (
-        select_from_counts(
+        select_from_counts_known(
             &mut ll_counts,
             nb_seq,
             first as u8,
@@ -621,8 +663,10 @@ fn choose_tables_fast<'a>(
             dict_entropy.cost_mode,
             9,
             fse_scratch,
+            ll_hint.0,
+            ll_hint.1,
         ),
-        select_from_counts(
+        select_from_counts_known(
             &mut ml_counts,
             nb_seq,
             (first >> 8) as u8,
@@ -633,8 +677,10 @@ fn choose_tables_fast<'a>(
             dict_entropy.cost_mode,
             9,
             fse_scratch,
+            ml_hint.0,
+            ml_hint.1,
         ),
-        select_from_counts(
+        select_from_counts_known(
             &mut of_counts,
             nb_seq,
             (first >> 16) as u8,
@@ -645,6 +691,8 @@ fn choose_tables_fast<'a>(
             dict_entropy.cost_mode,
             8,
             fse_scratch,
+            of_hint.0,
+            of_hint.1,
         ),
     )
 }
@@ -957,6 +1005,63 @@ fn fse_bit_cost_bits(
 /// of libzstd's ZSTD_selectEncodingType: the repeat comparison follows the
 /// cost-based path the lazy+ strategies use (the fast-strategy shortcut only
 /// engages with dictionary-provided tables, which this encoder never has).
+#[inline]
+fn most_frequent_of(counts: &[u32; SEQ_CODE_SPACE], max_symbol: usize) -> u32 {
+    let mut most_frequent = 0u32;
+    for &c in &counts[..=max_symbol] {
+        if c > most_frequent {
+            most_frequent = c;
+        }
+    }
+    most_frequent
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_from_counts_dispatch<'a>(
+    counts: &mut [u32; SEQ_CODE_SPACE],
+    nb_seq: usize,
+    first_code: u8,
+    last_code: u8,
+    default_table: &'a FSETable,
+    previous: Option<&'a FSETable>,
+    dict_seeded: bool,
+    cost_mode: SeqCostMode,
+    max_log: u8,
+    fse_scratch: &mut FseBuildScratch,
+    hint: Option<(usize, u32)>,
+) -> FseTableMode<'a> {
+    let (max_symbol, most_frequent) = match hint {
+        Some(pair) => pair,
+        None => {
+            let mut max_symbol = 0usize;
+            let mut most_frequent = 0u32;
+            for (i, &c) in counts.iter().enumerate() {
+                if c > 0 {
+                    max_symbol = i;
+                    if c > most_frequent {
+                        most_frequent = c;
+                    }
+                }
+            }
+            (max_symbol, most_frequent)
+        },
+    };
+    select_from_counts_known(
+        counts,
+        nb_seq,
+        first_code,
+        last_code,
+        default_table,
+        previous,
+        dict_seeded,
+        cost_mode,
+        max_log,
+        fse_scratch,
+        max_symbol,
+        most_frequent,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn select_from_counts<'a>(
     counts: &mut [u32; SEQ_CODE_SPACE],
@@ -970,16 +1075,36 @@ pub(super) fn select_from_counts<'a>(
     max_log: u8,
     fse_scratch: &mut FseBuildScratch,
 ) -> FseTableMode<'a> {
-    let mut max_symbol = 0usize;
-    let mut most_frequent = 0u32;
-    for (i, &c) in counts.iter().enumerate() {
-        if c > 0 {
-            max_symbol = i;
-            if c > most_frequent {
-                most_frequent = c;
-            }
-        }
-    }
+    select_from_counts_dispatch(
+        counts,
+        nb_seq,
+        first_code,
+        last_code,
+        default_table,
+        previous,
+        dict_seeded,
+        cost_mode,
+        max_log,
+        fse_scratch,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_from_counts_known<'a>(
+    counts: &mut [u32; SEQ_CODE_SPACE],
+    nb_seq: usize,
+    first_code: u8,
+    last_code: u8,
+    default_table: &'a FSETable,
+    previous: Option<&'a FSETable>,
+    dict_seeded: bool,
+    cost_mode: SeqCostMode,
+    max_log: u8,
+    fse_scratch: &mut FseBuildScratch,
+    max_symbol: usize,
+    most_frequent: u32,
+) -> FseTableMode<'a> {
     // The predefined table must cover every code that occurs; its
     // coverage bound rides the table itself (the distribution's last
     // symbol, pinned by the const asserts on the default dists): the
@@ -1058,7 +1183,7 @@ pub(super) fn select_from_counts<'a>(
                 && let Some(repeat_bits) = repeat_bit_cost(prev, counts, max_symbol)
             {
                 let fresh_bits =
-                    entropy_bound_bits(counts, nb_seq, max_symbol) + description_bits(max_symbol);
+                    seeded_fresh_bits(counts, nb_seq, max_symbol, basic_bits, repeat_bits);
                 if let Some(basic) = basic_bits
                     && basic <= repeat_bits
                     && basic <= fresh_bits
@@ -1149,13 +1274,7 @@ pub(super) fn repeat_bit_cost(
     counts: &[u32; SEQ_CODE_SPACE],
     max_symbol: usize,
 ) -> Option<f64> {
-    let mut bits = 0.0f64;
-    for (s, &c) in counts.iter().enumerate().take(max_symbol + 1) {
-        if c > 0 {
-            bits += c as f64 * prev.symbol_bit_cost(s as u8)?;
-        }
-    }
-    Some(bits)
+    prev.repeat_cost_bits(counts, max_symbol)
 }
 
 /// Shannon bound of the histogram in bits — the floor a freshly normalized
@@ -1168,6 +1287,54 @@ fn entropy_bound_bits(counts: &[u32; SEQ_CODE_SPACE], nb_seq: usize, max_symbol:
         }
     }
     bits
+}
+
+/// [`entropy_bound_bits`] through the identity `n log2 n - sum c log2 c`:
+/// single-occurrence symbols drop out, and the `log2(n)` term is evaluated
+/// once. Only the std builds use it (the no-std log2 approximation does not
+/// preserve the identity); a comparison within the rounding margin falls
+/// back to the direct sum (see [`seeded_fresh_bits`]).
+#[cfg(feature = "std")]
+fn entropy_bound_bits_identity(
+    counts: &[u32; SEQ_CODE_SPACE],
+    nb_seq: usize,
+    max_symbol: usize,
+) -> f64 {
+    let mut sum = 0.0f64;
+    for &c in &counts[..=max_symbol] {
+        if c > 1 {
+            sum += c as f64 * entropy_log2(c as f64);
+        }
+    }
+    nb_seq as f64 * entropy_log2(nb_seq as f64) - sum
+}
+
+/// The fresh-table bound read by the seeded selection: the fast identity
+/// form when its result sits clear of both comparison thresholds by a
+/// conservative rounding margin, else the direct sum the original compare
+/// used. The decision matches the direct-sum compare bit for bit.
+fn seeded_fresh_bits(
+    counts: &[u32; SEQ_CODE_SPACE],
+    nb_seq: usize,
+    max_symbol: usize,
+    basic_bits: Option<f64>,
+    repeat_bits: f64,
+) -> f64 {
+    let description = description_bits(max_symbol);
+    #[cfg(feature = "std")]
+    {
+        let fresh = entropy_bound_bits_identity(counts, nb_seq, max_symbol) + description;
+        // Upper bound on the f64 rounding gap between the two sums, with a
+        // wide safety factor.
+        let margin = 1.0e-3 + nb_seq as f64 * 1.0e-8;
+        let near_repeat = (repeat_bits - fresh).abs() <= margin;
+        let near_basic = basic_bits.is_some_and(|b| (b - fresh).abs() <= margin);
+        if !near_repeat && !near_basic {
+            return fresh;
+        }
+    }
+    let _ = (basic_bits, repeat_bits);
+    entropy_bound_bits(counts, nb_seq, max_symbol) + description
 }
 
 /// Fresh-table description size in bits. The NCount wire format spends
@@ -1222,7 +1389,7 @@ fn encode_sequences(
             return;
         }
     }
-    encode_sequences_impl(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+    encode_sequences_impl::<false>(nb_seq, seqs, writer, ll_table, ml_table, of_table);
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
@@ -1235,11 +1402,23 @@ unsafe fn encode_sequences_bmi2(
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    encode_sequences_impl(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+    encode_sequences_impl::<true>(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+}
+
+/// `state & ((1 << nb) - 1)` in one instruction on the BMI2 instantiation.
+#[inline(always)]
+fn low_bits<const BMI2: bool>(state: u32, nb: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if BMI2 {
+        // SAFETY: the BMI2 instantiation runs under the caller's detected
+        // bmi2 target feature; nb <= 12 stays in the masked range.
+        return unsafe { core::arch::x86_64::_bzhi_u32(state, nb) };
+    }
+    state & ((1 << nb) - 1)
 }
 
 #[inline(always)]
-fn encode_sequences_impl(
+fn encode_sequences_impl<const BMI2: bool>(
     nb_seq: usize,
     seqs: &[crate::encoding::SeqWord],
     writer: &mut BitWriter<&mut Vec<u8>>,
@@ -1348,9 +1527,9 @@ fn encode_sequences_impl(
                 let of_nb = of_state.wrapping_add(t_of as u32) >> 16;
                 let ml_nb = ml_state.wrapping_add(t_ml as u32) >> 16;
                 let ll_nb = ll_state.wrapping_add(t_ll as u32) >> 16;
-                let of_diff = of_state & ((1 << of_nb) - 1);
-                let ml_diff = ml_state & ((1 << ml_nb) - 1);
-                let ll_diff = ll_state & ((1 << ll_nb) - 1);
+                let of_diff = low_bits::<BMI2>(of_state, of_nb);
+                let ml_diff = low_bits::<BMI2>(ml_state, ml_nb);
+                let ll_diff = low_bits::<BMI2>(ll_state, ll_nb);
                 // SAFETY: the tt entries hold deltaFindState in their high
                 // half; the index lands in the code's own state-table row.
                 unsafe {
@@ -1649,11 +1828,14 @@ unsafe fn histogram_small_alpha_avx512(
 
         let mut slots = [0u8; 16];
         let mut nslots = 0usize;
-        // 0 marks a byte already covered by a slot.
-        let mut lut = [1u8; 256];
+        // 0 marks a byte not yet assigned a slot; `slot + 1` encodes the
+        // slot, so the same table doubles as the vector membership LUT
+        // (covered bytes are nonzero, uncovered zero).
+        let mut slot_of = [0u8; 256];
         let mut acc = [0u32; 16];
 
         let mask7f = _mm512_set1_epi8(0x7f);
+        let zero = _mm512_setzero_si512();
         let load_lut = |lut: &[u8; 256]| {
             (
                 _mm512_loadu_si512(lut.as_ptr().cast()),
@@ -1662,7 +1844,7 @@ unsafe fn histogram_small_alpha_avx512(
                 _mm512_loadu_si512(lut.as_ptr().add(192).cast()),
             )
         };
-        let (mut lut01, mut lut01b, mut lut23, mut lut23b) = load_lut(&lut);
+        let (mut lut01, mut lut01b, mut lut23, mut lut23b) = load_lut(&slot_of);
 
         let mut i = 0usize;
         while i + 64 <= literals.len() {
@@ -1697,52 +1879,55 @@ unsafe fn histogram_small_alpha_avx512(
             }
             // SAFETY: the loop guard bounds this 64-byte load.
             let v = _mm512_loadu_si512(literals.as_ptr().add(i).cast());
-            // 256-entry byte LUT: bits 0..6 select within a 128-byte permute
-            // pair, bit 7 blends between the pairs (same pattern as the uniform4
-            // pack kernel).
+            // 256-entry byte LUT through a permute pair: zero entries are
+            // bytes not yet covered by a slot.
             let lo7 = _mm512_and_si512(v, mask7f);
             let lutv = _mm512_mask_blend_epi8(
                 _mm512_movepi8_mask(v),
                 _mm512_permutex2var_epi8(lut01, lo7, lut01b),
                 _mm512_permutex2var_epi8(lut23, lo7, lut23b),
             );
-            if _mm512_test_epi8_mask(lutv, lutv) == 0 {
+            if _mm512_cmpeq_epi8_mask(lutv, zero) == 0 {
                 for s in 0..nslots {
                     let m = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8(slots[s] as i8));
                     acc[s] += m.count_ones();
                 }
             } else {
-                // Absorb the chunk by hand, growing the slot set from its novel
-                // bytes. A fresh byte past sixteen slots means the alphabet is
-                // too wide for this kernel.
+                // Absorb the chunk by hand, growing the slot set from its
+                // novel bytes: the slot table indexes `acc` directly, so no
+                // per-byte slot search runs.
                 for j in 0..64 {
                     let b = literals[i + j];
-                    if lut[b as usize] != 0 {
+                    let code = slot_of[b as usize];
+                    if code == 0 {
                         if nslots == 16 {
                             return None;
                         }
-                        lut[b as usize] = 0;
+                        slot_of[b as usize] = (nslots + 1) as u8;
                         slots[nslots] = b;
+                        acc[nslots] = 1;
                         nslots += 1;
+                    } else {
+                        acc[(code - 1) as usize] += 1;
                     }
-                    let slot = slots[..nslots].iter().position(|&s| s == b).unwrap();
-                    acc[slot] += 1;
                 }
-                (lut01, lut01b, lut23, lut23b) = load_lut(&lut);
+                (lut01, lut01b, lut23, lut23b) = load_lut(&slot_of);
             }
             i += 64;
         }
         for &b in &literals[i..] {
-            if lut[b as usize] != 0 {
+            let code = slot_of[b as usize];
+            if code == 0 {
                 if nslots == 16 {
                     return None;
                 }
-                lut[b as usize] = 0;
+                slot_of[b as usize] = (nslots + 1) as u8;
                 slots[nslots] = b;
+                acc[nslots] = 1;
                 nslots += 1;
+            } else {
+                acc[(code - 1) as usize] += 1;
             }
-            let slot = slots[..nslots].iter().position(|&s| s == b).unwrap();
-            acc[slot] += 1;
         }
         let mut max_symbol = 0usize;
         for s in 0..nslots {
@@ -1971,31 +2156,48 @@ fn compress_literals(
         // wasted work. Decision-exact: the exact sum is <= the bound in
         // real arithmetic, and the nearest integer-k bound clears or misses
         // the floor by >= ~1e-3 * total while f64 rounding moves either
-        // side by <= ~1e-12 * total.
-        let distinct = counts[..=max_symbol].iter().filter(|&&c| c > 0).count();
-        if total * entropy_log2(distinct as f64) + description + total * 0.02 >= total * 8.0 {
-            let mut entropy_bits = 0.0f64;
-            for &c in &counts[..=max_symbol] {
-                if c > 0 {
-                    entropy_bits -= c as f64 * entropy_log2(c as f64 / total);
+        // side by <= ~1e-12 * total. The distinct-symbol scan starts from
+        // the alphabet's possible maximum: a dictionary-seeded block with
+        // at most 252 candidate symbols (log2(252) + 0.02 < 8) cannot reach
+        // the floor at any distinct count, and the scan drops out.
+        let max_distinct = max_symbol + 1;
+        let bound_reaches = if dict_seeded && max_distinct <= 252 {
+            false
+        } else {
+            total * entropy_log2(max_distinct as f64) + description + total * 0.02 >= total * 8.0
+        };
+        if bound_reaches {
+            let distinct = counts[..=max_symbol].iter().filter(|&&c| c > 0).count();
+            if total * entropy_log2(distinct as f64) + description + total * 0.02 >= total * 8.0 {
+                let mut entropy_bits = 0.0f64;
+                for &c in &counts[..=max_symbol] {
+                    if c > 0 {
+                        entropy_bits -= c as f64 * entropy_log2(c as f64 / total);
+                    }
                 }
-            }
-            if entropy_bits + description + total * 0.02 >= total * 8.0 {
-                #[cfg(feature = "scan_census")]
-                crate::encoding::match_generator::census::add(
-                    crate::encoding::match_generator::census::Ev::LitSecRaw,
-                    1,
-                );
-                raw_literals(literals, writer);
-                return LitOutcome::Raw;
+                if entropy_bits + description + total * 0.02 >= total * 8.0 {
+                    #[cfg(feature = "scan_census")]
+                    crate::encoding::match_generator::census::add(
+                        crate::encoding::match_generator::census::Ev::LitSecRaw,
+                        1,
+                    );
+                    raw_literals(literals, writer);
+                    return LitOutcome::Raw;
+                }
             }
         }
     }
 
     // Build the code lengths and wire weights first; the canonical encoding
     // form is built only when this fresh table wins, so a treeless block
-    // skips it.
-    let n = huff0_encoder::build_lengths_weights_into(&counts[..=max_symbol], huff);
+    // skips it. The plan also carries the fresh table's compressed size.
+    let (n, new_cost, encodable) = huff0_encoder::build_lengths_weights_into(
+        &counts[..=max_symbol],
+        literals.len(),
+        max_symbol,
+        last_table,
+        huff,
+    );
 
     // The fresh table's description, needed on the wire when it wins and for
     // the reuse decision itself (libzstd compares exact coding costs — the
@@ -2004,14 +2206,12 @@ fn compress_literals(
     let desc_len = huff.desc.len();
 
     let new_table = match last_table {
-        Some(table) if huff0_encoder::can_encode_lengths(table, huff, n) => {
+        Some(table) if encodable => {
             // libzstd's decision in HUF_compress_internal: keep the previous
             // table when its exact cost beats the fresh table's cost plus the
             // description, or the description cannot pay for itself at this
             // literals size.
-            let costs = &counts[..=max_symbol];
-            let old_cost = table.estimate_compressed_size(costs);
-            let new_cost = huff0_encoder::estimate_compressed_size_from_lengths(costs, huff);
+            let old_cost = table.estimate_compressed_size(&counts[..=max_symbol]);
             !(desc_len + 12 >= literals.len() || old_cost <= desc_len + new_cost)
         },
         _ => true,
@@ -2158,6 +2358,61 @@ mod tests {
                 let want_max = (0..256).rev().find(|&s| want[s] > 0).unwrap();
                 assert_eq!(max, want_max, "len {len} width {width}");
                 assert_eq!(counts, want, "len {len} width {width}");
+            }
+        }
+    }
+
+    /// AVX-512 small-alphabet histogram against the scalar pass, over
+    /// narrow and too-wide alphabets (the latter must leave `counts`
+    /// untouched for the fallback).
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[test]
+    fn histogram_small_alpha_avx512_matches_scalar() {
+        if std::is_x86_feature_detected!("avx512bw")
+            && std::is_x86_feature_detected!("avx512vbmi")
+            && std::is_x86_feature_detected!("popcnt")
+        {
+            let mut state = 0x51e7_32b9_4d2c_1f08u64;
+            let mut rng = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for round in 0..96 {
+                let width = 1 + rng() as usize % 24;
+                let len = match round % 4 {
+                    0 => 64,
+                    1 => 64 + (rng() as usize) % 64,
+                    2 => 256,
+                    _ => 512 + (rng() as usize) % 512,
+                };
+                let data: Vec<u8> = (0..len)
+                    .map(|_| ((rng() as usize >> 9) % width) as u8)
+                    .collect();
+                let mut scalar = [0usize; 256];
+                for &b in &data {
+                    scalar[b as usize] += 1;
+                }
+                let mut simd = [0usize; 256];
+                // SAFETY: features detected above.
+                let max = unsafe { histogram_small_alpha_avx512(&data, &mut simd) };
+                let distinct = {
+                    let mut seen = [false; 256];
+                    for &b in &data {
+                        seen[b as usize] = true;
+                    }
+                    seen.iter().filter(|&&s| s).count()
+                };
+                if distinct <= 16 {
+                    let max = max.expect("alphabet fits");
+                    assert_eq!(simd, scalar, "len {len} width {width}");
+                    let want_max = (0..256).rev().find(|&s| scalar[s] > 0).unwrap();
+                    assert_eq!(max, want_max);
+                } else {
+                    assert_eq!(max, None);
+                    assert!(simd.iter().all(|&c| c == 0));
+                }
             }
         }
     }

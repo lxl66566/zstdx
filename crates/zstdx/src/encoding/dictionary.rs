@@ -227,6 +227,9 @@ pub(crate) struct SeedCache {
     /// Pins the key's address (see the type doc).
     dict: alloc::sync::Arc<EncDictionary>,
     level: Level,
+    /// The exact seeding shape: an equal shape skips the key projection
+    /// (`dict_seed_key`'s parameter resolution) on repeated same-size calls.
+    shape: InputShape,
     shape_key: super::match_generator::DictSeedKey,
     ldm: crate::LdmMode,
     driver: super::match_generator::DriverSeedImage,
@@ -249,6 +252,19 @@ impl SeedCache {
         alloc::sync::Arc::ptr_eq(&self.dict, dict)
             && self.level == level
             && self.shape_key == *shape_key
+            && self.ldm == ldm
+    }
+
+    fn matches_exact(
+        &self,
+        dict: &alloc::sync::Arc<EncDictionary>,
+        level: Level,
+        shape: InputShape,
+        ldm: crate::LdmMode,
+    ) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.dict, dict)
+            && self.level == level
+            && self.shape == shape
             && self.ldm == ldm
     }
 
@@ -280,11 +296,20 @@ pub(crate) fn seed_with_cache<M: Matcher>(
 ) {
     state.matcher.set_ldm_mode(ldm);
     state.matcher.force_dict_frame_inputs();
-    let shape_key =
-        super::match_generator::dict_seed_key(level, shape, ldm, dict.content.len() as u64);
     // The slot is taken out for the restore: the image lives inside the
     // state it restores, so the borrow must not overlap.
     let parked = state.seed_cache.take();
+    if let Some(cache) = parked
+        .as_ref()
+        .filter(|c| c.matches_exact(dict, level, shape, ldm))
+    {
+        cache.restore_into(state);
+        state.matcher.set_input_shape(shape);
+        state.seed_cache = parked;
+        return;
+    }
+    let shape_key =
+        super::match_generator::dict_seed_key(level, shape, ldm, dict.content.len() as u64);
     if let Some(cache) = parked
         .as_ref()
         .filter(|c| c.matches(dict, level, &shape_key, ldm))
@@ -339,6 +364,7 @@ pub(crate) fn seed_with_cache<M: Matcher>(
             dict_entropy: state.dict_entropy,
             dict: alloc::sync::Arc::clone(dict),
             level,
+            shape,
             shape_key,
             ldm,
         }));

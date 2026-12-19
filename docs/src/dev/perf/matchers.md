@@ -5243,3 +5243,25 @@ Four-pair controls read median ratios `jsonreal.l13` 0.9932, `jsonreal.l19` 0.99
 **Gates.** Bulk `dump --all-levels` (98 frames, per level, parallel 4): levels 1,3,9,10,11,12,13,16,18,19,20,21,22 diff empty, level 17 moves the four frames above. Stream `dump --stream --all-levels --workers 4` (392 frames, per level, parallel 6): levels 1,3,9,10,11,12,13,16,18,19,20,21,22 diff empty, level 17 moves the sixteen frames above. All 20 moved frames decode byte-exact through the zstd 1.5.7 CLI. `mtcheck --workers 2,8` reads ALL OK on `bench/corpus` and `bench/big`. Suites: debug 707 lib + 2 + 14 + 25 doctests, release 702 lib + 2 + 14 + 25, no-default-features 363 lib + 2 + 23, paranoid 707 lib + 2 + 14 + 25, all green. `cargo fmt --all -- --check` is clean and `cargo clippy --workspace --all-targets` exits 0 with no `opt.rs` warnings.
 
 Reproduction. Artifacts under `/root/programs/fork/zstdx-targets/r156-ad/`: base binary `zstdx-bench-base`, candidate `zstdx-bench-K20` (`.text` byte-identical to `zstdx-bench-final3`), driver `ab.py`, wall logs `ab-Kfinal-*-p6.log` and `ab-Kctl-*-p4.log`, counter logs `perfstat-base-*.log`, `perfstat-K-*.log` and `perfstat-final3-*.log`, dump trees `dumps/{b,c,sb,sc}*` with `dump-moved-ledger.txt`, ratio logs `ratio-base-full.log`, `ratio-K20-full.log` and `ratio-moved-ledger.txt`, CLI log `cli-roundtrip.log`, `mtcheck-*.log`, suite logs `test-*.log` and clippy logs `clippy5.log`.
+
+## The Fastest row's fill prefix and strided pair probes (R157 lane B)
+
+Recorded 2026-12-19 (R157). Base `30f50eae`. This lane tested two byte-identical forms on the Fastest row's single-thread prose cells at level 1 (`textreal`, `text` bulk-st and read-stream-st, with `jsonreal` and `json` controls). No encoder code lands; the refusal is in [negative matchers](../negative/matchers.md#r157-lane-b-the-fastest-rows-pair-prefix-fill-skip-and-strided-pair-load-refused).
+
+The pair-prefix skip exploits the duplicate indexing between the scan head and the covered fill. The scan stores `p0` and `p1` at the pair head before probing; a short emission (`match_len <= 16`) starting at the probe position makes the covered fill write the same slots in the same ascending order. The skip count is carried in the fast row's unused `TableEmit::origin` field (`back == 0` gives 2 positions for a p0 probe; a p1 probe gives 1 at `back == 0` and 2 at `back == 1`), set at the four steady emit sites and cleared in `TableEmit::emit` after the fill so `rep1_chain` emissions stay unaffected. The strided grid must not skip: its every-second parity leaves a collided head slot on the head value instead of the dense sequence's second slot, and the ungated build changed `textreal.l1` from 13,561,072 to 13,561,119 B. The dense-only build is byte-identical on all seven corpus shapes at level 1.
+
+Counters (`perf stat -x, -e cycles,instructions,branches,branch-misses`, two interleaved pairs over `prof enc 1 4`, four encodes per invocation):
+
+<!-- prettier-ignore -->
+| cell | cycles base | cycles cand | delta | instructions base | instructions cand | delta | branches delta | misses delta |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `textreal` | 2,214.99M | 2,240.73M | +1.16% | 6,013.77M | 6,036.61M | +0.38% | +0.54% | +0.33% |
+| `text` | 1,922.96M | 1,951.81M | +1.50% | 5,042.93M | 4,985.76M | -1.13% | -1.74% | +0.75% |
+| `jsonreal` | 804.31M | 807.88M | +0.44% | 2,037.86M | 2,021.98M | -0.78% | -1.54% | +0.65% |
+| `json` | 1,022.96M | 1,036.83M | +1.36% | 3,517.49M | 3,587.95M | +2.00% | +0.02% | +1.34% |
+
+The fill skip cuts `text` instructions and branches because its blocks are dense, but the scan-side carrier stores and code-shape roll raise cycles on every cell; `textreal` is mostly strided and pays only the carrier cost, while `json` pays the emit fraction plus its long-match bypass.
+
+The strided pair-load form replaces the second 8-byte load of each stride-2 pair with `v >> 16` from the first load, and removes the always-true long-match `hi > lo` inner branch. Its level-1 corpus xors match base. The outlined fill body keeps `0x1a8` bytes and its strided loop still reads 18 instructions per two inserts: the lift removes one load and adds a copy and a shift, leaving the instruction ledger unchanged. Two interleaved `perf stat` pairs over `prof enc 1 4` read instruction ratios 0.998/1.001 on textreal, 1.000/1.000 on text, 0.990/0.999 on jsonreal and 0.990/0.999 on json, with cycle ratios 0.981/0.993, 0.989/0.998, 0.971/0.990 and 0.973/0.984; the first base pair in each cell carries a cold-process count bump and no wall A/B was spent on the form.
+
+Artifacts: `/root/programs/fork/zstdx-targets/r157-b/` holds `zstdx-bench-base`, `zstdx-bench-cand2`, `zstdx-bench-cand3`, `lanes-base`, `lanes-cand2`, `bytes-prof-cand2.log`, `bytes-prof-cand3.log`, `perf-cand2.log`, `fill-base-cli.asm`, `fill-cand3-cli.asm`, `scan-base.asm`, `scan-cand2.asm` and `base-src/`. Reproduction: `taskset -c 20 perf stat -x, -e cycles,instructions,branches,branch-misses <bin> prof enc 1 4 bench/corpus/<shape>.raw`, under the machine lock.

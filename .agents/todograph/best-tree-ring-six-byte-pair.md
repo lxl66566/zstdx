@@ -1,6 +1,6 @@
 ---
 id: best-tree-ring-six-byte-pair
-description: 24-bit ring-local link pair priced on the 6 B ring: byte-identical footprint cut refused on +23 to +34 percent instructions and flat cache fills
+description: "24-bit ring-local link pair priced on the 6 B ring: byte-identical footprint cut refused on +23 to +34 percent instructions and flat cache fills"
 status: done
 priority: 2
 type: task
