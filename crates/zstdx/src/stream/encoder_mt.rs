@@ -7011,6 +7011,72 @@ mod tests {
         assert_eq!(pledged_core.buf_max(), PLEDGED_BUF_MAX);
     }
 
+    /// The frame-level LDM split cache arms only on the unpledged,
+    /// dictionary-free, far-alive row frame with a 32 MiB strip and no
+    /// other prefill owner; every excluded shape declines, and the cache is
+    /// shared by pointer across the frame's eligible posts.
+    #[test]
+    fn ldm_split_cache_arms_only_for_open_far_alive_row_jobs() {
+        let row = || FrameBalStore::Row(Arc::from(vec![0u8; 16].into_boxed_slice()));
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(4));
+        core.bal_store = row();
+        core.far_class = FarClass::Alive;
+        core.overlap = 32 * 1024 * 1024;
+        assert!(core.ldm_splits_subject());
+        assert!(core.ldm_splits.is_none());
+        let first = core.job_ldm_splits();
+        let second = core.job_ldm_splits();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(core.ldm_splits.is_some());
+
+        core.overlap = 32 * 1024 * 1024 - 1;
+        assert!(!core.ldm_splits_subject());
+        core.overlap = 32 * 1024 * 1024;
+
+        core.bal_store = FrameBalStore::Chain;
+        assert!(!core.ldm_splits_subject());
+        core.bal_store = row();
+
+        core.job_ldm = LdmArming::JobPrefix;
+        assert!(!core.ldm_splits_subject());
+        core.job_ldm = LdmArming::FarDead;
+        assert!(!core.ldm_splits_subject());
+        core.job_ldm = LdmArming::Job;
+
+        core.ldm_mode = crate::LdmMode::Disable;
+        assert!(!core.ldm_splits_subject());
+        core.ldm_mode = crate::LdmMode::Auto;
+
+        core.pledged = Some(1 << 30);
+        assert!(!core.ldm_splits_subject());
+        core.pledged = None;
+
+        let dict = Arc::new(crate::encoding::dictionary::EncDictionary::parse(&[1, 2, 3]).unwrap());
+        core.dict = Some(dict);
+        assert!(!core.ldm_splits_subject());
+        core.dict = None;
+
+        core.feed = Some(SerialLdmFeed::new_open(1 << 26, 64 << 10));
+        assert!(!core.ldm_splits_subject());
+        core.feed = None;
+
+        core.ldm_chain = Some(LdmChain {
+            state: take_pooled_state(),
+            med: 0,
+            stop: 0,
+            cadence: 0,
+            publishes: Vec::new(),
+            upto: 0,
+            next_pub: 0,
+            done: true,
+            parked: None,
+            staged: Vec::new(),
+        });
+        assert!(!core.ldm_splits_subject());
+        core.ldm_chain = None;
+        assert!(core.ldm_splits_subject());
+    }
+
     /// The unpledged schedule keeps a burst's jobs equal while a pledged one
     /// keeps the fixed bulk grid.
     #[test]

@@ -1,0 +1,44 @@
+# R158 lane V audit: the shared entropy table-build fold
+
+Scope: lane V's landing `83051471`, merged as `56447d1d`, covering `crates/zstdx/src/huff0/huff0_encoder.rs` and `crates/zstdx/src/fse/fse_encoder.rs`: `build_lengths_plan`, the `huf_sort` live rank list, the no-low-probability `build_table_body` specialization, the `(p - 1).ilog2() + 1` transition width and the log-5 BMI2 interleaved weight writer. The audit checked every unchecked access, the no-low input contract, the changed loop geometry and the emitted bytes against base `e0a509fe`. No encoder defect was found. The commit carrying this record fixes one inaccurate comment, documents and debug-asserts the interleaved body's input-length precondition, and adds three tests.
+
+## Verdicts
+
+- `build_lengths_plan` and `set_max_height`: clean. The old code-length array and its per-symbol weight pass are gone. The live-leaf loop writes the same weights and cost and evaluates the same cover predicate. `set_max_height` returns the resulting maximum: in the unclamped branch the last count-sorted leaf carries the maximum depth of the two-queue tree, and in the clamped branch every lifted leaf stays at `target` because repayment only raises leaves below `target`. `build_lengths_plan` debug-asserts the return against the maximum over `nodes[1..=n]` on every debug and paranoid build. Weight `max_len + 1 - len` for live leaves and `0` for the zero-filled dead prefix match the old `lengths` loop, and cost sums `counts[sym] * len` over the same live leaves because dead symbols contribute zero. The cover check skips dead symbols like the old `len != 0` test, and `cover_nsym.is_none_or(|nsym| n <= nsym) && cover_ok` keeps the wider-alphabet rejection when `cover_packed` is `None`.
+- `huf_sort`: clean. `live[used]` stores `(rank << 8) | sym` in ascending symbol order for each live count, so the scatter pass reads the same symbol sequence as the old second scan. `rank_of` returns at most 187 for counts below `2^30`, which fits the packed u16 and gives back the exact rank from `entry >> 8`. Symbol 255 fits the low byte. `used` stays at or below 256, and `live` is read only up to `used`, so a recycled buffer's stale tail is unreachable. The rank suffix sum and the log-bucket `sort_unstable_by_key` are unchanged and receive the same input order.
+- No-low FSE build: clean. Every `build_table_from_probabilities_into_no_low` caller supplies nonnegative probabilities summing to `table_size`: weight descriptions and small sequence tables use `normalize_count` with `use_low_prob == false`, whose low weight is `1` and whose M2 path assigns `1` or a positive weight. The weight phantom branch writes `31` and `1`. `rle_table` writes one `1`, and `flat_table` writes `1` per live symbol plus a positive remainder on one symbol. The `-1` form therefore never reaches the no-low path. The match evaluates `(p - 1).ilog2() + 1` only for `p >= 2` because `0` and `1` match earlier arms, and `ilog2(p - 1) + 1 == ceil(log2 p)`, equal to the old power-of-two test. The build debug-asserts `p >= 0` on every debug and paranoid build.
+- No-low build geometry: clean. The merged loop writes each live symbol's start as the running probability sum, the same value the old row-start pass wrote, and writes the same contiguous spread bytes as the old fast path. Zero-probability symbols write at the current position, which the next live run overwrites, or in the `table_size + 8` padding at the end. Run writes end at most at `table_size + 7`. The transform loop's `start[s] = st[total]` reads below `table_size` while `prob != 0` because the nonnegative probabilities sum to `table_size`. The `tt` and `start` indices stay below `probs.len()`, and the head copy's `copy_from_slice` panics before any unchecked write when `probs.len() > 256`. The masked spread read uses `j = (j + inv_step) & (table_size - 1) < table_size`, and the direct state counter runs from `table_size` to `2 * table_size - 1`, at most 8191 for the 12-bit builder cap.
+- Interleaved writer dispatch: clean. `encode_interleaved_weights` takes a constant-log body only when `acc_log() == 5`. Every weight table with at least five weights normalizes to log 5, while four-weight tables land at log 6 and take the runtime-log scalar body. The BMI2 copy compiles only for `target_arch = "x86_64"` with `feature = "std"`, runs behind `is_x86_feature_detected!("bmi2")` and a `#[target_feature(enable = "bmi2")]` wrapper around the inlined body, and falls back to the scalar const-5 body elsewhere and without std. `_bzhi_u32(state, nb)` equals `state & ((1 << nb) - 1)` for the reachable widths `nb <= acc_log <= 12`, and the scalar arm's debug assert states the same bound. The paired loop's `idx` starts at `len - 4` and falls by two to 0 or 1, so `idx` and `idx + 1` stay inside the slice and the odd branch reads index 0. Both production call sites come from `write_weights_desc_from`, which enters the FSE form only for `n >= 4`. The `acc_log` constant also matches the runtime mask and flush threshold.
+
+## Fixes and tests
+
+- `crates/zstdx/src/fse/fse_encoder.rs`: the `encode_interleaved_weights` comment now states that five-or-more-weight tables use log 5 and four-weight tables use log 6. `encode_interleaved` and `encode_interleaved_weights` document `data.len() >= 4`, and `encode_interleaved_body_impl` debug-asserts it. New tests `encode_interleaved_weights_matches_generic` and `no_low_build_matches_generic_edges` compare the dispatched writer against the generic interleaved writer over logs 5 and 6, live and dead symbols, the `-1` wire form, max symbol 255 and lengths 4 to 257, and compare generic and no-low table builds at logs 0, 5 and 12 including the full 256-symbol alphabet. The random `no_low_build_matches_generic` sweep and the recycled scratch cover the remaining logs.
+- `crates/zstdx/src/huff0/huff0_encoder.rs`: new test `build_lengths_weights_plan_matches_code_lengths_and_cover` checks weights, coded cost, Kraft sum, `max_nb_bits` and a recycled wider-alphabet scratch against the finished table's code lengths, and pins the cover verdict for covered symbols, a live uncovered symbol and an alphabet wider than the cover.
+
+## Gates
+
+Lane V capped its stream dump at 180/392 frames under load, so both ladders were rerun on this tree. The `r158-v` saved base binary embeds its deleted worktree path as `CARGO_MANIFEST_DIR` and panics in `corpus_dir`. The base binary for these gates was rebuilt from `git archive e0a509fe` and kept as `zstdx-bench-base-e0`.
+
+| gate | result |
+|---|---|
+| `cargo fmt --all -- --check` | exit 0 |
+| targeted tests (6 selected by name) | 6 passed |
+| `cargo nextest run -j 4 -p zstdx` (debug) | 760 passed, 1 skipped, 135.3 s |
+| `cargo nextest run -j 4 -p zstdx --release` | 755 passed, 1 skipped, 96.0 s |
+| `cargo nextest run -j 4 -p zstdx --no-default-features` | 392 passed, 0 skipped, 11.6 s |
+| `cargo nextest run -j 4 -p zstdx --cargo-profile paranoid` | 760 passed, 1 skipped, 54.9 s |
+| `cargo build --release -j 4 -p zstdx-bench` | exit 0, one pre-existing `unused_mut` warning in `decoding/mt.rs` |
+| `cargo check -p zstdx --lib --target <t>` | exit 0 on `s390x-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `i686-unknown-linux-gnu`, `x86_64-pc-windows-msvc` |
+| `dump --all-levels --parallel 4` | 98/98 frames, `diff -r` empty against base `e0a509fe` |
+| `dump --stream --all-levels --workers 4 --parallel 4` | 392/392 frames, `diff -r` empty against base `e0a509fe` |
+| `todograph doctor` | exit 0 |
+
+The no-default-features suite exercises the const-5 scalar writer arm, while the std debug, release and paranoid suites exercise the BMI2 arm on this x86_64 host. Logs and binaries are under `/root/programs/fork/zstdx-targets/r158-z/`. Release code generation of this audit commit matches `56447d1d`: the source edits are two comments, a debug assertion and test code.
+
+## Residual notes
+
+- Four-weight weight descriptions normalize to accuracy log 6 and take the runtime-log body. The BMI2 copy covers the log-5 range used by five or more weights.
+- The interleaved body's `data.len() >= 4` precondition is documented and debug-asserted. Release relies on the callers.
+- The no-low builder accepts only nonnegative normalized distributions with the sum invariant. A future caller passing `-1` would hit the catch-all transition arm. The debug assertion catches debug and paranoid builds.
+- Table logs 1 and 3 still take the generic even-step scatter fallback. Production emits only the RLE log 0 and logs at least 4. This is pre-existing behavior outside the lane change.
+- The remaining literal table-build terms `build_tree` and `build_from_weights_slice` stay in todo `r158-v-entropy-build-residue`. The 32 MiB l3 and jsonreal l3 cells are dump-gated here and remain untimed by lane V.

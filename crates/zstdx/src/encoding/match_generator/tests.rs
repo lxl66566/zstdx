@@ -321,6 +321,94 @@ fn strip_snapshot_adopt_is_exact() {
     );
 }
 
+/// The driver's installed split cache serves the base-zero strip prefill
+/// with the stock tables and LDM state, stays out of non-zero-base fills,
+/// and leaves a pooled driver producing the stock state for the next
+/// strip once cleared.
+#[cfg(feature = "std")]
+#[test]
+fn cached_strip_prefill_matches_stock_and_clears() {
+    fn lcg(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = seed;
+        while out.len() < len {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+    let mut data = lcg(1400 * 1024, 0x1234_5678);
+    let tail = data[..64 * 1024].to_vec();
+    data.extend_from_slice(&tail);
+    let data2 = lcg(900 * 1024, 0x9abc_def0);
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::Job);
+        d.reset(crate::Level::Balanced);
+        d
+    };
+    let assert_same = |got: &MatchGeneratorDriver, want: &MatchGeneratorDriver, ctx: &str| {
+        assert_eq!(
+            got.tables.buf(),
+            want.tables.buf(),
+            "row tables diverge: {ctx}"
+        );
+        assert_eq!(
+            got.tables.head_len(),
+            want.tables.head_len(),
+            "split diverges: {ctx}"
+        );
+        let got_ldm = got.ldm.as_ref().expect("LDM armed");
+        let want_ldm = want.ldm.as_ref().expect("LDM armed");
+        assert!(
+            got_ldm.snapshot().same_as(&want_ldm.snapshot()),
+            "LDM diverges: {ctx}"
+        );
+    };
+    let cache = alloc::sync::Arc::new(crate::encoding::ldm::LdmSplitCache::new(Some(
+        data.len() as u64
+    )));
+    let mut stock = fresh();
+    stock.prefill_job_strip(&data, 0);
+    let mut cached = fresh();
+    cached.set_ldm_split_cache(Some(&cache), 0);
+    cached.prefill_job_strip(&data, 0);
+    cached.set_ldm_split_cache(None, 0);
+    assert_same(&cached, &stock, "base zero");
+    let mut stock_based = fresh();
+    stock_based.prefill_job_strip(&data, 123);
+    let mut cached_based = fresh();
+    cached_based.set_ldm_split_cache(Some(&cache), 123);
+    cached_based.prefill_job_strip(&data, 123);
+    cached_based.set_ldm_split_cache(None, 0);
+    assert_same(&cached_based, &stock_based, "non-zero base");
+    let mut stock2 = fresh();
+    stock2.prefill_job_strip(&data2, 0);
+    let mut reused_stock = fresh();
+    reused_stock.prefill_job_strip(&data, 0);
+    reused_stock.reset(crate::Level::Balanced);
+    reused_stock.prefill_job_strip(&data2, 0);
+    let mut reused = fresh();
+    reused.set_ldm_split_cache(Some(&cache), 0);
+    reused.prefill_job_strip(&data, 0);
+    reused.set_ldm_split_cache(None, 0);
+    reused.reset(crate::Level::Balanced);
+    reused.prefill_job_strip(&data2, 0);
+    assert_same(&reused, &reused_stock, "pooled reuse after clear");
+    assert!(
+        reused
+            .ldm
+            .as_ref()
+            .unwrap()
+            .snapshot()
+            .same_as(&stock2.ldm.as_ref().unwrap().snapshot()),
+        "pooled reuse LDM diverges from fresh"
+    );
+}
+
 /// The shared row-strip build fills the snapshot's two fields and nothing
 /// else: its consumer is a [`RowSharedStrip`] (the packed row table plus
 /// the cycling heads), and each adopter runs its own stock-span LDM

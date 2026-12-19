@@ -262,6 +262,10 @@ Entropy-scratch pooling on random cells was measured 2026-09-16: random-8K wall 
 
 AVX2 tier for LDM `checksum_mask` (four quarter-bucket loads plus `vpsrlq`, `vpcmpeqq`, `vmovmskpd`) was tested 2026-10-01. On dll100.fast the cell was flat: forced AVX2 448, forced scalar 450, default AVX-512 453 MiB/s (medians of 6 interleaved env-flip rounds, overlapping ranges). Ir -0.30% (15.912G to 15.864G per 5 passes) against total tier gap -0.83% on cell. Perf-record attribution of +2.3% cycles inside `ldm_generate` does not survive to end-to-end wall. SIMD tier spectrum is worth at most 0.8% Ir and 0.7% wall, so no AVX2 kernel lands; decode-side sibling reached the same verdict. Unit test matched scalar mask exactly, so the falsification is cost-side.
 
+### Shared entropy build form refusals (R158 lane V)
+
+Two byte-preserving forms built on base `e0a509fe` were priced with callgrind and refused. Replacing `build_from_weights_slice`'s sorted symbol scatter with per-weight running codes in one symbol pass (storing each bucket's first code and incrementing per live symbol) raised build instructions per 4 KiB block from 2,031 to 2,234 on json 1 KiB l1, 2,012 to 2,242 on json 4 KiB l3, 2,406 to 2,736 on text 1 KiB l1 and 3,451 to 4,036 on text 4 KiB l3; the extra per-symbol code load, store and bit-width computation cost more than the removed scatter loop. The change was reverted. A BMI2 target-feature copy of `write_ncount` with one flush per symbol raised `write_ncount` instructions per block from 3,286 to 3,450 on text 4 KiB l3 and from 3,231 to 3,382 on json 4 KiB l3; the per-call feature dispatch and duplicated code shape outweighed the `shlx` shift-count moves, so the change was reverted and `write_ncount` carries no lane change.
+
 ## Residual attribution
 
 ### Text Opt and Ultra parser residue

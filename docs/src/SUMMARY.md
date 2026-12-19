@@ -81,6 +81,8 @@
 - [R156-R157 audit: the landed changes and the integration gates](dev/review/r156-r157-audit.md)
 - [R158 audit: the merged landings and the integration gates](dev/review/r158-audit.md)
 - [R158 emit audit: the shared sequence and literal writers](dev/review/r158-emit-audit.md)
+- [R158 lane V audit: the shared entropy table-build fold](dev/review/r158-v-entropy-audit.md)
+- [R158 LDM split audit: the shared per-frame split cache](dev/review/r158-ldm-split-audit.md)
 
 ## Falsified Directions
 

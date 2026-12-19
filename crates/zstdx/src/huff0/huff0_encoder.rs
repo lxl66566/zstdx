@@ -192,8 +192,11 @@ fn write_weights_desc_from(
             false
         };
         if normalized {
-            let fse_table =
-                fse_encoder::build_table_from_probabilities_into(&norm[..=max_w], table_log, fse);
+            let fse_table = fse_encoder::build_table_from_probabilities_into_no_low(
+                &norm[..=max_w],
+                table_log,
+                fse,
+            );
             if write_fse_weights(fse_table, weights, desc_fse, fse) {
                 let fse_len = desc_fse.len();
                 // libzstd's FSE-vs-raw gate in HUF_writeCTable_wksp. The raw
@@ -226,7 +229,7 @@ fn write_weights_desc_from(
             let mut norm = [0i32; MAX_CODE_LENGTH + 1];
             norm[max_w] = 31;
             norm[phantom] = 1;
-            let fse_table = fse_encoder::build_table_from_probabilities_into(
+            let fse_table = fse_encoder::build_table_from_probabilities_into_no_low(
                 &norm[..=phantom.max(max_w)],
                 5,
                 fse,
@@ -257,11 +260,10 @@ fn write_weights_desc_from(
 }
 
 /// Build the Huffman table from counts without its canonical encoding form:
-/// fills the scratch code lengths and wire weights and returns the alphabet
-/// length (`counts.len()`), the fresh table's compressed size in bytes
+/// fills the scratch wire weights and returns the alphabet length
+/// (`counts.len()`), the fresh table's compressed size in bytes
 /// (`ceil(sum(count * length) / 8)`) and whether `cover` (when given) can
-/// encode every live symbol of `counts`. The coverage check rides the
-/// weight pass so the reuse decision pays no separate scan. Pair with
+/// encode every live symbol of `counts`. Pair with
 /// [`write_weights_desc_scratch`] + [`finish_table_from_scratch`] only when
 /// the fresh table is actually adopted.
 pub(crate) fn build_lengths_weights_into(
@@ -272,28 +274,18 @@ pub(crate) fn build_lengths_weights_into(
     scratch: &mut HuffScratch,
 ) -> (usize, usize, bool) {
     assert!(counts.len() <= 256);
-    let max_len = build_lengths_into(counts, optimal_literal_log_for(total, max_symbol), scratch);
     let n = counts.len();
-    let mut cost_bits = 0usize;
+    let cover_nsym = cover.map(|t| t.nsym as usize);
     let cover_packed = cover
         .filter(|t| n <= t.nsym as usize)
         .map(|t| &t.packed[..n]);
-    let mut encodable = cover.is_none_or(|t| n <= t.nsym as usize);
-    for i in 0..n {
-        let len = scratch.lengths[i] as usize;
-        scratch.weights[i] = if len == 0 {
-            0
-        } else {
-            (max_len - len + 1) as u8
-        };
-        cost_bits += counts[i] * len;
-        if let Some(packed) = cover_packed
-            && len != 0
-            && packed[i] & 0xf == 0
-        {
-            encodable = false;
-        }
-    }
+    let (cost_bits, cover_ok) = build_lengths_plan(
+        counts,
+        optimal_literal_log_for(total, max_symbol),
+        cover_packed,
+        scratch,
+    );
+    let encodable = cover_nsym.is_none_or(|nsym| n <= nsym) && cover_ok;
     (n, cost_bits.div_ceil(8), encodable)
 }
 
@@ -418,7 +410,7 @@ fn write_fse_weights(
     {
         let mut bits = BitWriter::from(&mut *out);
         let mut encoder = fse_encoder::FSEEncoder::new(table, &mut bits);
-        encoder.encode_interleaved(weights);
+        encoder.encode_interleaved_weights(weights);
         encoder.finish(fse);
         // Materialize the stream's trailing byte: the writer keeps
         // unflushed bits in its accumulator, and this buffer would be
@@ -737,19 +729,20 @@ fn huffman() {
 
 /// Pooled scratch for the per-block Huffman build (held in the compressor
 /// state): the tree-walk node table, the rank-bucket sort positions, the
-/// per-symbol length/weight scratch, the wire weight stream, and retired
+/// per-symbol weight scratch, the wire weight stream, and retired
 /// aligned-form boxes.
 pub(crate) struct HuffScratch {
-    /// The two-queue builder's node table (see [`build_lengths_into`]):
+    /// The two-queue builder's node table (see [`build_lengths_plan`]):
     /// index 0 is the count barrier, 1..=256 the sorted leaves, 257.. the
     /// created internal nodes (≤ one per leaf).
     nodes: Box<[NodeElt; NODES_CAP]>,
     /// Rank-bucket bases and cursors for the count sort (see [`huf_sort`]).
     rank_pos: Box<[(u16, u16); RANK_TABLE]>,
-    /// Code lengths per symbol (0 = symbol absent), valid for the build's
+    /// Live symbols packed as `(rank << 8) | symbol` for the count sort's
+    /// scatter pass.
+    live: Box<[u16; 256]>,
+    /// Weights per symbol (0 = symbol absent), valid for the build's
     /// alphabet prefix.
-    lengths: [u8; 256],
-    /// Weights per symbol, same layout.
     weights: [u8; 256],
     /// The literals-section weight stream (one weight per symbol, last
     /// dropped on the wire).
@@ -779,7 +772,7 @@ impl Default for HuffScratch {
         Self {
             nodes: Box::new([NodeElt::ZERO; NODES_CAP]),
             rank_pos: Box::new([(0, 0); RANK_TABLE]),
-            lengths: [0; 256],
+            live: Box::new([0; 256]),
             weights: [0; 256],
             wire_weights: Vec::new(),
             desc: Vec::new(),
@@ -886,77 +879,124 @@ fn optimal_literal_log_for(total: usize, max_symbol: usize) -> u8 {
     11u32.min(max_bits_src).max(min_bits).clamp(5, 11) as u8
 }
 
-/// Fill `scratch.lengths[..counts.len()]` with code lengths: a two-queue
-/// Huffman tree (optimal, unlimited depth) built over the count-sorted
-/// leaves, then depth-limited to `max_nb_bits` by C's `HUF_setMaxHeight`
-/// Kraft repayment. This is libzstd's `HUF_buildCTable_wksp` structure —
-/// O(n) work per build where boundary package-merge pays max_len levels
-/// of 2(n-1)-wide merges. Zero-count symbols get length 0; the result is
-/// Kraft-exact. Requires at least two used symbols.
-fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScratch) -> usize {
+/// Fill `scratch.weights[..counts.len()]` with the wire weights of a
+/// two-queue Huffman tree (optimal, unlimited depth) built over the
+/// count-sorted leaves, then depth-limited to `max_nb_bits` by C's
+/// `HUF_setMaxHeight` Kraft repayment. This is libzstd's
+/// `HUF_buildCTable_wksp` structure — O(n) work per build where boundary
+/// package-merge pays max_len levels of 2(n-1)-wide merges. Zero-count
+/// symbols get weight 0; the result is Kraft-exact. Returns the fresh
+/// table's coded size in bits and whether `cover_packed` covers every live
+/// symbol. Requires at least two used symbols.
+fn build_lengths_plan(
+    counts: &[usize],
+    max_nb_bits: u8,
+    cover_packed: Option<&[u16]>,
+    scratch: &mut HuffScratch,
+) -> (usize, bool) {
     let HuffScratch {
         nodes,
         rank_pos,
-        lengths,
+        live,
+        weights,
         ..
     } = scratch;
-    lengths[..counts.len()].fill(0);
+    let n_syms = counts.len();
+    weights[..n_syms].fill(0);
     debug_assert!(
         counts.iter().all(|&c| c < (1 << 30)),
         "the two-queue barrier and uncreated-node markers live above 2^30"
     );
-    let n = huf_sort(counts, &mut nodes[..], &mut rank_pos[..]);
+    let n = huf_sort(counts, &mut nodes[..], &mut rank_pos[..], live);
     debug_assert!(n >= 2, "single-symbol alphabets go through the RLE path");
     debug_assert!(
         usize::from(max_nb_bits) >= n.next_power_of_two().ilog2() as usize,
         "the limit cannot address every symbol"
     );
     build_tree(&mut nodes[..], n);
-    set_max_height(&mut nodes[1..], n - 1, max_nb_bits);
-    let mut max_len = 1usize;
-    for node in &nodes[1..=n] {
-        let len = node.nb_bits;
-        lengths[node.byte as usize] = len;
-        if len as usize > max_len {
-            max_len = len as usize;
+    let max_len = set_max_height(&mut nodes[1..], n - 1, max_nb_bits) as usize;
+    let leaves = &nodes[1..=n];
+    debug_assert_eq!(
+        max_len,
+        leaves
+            .iter()
+            .map(|node| node.nb_bits as usize)
+            .max()
+            .unwrap_or(0),
+        "set_max_height must report the resulting maximum length"
+    );
+    let mut cost_bits = 0usize;
+    let mut cover_ok = true;
+    if let Some(packed) = cover_packed {
+        for node in leaves {
+            let len = node.nb_bits;
+            let sym = node.byte as usize;
+            // SAFETY: huf_sort scatters only indices of `counts`, and
+            // `cover_packed` has length `counts.len()`.
+            unsafe {
+                *weights.get_unchecked_mut(sym) = (max_len + 1 - len as usize) as u8;
+                cost_bits += *counts.get_unchecked(sym) * len as usize;
+                if *packed.get_unchecked(sym) & 0xf == 0 {
+                    cover_ok = false;
+                }
+            }
+        }
+    } else {
+        for node in leaves {
+            let len = node.nb_bits;
+            let sym = node.byte as usize;
+            // SAFETY: huf_sort scatters only indices of `counts`.
+            unsafe {
+                *weights.get_unchecked_mut(sym) = (max_len + 1 - len as usize) as u8;
+                cost_bits += *counts.get_unchecked(sym) * len as usize;
+            }
         }
     }
     debug_assert_eq!(
-        lengths[..counts.len()]
+        weights[..n_syms]
             .iter()
-            .map(|&l| if l == 0 {
+            .map(|&w| if w == 0 {
                 0u64
             } else {
-                1u64 << (max_nb_bits - l)
+                1u64 << (w - 1)
             })
             .sum::<u64>(),
-        1u64 << max_nb_bits,
-        "code lengths must be Kraft-exact"
+        1u64 << max_len,
+        "weights must describe a Kraft-exact table"
     );
-    max_len
+    (cost_bits, cover_ok)
 }
 
 /// Scatter-sort symbols by count descending into `nodes[1..]` (C's
 /// `HUF_sort`): exact-count buckets preserve the ascending-symbol scatter
 /// order, log2 buckets get a descending count sort. Returns the table
 /// index of the last used symbol.
-fn huf_sort(counts: &[usize], nodes: &mut [NodeElt], rank_pos: &mut [(u16, u16)]) -> usize {
-    // build_lengths_into debug-asserts the count bound this cast relies on.
+fn huf_sort(
+    counts: &[usize],
+    nodes: &mut [NodeElt],
+    rank_pos: &mut [(u16, u16)],
+    live: &mut [u16; 256],
+) -> usize {
+    // build_lengths_plan debug-asserts the count bound this cast relies on.
     debug_assert!(counts.iter().all(|&c| c < (1 << 30)));
     // Clearing the whole rank table keeps the pass count-independent; the
     // live ranks below track their own high-water bucket.
     rank_pos.fill((0, 0));
     let mut used = 0usize;
     let mut max_rank = 0usize;
-    for &c in counts {
+    for (sym, &c) in counts.iter().enumerate() {
         if c > 0 {
-            used += 1;
             let rank = rank_of(c as u32);
             if rank > max_rank {
                 max_rank = rank;
             }
-            // SAFETY: rank_of returns at most 187 for every live count.
-            unsafe { rank_pos.get_unchecked_mut(rank).0 += 1 };
+            // SAFETY: rank_of returns at most 187 for every live count and
+            // `used` stays below 256 for a 256-entry histogram.
+            unsafe {
+                rank_pos.get_unchecked_mut(rank).0 += 1;
+                *live.get_unchecked_mut(used) = ((rank as u16) << 8) | sym as u16;
+            }
+            used += 1;
         }
     }
     // Suffix-sum the live ranks in one descending pass, seeding each
@@ -970,19 +1010,18 @@ fn huf_sort(counts: &[usize], nodes: &mut [NodeElt], rank_pos: &mut [(u16, u16)]
             rank_pos.get_unchecked_mut(r - 1).0 += slot.0;
         }
     }
-    for (sym, &c) in counts.iter().enumerate() {
-        if c == 0 {
-            continue;
-        }
-        let r = rank_of(c as u32) + 1;
-        // SAFETY: r stays in 2..=max_rank+1 and the scatter cursor stays
-        // within the used prefix of nodes[1..], never past 256.
+    for &entry in &live[..used] {
+        let sym = (entry & 0xff) as usize;
+        let r = (entry >> 8) as usize + 1;
+        // SAFETY: `sym` is a live counts index, `r` stays in
+        // 2..=max_rank+1 and the scatter cursor stays within the used
+        // prefix of nodes[1..], never past 256.
         unsafe {
             let slot = rank_pos.get_unchecked_mut(r);
             let pos = slot.1 as usize;
             slot.1 += 1;
             *nodes.get_unchecked_mut(pos + 1) = NodeElt {
-                count: c as u32,
+                count: *counts.get_unchecked(sym) as u32,
                 parent: 0,
                 byte: sym as u8,
                 nb_bits: 0,
@@ -1347,6 +1386,91 @@ fn build_lengths_matches_optimal_and_is_kraft_exact() {
     // Fibonacci-tail histograms (the unlimited tree far past the limit)
     // pay ~2%; everything else sits at the optimum.
     assert!(worst <= 0.02, "worst excess over optimal = {worst}");
+}
+
+/// The folded build plan must expose the same per-symbol weights, coded cost
+/// and coverage verdict the code-length plan carried, including recycle of a
+/// scratch filled by a wider alphabet.
+#[test]
+fn build_lengths_weights_plan_matches_code_lengths_and_cover() {
+    let cases: Vec<Vec<usize>> = alloc::vec![
+        alloc::vec![5, 3],
+        alloc::vec![0, 7, 0, 0, 4],
+        alloc::vec![200, 0, 165, 0, 164, 1, 1, 0, 300],
+        (0..64usize).map(|i| (i * 37) % 23 + 1).collect(),
+        {
+            let mut fib = alloc::vec![1usize, 1];
+            while fib.len() < 24 {
+                let next = fib[fib.len() - 1] + fib[fib.len() - 2];
+                fib.push(next);
+            }
+            fib
+        },
+    ];
+    let mut shared = HuffScratch::default();
+    for counts in &cases {
+        // A wider alphabet first leaves stale node, rank and weight entries.
+        let wide = [3usize; 200];
+        let (wide_n, ..) =
+            build_lengths_weights_into(&wide, 600, wide.len() - 1, None, &mut shared);
+        assert_eq!(wide_n, wide.len());
+        let total: usize = counts.iter().sum();
+        let max_symbol = counts.iter().rposition(|&c| c > 0).unwrap();
+        let (n, new_cost, encodable) =
+            build_lengths_weights_into(counts, total, max_symbol, None, &mut shared);
+        assert_eq!(n, counts.len());
+        assert!(encodable);
+        let table = HuffmanTable::build_from_counts_into(counts, &mut HuffScratch::default());
+        let lens = table.code_lengths();
+        let max_len = lens[..counts.len()].iter().copied().max().unwrap() as usize;
+        assert_eq!(table.max_nb_bits as usize, max_len);
+        let mut ref_weights = alloc::vec![0u8; counts.len()];
+        let mut ref_bits = 0usize;
+        for s in 0..counts.len() {
+            let len = lens[s] as usize;
+            ref_bits += counts[s] * len;
+            if len != 0 {
+                ref_weights[s] = (max_len + 1 - len) as u8;
+            }
+        }
+        assert_eq!(&shared.weights[..n], ref_weights.as_slice());
+        assert_eq!(new_cost, ref_bits.div_ceil(8));
+        assert_eq!(
+            shared.weights[..n]
+                .iter()
+                .map(|&w| if w == 0 {
+                    0u64
+                } else {
+                    1u64 << (w - 1)
+                })
+                .sum::<u64>(),
+            1u64 << max_len,
+            "Kraft sum for counts {counts:?}"
+        );
+        let mut fresh = HuffScratch::default();
+        let _ = build_lengths_weights_into(counts, total, max_symbol, None, &mut fresh);
+        assert_eq!(&fresh.weights[..n], &shared.weights[..n]);
+    }
+
+    // A live symbol with no code in the cover table (low nibble 0) and an
+    // alphabet wider than the cover both reject; dead unaddressed symbols
+    // keep the cover valid.
+    let cover = HuffmanTable::build_from_counts(&[10, 3, 0, 2, 1]);
+    assert_eq!(cover.code_bits(2), 0);
+    let covered = [4usize, 1, 0, 2, 1];
+    let total: usize = covered.iter().sum();
+    let (_, _, encodable) =
+        build_lengths_weights_into(&covered, total, 4, Some(&cover), &mut shared);
+    assert!(encodable);
+    let uncovered = [4usize, 1, 2, 2, 0];
+    let total: usize = uncovered.iter().sum();
+    let (_, _, encodable) =
+        build_lengths_weights_into(&uncovered, total, 3, Some(&cover), &mut shared);
+    assert!(!encodable);
+    let wider = [4usize, 1, 2, 2, 0, 1];
+    let total: usize = wider.iter().sum();
+    let (_, _, encodable) = build_lengths_weights_into(&wider, total, 5, Some(&cover), &mut shared);
+    assert!(!encodable);
 }
 
 #[test]

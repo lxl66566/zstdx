@@ -65,10 +65,47 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
     /// * Encoded data with two interleaved states
     /// * Both Last state indexes
     /// * Padding bits to fill up last byte
+    ///
+    /// Requires `data.len() >= 4`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn encode_interleaved(&mut self, data: &[u8]) {
         self.write_table();
+        self.encode_interleaved_body_impl::<0, false>(data);
+    }
 
-        let acc_log = self.acc_log() as usize;
+    /// [`Self::encode_interleaved`] for Huffman weight streams: tables with at
+    /// least five weights normalize to accuracy log 5, so the body carries a
+    /// feature-compiled BMI2 copy at that constant log. Four-weight tables
+    /// land at accuracy log 6 and take the runtime-log body. Requires the same
+    /// `data.len() >= 4` as [`Self::encode_interleaved`].
+    pub(crate) fn encode_interleaved_weights(&mut self, data: &[u8]) {
+        self.write_table();
+        #[cfg(all(target_arch = "x86_64", feature = "std"))]
+        if self.acc_log() == 5 && std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: bmi2 was just detected at runtime.
+            unsafe { self.encode_interleaved_body_bmi2::<5>(data) };
+            return;
+        }
+        match self.acc_log() {
+            5 => self.encode_interleaved_body_impl::<5, false>(data),
+            _ => self.encode_interleaved_body_impl::<0, false>(data),
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn encode_interleaved_body_bmi2<const ACC_LOG: u8>(&mut self, data: &[u8]) {
+        self.encode_interleaved_body_impl::<ACC_LOG, true>(data);
+    }
+
+    #[inline(always)]
+    fn encode_interleaved_body_impl<const ACC_LOG: u8, const BMI2: bool>(&mut self, data: &[u8]) {
+        debug_assert!(data.len() >= 4, "interleaved body needs four symbols");
+        let acc_log = if ACC_LOG == 0 {
+            self.acc_log() as usize
+        } else {
+            ACC_LOG as usize
+        };
         let mask = (1u32 << acc_log) - 1;
         let parts = self.table.tab_parts();
         let (tt, st) = (parts.tt, parts.st);
@@ -127,7 +164,19 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
                 // (the [`FSETable::step`] invariant).
                 let t = unsafe { *tt.get_unchecked($sym as usize) };
                 let nb = $state.wrapping_add(t as u32) >> 16;
-                let emit = $state & ((1 << nb) - 1);
+                let emit = if BMI2 {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // SAFETY: the caller's target-feature wrapper enables bmi2.
+                        unsafe { core::arch::x86_64::_bzhi_u32($state, nb) }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        $state & ((1u32 << nb) - 1)
+                    }
+                } else {
+                    $state & ((1u32 << nb) - 1)
+                };
                 let idx = ($state >> nb).wrapping_add((t >> 32) as u32);
                 // SAFETY: the biased state cycles below twice the table
                 // size and delta finds the symbol's row inside the state
@@ -142,8 +191,13 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         // Then encode the state transitions for two symbols at a time
         let mut idx = data.len() - 4;
         loop {
-            let (nb1, emit1) = step!(data[idx + 1], state_1);
-            let (nb2, emit2) = step!(data[idx], state_2);
+            // SAFETY: `data.len() >= 4` (the encode contract above) and the
+            // index starts at `len - 4` and steps down by two to 0 or 1, so
+            // `idx` and `idx + 1` are inside `data`.
+            let hi = unsafe { *data.get_unchecked(idx + 1) };
+            let lo = unsafe { *data.get_unchecked(idx) };
+            let (nb1, emit1) = step!(hi, state_1);
+            let (nb2, emit2) = step!(lo, state_2);
             push!(
                 (emit1 as u64) | ((emit2 as u64) << nb1),
                 (nb1 + nb2) as usize
@@ -158,7 +212,9 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
         // If odd we need to encode the last states transition and encode the final states in the
         // flipped order
         if idx == 1 {
-            let (nb, emit) = step!(data[0], state_1);
+            // SAFETY: `data.len() >= 4`.
+            let odd_sym = unsafe { *data.get_unchecked(0) };
+            let (nb, emit) = step!(odd_sym, state_1);
             push!(emit as u64, nb as usize);
             push!((state_2 & mask) as u64, acc_log);
             push!((state_1 & mask) as u64, acc_log);
@@ -762,7 +818,7 @@ pub(crate) fn optimal_table_log(max_log: u8, src_size: usize, max_symbol: usize)
 pub(crate) fn rle_table(code: u8, scratch: &mut FseBuildScratch) -> FSETable {
     let mut probs = [0i32; 256];
     probs[code as usize] = 1;
-    build_table_from_probabilities_into(&probs[..=code as usize], 0, scratch)
+    build_table_from_probabilities_into_no_low(&probs[..=code as usize], 0, scratch)
 }
 
 /// libzstd's set_compressed table build for sequence code histograms: the
@@ -789,21 +845,22 @@ pub(crate) fn build_normalized_table(
         nb_seq
     };
     let mut norm = [0i32; SEQ_CODE_SPACE];
+    let use_low_prob = total >= 2048;
     if !normalize_count(
         &mut norm,
         table_log,
         counts,
         total,
         max_symbol,
-        total >= 2048,
+        use_low_prob,
     ) {
         return None;
     }
-    Some(build_table_from_probabilities_into(
-        &norm[..=max_symbol],
-        table_log,
-        scratch,
-    ))
+    Some(if use_low_prob {
+        build_table_from_probabilities_into(&norm[..=max_symbol], table_log, scratch)
+    } else {
+        build_table_from_probabilities_into_no_low(&norm[..=max_symbol], table_log, scratch)
+    })
 }
 
 /// Rounding-threshold table from libzstd's FSE_normalizeCount: fractions of a
@@ -842,7 +899,7 @@ pub(crate) fn flat_table(
         }
     }
     norm[largest] += (1 << table_log) - live as i32;
-    build_table_from_probabilities_into(&norm[..=max_symbol], table_log, scratch)
+    build_table_from_probabilities_into_no_low(&norm[..=max_symbol], table_log, scratch)
 }
 
 /// Port of libzstd's FSE_normalizeCount: scale `count` (total `total` over
@@ -1104,7 +1161,8 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     let mut owner = alloc::vec![0u8; table_size];
     let mut spread = alloc::vec![0u8; table_size + 8];
     let mut tab = alloc::vec![0u64; tab_len(table_size)];
-    build_table_body(probs, acc_log, &mut owner, &mut spread, &mut tab).precompute_bit_cost()
+    build_table_body::<false>(probs, acc_log, &mut owner, &mut spread, &mut tab)
+        .precompute_bit_cost()
 }
 
 /// u64 length of a tab buffer covering the [`FseHead`] regions plus the
@@ -1120,6 +1178,25 @@ pub(crate) fn build_table_from_probabilities_into(
     acc_log: u8,
     scratch: &mut FseBuildScratch,
 ) -> FSETable {
+    build_table_from_probabilities_into_with::<false>(probs, acc_log, scratch)
+}
+
+/// [`build_table_from_probabilities_into`] for normalized distributions
+/// without the -1 low-probability weight (every weight-table build and every
+/// sequence table normalized with `use_low_prob == false`).
+pub(crate) fn build_table_from_probabilities_into_no_low(
+    probs: &[i32],
+    acc_log: u8,
+    scratch: &mut FseBuildScratch,
+) -> FSETable {
+    build_table_from_probabilities_into_with::<true>(probs, acc_log, scratch)
+}
+
+fn build_table_from_probabilities_into_with<const NO_LOW_PROB: bool>(
+    probs: &[i32],
+    acc_log: u8,
+    scratch: &mut FseBuildScratch,
+) -> FSETable {
     let table_size = 1usize << acc_log;
     let mut tab = scratch.take_tab(tab_len(table_size));
     // High-water growth only: the build overwrites every slot it reads.
@@ -1129,7 +1206,7 @@ pub(crate) fn build_table_from_probabilities_into(
     if scratch.spread.len() < table_size + 8 {
         scratch.spread.resize(table_size + 8, 0);
     }
-    build_table_body(
+    build_table_body::<NO_LOW_PROB>(
         probs,
         acc_log,
         &mut scratch.owner,
@@ -1138,7 +1215,7 @@ pub(crate) fn build_table_from_probabilities_into(
     )
 }
 
-fn build_table_body(
+fn build_table_body<const NO_LOW_PROB: bool>(
     probs: &[i32],
     acc_log: u8,
     owner: &mut [u8],
@@ -1184,73 +1261,128 @@ fn build_table_body(
 
     // Row starts + low-prob placement in one pass (libzstd's symbol start
     // positions). -1 weights take state indices from the top downward.
+    // Without low-probability weights the row starts and the contiguous
+    // spread runs share one pass: both are the running probability sum.
     let mut total = 0u32;
     let mut high_threshold = table_size as i32 - 1;
-    for (s, &prob) in probs.iter().enumerate() {
-        if prob != 0 {
-            start[s] = total as u16;
-        }
-        if prob == -1 {
-            owner[high_threshold as usize] = s as u8;
-            high_threshold -= 1;
-            total += 1;
-        } else {
-            total += prob as u32;
-        }
-    }
-    debug_assert_eq!(total, table_size as u32);
-
-    // Spread the symbols over the table. The fast path (no -1 weights — the
-    // small-payload norm for sequence and weight tables) lays the symbol runs
-    // down contiguously — eight bytes per store — then reads them through the
-    // inverse fixed-step permutation on the state-table pass. `step` is odd for
-    // every table_log >= 4, so `j -> (j * step) mod table_size` is a bijection;
-    // the classic tiny-table case keeps the materialized scatter.
     let mut inv_step = 0usize;
-    if high_threshold == table_size as i32 - 1 && table_size > 1 {
-        let step = (table_size >> 1) + (table_size >> 3) + 3;
-        let base = spread.as_mut_ptr();
-        let mut sv = 0u64;
-        let mut pos = 0usize;
-        for &prob in probs {
-            if prob > 0 {
-                // SAFETY: the runs tile [0, table_size) and each run's u64
+    let mut fast_spread = false;
+    if NO_LOW_PROB {
+        debug_assert!(probs.iter().all(|&p| p >= 0));
+        if table_size > 1 {
+            fast_spread = true;
+            let step = (table_size >> 1) + (table_size >> 3) + 3;
+            let base = spread.as_mut_ptr();
+            let mut sv = 0u64;
+            let mut pos = 0usize;
+            for (s, &prob) in probs.iter().enumerate() {
+                let len = prob as usize;
+                // SAFETY: `probs.len() <= 256` is enforced by the head copy
+                // above; the runs tile [0, table_size) and each run's u64
                 // writes cover ceil(n / 8) * 8 bytes, so the farthest write
-                // stays under table_size + 8 (the slice's length).
+                // stays under table_size + 8 (the slice's length). A zero
+                // run's store lands where the next live run overwrites it.
                 unsafe {
+                    *start.get_unchecked_mut(s) = pos as u16;
                     base.add(pos).cast::<u64>().write_unaligned(sv);
                     let mut i = 8;
-                    while i < prob as usize {
+                    while i < len {
                         base.add(pos + i).cast::<u64>().write_unaligned(sv);
                         i += 8;
                     }
                 }
-                pos += prob as usize;
+                pos += len;
+                sv = sv.wrapping_add(0x0101_0101_0101_0101);
             }
-            sv = sv.wrapping_add(0x0101_0101_0101_0101);
-        }
-        if step & 1 == 1 {
-            // Newton iteration for the inverse of an odd step modulo a power
-            // of two: 3 correct low bits -> 6 -> 12 -> 24 -> 48, covering the
-            // builder's 12-bit maximum table log.
-            let mut inv = step;
-            for _ in 0..4 {
-                inv = inv.wrapping_mul(2usize.wrapping_sub(step.wrapping_mul(inv)));
+            total = pos as u32;
+            if step & 1 == 1 {
+                // Newton iteration for the inverse of an odd step modulo a
+                // power of two covers the builder's 12-bit maximum table log.
+                let mut inv = step;
+                for _ in 0..4 {
+                    inv = inv.wrapping_mul(2usize.wrapping_sub(step.wrapping_mul(inv)));
+                }
+                inv_step = inv;
+            } else {
+                let mask = table_size - 1;
+                let mut position = 0usize;
+                let mut k = 0usize;
+                while k < table_size {
+                    owner[position] = spread[k];
+                    owner[(position + step) & mask] = spread[k + 1];
+                    position = (position + 2 * step) & mask;
+                    k += 2;
+                }
+                debug_assert_eq!(position, 0, "the spread walk must return to 0");
             }
-            inv_step = inv;
         } else {
-            let mask = table_size - 1;
-            let mut position = 0usize;
-            let mut k = 0usize;
-            while k < table_size {
-                owner[position] = spread[k];
-                owner[(position + step) & mask] = spread[k + 1];
-                position = (position + 2 * step) & mask;
-                k += 2;
+            for (s, &prob) in probs.iter().enumerate() {
+                // SAFETY: `probs.len() <= 256` is enforced by the head copy
+                // above and debug-asserted on entry.
+                unsafe { *start.get_unchecked_mut(s) = total as u16 };
+                total += prob as u32;
             }
-            debug_assert_eq!(position, 0, "the spread walk must return to 0");
         }
     } else {
+        for (s, &prob) in probs.iter().enumerate() {
+            if prob != 0 {
+                start[s] = total as u16;
+            }
+            if prob == -1 {
+                owner[high_threshold as usize] = s as u8;
+                high_threshold -= 1;
+                total += 1;
+            } else {
+                total += prob as u32;
+            }
+        }
+        fast_spread = high_threshold == table_size as i32 - 1 && table_size > 1;
+        if fast_spread {
+            let step = (table_size >> 1) + (table_size >> 3) + 3;
+            let base = spread.as_mut_ptr();
+            let mut sv = 0u64;
+            let mut pos = 0usize;
+            for &prob in probs {
+                if prob > 0 {
+                    // SAFETY: the runs tile [0, table_size) and each run's u64
+                    // writes cover ceil(n / 8) * 8 bytes, so the farthest write
+                    // stays under table_size + 8 (the slice's length).
+                    unsafe {
+                        base.add(pos).cast::<u64>().write_unaligned(sv);
+                        let mut i = 8;
+                        while i < prob as usize {
+                            base.add(pos + i).cast::<u64>().write_unaligned(sv);
+                            i += 8;
+                        }
+                    }
+                    pos += prob as usize;
+                }
+                sv = sv.wrapping_add(0x0101_0101_0101_0101);
+            }
+            if step & 1 == 1 {
+                // Newton iteration for the inverse of an odd step modulo a
+                // power of two covers the builder's 12-bit maximum table log.
+                let mut inv = step;
+                for _ in 0..4 {
+                    inv = inv.wrapping_mul(2usize.wrapping_sub(step.wrapping_mul(inv)));
+                }
+                inv_step = inv;
+            } else {
+                let mask = table_size - 1;
+                let mut position = 0usize;
+                let mut k = 0usize;
+                while k < table_size {
+                    owner[position] = spread[k];
+                    owner[(position + step) & mask] = spread[k + 1];
+                    position = (position + 2 * step) & mask;
+                    k += 2;
+                }
+                debug_assert_eq!(position, 0, "the spread walk must return to 0");
+            }
+        }
+    }
+    debug_assert_eq!(total, table_size as u32);
+    if !fast_spread {
         // Classic per-occurrence walk: positive symbols spread through the
         // remaining space, skipping the low-probability area at the top.
         let mut idx = 0usize;
@@ -1261,8 +1393,10 @@ fn build_table_body(
             for _ in 0..prob {
                 owner[idx] = symbol as u8;
                 idx = next_position(idx, table_size);
-                while idx > high_threshold as usize {
-                    idx = next_position(idx, table_size);
+                if !NO_LOW_PROB {
+                    while idx > high_threshold as usize {
+                        idx = next_position(idx, table_size);
+                    }
                 }
             }
         }
@@ -1277,29 +1411,35 @@ fn build_table_body(
         // position order: owner[u] = spread[(u * inv_step) & mask].
         let mask = table_size - 1;
         let mut j = 0usize;
-        for u in 0..table_size {
-            let symbol = spread[j] as usize;
+        let mut state = table_size as u16;
+        for _ in 0..table_size {
+            // SAFETY: `j` is masked with `mask == table_size - 1` and the
+            // spread buffer is table_size + 8 bytes.
+            let symbol = unsafe { *spread.get_unchecked(j) } as usize;
             // SAFETY: every symbol has probability < table_size and the
             // per-symbol cursors in `start` advance exactly through each
             // symbol's row inside `st` (rows tile 0..table_size).
             unsafe {
                 let cursor = start.get_unchecked_mut(symbol);
                 let slot = *cursor as usize;
-                *st.get_unchecked_mut(slot) = (table_size + u) as u16;
+                *st.get_unchecked_mut(slot) = state;
                 *cursor = (slot + 1) as u16;
             }
             j = (j + inv_step) & mask;
+            state = state.wrapping_add(1);
         }
     } else {
-        for (u, &symbol) in owner.iter().enumerate() {
+        let mut state = table_size as u16;
+        for &symbol in owner.iter() {
             let s = symbol as usize;
             // SAFETY: same row-cursor invariant as the permuted path.
             unsafe {
                 let cursor = start.get_unchecked_mut(s);
                 let slot = *cursor as usize;
-                *st.get_unchecked_mut(slot) = (table_size + u) as u16;
+                *st.get_unchecked_mut(slot) = state;
                 *cursor = (slot + 1) as u16;
             }
+            state = state.wrapping_add(1);
         }
     }
 
@@ -1314,40 +1454,76 @@ fn build_table_body(
     // states first in index order, baselines multiples of their run width)
     // is pinned by `soa_matches_reference`.
     let mut total = 0u32;
-    for (s, &prob) in probs.iter().enumerate() {
-        let (dnb, dfs) = match prob {
-            // Dead-symbol fill (libzstd's), never encoded.
-            0 => (
-                ((u32::from(acc_log) + 1) << 16).wrapping_sub(table_size as u32),
-                0,
-            ),
-            // Single-state symbols (-1 or weight 1): always acc_log bits.
-            1 | -1 => (
-                (u32::from(acc_log) << 16).wrapping_sub(table_size as u32),
-                total.wrapping_sub(1),
-            ),
-            p => {
-                let prob_log = if (p as u32).is_power_of_two() {
-                    (p as u32).ilog2()
-                } else {
-                    (p as u32).ilog2() + 1
-                };
-                let nb = u32::from(acc_log) - prob_log;
-                (
-                    ((nb + 1) << 16).wrapping_sub((p as u32) << (nb + 1)),
-                    total.wrapping_sub(p as u32),
-                )
-            },
-        };
-        tt[s] = u64::from(dnb) | u64::from(dfs) << 32;
-        if prob != 0 {
-            start[s] = st[total as usize];
+    if NO_LOW_PROB {
+        for (s, &prob) in probs.iter().enumerate() {
+            let (dnb, dfs) = match prob {
+                // Dead-symbol fill (libzstd's), never encoded.
+                0 => (
+                    ((u32::from(acc_log) + 1) << 16).wrapping_sub(table_size as u32),
+                    0,
+                ),
+                // Single-state symbols (weight 1): always acc_log bits.
+                1 => (
+                    (u32::from(acc_log) << 16).wrapping_sub(table_size as u32),
+                    total.wrapping_sub(1),
+                ),
+                p => {
+                    let p = p as u32;
+                    let nb = u32::from(acc_log) - ((p - 1).ilog2() + 1);
+                    (
+                        ((nb + 1) << 16).wrapping_sub(p << (nb + 1)),
+                        total.wrapping_sub(p),
+                    )
+                },
+            };
+            // SAFETY: `s < probs.len() <= 256` (head copy bounds) and
+            // `total < table_size` while `prob != 0` (probabilities sum to
+            // table_size).
+            unsafe {
+                *tt.get_unchecked_mut(s) = u64::from(dnb) | u64::from(dfs) << 32;
+                if prob != 0 {
+                    *start.get_unchecked_mut(s) = *st.get_unchecked(total as usize);
+                }
+            }
+            total += prob as u32;
         }
-        total += if prob == -1 {
-            1
-        } else {
-            prob as u32
-        };
+    } else {
+        for (s, &prob) in probs.iter().enumerate() {
+            let (dnb, dfs) = match prob {
+                // Dead-symbol fill (libzstd's), never encoded.
+                0 => (
+                    ((u32::from(acc_log) + 1) << 16).wrapping_sub(table_size as u32),
+                    0,
+                ),
+                // Single-state symbols (-1 or weight 1): always acc_log bits.
+                1 | -1 => (
+                    (u32::from(acc_log) << 16).wrapping_sub(table_size as u32),
+                    total.wrapping_sub(1),
+                ),
+                p => {
+                    let p = p as u32;
+                    let nb = u32::from(acc_log) - ((p - 1).ilog2() + 1);
+                    (
+                        ((nb + 1) << 16).wrapping_sub(p << (nb + 1)),
+                        total.wrapping_sub(p),
+                    )
+                },
+            };
+            // SAFETY: `s < probs.len() <= 256` (head copy bounds) and
+            // `total < table_size` while `prob != 0` (probabilities sum to
+            // table_size).
+            unsafe {
+                *tt.get_unchecked_mut(s) = u64::from(dnb) | u64::from(dfs) << 32;
+                if prob != 0 {
+                    *start.get_unchecked_mut(s) = *st.get_unchecked(total as usize);
+                }
+            }
+            total += if prob == -1 {
+                1
+            } else {
+                prob as u32
+            };
+        }
     }
 
     FSETable {
@@ -1615,6 +1791,89 @@ mod soa_tests {
             }
         }
     }
+    /// The specialized no-low-probability build must reproduce the generic
+    /// build's live probabilities, start states and encode steps over a
+    /// recycled scratch whose buffers carry a previous table's contents.
+    #[test]
+    fn no_low_build_matches_generic() {
+        use alloc::vec;
+
+        let mut seed = 0x243f_6a88_85a3_08d3u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut scratch = FseBuildScratch::default();
+        let dirty = vec![0i32, -1, 5, 0, 3, 20, 4, 0, 0, 0];
+        let dirty_sum: i32 = dirty
+            .iter()
+            .map(|&p| {
+                if p == -1 {
+                    1
+                } else {
+                    p
+                }
+            })
+            .sum();
+        let mut dirty = dirty;
+        dirty[0] += (1 << 9) - dirty_sum;
+        build_table_from_probabilities_into(&dirty, 9, &mut scratch).recycle(&mut scratch);
+        for case in 0..400 {
+            // Every production table log is at least 4; the tiny even-step
+            // logs below that predate the inverse-permutation spread path.
+            let acc_log = 4 + (rand() % 6) as u8;
+            let table_size = 1usize << acc_log;
+            let nsym = 1 + (rand() % 20) as usize;
+            let mut probs = vec![0i32; nsym];
+            let mut remaining = table_size as i32;
+            for p in &mut probs {
+                if remaining <= 1 {
+                    if remaining == 1 {
+                        *p = 1;
+                        remaining -= 1;
+                    }
+                    continue;
+                }
+                let max = remaining - 1;
+                let v = 1 + (rand() % max as u64) as i32;
+                *p = v;
+                remaining -= v;
+            }
+            if remaining > 0 {
+                probs[0] += remaining;
+            }
+            let generic = build_table_from_probabilities(&probs, acc_log);
+            let no_low = build_table_from_probabilities_into_no_low(&probs, acc_log, &mut scratch);
+            assert_eq!(generic.table_size, no_low.table_size);
+            assert_eq!(generic.nsym, no_low.nsym);
+            assert_eq!(
+                &generic.probs_slice()[..nsym],
+                &no_low.probs_slice()[..nsym]
+            );
+            for (s, &prob) in probs.iter().enumerate() {
+                if prob == 0 {
+                    continue;
+                }
+                assert_eq!(
+                    generic.start_index(s as u8),
+                    no_low.start_index(s as u8),
+                    "case {case} start {s}"
+                );
+                for state in 0..table_size {
+                    let biased = (table_size + state) as u32;
+                    assert_eq!(
+                        generic.step(s as u8, biased),
+                        no_low.step(s as u8, biased),
+                        "case {case} symbol {s} state {state} probs {probs:?}"
+                    );
+                }
+            }
+            no_low.recycle(&mut scratch);
+        }
+    }
+
     #[test]
     fn encode_interleaved_matches_scalar_writer() {
         use crate::bit_io::BitWriter;
@@ -1700,6 +1959,165 @@ mod soa_tests {
                 bw.flush();
             }
             assert_eq!(got, expect, "case {case} len {len} probs {probs:?}");
+        }
+    }
+
+    /// The weight-stream entry point must emit the same table description and
+    /// body as the generic interleaved writer across both weight-table logs,
+    /// live and dead symbols, the -1 wire form and both paired-loop parities.
+    #[test]
+    fn encode_interleaved_weights_matches_generic() {
+        use crate::bit_io::BitWriter;
+
+        let mut seed = 0x51ed_270b_3c6e_f372u64;
+        let mut rand = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut scratch = FseBuildScratch::default();
+        let mut cases: Vec<(u8, Vec<i32>, Vec<u8>)> = Vec::new();
+        // Max-symbol edge: live weight values at symbols 0, 17 and 255.
+        let mut edge = vec![0i32; 256];
+        edge[0] = 1;
+        edge[17] = 2;
+        edge[255] = (1 << 5) - 3;
+        for len in [4usize, 5, 6, 7, 8, 9, 16, 33, 64, 257] {
+            let data: Vec<u8> = (0..len).map(|i| [0u8, 17, 255][(i + len) % 3]).collect();
+            cases.push((5, edge.clone(), data));
+        }
+        for case in 0..120 {
+            // 5 is the weight-table log for five or more weights; 6 is the
+            // four-weight table log and the runtime-log fallback arm.
+            let acc_log = if case % 3 == 2 {
+                6
+            } else {
+                5
+            };
+            let table_size = 1i32 << acc_log;
+            let nsym = 2 + (rand() % 30) as usize;
+            let mut probs = vec![0i32; nsym];
+            let mut remaining = table_size;
+            for (s, p) in probs.iter_mut().enumerate() {
+                if s <= 1 {
+                    // Keep two live symbols so every case has a full table.
+                    if remaining <= 1 {
+                        if remaining == 1 {
+                            *p = 1;
+                            remaining = 0;
+                        }
+                    } else {
+                        let v = 1 + (rand() % (remaining - 1) as u64) as i32;
+                        *p = v;
+                        remaining -= v;
+                    }
+                } else if remaining <= 1 {
+                    if remaining == 1 {
+                        *p = 1;
+                        remaining = 0;
+                    }
+                } else {
+                    let r = rand();
+                    if r % 6 == 0 {
+                        // Dead symbol inside the alphabet prefix.
+                    } else if r % 7 == 0 {
+                        *p = -1;
+                        remaining -= 1;
+                    } else {
+                        let v = 1 + (rand() % (remaining - 1) as u64) as i32;
+                        *p = v;
+                        remaining -= v;
+                    }
+                }
+            }
+            probs[0] += remaining;
+            let live: Vec<u8> = probs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| **p != 0)
+                .map(|(s, _)| s as u8)
+                .collect();
+            let len = 4 + (rand() % 260) as usize;
+            let data: Vec<u8> = (0..len)
+                .map(|_| live[(rand() % live.len() as u64) as usize])
+                .collect();
+            cases.push((acc_log, probs, data));
+        }
+        for (case, (acc_log, probs, data)) in cases.iter().enumerate() {
+            let table = build_table_from_probabilities(probs, *acc_log);
+            let mut got = Vec::new();
+            {
+                let mut bw = BitWriter::from(&mut got);
+                let mut enc = FSEEncoder::new(table.clone(), &mut bw);
+                enc.encode_interleaved_weights(data);
+                enc.finish(&mut scratch);
+                bw.flush();
+            }
+            let mut expect = Vec::new();
+            {
+                let mut bw = BitWriter::from(&mut expect);
+                let mut enc = FSEEncoder::new(table, &mut bw);
+                enc.encode_interleaved(data);
+                enc.finish(&mut scratch);
+                bw.flush();
+            }
+            assert_eq!(
+                got, expect,
+                "case {case} acc_log {acc_log} probs {probs:?} data {data:?}"
+            );
+        }
+    }
+
+    /// Builder edge shapes outside the random sweep: the zero-log RLE table,
+    /// a full 256-symbol alphabet with a live top symbol and the 12-bit
+    /// maximum table log.
+    #[test]
+    fn no_low_build_matches_generic_edges() {
+        let mut scratch = FseBuildScratch::default();
+        let mut wide = vec![0i32; 256];
+        wide[0] = 1;
+        wide[128] = 17;
+        wide[255] = (1 << 12) - 18;
+        let cases: Vec<(u8, Vec<i32>)> = vec![
+            (0, vec![1]),
+            (0, vec![0, 1]),
+            (0, vec![0, 0, 1]),
+            (5, vec![0, 0, 32]),
+            (12, wide),
+            (12, vec![(1 << 12) - 1, 1]),
+            (12, vec![1 << 12]),
+        ];
+        for (case, (acc_log, probs)) in cases.iter().enumerate() {
+            let nsym = probs.len();
+            let table_size = 1usize << acc_log;
+            let generic = build_table_from_probabilities(probs, *acc_log);
+            let no_low = build_table_from_probabilities_into_no_low(probs, *acc_log, &mut scratch);
+            assert_eq!(generic.table_size, no_low.table_size);
+            assert_eq!(generic.nsym, no_low.nsym);
+            assert_eq!(
+                &generic.probs_slice()[..nsym],
+                &no_low.probs_slice()[..nsym]
+            );
+            for (s, &prob) in probs.iter().enumerate() {
+                if prob == 0 {
+                    continue;
+                }
+                assert_eq!(
+                    generic.start_index(s as u8),
+                    no_low.start_index(s as u8),
+                    "case {case} start {s}"
+                );
+                for state in 0..table_size {
+                    let biased = (table_size + state) as u32;
+                    assert_eq!(
+                        generic.step(s as u8, biased),
+                        no_low.step(s as u8, biased),
+                        "case {case} symbol {s} state {state} probs {probs:?}"
+                    );
+                }
+            }
+            no_low.recycle(&mut scratch);
         }
     }
 }

@@ -2923,6 +2923,216 @@ mod tests {
         }
     }
 
+    /// Chunk-boundary straddles, pooled state reuse, full-width bucket
+    /// masks and virtual absolute offsets (including past the cache cap)
+    /// match the stock fill. The unaligned view builds an interior chunk
+    /// before an aligned view builds the chunk below it, verifying that
+    /// chunks built from different absolute bases compose into one cache.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cached_fill_matches_stock_fill_edges_and_large_offsets() {
+        let chunk = LdmSplitCache::CHUNK;
+        let mut data = rand_bytes((2 * chunk) + 4096, 0x0e0d_5eed);
+        // Skewed triggers near both chunk boundaries so the boundary tails
+        // carry splits in both chunks.
+        for i in [chunk - 72, chunk - 8, chunk, chunk + 56] {
+            for b in &mut data[i..i + 64] {
+                *b ^= 0x40;
+            }
+        }
+        let view = |base: usize, len: usize| &data[base..base + len];
+        let run = |state: &mut LdmState, base: usize, len: usize, cache: &LdmSplitCache| {
+            state.restart(0);
+            state.fill_cached(view(base, len), 0, len as u64, cache, base as u64);
+        };
+        let stock_for = |state: &mut LdmState, base: usize, len: usize| {
+            state.restart(0);
+            state.fill(view(base, len), 0, 0, len as u64);
+        };
+        let assert_same = |cand: &LdmState, stock: &LdmState, ctx: &str| {
+            assert!(
+                cand.snapshot().same_as(&stock.snapshot()),
+                "table diverged: {ctx}"
+            );
+            assert_eq!(cand.fed, stock.fed, "fed diverged: {ctx}");
+            assert_eq!(cand.arm, stock.arm, "arm diverged: {ctx}");
+            assert_eq!(cand.rolling, stock.rolling, "rolling diverged: {ctx}");
+        };
+        let cases = [
+            (0usize, 64usize),
+            (0, chunk - 64),
+            (0, chunk),
+            (0, chunk + 62),
+            (0, chunk + 63),
+            (0, chunk + 64),
+            (0, 2 * chunk),
+            (1, chunk),
+            (2, chunk + 63 + 2),
+            (chunk - 7, 64),
+            (chunk - 7, chunk + 63),
+            (chunk - 100, chunk + 163 + 100),
+            (chunk, chunk),
+            (2 * chunk - 1000, 64),
+        ];
+        for &(base, len) in &cases {
+            assert!(base + len <= data.len(), "case out of data: {base} {len}");
+        }
+        // Fresh cache, unaligned first: chunk 1 builds before chunk 0.
+        let cache = LdmSplitCache::new(None);
+        let mut pooled = LdmState::new(20, 1 << 20);
+        for &(base, len) in &cases {
+            run(&mut pooled, base, len, &cache);
+            let mut stock = LdmState::new(20, 1 << 20);
+            stock_for(&mut stock, base, len);
+            assert_same(&pooled, &stock, &format!("edge base {base} len {len}"));
+        }
+        // Same cache, aligned view consuming the earlier interior build and
+        // building the chunk below it; pooled state reused across both.
+        for &(base, len) in &[(0usize, chunk + 63), (0, 2 * chunk), (12_345, 120_000)] {
+            run(&mut pooled, base, len, &cache);
+            let mut stock = LdmState::new(20, 1 << 20);
+            stock_for(&mut stock, base, len);
+            assert_same(&pooled, &stock, &format!("aligned base {base} len {len}"));
+        }
+        // The full 16-bit bucket mask must survive the packed low half; a
+        // 64 MiB row window resolves to hash_log 20.
+        for &(base, len) in &cases {
+            let mut cand = LdmState::new(26, 1 << 26);
+            let mut stock = LdmState::new(26, 1 << 26);
+            run(&mut cand, base, len, &cache);
+            stock_for(&mut stock, base, len);
+            assert_same(&cand, &stock, &format!("full mask base {base} len {len}"));
+        }
+        // Virtual absolute bases past 2^24 and past the 512 MiB cache cap:
+        // the chunk index math and local offset packing stay exact. The first
+        // aligned high-base view builds high-index chunks and the next view
+        // consumes the cached interior chunk over the same frame bytes.
+        let virt = [
+            (1u64 << 24, 0usize, data.len()),
+            (1u64 << 24, chunk, chunk + 63),
+            (1u64 << 24, 1000, chunk + 63),
+            (1u64 << 26, 500, chunk + 63),
+            (600u64 << 20, 0, chunk + 63),
+        ];
+        for &(origin, start, len) in &virt {
+            let abs_base = origin + start as u64;
+            let mut cand = LdmState::new(26, 1 << 26);
+            let mut stock = LdmState::new(26, 1 << 26);
+            cand.restart(0);
+            cand.fill_cached(&data[start..start + len], 0, len as u64, &cache, abs_base);
+            stock.restart(0);
+            stock.fill(&data[start..start + len], 0, 0, len as u64);
+            assert_same(&cand, &stock, &format!("virtual abs_base {abs_base}"));
+        }
+        // Hint extent smaller than the window: chunks past the allocation
+        // fall back to the stock scan.
+        let hinted = LdmSplitCache::new(Some(chunk as u64));
+        let len = chunk + 63;
+        let mut cand = LdmState::new(26, 1 << 26);
+        let mut stock = LdmState::new(26, 1 << 26);
+        cand.restart(0);
+        cand.fill_cached(
+            &data[chunk..chunk + len],
+            0,
+            len as u64,
+            &hinted,
+            chunk as u64,
+        );
+        stock.restart(0);
+        stock.fill(&data[chunk..chunk + len], 0, 0, len as u64);
+        assert_same(&cand, &stock, "hint past allocation");
+    }
+
+    /// Concurrent jobs over one shared cache, with overlapping aligned and
+    /// unaligned views, still produce the stock table on every job.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cached_fill_parallel_views_match_stock() {
+        let chunk = LdmSplitCache::CHUNK;
+        let data = rand_bytes(4 << 20, 0x5ee0_c0de);
+        let cache = LdmSplitCache::new(None);
+        let cases = [
+            (0usize, 3 << 20),
+            (1, chunk + 63),
+            (12_345, 2 << 20),
+            (chunk - 7, (2 * chunk) + 64),
+            (chunk + 5, chunk + 57),
+            (2 * chunk, (1 << 20) + 123),
+        ];
+        std::thread::scope(|scope| {
+            for tid in 0..8usize {
+                let cache = &cache;
+                let data = &data;
+                scope.spawn(move || {
+                    for round in 0..2usize {
+                        let &(base, len) = &cases[(tid + round * 3) % cases.len()];
+                        let win = &data[base..base + len];
+                        let mut cand = LdmState::new(20, 1 << 20);
+                        cand.restart(0);
+                        cand.fill_cached(win, 0, len as u64, cache, base as u64);
+                        let mut stock = LdmState::new(20, 1 << 20);
+                        stock.restart(0);
+                        stock.fill(win, 0, 0, len as u64);
+                        assert!(
+                            cand.snapshot().same_as(&stock.snapshot()),
+                            "table diverged: base {base} len {len} tid {tid}"
+                        );
+                        assert_eq!(cand.fed, stock.fed);
+                        assert_eq!(cand.arm, stock.arm);
+                        assert_eq!(cand.rolling, stock.rolling);
+                    }
+                });
+            }
+        });
+    }
+
+    /// An abandoned build claim resets the chunk to empty and wakes a
+    /// waiter; a committed claim leaves its published state untouched.
+    #[cfg(feature = "std")]
+    #[test]
+    fn split_claim_abort_wakes_waiters() {
+        let chunk = LdmSplitCache::CHUNK;
+        let cache = LdmSplitCache::with_chunks(2);
+        assert!(cache.try_claim(0));
+        let observed = std::thread::scope(|scope| {
+            let wait = scope.spawn(|| {
+                cache.wait_ready(0);
+                cache.state(0)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let claim = SplitClaim {
+                cache: &cache,
+                index: 0,
+                cstart: 0,
+                committed: false,
+            };
+            drop(claim);
+            wait.join().unwrap()
+        });
+        assert_eq!(observed, SPLIT_EMPTY);
+        // A committed claim's Drop leaves the publication standing.
+        assert!(cache.try_claim(1));
+        let claim = SplitClaim {
+            cache: &cache,
+            index: 1,
+            cstart: LdmSplitCache::CHUNK as u64,
+            committed: true,
+        };
+        drop(claim);
+        assert_eq!(cache.state(1), SPLIT_BUILDING);
+        cache.abort_claim(1);
+        let len = 2 * chunk + 63;
+        let data = rand_bytes(len, 0x5c1a_1a01);
+        let mut cand = LdmState::new(20, 1 << 20);
+        cand.restart(0);
+        cand.fill_cached(&data, 0, len as u64, &cache, 0);
+        let mut stock = LdmState::new(20, 1 << 20);
+        stock.restart(0);
+        stock.fill(&data, 0, 0, len as u64);
+        assert!(cand.snapshot().same_as(&stock.snapshot()));
+        assert_eq!(cand.rolling, stock.rolling);
+    }
+
     /// The parallel fill is bit-identical to the stock serial loop on
     /// every lane-partition shape: position-pure checkpoints give the
     /// same splits, the joiner inserts in position order, and the exit
