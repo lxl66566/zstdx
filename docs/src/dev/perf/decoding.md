@@ -12,6 +12,8 @@ The flat paths also peek the sequence section's first byte before decoding liter
 
 The one-shot slice entries also split each compressed block's body off the input slice and parse it in place, where the reader-based entries copy the body into a staging buffer first. The copy was 7% of skewed.zst1's decode and scales with the frame's compressed size, which is why the json and text bulk cells moved too.
 
+R153 carried the same body handoff to a source-typed streaming entry (`SliceDecoder`/`OwnedDecoder`) and priced it on hardware. The removed staging copy retires 0.048 to 0.067 instructions per compressed input byte, 0.10 to 0.51 percent of the frame on jsonreal, dll100, textreal, json, text and skewed, and the streaming wall reads +0.3 to +1.3 percent on jsonreal, dll100, json and text, +2.2 on textreal.zst1 and +4.7/+2.4/+1.1 on skewed.zst1/zst3/zst9. The entry is refused on the jsonreal band; the tables, method and reopening condition are in [negative](../negative/decoding.md#the-slice-source-streaming-entry-and-the-staging-copy-hardware-price-r153).
+
 The streaming model ports libzstd's outBuff design. Steady-state capacity is `window + 2·block + 64`, and a two-generation virtual-mapping wrap through `FlatView{origin, prev_origin}` maintains a globally monotonic virtual address. There are zero sliding copies and a flush leaves no window behind. Large-window corpora with an 8 MB window gained 85% to 125%, and random and zeros overtake zstd's streaming decoder.
 
 ## Fused sequence loop

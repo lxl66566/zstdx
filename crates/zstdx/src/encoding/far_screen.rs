@@ -425,6 +425,8 @@ pub(crate) const BODY_PROBE_SPAN: usize = 16 << 20;
 /// The dense tree domain's reach; twins at or below it stay with the
 /// 4 MiB class.
 const BODY_DENSE_REACH: usize = 1 << 22;
+/// Smallest frame with a body byte beyond the dense reach.
+pub(crate) const BODY_PROBE_MIN_FRAME: usize = BODY_DENSE_REACH + WIN + 1;
 /// The far tree domain's reach; the band above it is served by neither
 /// the dense nor the body probe.
 const BODY_FAR_REACH: usize = 1 << 23;
@@ -717,6 +719,56 @@ fn scan_body(span: &[u8], lane: u8) -> (usize, usize, usize, bool) {
     scan_body_portable(span, lane)
 }
 
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    static BODY_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Reset this thread's body-probe call count (tests).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn reset_body_probe_count() {
+    BODY_PROBES.with(|c| c.set(0));
+}
+
+/// Body-probe calls on this thread (tests).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn body_probe_count() -> usize {
+    BODY_PROBES.with(|c| c.get())
+}
+
+/// The sparse-head body fixture: 128 KiB of wide-alphabet sparse bytes
+/// followed by a structured body whose copied 2 MiB region sits 6 MiB
+/// plus an arbitrary misaligning offset later (tests).
+#[cfg(test)]
+pub(crate) fn sparse_head_body_fixture(copy: bool) -> Vec<u8> {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 .,;:-_=/";
+    let len = 12usize << 20;
+    let head_len = 128 << 10;
+    let mut s = 0x1234_5678_9abc_def0u64;
+    let mut frame = Vec::with_capacity(len);
+    for _ in 0..len {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        frame.push(ALPHABET[((s >> 32) as usize) % ALPHABET.len()]);
+    }
+    let mut s = 0x0fed_cba9_8765_4321u64;
+    for b in &mut frame[..head_len] {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        *b = (s >> 32) as u8;
+    }
+    if copy {
+        let src = 1usize << 20;
+        let dup = 2usize << 20;
+        let dst = src + (6usize << 20) + 1234;
+        let region = frame[src..src + dup].to_vec();
+        frame[dst..dst + dup].copy_from_slice(&region);
+    }
+    frame
+}
+
 /// Bounded body sample for the Best rows' frame domain: the frame's
 /// first [`BODY_PROBE_SPAN`] bytes scanned for 64-byte-window twins whose
 /// nearest earlier sampled copy sits in the band beyond `Dense`'s reach
@@ -735,6 +787,8 @@ fn scan_body(span: &[u8], lane: u8) -> (usize, usize, usize, bool) {
 /// at most 16 MiB; a periodic near-repeat frame exits once near copies
 /// dominate, a sparse frame pays the whole span.
 pub(crate) fn body_far_reading(frame: &[u8]) -> BodyFar {
+    #[cfg(all(test, feature = "std"))]
+    BODY_PROBES.with(|c| c.set(c.get() + 1));
     let span_len = frame.len().min(BODY_PROBE_SPAN);
     if span_len <= BODY_DENSE_REACH + WIN {
         return BodyFar::default();

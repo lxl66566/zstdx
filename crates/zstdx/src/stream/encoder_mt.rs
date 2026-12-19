@@ -153,7 +153,8 @@ use crate::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
             MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG, bt_domain_class,
-            far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
+            bt_domain_class_frame, bt_domain_needs_body, far_repeat_dominant,
+            fast_row_screen_pending, ldm_head_parses,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
@@ -1711,6 +1712,10 @@ pub(crate) struct MtEncoderCore {
     /// window — a strip tail samples content the frame head never
     /// promised. `None` until the first job prepares.
     bt_domain: Option<BtDomain>,
+    /// Whether the planning resolve is parked on the body probe span (see
+    /// [`Self::body_probe_pending`]); the head decision runs once when the
+    /// screen span arrives.
+    bt_body_wait: bool,
     /// The opt rows' strip tree-fill bound (see [`OptStripFill`]): resolved
     /// with [`Self::bt_domain`] and handed to every job alike.
     opt_fill: Option<OptStripFill>,
@@ -1848,6 +1853,40 @@ impl MtEncoderCore {
         input_parts(&self.buf, &self.owned, self.buf_base).0
     }
 
+    /// Whether the planning resolve must wait for the body probe span:
+    /// the buffered head takes the sparse wide branch and the frame's LDM
+    /// arm does not serve the far band. An open unpledged stream keeps the
+    /// head-only fallback (see [`Self::frame_bt_domain`]).
+    fn body_probe_pending(&self) -> bool {
+        if self.dict.is_some()
+            || !(13..=15).contains(&self.level.as_i32())
+            || (self.owned.is_none() && self.pledged.is_none())
+            || self.body_probe_ready()
+        {
+            return false;
+        }
+        let span = self.input_len().min(BT_DOMAIN_DENSE_SPAN);
+        span == BT_DOMAIN_DENSE_SPAN
+            && bt_domain_needs_body(
+                &self.input()[..span],
+                self.level,
+                self.shape,
+                self.ldm_mode,
+                self.job_ldm,
+            )
+    }
+
+    /// Whether the frame's continuous prefix covers the body probe: an
+    /// owned source holds the whole frame, a pledged stream holds the
+    /// probe span or its whole pledge.
+    fn body_probe_ready(&self) -> bool {
+        if self.owned.is_some() {
+            return self.input_len() > 0;
+        }
+        self.pledged
+            .is_some_and(|n| self.pos >= n.min(far_screen::BODY_PROBE_SPAN as u64))
+    }
+
     /// The frame's btlazy domain class, resolved once at the first job
     /// preparation (see [`Self::bt_domain`]). The buffer holds the
     /// stream's head bytes at that point on every schedule — a job
@@ -1855,9 +1894,11 @@ impl MtEncoderCore {
     /// recycle below `movable_lo` cannot move `buf_base` before a job
     /// posts and completes — so the sample is the frame's true head,
     /// the same span the bulk dispatch and the single-threaded entries
-    /// resolve over. Dictionary frames keep the never-resolve default
-    /// (the ST dictionary path's own contract), and rows outside the
-    /// btlazy band skip the scan outright.
+    /// resolve over. An owned source and a pledged stream whose probe
+    /// span is buffered resolve the body evidence; an open unpledged
+    /// stream keeps the head verdict. Dictionary frames keep the
+    /// never-resolve default (the ST dictionary path's own contract),
+    /// and rows outside the btlazy band skip the scan outright.
     fn frame_bt_domain(&mut self) -> BtDomain {
         if let Some(domain) = self.bt_domain {
             return domain;
@@ -1867,7 +1908,19 @@ impl MtEncoderCore {
         } else {
             debug_assert_eq!(self.buf_base, 0);
             let span = self.input_len().min(BT_DOMAIN_DENSE_SPAN);
-            bt_domain_class(&self.input()[..span])
+            let input = self.input();
+            if self.body_probe_ready() {
+                bt_domain_class_frame(
+                    &input[..span],
+                    input,
+                    self.level,
+                    self.shape,
+                    self.ldm_mode,
+                    self.job_ldm,
+                )
+            } else {
+                bt_domain_class(&input[..span])
+            }
         };
         *self.bt_domain.insert(domain)
     }
@@ -2247,6 +2300,7 @@ impl MtEncoderCore {
             fast_capture,
             choice: ReachChoice::Keep,
             bt_domain: None,
+            bt_body_wait: false,
             opt_fill: None,
             bal_store: FrameBalStore::Pending,
             dict,
@@ -4052,6 +4106,17 @@ impl MtEncoderCore {
             BT_DOMAIN_DENSE_SPAN
         };
         if self.bt_domain.is_none() && self.pos >= span as u64 {
+            if span == far_screen::SCREEN_SPAN {
+                if self.bt_body_wait {
+                    if !self.body_probe_ready() {
+                        return;
+                    }
+                    self.bt_body_wait = false;
+                } else if self.body_probe_pending() {
+                    self.bt_body_wait = true;
+                    return;
+                }
+            }
             self.resolve_bt_domain();
         }
         if self.probe_pending {

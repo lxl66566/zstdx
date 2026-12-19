@@ -1496,3 +1496,96 @@ The byte-identical ultra control and the three non-opt controls sit in a 0.98 to
 The serial LDM fixture also had to move: `opt_serial_ldm_feed_carries_far_repeats`' period-5 MiB tiling falls inside row 17's head-filled 8 MiB reach, where the stock arm now finds the twin itself and the feed's byte advantage disappears (`assert_ne!` read equal), so the candidate set the period to 9 MiB to put it past the reach. That fixture edit is part of this refused patch and is dropped with the code.
 
 **Verdict: refused, no code lands.** The candidate recovers 77 to 85 percent of `jsonreal.opt`'s residue but only 21 to 22 percent of `textreal.opt`'s, at a wall cost of +2 to +3 percent on the w8 opt targets against a 0.98 to 1.01 control band; the 2 percent flat-wall bar fails. The full patch is saved as `/root/programs/fork/zstdx-targets/r152-opthead/r152-opthead-headfill-refused.patch`, the measured binaries as `zstdx-bench-cand5` and `zstdx-bench-base2`, and the raw logs as `out/ab_final.log`, `out/ab_final_12.log`, `out/bytes2.txt` and `out/bytes2b.txt` beside it. Reopening needs a form that supplies the reach head candidates without a per-job 1M-write sweep and the added far-candidate compare on every unhit bucket's root, and it must land `textreal.opt` w8 inside the 2 percent bar alongside the byte axis; a coarser stride or a partial reach is priced on bytes in the saved mode sweep but not yet on wall.
+
+## The shared row strip's row-order transpose and staging fills (R153 lane 6)
+
+Recorded 2026-12-16. R153 left the builder's serial row fill at about 18 to 19 ms inside a 22 to 25 ms build span, with 9.78M random row stores over the 28 MiB union (`row(21, 4)`, 131,072 rows of 16 u32 entries, 8 MiB table, 128 KiB cycling heads). This lane probed and measured three byte-identical fill restructures and two scheduling/setup forms; none clears the bar, so no code lands.
+
+**Method.** The fill probes ran the exact grid sequence of `row_fill_strip_shared_build` and its six aligned boundary continuations over `bench/corpus/jsonreal.raw` and `text.raw` (28 MiB union, stride 3), with full table and head equality against the stock fill checked before timing. The wall tests on candidate code used one binary with a temporary in-process toggle between stock and candidate forms, alternating iterations in one process, so host placement and load drift cancel in the pair. Copies of the probes and binaries are removed; the numbers below are the recorded outputs.
+
+**Row-order transpose.** Per 4 MiB segment the fill hashes positions into `(entry, row_low)` buckets by high row bits (6, 7 or 8 bits), counts each bucket's rows, stages a stable counting sort inside the bucket, then writes each row's last 16 ring entries in row order. All variants matched the stock tables and heads bit for bit. The staging passes cost more than the random stores they remove: on `jsonreal` the stock fill reads 19.21 ms against 31.87 ms at 6-bit buckets, 33.16 at 7 and 38.37 at 8; on `text` 26.27 against 34.64, 34.90 and 34.32. The `jsonreal` phase split at 7 bits reads 5.3 ms for the hash/count/bucket-prefix pass, 8.2 for the bucket scatter and 19.6 for bucket processing (7.1 sort scatter, 6.7 row-major table writes, 4.2 counts and prefixes). The last-pass sorted table writes only 6.7 ms against the stock fill's whole 19 ms, but the staging traffic (about 250 MB against the stock loop's 39 MB) and the five dependent passes dominate.
+
+**Chunked hash-then-insert fill.** A single-thread probe hashes 1024-position chunks into a stack buffer, then inserts from the buffer with `DIST` 64 table prefetches; the probe reads 17.23 ms against the stock 19.70 ms on `jsonreal` and 16.23 ms for the full-segment scratch form, with equal tables and heads. Integrated into `row_fill_grid` and measured through the in-process encode toggle, the same form regresses `jsonreal.balanced.mt8` wall in three sessions: stock 48.92, 45.19 and 45.69 ms against candidate 51.02, 47.28 and 47.09 ms (+4.3, +4.6 and +3.1 percent). `text` reads 39.98, 40.30 and 40.05 against 40.71, 36.43 and 38.90 (+1.8, -9.6 and -2.9 percent). The `dump --levels balanced --workers 8 --parallel 4` gate (7 frames) and the in-process roundtrip are byte-identical between the toggled forms; the wall regression comes from the extra hash pass and stack buffer under the concurrent workers, which the single-thread probe hides.
+
+**Head prefetch and block-size rewrites.** Prefetching the head byte line in the lookahead block and skipping the head read for ROW_LOG 4 looked 12 to 18 percent faster in a standalone native probe (`jsonreal` 15.81 against 18.55 ms at block 64 and 15.23 at block 32). In the real binary the changes do not move the cell: cross-binary paired A/B reads `text.balanced.mt8` 0.9987 and `jsonreal.balanced.mt8` 0.9984 for the block-64 head prefetch, and the block-32 variant regresses `jsonreal.balanced.mt8` to 0.9251 paired (text 0.9968). `prefetchw` in place of `_MM_HINT_T0` reads 17.77 to 18.09 ms against 16.23 in the probe, and larger lookahead blocks read 35.8 to 37.2 ms against 34.9 under concurrent jobdecomp load. The probe's win is a single-core placement effect that disappears under the eight concurrent workers.
+
+**Adopter spare pre-donation and cached snapshot clear.** Moving each adopter's table pair into the builder spare queue in `arm_job_strip_shared` does not reduce publishing: quiet `jobdecomp` publishes already read 0.6 to 1.0 ms per 8 MiB resident copy, and under load the pre-donated form reads publish median 12.0 against 11.3 ms and wall 50.9 against 50.1 ms. Replacing the builder's non-temporal clear with a cached zero fill for `StripFill::Snapshot` reads 49.58 against 49.03 ms on `jsonreal` (+1.1 percent) and 41.24 against 41.01 on `text` (+0.6) in the same-process toggle; both are reverted.
+
+**Baseline decomposition.** A temporary job-timing build of the landed tree at `balanced`, workers 8, reads `text` wall 41.4 to 44.6 ms with job zero 41.2 to 44.5 ms while the build ends at 23.3 to 23.9 ms and adopters finish at 7 to 25 ms; `jsonreal` wall reads 50.9 to 51.3 ms with job seven 50.5 to 51.0 ms, build end 24.9 to 25.1 ms, job zero 31 to 33 ms and job six 47 to 48 ms. Quiet `jobdecomp` split timers put the fill at 17.4 to 18.9 ms and the seven 8 MiB snapshot copies at 5.7 to 7.1 ms (0.6 to 1.0 ms each). The two walls therefore sit at job zero's cold 4 MiB parse on `text` and the build plus job seven's 25 ms parse on `jsonreal`; the fill is a 36 percent share of the `jsonreal` wall and a contention term on the `text` wall.
+
+**Verdict: refused, no code lands.** The transpose and chunked forms are byte-identical but lose on the actual encode wall: the transpose pays 250 MB of staging passes to save the random stores, and the chunked form's hash pass and stack buffer cost more under the concurrent workers than the single-thread probe predicts. The head-prefetch and block-size forms move only single-core probes. The scheduling/setup forms tried here (adopter spare pre-donation and cached snapshot clear) are flat.
+
+**Reopen.** A fill that groups row writes without the per-segment staging traffic or the extra hash pass, priced on the in-process encode toggle against `jsonreal` and `text` rather than a single-thread probe; a table working-set cut for job zero's contended parse on `text` or the eight 8 MiB adopter tables; or a schedule that cuts the `jsonreal` build-plus-late-adopter chain (for example a pull-copy boundary handshake that overlaps the 8 MiB copy with the next segment's hash pass on the parked adopter worker, or starts the last adopter before the final copy) while staying byte-identical and clearing the controls. The arming-predicate reopen stays closed as R132 recorded.
+
+## The opt rows' MT strip fill descent forms on the real eight-worker cells (R153)
+
+Recorded 2026-12-17 (R153). R140 and R141 left todograph `r140-mt-strip-fill-descent-volume` open on a cheaper equivalent insert descent, and R151 lane AO and R152 lane 4 priced the distance-domain rewrite and the insert prefetch on cells pinned with `taskset -c 16`. The stream core picks its multithreaded path with `std::thread::available_parallelism() >= 2` (`encoder_core.rs`, `mt.rs`), so a one-core affinity mask runs the frame-continuous single-threaded path: those tables' `MT8` instruction counts equal the ST counts at the same level (`textreal.l19` 59.895G against 59.889G) and carry no strip fill. This pass re-measured the open unpledged stream cell on eight physical cores (`taskset -c 0-7` or `8-15`, `prof enc-stream-read <level> 1 <file> 8 owned`, the R140/R141 vehicle) on baseline `7a870694`, re-derived the fill's ledger, and built three byte-identical forms against it. Nothing lands.
+
+**Baseline ledger.** The cells are `textreal.ultra.stream-mt8` (9,115,421 B) and `jsonreal.opt.stream-mt8` (2,802,742 B). Figures are one `perf stat` pass per cell at eight workers; instructions and cycles are exact from the unmultiplexed runs, the cache events from the 71-percent multiplexed run.
+
+<!-- prettier-ignore -->
+| event | textreal.ultra (l19) | jsonreal.opt (l17) |
+|---|---:|---:|
+| instructions | 118.804G | 41.225G |
+| cycles | 172.0 to 179.2G (two sessions) | 24.9 to 25.7G (two sessions) |
+| IPC | 0.66 | 1.6 |
+| L1D loads / misses | 53.76G / 1.746G | 15.70G / 270.6M |
+| demand fills from system / DRAM near | 1.069G / 217.8M | 161.2M / 23.7M |
+| branch misses | 812.6M | 225.4M |
+
+`perf record -e cycles:u -F 2000` on a `--profile bench` build attributes the cycles by symbol, in percent of the cell:
+
+<!-- prettier-ignore -->
+| symbol | textreal.ultra | jsonreal.opt |
+|---|---:|---:|
+| `update_tree_strip` (the job fills) | 54.76 | 36.78 |
+| `update_tree` (in-job block fills) | 0.48 | 30.05 |
+| `get_all_matches` (the search walk) | 33.23 | 17.21 |
+| `run_once` (the DP) | 5.77 | 10.72 |
+| `price_set_avx2` | 5.44 | 0 |
+| `count_from` + `count_from_avx512` | 0 | 4.45 |
+
+Inside the ultra fill the same attribution puts 34.63 percent of the symbol's cycles on the compare prime's candidate-window-word consumer (`cmp %r8,%rdi` after the unaligned word load at `compare_from`'s `cand0`) and 34.47 percent on the two child-link consumers (17.50 and 16.97), the two load lines R141 priced at 36.3 and 31.2 percent. The branch-miss record attributes 42.73 and 35.87 percent of the cells' mispredicts to `update_tree_strip`, 0.55 and 0.52 per fill step (`update_tree_strip` steps are 632.1M and 155.7M from the probe below).
+
+`jobdecomp` on a `--features job_trace` build (the per-compare atomics stretch the opt rows' fills, so the shares are upper bounds; counts are exact): both cells run eight jobs over seven strip fills of 52.0 MiB total. `textreal.ultra` reads `strip_fill` 67,061 ms of a 105,076 ms job sum (63.8 percent) against parse plus emit 35.6 percent and seed 0.5 percent; `jsonreal.opt` reads 21,039 of 40,432 ms (52.0 percent) against 46.0 and 1.8. Each job view is rebased to `win_base` 0 with `max_window` 8 MiB: the ultra strips have `strip_top` 4 MiB (the first strip-bearing job) or 8 MiB and `strip_base` 0, the l17 strips have `strip_top` 8 MiB and `strip_base` 4 MiB, and `fill_sweep` sweeps the whole 8 MiB at `FAR_ADMIT_STRIDE` 256 below `strip_base` and densely above it (28 MiB dense plus 0.09M sparse positions over the run).
+
+**The compare histogram and `start`.** An ephemeral thread-local histogram in `compare_from`, flushed at each `fill_sweep`, split by the `LONG` const (1 = the strip fills, 0 = the block fills and the search walk). The last snapshot is a lower bound on the small-fill tail; the ultra `LONG` 1 total matches R141's 633.9M crossing steps.
+
+<!-- prettier-ignore -->
+| ml bucket | ultra LONG 1 | ultra LONG 0 | opt LONG 1 | opt LONG 0 |
+|---|---:|---:|---:|---:|
+| 0-3 B | 24.1% | 24.2% | 0.1% | 0.1% |
+| 4-7 B | 50.8% | 50.3% | 28.0% | 27.7% |
+| 8-11 B | 16.0% | 16.0% | 12.4% | 12.3% |
+| 12-15 B | 4.4% | 4.6% | 8.3% | 8.4% |
+| 16-23 B | 2.2% | 2.4% | 11.7% | 11.7% |
+| 24-31 B | 0.9% | 0.9% | 8.5% | 8.6% |
+| 32-63 B | 1.3% | 1.3% | 24.6% | 25.0% |
+| 64 B or more | 0.3% | 0.3% | 6.4% | 6.2% |
+| steps counted | 632.1M | 113.3M | 155.7M | 52.3M |
+
+The carried prefix `start` (`min(common_smaller, common_larger)`) sits at 0-3 B on 47.4 percent of the ultra `LONG` 1 steps, 4-7 on 40.0 and 8 or more on 12.6; on the opt cell 37.9, 20.8 and 41.3. The bucket hash is `mls` bytes (3 on l19, 4 on l17), so nearly every compare resolves at or past that prefix.
+
+**The three built forms, all byte-identical.** The frames match by sha256 between base, C1, C2, C2p and C4 on the probed emitframe cells (`textreal` l19 stream w8, `jsonreal` l17 bulk w4, `textreal` l17 bulk w4, `skewed` l19 bulk), and C1's stream captures print the base's output sizes (9,115,421 B at l19 and 2,802,742 B at l17 w8). Instructions are deterministic between runs (two samples within 10k of 118.80G and 41.22G); cycles are two samples a side under the exclusive lock.
+
+<!-- prettier-ignore -->
+| form | cell | instructions | delta | cycles | wall pairs, cand/base |
+|---|---|---:|---:|---|---|
+| C1: block fills and the search walk on the inline SIMD compare form (`compare_from::<true>`) | ultra | 118.804G to 121.343G | +2.14% | 172.4/172.0 to 172.4/172.4 | not run (instruction rise) |
+| | opt | 41.225G to 40.279G | -2.30% | 24.97/24.88 to 24.88/24.88 | not run |
+| C2p: distance-domain insert descent (hoisted stored form, distance validity check, entry store, ring-floor distance) | ultra | 118.804G to 117.522G | -1.08% | 179.0/179.2 to 179.2/178.2 | 1.0056 med, 1.0051 mean (n=8) |
+| | opt | 41.225G to 40.735G | -1.19% | 25.66/25.64 to 25.84/25.38 | 1.0032 med, 1.0052 mean (n=8) |
+| C2: C1 plus C2p | ultra | 118.804G to 119.810G | +0.85% | 172.4/172.0 to 172.8/173.8 | not run |
+| | opt | 41.225G to 39.688G | -3.73% | 24.97/24.88 to 24.74/24.81 | not run |
+| C4: C2p plus the link pair read as one unaligned u64 before the compare | ultra | 117.522G to 123.305G | +4.92% over C2p | 179.9/178.5 | not run |
+| | opt | 40.735G to 43.490G | +6.76% over C2p | 25.50/25.72 | not run |
+
+The wall pairs are position-balanced alternating rounds of `prof enc-stream-read` on the two cells with the process wall timed inside the lock, eight physical cores (`taskset -c 8-15`). Same-binary AA controls on the same run read 0.9958 median (0.9959 mean) on ultra and 0.9888 median (0.9820 mean) on opt, so the opt cell's pair spread (0.968 to 1.042) is the session noise and C2p's 1.003 to 1.006 is flat to slightly slower. Two more cells: `textreal.l17` ST, which C2p also edits through the shared `insert_bt1`, reads 1.0244 median (1.0227 mean, pairs 0.991 to 1.052) at four pairs; the chain-row control `text.l9` ST sits inside its 1 ms quantization (52 to 57 ms). C1's inline expansion of `count_from_long` (the scalar run plus the kernel-call stub) adds 2.5G instructions to the ultra cell and converts nothing; the json case's 2.3 percent instruction cut reads flat cycles, and only C1 plus C2p together move the opt instruction count (3.7 percent) for a 0.4 percent cycle change. The pair read reproduces R141's refusal on the real cell: the two link slots share one 64-byte line and both arms hit it either way, so hoisting the load adds instructions and nothing else.
+
+**Why the cycle does not follow.** Both cells are latency-bound at 0.66 and 1.6 IPC. The demand fills are served by L2/L3 at 80 and 85 percent (DRAM fills 0.34 and 0.11 per step), so the per-step price is the two dependent line loads plus the 0.55 and 0.52 branch mispredicts; the instruction diet sits outside both terms. A load-pair prefetch or pair read only changes where in the body the same line is requested (measured flat above and at R151/R152), and the branchless child pick puts the compare result on the next link's address chain, refused at R86 and R151 lane Q.
+
+**The node-layout reopen condition, priced.** R141's condition asks for a link pair and a leading word in one line at 8 bytes per position with a per-node freshness tag. The bit budget closes it: the two links take 23 bits each inside the rows' 8 MiB reach (26 bits when an armed LDM frame widens the domain to 64 MiB), leaving 12 to 18 bits of the 64, while exact slot freshness needs the occupant's 32-bit origin-carrying entry, because a stale occupant differs from the resolved position by a ring-span alias and an origin advance and no bit slice of the packed entry is collision-free across jobs. Dropping below 32 bits is not enough for a 2-byte leading word to pay either: at offset `mls` it answers only compares resolving inside `mls + 2` bytes, which the histogram caps at under 37 percent of ultra's steps and under 15 percent of l17's before the `start` gate.
+
+The only exact wider form is 16 bytes per position (two 32-bit links, the node's own packed entry, and a 4-byte signature at `mls`). It doubles the ring, 64 to 128 MiB on ultra and 32 to 64 MiB on l17, 1 GiB over eight workers, which is R140 lane I's doubled-ring form refused at +20.3 percent of `textreal.best`'s wall; its answered steps are capped by `ml < mls + 4` and the `start >= mls` gate, at most 74.9 percent on ultra and 28.1 percent on `jsonreal.opt`, while the doubled footprint raises the ring's share of the DRAM fills. The per-node signature-byte forms on the Best tier (R140 lane I, R141) measured the same wall direction. The other reopen clause, a host where the ring and window loads reach DRAM, is not this machine: 80 to 85 percent of the demand fills are L2/L3 served.
+
+**Verdict: refused, no code lands.** The three forms are byte-identical and priced on the real eight-worker cells; the best instruction cut (3.7 percent on `jsonreal.opt` via C1 plus C2p) moves no cycles, the distance-domain descent alone reads 1.0056 and 1.0032 of the wall with same-binary AA controls at 0.9958 and 0.9888, and the reopened node layout's bit budget and doubled-ring footprint close it. Reopening needs a byte-identical form that removes one of the two per-step load lines inside the rows' reach without doubling the ring, a host where both loads reach DRAM, or a batched/interleaved descent that overlaps two independent buckets' chains while keeping the skip-stride coupling exact (the fill skips 0.1 percent of positions on `textreal.ultra` and 22 percent on `jsonreal.opt`, so the l17 case needs undo for a fifth of its batches). Any candidate must hold the 2 percent wall bar on real eight-worker `*.stream-mt8` cells with same-binary AA inside 1 percent and the dumps byte-identical. The patches are `zstdx-targets/r153-opt/{c1,c2p,c4}.patch`, the binaries `zstdx-targets/r153-opt/{base-bench,cand-c1-bench,cand-c2-bench,cand-c2p-bench,cand-c4-bench}`, and the logs and `perf stat` CSVs under `zstdx-targets/r153-opt/out/`.

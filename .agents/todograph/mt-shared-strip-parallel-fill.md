@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-11T18:26:11.079177863Z
-updated_at: 2026-12-16T14:20:00.000000000Z
+updated_at: 2026-12-17T00:15:00.000000000Z
 ---
 
 The R138 partition (`r138-k`, `9839e2ba`, unmerged) splits the reach-band shared build across the first wave by position: byte-identical on the whole 392-frame stream grid, and 573 against 610 MiB/s on `text.balanced.mt8` in three alternating pairs, a 7 percent regression. The serial form itself reads the build at 21.0 to 24.1 ms per 32 MiB frame, 23.5 percent of jsonreal w4 and 40.9 percent of text w4, with the first wave parked 16 ms.
@@ -23,3 +23,8 @@ Recorded 2026-12-16. The count-prefix store was integrated with the landed prefi
 ## R153 note: snapshot clone path closed
 
 Recorded 2026-12-16. The per-boundary snapshot allocation, unmap and adopter clone are closed under `mt-shared-strip-cost` (R153): snapshots move into the adopter and the builder copies into returned resident spares, with `row build` falling to 22.4 ms on text and 25.0 on jsonreal. The parallel-fill reopen conditions stand on the fill itself: the balanced row's 9.78M inserts remain serial and compute bound, and the per-segment survival filter still cannot cut the store count while 4 MiB segments average 10.7 inserts per row against cap 16. A row-order transpose or a table working-set cut for the late adopter's parse or job zero's contended parse is still the reopen.
+
+
+## R153 lane 6: transpose and staging fills refused
+
+Recorded 2026-12-17. The row-order transpose candidate is falsified at staging cost: a per-segment bucketed count-sort/row-major table write matches the stock tables and heads but reads 31.9 to 38.4 ms against 19.2 ms on `jsonreal` and 34.3 to 34.9 against 26.3 on `text` (probe, 28 MiB union). A chunked hash-then-insert fill (1024 positions to stack, DIST 64 prefetch) wins the single-thread probe (17.2 against 19.7 ms; 16.2 with full-segment scratch) but regresses the real `jsonreal.balanced.mt8` wall +3.1 to +4.6 percent in three same-process toggled sessions with byte-identical frames. Head-prefetch/block-size rewrites are single-core placement effects and regress `jsonreal` at block 32; spare pre-donation and cached snapshot clear are flat. No code lands; record in `docs/src/dev/negative/mt-stream.md`. Reopen remains a fill grouping row writes without the staged passes, a table working-set cut, or a byte-identical schedule cutting the build-plus-late-adopter chain.

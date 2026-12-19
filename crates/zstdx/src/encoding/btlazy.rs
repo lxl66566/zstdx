@@ -143,6 +143,22 @@ pub(crate) enum LongCompare {
 /// with `count_from_long`'s 64 B kernel switch point.
 pub(crate) const LONG_COMPARE_ML: u32 = 64;
 
+/// Compile-time profile ids for the stock Best rows (levels 13-15) across
+/// the three tree-domain classes: each row's hash log and search log with the
+/// class's ring log (`Far` 23, `Dense` 22, `Near` 12).
+mod bt_profile {
+    pub(super) const RUNTIME: u32 = 0;
+    pub(super) const R13_FAR: u32 = 1;
+    pub(super) const R13_DENSE: u32 = 2;
+    pub(super) const R13_NEAR: u32 = 3;
+    pub(super) const R14_FAR: u32 = 4;
+    pub(super) const R14_DENSE: u32 = 5;
+    pub(super) const R14_NEAR: u32 = 6;
+    pub(super) const R15_FAR: u32 = 7;
+    pub(super) const R15_DENSE: u32 = 8;
+    pub(super) const R15_NEAR: u32 = 9;
+}
+
 /// One full block parsed with the btlazy2 strategy. Selection is libzstd's
 /// lazy-generic loop at depth 2: each position's repcode and tree
 /// candidates compete on value-minus-offset-price, a two-deep lazy walk
@@ -187,9 +203,82 @@ pub(crate) fn run_block_lazy(
     let block_end_idx = (block_end - win_base) as usize;
     let table_log = table.len().trailing_zeros();
     let bt_mask = bt.len() / 2 - 1;
+    // The stock Best rows' compile-time profiles: the row's hash log, ring,
+    // search budget, knobs and zero window base are all const, so the fill's
+    // hash shift and ring mask and the descent's reach, prune, store gate and
+    // base arithmetic fold to literals. Non-zero bases (sliding windows and
+    // MT jobs), clamped windows, dictionary rows, the swap rows and the
+    // row-9 head keep the runtime profile below.
+    let profile = if win_base == 0
+        && tree_mls == 5
+        && knobs.mls == 5
+        && knobs.min_match == 4
+        && knobs.sufficient_len == 32
+        && knobs.pays_gate
+        && bt.len() == 2usize << knobs.bt_log
+        && max_window == 1u64 << knobs.bt_log
+    {
+        match (table_log, knobs.bt_log, knobs.search_log) {
+            (22, 23, 4) => bt_profile::R13_FAR,
+            (22, 22, 4) => bt_profile::R13_DENSE,
+            (22, 12, 4) => bt_profile::R13_NEAR,
+            (23, 23, 5) => bt_profile::R14_FAR,
+            (23, 22, 5) => bt_profile::R14_DENSE,
+            (23, 12, 5) => bt_profile::R14_NEAR,
+            (23, 23, 6) => bt_profile::R15_FAR,
+            (23, 22, 6) => bt_profile::R15_DENSE,
+            (23, 12, 6) => bt_profile::R15_NEAR,
+            _ => bt_profile::RUNTIME,
+        }
+    } else {
+        bt_profile::RUNTIME
+    };
+    macro_rules! run_profile {
+        ($h:literal, $b:literal, $s:literal, $l:literal, $r:literal) => {
+            block_lazy_profile::<$h, $b, $s, $l, $r>(
+                step,
+                win,
+                win_base,
+                block_start,
+                block_end,
+                max_window,
+                ldm_seqs,
+                table,
+                bt,
+                next_update,
+                lit_lens,
+                rep,
+                rep_pending,
+                literals,
+                seqs,
+            )
+        };
+    }
+    macro_rules! go_profile {
+        ($h:literal, $b:literal, $s:literal) => {
+            match (long_compare, full_reps) {
+                (false, false) => return run_profile!($h, $b, $s, false, false),
+                (false, true) => return run_profile!($h, $b, $s, false, true),
+                (true, false) => return run_profile!($h, $b, $s, true, false),
+                (true, true) => return run_profile!($h, $b, $s, true, true),
+            }
+        };
+    }
+    match profile {
+        bt_profile::R13_FAR => go_profile!(22, 23, 4),
+        bt_profile::R13_DENSE => go_profile!(22, 22, 4),
+        bt_profile::R13_NEAR => go_profile!(22, 12, 4),
+        bt_profile::R14_FAR => go_profile!(23, 23, 5),
+        bt_profile::R14_DENSE => go_profile!(23, 22, 5),
+        bt_profile::R14_NEAR => go_profile!(23, 12, 5),
+        bt_profile::R15_FAR => go_profile!(23, 23, 6),
+        bt_profile::R15_DENSE => go_profile!(23, 22, 6),
+        bt_profile::R15_NEAR => go_profile!(23, 12, 6),
+        _ => {},
+    }
     macro_rules! go {
         ($m:literal, $l:literal, $r:literal) => {{
-            let mut finder: DubtFinder<'_, '_, $m, $l, $r> = DubtFinder {
+            let mut finder: DubtFinder<'_, '_, $m, $l, $r, 0, 0, 0, false, false> = DubtFinder {
                 win,
                 win_base,
                 block_end_idx,
@@ -203,7 +292,7 @@ pub(crate) fn run_block_lazy(
                 min_match: knobs.min_match as usize,
                 sufficient_len: knobs.sufficient_len as usize,
             };
-            block_lazy_segments::<$m, $l, $r>(
+            block_lazy_segments::<$m, $l, $r, 0, 0, 0, false, false>(
                 knobs.pays_gate,
                 step,
                 &mut finder,
@@ -243,13 +332,94 @@ pub(crate) fn run_block_lazy(
     }
 }
 
-/// The block loop proper, monomorphized over the tree hash width and the
-/// compare form.
+/// One stock Best-row profile instantiation, as its own outlined function
+/// so each profile's register allocation is independent of the runtime
+/// dispatch's live set.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn block_lazy_segments<const MLS: usize, const LONG: bool, const REPS: bool>(
+fn block_lazy_profile<
+    const HASH_LOG: u32,
+    const BT_LOG: u32,
+    const SEARCH_LOG: u32,
+    const LONG: bool,
+    const REPS: bool,
+>(
+    step: LazyStep,
+    win: &[u8],
+    win_base: u64,
+    block_start: u64,
+    block_end: u64,
+    max_window: u64,
+    ldm_seqs: &[LdmSeq],
+    table: &mut [u32],
+    bt: &mut [u32],
+    next_update: &mut u64,
+    lit_lens: &[u8; 256],
+    rep: &mut [u32; 3],
+    rep_pending: &mut u8,
+    literals: &mut Vec<u8>,
+    seqs: &mut Vec<SeqWord>,
+) -> bool {
+    let block_end_idx = (block_end - win_base) as usize;
+    let mut finder: DubtFinder<'_, '_, 5, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true> =
+        DubtFinder {
+            win,
+            win_base,
+            block_end_idx,
+            max_window,
+            table,
+            table_log: HASH_LOG,
+            bt,
+            bt_mask: (1usize << BT_LOG) - 1,
+            next_update,
+            nb_compares: 1usize << SEARCH_LOG,
+            min_match: 4,
+            sufficient_len: 32,
+        };
+    block_lazy_segments::<5, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true>(
+        true,
+        step,
+        &mut finder,
+        lit_lens,
+        ldm_seqs,
+        block_start,
+        block_end,
+        win,
+        win_base,
+        rep,
+        rep_pending,
+        literals,
+        seqs,
+    )
+}
+
+/// The block loop proper, monomorphized over the tree hash width, compare
+/// form, and the best-row const profile.
+#[allow(clippy::too_many_arguments)]
+fn block_lazy_segments<
+    const MLS: usize,
+    const LONG: bool,
+    const REPS: bool,
+    const HASH_LOG: u32,
+    const BT_LOG: u32,
+    const SEARCH_LOG: u32,
+    const STOCK: bool,
+    const ZERO_BASE: bool,
+>(
     pays_gate: bool,
     step: LazyStep,
-    finder: &mut DubtFinder<'_, '_, MLS, LONG, REPS>,
+    finder: &mut DubtFinder<
+        '_,
+        '_,
+        MLS,
+        LONG,
+        REPS,
+        HASH_LOG,
+        BT_LOG,
+        SEARCH_LOG,
+        STOCK,
+        ZERO_BASE,
+    >,
     lit_lens: &[u8; 256],
     ldm_seqs: &[LdmSeq],
     block_start: u64,
@@ -261,6 +431,11 @@ fn block_lazy_segments<const MLS: usize, const LONG: bool, const REPS: bool>(
     literals: &mut Vec<u8>,
     seqs: &mut Vec<SeqWord>,
 ) -> bool {
+    let pays_gate = if STOCK {
+        true
+    } else {
+        pays_gate
+    };
     let mut lit_clamp = [0i32; 256];
     for (dst, &len) in lit_clamp.iter_mut().zip(lit_lens.iter()) {
         *dst = (len as i32).min(6);
@@ -363,7 +538,7 @@ fn block_lazy_segments<const MLS: usize, const LONG: bool, const REPS: bool>(
                 // base (both skip it), and only a longer-than-domain rep0 —
                 // an LDM-class offset — leaves a band the search floors
                 // away but this probe, bounded at the window base, accepts.
-                let covered = searched && probe == pos && rep[0] as u64 <= finder.max_window;
+                let covered = searched && probe == pos && rep[0] as u64 <= finder.max_window();
                 if !covered
                     && let Some(ml) = rep_probe::<LONG>(win, win_base, end_idx, probe, rep[0])
                 {

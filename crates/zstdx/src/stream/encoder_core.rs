@@ -27,8 +27,8 @@ use crate::{
         frame_compressor::{CompressState, FseTables},
         frame_header::FrameHeader,
         match_generator::{
-            BALANCED_STORE_HEAD_SPAN, BalancedStore, LdmArming, MatchGeneratorDriver,
-            balanced_store, fast_row_screen_pending,
+            BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, LdmArming,
+            MatchGeneratorDriver, balanced_store, fast_row_screen_pending,
         },
         pre_split, reach_probe, util,
     },
@@ -169,6 +169,15 @@ enum BlockTail {
     Closed,
 }
 
+/// Pledged btlazy frame body-probe staging state: the head gate checks
+/// the sparse wide branch at [`BT_DOMAIN_DENSE_SPAN`], then the body gate
+/// holds the frame until the probe span is buffered.
+#[derive(Clone, Copy)]
+struct BodyGate {
+    head_checked: bool,
+    limit: usize,
+}
+
 // Five independent per-frame flags, each with its own write path; folding
 // them into enums would obscure those paths for no checked invariant.
 #[allow(clippy::struct_excessive_bools)]
@@ -225,6 +234,11 @@ pub(crate) struct FrameEncoderCoreSt {
     /// over the staged head and drains. A flush or finish below the gate
     /// cancels it back to the stock parse.
     open_probe_pending: bool,
+    /// A pledged btlazy frame's body-probe staging gate (see [`BodyGate`]):
+    /// holds the frame's staged prefix until the head class and the body
+    /// span are known, then resolves the domain through
+    /// [`MatchGeneratorDriver::adopt_body_domain`].
+    body_gate: Option<BodyGate>,
     /// Encoded bytes not yet consumed by the enclosing encoder, starting
     /// with the frame header before the first block. `out_read` is the
     /// consumed prefix: serving reads advances the cursor instead of
@@ -343,6 +357,7 @@ impl FrameEncoderCoreSt {
             probe_pending: false,
             screen_pending: false,
             open_probe_pending: false,
+            body_gate: None,
             output: Vec::with_capacity(MAX_BLOCK_SIZE as usize + 64),
             out_read: 0,
             blocks: 0,
@@ -383,6 +398,16 @@ impl FrameEncoderCoreSt {
             table.recycle(fse);
         }
         self.configure(options, dict);
+    }
+
+    /// Resolve the frame's domain class from the owned source before the
+    /// first block (see [`MatchGeneratorDriver::adopt_body_domain`]). The
+    /// owned source replaces the pledged staging gate.
+    pub(crate) fn adopt_body_domain(&mut self, src: &[u8]) {
+        if self.body_gate.take().is_some() && self.state.matcher.pre_split_effort() == u8::MAX {
+            self.window_feed = true;
+        }
+        self.state.matcher.adopt_body_domain(src, self.level);
     }
 
     /// Derive the frame-level state from the options, shared by fresh
@@ -518,9 +543,22 @@ impl FrameEncoderCoreSt {
         self.tail = BlockTail::None;
         self.staged.clear();
         self.staged_start = 0;
+        // A pledged Best-tier frame stages a contiguous prefix for the
+        // body probe; the head gate resolves whether the sparse wide branch
+        // needs it before holding the larger span.
+        let body_gate = (dict.is_none()
+            && matches!(options.level.as_i32(), 13..=15)
+            && options
+                .pledged_size
+                .is_some_and(|n| n >= far_screen::BODY_PROBE_MIN_FRAME as u64))
+        .then_some(BodyGate {
+            head_checked: false,
+            limit: BT_DOMAIN_DENSE_SPAN,
+        });
         // A row without a pre-split detector feeds the window tail directly;
         // a pending head gate defers that until it resolves.
-        self.window_feed = !probe_pending
+        self.window_feed = body_gate.is_none()
+            && !probe_pending
             && !screen_pending
             && !open_probe_pending
             && self.state.matcher.pre_split_effort() == u8::MAX;
@@ -528,6 +566,7 @@ impl FrameEncoderCoreSt {
         self.probe_pending = probe_pending;
         self.screen_pending = screen_pending;
         self.open_probe_pending = open_probe_pending;
+        self.body_gate = body_gate;
         // A pending gate stages its whole span through `staged` before the
         // first block emits; reserving the span up front keeps the
         // amortized growth's realloc copies (about the span itself per
@@ -555,6 +594,57 @@ impl FrameEncoderCoreSt {
         }
     }
 
+    /// Stage the contiguous prefix the body probe reads for a pledged
+    /// btlazy frame: the head gate checks the sparse wide branch at
+    /// [`BT_DOMAIN_DENSE_SPAN`], then the body gate holds the frame until
+    /// the probe span is buffered and resolves the domain. Once resolved
+    /// the staged prefix hands over to the window feed.
+    fn stage_body_gate(&mut self, data: &mut &[u8]) {
+        loop {
+            let Some(gate) = self.body_gate else { return };
+            let pending = self.staged.len() - self.staged_start;
+            let space = gate.limit - pending;
+            if space > 0 {
+                let n = space.min(data.len());
+                self.staged.extend_from_slice(&data[..n]);
+                *data = &data[n..];
+                if self.staged.len() - self.staged_start < gate.limit {
+                    return;
+                }
+            }
+            if !gate.head_checked {
+                let head = &self.staged[self.staged_start..self.staged_start + gate.limit];
+                if self.state.matcher.needs_body_domain(head, self.level) {
+                    let limit = self
+                        .pledged
+                        .expect("pledged body gate")
+                        .min(far_screen::BODY_PROBE_SPAN as u64)
+                        as usize;
+                    self.staged.reserve(limit - pending);
+                    self.body_gate = Some(BodyGate {
+                        head_checked: true,
+                        limit,
+                    });
+                    if data.is_empty() {
+                        return;
+                    }
+                    continue;
+                }
+            } else {
+                self.state
+                    .matcher
+                    .adopt_body_domain(&self.staged[self.staged_start..], self.level);
+            }
+            self.body_gate = None;
+            if self.state.matcher.pre_split_effort() == u8::MAX {
+                self.window_feed = true;
+                self.hand_over_staged_head(!data.is_empty());
+                self.compact_staged();
+            }
+            return;
+        }
+    }
+
     /// Stage input for the frame. Fails with
     /// [`Error::PledgedSizeMismatch`] at the first write whose bytes push
     /// the fed total past the pledge (libzstd's srcSize_wrong at the first
@@ -577,6 +667,9 @@ impl FrameEncoderCoreSt {
         }
         self.pos += data.len() as u64;
         let mut data = data;
+        if self.body_gate.is_some() {
+            self.stage_body_gate(&mut data);
+        }
         while !data.is_empty() {
             if self.window_feed {
                 self.hand_over_staged_head(!data.is_empty());
@@ -798,10 +891,14 @@ impl FrameEncoderCoreSt {
         // output an unpledged stream must match carries the empty closing
         // block on the exact grid multiple, so the in-place patch is not
         // taken (below the gate the stream is byte-identical to stock).
-        let staged_head = self.probe_pending || self.open_probe_pending || self.screen_pending;
+        let staged_head = self.probe_pending
+            || self.open_probe_pending
+            || self.screen_pending
+            || self.body_gate.is_some();
         self.probe_pending = false;
         self.open_probe_pending = false;
         self.screen_pending = false;
+        self.body_gate = None;
         self.drain_full_blocks();
         self.compact_staged();
         // A window-fed frame's un-emitted bytes sit in the open tail.
@@ -862,6 +959,9 @@ impl FrameEncoderCoreSt {
         self.probe_pending = false;
         self.open_probe_pending = false;
         self.screen_pending = false;
+        if self.body_gate.take().is_some() && self.state.matcher.pre_split_effort() == u8::MAX {
+            self.window_feed = true;
+        }
         while self.staged_start < self.staged.len() {
             self.encode_block(false);
         }
@@ -1186,12 +1286,7 @@ impl FrameEncoderCore {
             }
             #[cfg(feature = "std")]
             {
-                if let Some(dict) = &dict {
-                    return Ok(Self::Single(StCore::new(
-                        FrameEncoderCoreSt::new_with_dictionary(options, Some(dict)),
-                    )));
-                }
-                return Ok(Self::Single(StCore::new(FrameEncoderCoreSt::new(options))));
+                return Ok(Self::new_single(options, dict.as_ref(), owned));
             }
             #[cfg(not(feature = "std"))]
             {
@@ -1201,12 +1296,26 @@ impl FrameEncoderCore {
                 });
             }
         }
-        if let Some(dict) = &dict {
-            return Ok(Self::Single(StCore::new(
-                FrameEncoderCoreSt::new_with_dictionary(options, Some(dict)),
-            )));
+        Ok(Self::new_single(options, dict.as_ref(), owned))
+    }
+
+    /// Build the single-threaded core. An owned source resolves the frame's
+    /// body-backed domain class before its first block.
+    fn new_single(
+        options: &EncoderOptions,
+        dict: Option<&alloc::sync::Arc<crate::encoding::dictionary::EncDictionary>>,
+        owned: Option<&[u8]>,
+    ) -> Self {
+        let mut core = match dict {
+            Some(dict) => FrameEncoderCoreSt::new_with_dictionary(options, Some(dict)),
+            None => FrameEncoderCoreSt::new(options),
+        };
+        if dict.is_none()
+            && let Some(src) = owned
+        {
+            core.adopt_body_domain(src);
         }
-        Ok(Self::Single(StCore::new(FrameEncoderCoreSt::new(options))))
+        Self::Single(StCore::new(core))
     }
 
     /// Stage input for the frame. Fails with

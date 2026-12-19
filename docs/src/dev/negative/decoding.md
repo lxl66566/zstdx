@@ -708,3 +708,85 @@ The skewed.zst9 mt8 wall stays near 18.5 ms against the 14 to 16 ms target, and 
 Skewed.zst9 carries 90.8, 84.0 and 72.3 percent crossing sequences at the three cuts, so piece-parallel stage B has no room there. Skewed.zst19's 1.94x bound at 128 KiB and 1.44x at 256 KiB remain available to a piece-DAG executor, with 25.5 and 24.4 percent crossing sequences.
 
 Reopening condition: a handoff that keeps the whole-segment execute shape and keeps producer writes off the consumer's staging lines, and moves skewed.zst9 mt8 to at most 16.5 ms with the single-thread control inside 2 percent; or a stage-B piece DAG on skewed.zst19 that survives the per-piece handoff cost at the 128 or 256 KiB cut. Skewed.zst9's piece ceiling closes the piece-DAG route on that frame.
+
+### The slice-source streaming entry and the staging copy hardware price (R153)
+
+Recorded 2026-12-16 (R153). The idea was a source-typed streaming decoder that hands each compressed block body to the decode as a sub-slice of the input, removing the generic `Read` entry's per-block copy into `block_content_buffer`, its zero-fill tails and its staging allocation. A borrowed `SliceDecoder<'a>` and an owning `OwnedDecoder` over `OwnedSource` were built on base `b57c8dcd` with the `read::Decoder` pump shape, the same `DecoderOptions`, multi-frame and skippable traversal, `single_frame`, checksum and dictionary behavior, and a new `FrameDecoder::decode_blocks_slice` that routes the flat path to the existing `decompress_block_flat_slice`. The ring fallback and all reader entries stayed untouched.
+
+Correctness held: the parity tests matched `read::Decoder` on concatenated and skippable frames at 1 to 64 KiB pulls, every prefix and sampled xor mutations of a checksummed frame, raw multi-block truncations at 1 to 128 KiB, checksum verification on and off, a tiny window limit, dictionary frames with and without the dictionary, all three `OwnedSource` arms, and the `json.zst1`, `json.zst3`, `text.zst3`, `jsonreal.zst3`, `textreal.zst1`, `multi.zst3` and `dll100.zst3` corpus and big frames including a 3/5 truncation. The six debug tests, the two no-default-features tests and the six release tests passed. The driver verified byte-equal output against the raw counterpart on every timed frame.
+
+The wall method was a throwaway driver carrying five sides in one process: `zx-read` (`stream::read::Decoder<&[u8]>`), `zx-slice` (`SliceDecoder`), `zx-owned` (`OwnedDecoder` with a shared `OwnedSource`), `zx-streaming` (`decoding::StreamingDecoder`, the matrix cell's entry) and `zstd` (`zstd::stream::read::Decoder`). Each side ran 150 ms cells at 64 KiB pulls with the side order rotated every round. `jsonreal.zst3` and `textreal` ran twelve rounds, the other cells eight. Medians in MiB/s and the paired per-round median deltas:
+
+<!-- prettier-ignore -->
+| cell | zx-read | zx-slice | slice vs read | slice vs zstd | owned vs slice |
+|---|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | 2890 | 2906 | +0.57% | -0.62% | -0.21% |
+| jsonreal.zst3 | 2894 | 2902 | +0.27% | +0.81% | -0.53% |
+| jsonreal.zst9 | 3160 | 3182 | +0.69% | +0.64% | -0.79% |
+| textreal.zst1 | 1718 | 1756 | +2.21% | +6.88% | -0.52% |
+| textreal.zst3 | 1512 | 1530 | +1.20% | +16.33% | -0.79% |
+| textreal.zst9 | 1508 | 1524 | +1.11% | +15.00% | -1.02% |
+| dll100.zst3 | 1691 | 1707 | +0.97% | +4.87% | -0.58% |
+| dll100.zst9 | 2053 | 2070 | +0.79% | +4.96% | -0.75% |
+| json.zst3 | 1893 | 1909 | +0.86% | +9.61% | -0.84% |
+| text.zst3 | 1694 | 1716 | +1.26% | +13.69% | -1.06% |
+| skewed.zst1 | 4727 | 4951 | +4.74% | +75.87% | -0.72% |
+| skewed.zst3 | 1824 | 1867 | +2.36% | +24.26% | -0.77% |
+| skewed.zst9 | 837 | 846 | +1.11% | +18.06% | -0.73% |
+
+The hardware instruction attribution names the staging copy's real price. `perf stat` over thirteen decodes a side (one warmup plus twelve) reads 191.33M instructions and 21.51M branches per jsonreal.zst3 decode for `zx-read` against 191.12M and 21.49M for `zx-slice`, which is -0.216M instructions (-0.113%) and -0.023M branches. On textreal.zst1 the same split reads 391.75M against 391.04M instructions (-0.708M, -0.181%) and -0.065M branches, and dll100.zst3 reads 1143.70M against 1141.69M (-2.011M, -0.176%) with -0.208M branches. Across the twelve measured frames the per-decode cut runs 0.048 to 0.067 instructions per compressed input byte, 0.10 to 0.51 percent of the frame's instructions. R142 and R143's 4.3, 3.7 and 3.2M instructions at jsonreal zst1/3/9 are valgrind's byte-loop memcpy accounting at 1.0 Ir/B, while the hardware copy is one vector load and store per 16 to 32 bytes.
+
+Cycles were not stable across processes on this box, and the copy-heavy cells carry them: skewed.zst1 reads 38.22M cycles per decode for `zx-read` against 36.34M for `zx-slice` (-4.9%) at the +4.7% wall, while jsonreal.zst3 stays flat inside the process-to-process band at 60.0M cycles and +0.3 to +0.8% wall. The staging buffer zero fill and per-stream allocation disappear with the copy. Page faults reach parity after the first decode in a process, 10,443 against 10,427 over 41 decodes of jsonreal.zst3. `zx-streaming` reads -0.5 to +0.0 percent against `zx-read`, so the matrix entry's pump cadence is not the cause. The wall converts only where the compressed input is large against a short decode: skewed.zst1 carries 16.8 MB of compressed input at 4.7 GB/s, skewed.zst3 17.5 MB, textreal.zst1 13.7 MB at 1.7 GB/s. On jsonreal (3.2 to 4.3 MB compressed at 2.9 GB/s) the source copy stays under 1 percent of wall, and the remaining streaming-only terms are the output drain copy, the wrapped match copy and the multi-generation executor instantiation, all outside the source path.
+
+Verdict: refused, no code lands. The entry is byte-exact and clears the 2 percent wall band only on the copy-heavy skewed.zst1 (+4.74%), skewed.zst3 (+2.36%) and textreal.zst1 (+2.21%) cells. The named jsonreal zst1/3/9 (+0.3 to +0.8%), dll100 zst3/9 (+0.8 to +1.0%), textreal zst3/9 (+1.1 to +1.2%) and json/text (+0.5 to +1.3%) target cells stay inside the box's placement band, so the entry stays additive surface no default cell reads. The candidate patch, driver source and binary, wall logs and `perf stat` table stay at `/root/programs/fork/zstdx-targets/r153-slicedec/`.
+
+Reopening condition: the source-staging clause is closed for the jsonreal band at the hardware price above. A slice handoff for the matrix's streaming cells needs a copy-heavy use case or a source-typed entry paired with a cut in the output-model terms (drain, wrapped copy or multi-generation instantiation) that lifts jsonreal to 2 percent wall. The parent item's wrap-instantiation and wrapped-copy reopen conditions stay unchanged.
+
+### Repcode speculation across stage-B segments (R153 lane 11)
+
+Recorded 2026-12-16 (R153 lane 11). The idea was to lift the serial stage-B execute by speculating each staged segment's initial repcode triple, executing ready segments in parallel into scratch and re-executing a segment when the guessed triple disagrees with the true carried history. Stage A already resolves the entropy tables and keeps wire offsets, and `execute_blocks` in `decoding/mt.rs` resolves `of` values 1..3 against `offset_hist` and carries the triple across segments, so the carried repcode history is the only per-sequence cross-segment state stage B adds.
+
+A throwaway `repcode_boundary_probe` test on base `448fa09b` ran the real MT segment plan (`scan` at workers 4, 8 and 16) over `skewed.zst9`, `skewed.zst19`, `skewed.zst3`, `json.zst3/9/19`, `text.zst3/9/19`, `dll100.zst3`, `jsonreal.zst3`, `textreal.zst3` and `multi.zst3`. It staged every segment through `decode_segment`, walked the staged sequences with the executor's exact repcode transitions to record each segment's entering and leaving triple, tainted the three rep slots to measure whether segment output and leaving triple depend on the entering triple, verified every segment's bytes against the raw frame through `execute_segment`, timed warm serial execute on the staged plan, and ran the R140 `piecepipe` rate-1 per-byte publication schedule over the MT segments' exact output spans. Baseline wall cells came from `zstdx-bench files --budget-ms 500 --threads 4,8,16` under the exclusive machine lock. The probe patch, binary and logs stay at `/root/programs/fork/zstdx-targets/r153-repcode/` (`r153-repcode-probe.patch`, `r153-repcode-probe.zstdx-test`, `rep_probe.log`, `files_wall.log`).
+
+At eight workers the repcode census reads:
+
+| frame | segs | seqs | rep seqs | rep match bytes | output-sensitive segs / share | first taint pos p50 | end-independent segs | suffix predictor | reset-triple hit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| skewed.zst9 | 15 | 6,087,540 | 331 (0.005%) | 0.004% | 0 / 0.0% | - | 15/15 | 15/15, max 3, 40 ns | 6.7% |
+| skewed.zst19 | 19 | 30,817 | 111 (0.360%) | 0.002% | 1 / 0.8% | 111 | 19/19 | 18/19, max 4, 50 ns | 5.3% |
+| skewed.zst3 | 16 | 1,632,099 | 425 (0.026%) | 0.005% | 0 / 0.0% | - | 16/16 | 16/16, max 3, 41 ns | 6.2% |
+| json.zst3 | 16 | 2,118,081 | 273,067 (12.892%) | 15.14% | 4 / 24.6% | 1 | 16/16 | 16/16, max 3, 40 ns | 6.2% |
+| json.zst9 | 10 | 1,714,851 | 177,718 (10.363%) | 10.65% | 0 / 0.0% | - | 10/10 | 10/10, max 4, 30 ns | 10.0% |
+| json.zst19 | 13 | 1,119,650 | 404,454 (36.123%) | 22.53% | 3 / 19.9% | 3 | 13/13 | 12/13, max 8, 50 ns | 7.7% |
+| text.zst3 | 16 | 2,754,810 | 92,621 (3.362%) | 3.78% | 3 / 18.8% | 1 | 16/16 | 15/16, max 4, 40 ns | 6.2% |
+| text.zst9 | 4 | 319,914 | 8,209 (2.566%) | 85.59% | 1 / 45.7% | 1 | 4/4 | 4/4, max 133, 90 ns | 25.0% |
+| text.zst19 | 3 | 198,550 | 4,631 (2.332%) | 90.89% | 1 / 91.0% | 131,072 | 2/3 | 2/3, max 3, 20 ns | 33.3% |
+| dll100.zst3 | 16 | 6,011,584 | 1,829,125 (30.427%) | 41.09% | 7 / 37.8% | 1 | 16/16 | 16/16, max 9, 50 ns | 6.2% |
+| jsonreal.zst3 | 15 | 906,934 | 117,989 (13.010%) | 18.94% | 12 / 78.5% | 1 | 15/15 | 14/15, max 9, 50 ns | 6.7% |
+| textreal.zst3 | 16 | 3,416,508 | 75,995 (2.224%) | 3.54% | 2 / 13.0% | 1 | 16/16 | 15/16, max 5, 40 ns | 6.2% |
+| multi.zst3 | 23 | 880,826 | 63,399 (7.198%) | 33.42% | 2 / 51.6% | 70 | 23/23 | 23/23, max 15, 60 ns | 26.1% |
+
+Boundary triples repeat on no segment after a frame's first segment: every segment's entering triple differs from the previous segment's in all three components, so a literal continuation guess hits 0 percent and the reset triple hits only frame starts (3.1 to 33.3 percent, one per frame). The leaving triple is independent of the entering triple on 573 of 576 segments (99.48 percent), and a suffix starting at the third-last real-offset sequence reproduces the exact leaving triple on 557 of 576 segments (96.70 percent), with 3 to 15 suffix sequences on twelve frames and 133 on `text.zst9`, at 20 to 90 ns per frame. A serial full-chain resolution pass costs 2.53 ms on `skewed.zst9` and 7.63 ms on `dll100.zst3` by comparison. Exact segment-start rep triples are therefore effectively free from the staged sequences, while a wrong static guess invalidates whole segments on the repcode-heavy frames: the first tainted match sits at relative byte 1 to 3 (p50) on `json`, `text`, `dll100` and `jsonreal`, so output-sensitive segments cover 13 to 91 percent of output there. On `skewed.zst9` no segment is output-sensitive and repcodes cover 0.005 percent of sequences and 0.004 percent of match bytes, so the carried state does not explain that frame's serial floor.
+
+The segment-parallel execute ceiling is set by output history. Every MT segment after a frame's first opens with a crossing match at relative output position 0 to 14 (p50 0 or 1 on ten frames) reading predecessor tail bytes at depth p50 6 to 82 B on the sequence-heavy frames and 1,846 to 48,500 B on `skewed.zst19` and `text.zst19`, with minimum depths of 1 to 23 B. The `piecepipe` schedule with exact rate-1 per-byte publication on the MT segment spans reads 1.0000x to 1.0011x on every sequence-heavy frame at every worker count, 1.0213x/1.0490x/1.0875x on `skewed.zst19` at w4/w8/w16, 1.0957x on `text.zst19`, and 2.0x on `multi.zst3` across its frame lanes, work R98 already schedules.
+
+| cell | baseline MiB/s | baseline wall ms | probe warm serial execute ms | segment-parallel execute ceiling | wall saving upper bound |
+|---|---:|---:|---:|---:|---:|
+| skewed.zst9 mt4 | 1588 | 20.15 | 13.07 | 1.0004x | 0.005 ms / 0.03% |
+| skewed.zst9 mt8 | 1654 | 19.35 | 18.64 | 1.0009x | 0.017 ms / 0.09% |
+| skewed.zst9 mt16 | 1786 | 17.92 | 19.33 | 1.0016x | 0.031 ms / 0.17% |
+| skewed.zst19 mt4 | 7026 | 4.55 | 1.92 | 1.0213x | 0.040 ms / 0.88% |
+| skewed.zst19 mt8 | 7245 | 4.42 | 1.96 | 1.0490x | 0.091 ms / 2.07% |
+| skewed.zst19 mt16 | 6872 | 4.66 | 1.92 | 1.0875x | 0.155 ms / 3.32% |
+| json.zst3 mt8 | 3249 | 9.85 | 7.53 | 1.0001x | 0.001 ms / 0.01% |
+| text.zst3 mt8 | 2894 | 11.06 | 7.50 | 1.0001x | 0.001 ms / 0.01% |
+| text.zst19 mt8 | 7409 | 4.32 | 1.85 | 1.0957x | 0.162 ms / 3.75% |
+| dll100.zst3 mt8 | 3098 | 32.28 | 21.74 | 1.0001x | 0.002 ms / 0.01% |
+| jsonreal.zst3 mt8 | 4591 | 6.97 | 4.37 | 1.0011x | 0.005 ms / 0.07% |
+| textreal.zst3 mt8 | 2777 | 11.52 | 7.67 | 1.0001x | 0.001 ms / 0.01% |
+
+The probe warm serial execute spans come from the test binary's placement and move across worker counts; the ceiling ratios are timing-independent and the wall saving column applies each ratio to that execute span while assuming zero synchronization, zero memory contention and a free exact rep seed. `skewed.zst9` caps at 0.03 to 0.17 percent wall at every arm, twenty times under the 2 percent gate. `skewed.zst19` reaches a 2.07 and 3.32 percent ideal bound at mt8 and mt16, and `text.zst19` 3.75 percent, but R151 measured the actual decoder-only piece executor losing to serial on `skewed.zst19` at every arm (6,280 to 6,390 against 6,116 MiB/s at mt4, 6,680 to 6,880 against 6,045 at mt8, 6,440 to 6,590 against 5,847 at mt16); the 1.09x segment-cut ceiling at w16 is also far below the 1.94x uniform 128 KiB ceiling R151 priced, and the lane's target requires 2 percent on `skewed.zst9` as well, which the ceiling denies by two orders of magnitude.
+
+This mechanism differs from the refused forms above: it speculates only the repcode seed and leaves the MT segmentation, pooled staging buffer, 12 B staged sequence record, output write ownership and whole-segment execute shape untouched, so it does not reopen in-dst staging, packed staged records, piece watermarks, the R140 plain-frame piece split, the R151 decoder-only piece executor or the R152 block-level speculation. It dies on the output-history dependency those entries measured: after exact repcode seeding, crossing reads into predecessor tails still serialize the segments.
+
+Verdict: refused, no code lands. Repcode state is rare on the restart-poor target and already recoverable locally from the staged suffix; output history caps the execute gain at 0.17 percent wall on `skewed.zst9` even with unlimited rate-1 lanes and a free rep seed. Reopening needs an encoder-side deep-offset guarantee at MT segment cuts (the env-gated ramp plus `mt_pieces` already covers armed level-3-class frames, with the operator's ratio decision) or a decoder-side executor with live per-byte source publication that survives the first-crossing stall and the per-piece handoff cost; repcode seed prediction alone has no path to the 2 percent gate.

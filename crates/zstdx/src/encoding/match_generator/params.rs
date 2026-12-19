@@ -1163,16 +1163,108 @@ fn bt_domain_class_parts(head: &[u8]) -> (BtDomain, bool) {
     }
 }
 
-/// The frame's domain class from its head and body. A sparse wide head
-/// whose body clears the far-repeat bar ([`far_screen::body_far_repeat`])
-/// promotes to [`BtDomain::Far`]; every other class keeps the head
-/// verdict. The body probe only runs on the sparse wide branch, so the
-/// compare-volume head class, the near alphabet and the far head class
-/// keep their head-only decisions.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn bt_domain_class_frame(head: &[u8], frame: &[u8]) -> BtDomain {
+/// Whether [`bt_domain_class`] took the sparse wide `Dense` branch, the
+/// only branch the body probe can promote.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn bt_domain_sparse_wide(head: &[u8]) -> bool {
+    matches!(bt_domain_class_parts(head), (BtDomain::Dense, true))
+}
+
+/// Whether the frame's own LDM arm is live over this window and head
+/// alphabet: the far repeat band is already served without widening the
+/// tree domain.
+fn ldm_serves_far(
+    params: &LevelParams,
+    ldm_mode: crate::LdmMode,
+    ldm_arming: LdmArming,
+    head: &[u8],
+) -> bool {
+    let ldm = match ldm_mode {
+        crate::LdmMode::Auto => params.ldm,
+        crate::LdmMode::Enable => true,
+        crate::LdmMode::Disable => false,
+    };
+    let live = ldm
+        && params.chain_reach != Some(SHRINK_REACH)
+        && match ldm_mode {
+            crate::LdmMode::Enable => true,
+            crate::LdmMode::Disable => false,
+            crate::LdmMode::Auto => {
+                ldm_min_window(ldm_arming).is_some_and(|bar| params.window >= bar)
+            },
+        };
+    let head = &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)];
+    live && sampled_distinct(head, 0, head.len()) >= LDM_SYMS_MIN
+}
+
+/// Whether a sparse wide head's body promotes its frame to the far
+/// domain: runs the body probe once and stands down when the row's LDM
+/// arm already serves the far band over this window and alphabet.
+fn body_promotes(
+    head: &[u8],
+    frame: &[u8],
+    params: &LevelParams,
+    ldm_mode: crate::LdmMode,
+    ldm_arming: LdmArming,
+) -> bool {
+    !ldm_serves_far(params, ldm_mode, ldm_arming, head) && far_screen::body_far_repeat(frame)
+}
+
+/// Whether the frame still needs the body probe: a sparse wide `Dense`
+/// head on a btlazy row whose own LDM arm does not already serve the far
+/// band over this window and alphabet.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn bt_domain_needs_body(
+    head: &[u8],
+    level: Level,
+    shape: InputShape,
+    ldm_mode: crate::LdmMode,
+    ldm_arming: LdmArming,
+) -> bool {
+    if !(13..=15).contains(&level.as_i32()) || !bt_domain_sparse_wide(head) {
+        return false;
+    }
+    let params = params_for_row(
+        level,
+        shape,
+        SmallSrcRow::Btlazy,
+        RowAttempts::Stock,
+        BalancedStore::Chain,
+        BtDomain::Far,
+        DeepEffort::Stock,
+    );
+    !ldm_serves_far(&params, ldm_mode, ldm_arming, head)
+}
+
+/// The frame's domain class from its head and body under the row's LDM
+/// stand-down. A sparse wide head whose body clears the far-repeat bar
+/// ([`far_screen::body_far_repeat`]) promotes to [`BtDomain::Far`];
+/// every other class keeps the head verdict. The body probe runs only on
+/// the sparse wide branch, so the compare-volume head class, the near
+/// alphabet and the far head class keep their head-only decisions.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn bt_domain_class_frame(
+    head: &[u8],
+    frame: &[u8],
+    level: Level,
+    shape: InputShape,
+    ldm_mode: crate::LdmMode,
+    ldm_arming: LdmArming,
+) -> BtDomain {
     let (domain, sparse) = bt_domain_class_parts(head);
-    if sparse && domain == BtDomain::Dense && far_screen::body_far_repeat(frame) {
+    if !(sparse && domain == BtDomain::Dense) || !(13..=15).contains(&level.as_i32()) {
+        return domain;
+    }
+    let params = params_for_row(
+        level,
+        shape,
+        SmallSrcRow::Btlazy,
+        RowAttempts::Stock,
+        BalancedStore::Chain,
+        BtDomain::Far,
+        DeepEffort::Stock,
+    );
+    if body_promotes(head, frame, &params, ldm_mode, ldm_arming) {
         BtDomain::Far
     } else {
         domain
@@ -1194,25 +1286,21 @@ impl MatchGeneratorDriver {
         if !(sparse && domain == BtDomain::Dense) {
             return;
         }
-        // When the row's own LDM arm is live over this frame's window and
-        // alphabet, the far candidates are already served in the Dense
-        // class; the tree's wider ring only adds compare volume, so the
-        // body promotion stands down there.
-        let ldm_live = self.params.ldm
-            && self.params.chain_reach != Some(SHRINK_REACH)
-            && match self.ldm_mode {
-                crate::LdmMode::Enable => true,
-                crate::LdmMode::Disable => false,
-                crate::LdmMode::Auto => {
-                    ldm_min_window(self.ldm_arming).is_some_and(|bar| self.params.window >= bar)
-                },
-            };
-        if ldm_live && sampled_distinct(head, 0, head.len()) >= LDM_SYMS_MIN {
-            return;
-        }
-        if far_screen::body_far_repeat(frame) {
+        if body_promotes(head, frame, &self.params, self.ldm_mode, self.ldm_arming) {
             self.set_bt_domain(BtDomain::Far, level);
         }
+    }
+
+    /// Whether the driver's frame still needs the body probe before its
+    /// first block (see [`bt_domain_needs_body`]), evaluated over the
+    /// driver's own arming and shape.
+    pub(crate) fn needs_body_domain(&self, head: &[u8], level: Level) -> bool {
+        if !(13..=15).contains(&level.as_i32())
+            || !matches!(bt_domain_class_parts(head), (BtDomain::Dense, true))
+        {
+            return false;
+        }
+        !ldm_serves_far(&self.params, self.ldm_mode, self.ldm_arming, head)
     }
 }
 

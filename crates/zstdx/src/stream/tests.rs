@@ -1606,6 +1606,146 @@ mod mt {
         );
     }
 
+    /// The sparse-head duplicated-body fixture promotes through every
+    /// frame entry that holds the frame body: ST bulk, MT bulk at four and
+    /// eight workers, and the ST/MT streaming cores on their owned and
+    /// pledged forms. The copy-free control stays Dense and the open
+    /// unpledged stream keeps the head-only fallback without probing.
+    #[test]
+    fn body_probe_promotes_best_frames_across_entries() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        use crate::encoding::far_screen::{
+            body_probe_count, reset_body_probe_count, sparse_head_body_fixture,
+        };
+        let with_copy = sparse_head_body_fixture(true);
+        let control = sparse_head_body_fixture(false);
+        let len = with_copy.len() as u64;
+        let bulk_mt = |data: &[u8], workers: u32| {
+            encoding::mt::compress_slice_mt(
+                data,
+                Level::Best,
+                false,
+                workers,
+                None,
+                None,
+                None,
+                crate::LdmMode::Auto,
+            )
+        };
+        let copy_mt4 = bulk_mt(&with_copy, 4);
+        reset_body_probe_count();
+        let copy_mt8 = bulk_mt(&with_copy, 8);
+        assert_eq!(body_probe_count(), 1, "MT bulk plans the probe once");
+        let control_mt4 = bulk_mt(&control, 4);
+        let control_mt8 = bulk_mt(&control, 8);
+        assert_both_decoders(&copy_mt4, &with_copy, "bulk mt4 fixture");
+        assert_both_decoders(&copy_mt8, &with_copy, "bulk mt8 fixture");
+        for (workers, copy_frame, control_frame) in [
+            (4u32, &copy_mt4, &control_mt4),
+            (8u32, &copy_mt8, &control_mt8),
+        ] {
+            assert!(
+                copy_frame.len() + 1_000_000 < control_frame.len(),
+                "bulk mt{workers} fixture {} against control {}",
+                copy_frame.len(),
+                control_frame.len()
+            );
+        }
+        let mt_opts = |workers: u32, pledged: bool| {
+            let opts = EncoderOptions::new(Level::Best)
+                .workers(workers)
+                .checksum(false);
+            if pledged {
+                opts.pledged_size(Some(len))
+            } else {
+                opts
+            }
+        };
+        // Owned and pledged MT streaming frames equal the bulk MT frame
+        // and each plan the probe once.
+        for workers in [4u32, 8] {
+            let opts = mt_opts(workers, true);
+            reset_body_probe_count();
+            let owned = owned_frame(with_copy.clone().into(), opts.clone());
+            assert_eq!(body_probe_count(), 1, "owned mt{workers}");
+            let read = read_frame(&with_copy, opts);
+            reset_body_probe_count();
+            let written = encode_write(
+                &with_copy,
+                1024 * 1024,
+                Level::Best,
+                workers,
+                false,
+                Some(len),
+            );
+            assert_eq!(body_probe_count(), 1, "pledged write mt{workers}");
+            let expected = if workers == 4 {
+                &copy_mt4
+            } else {
+                &copy_mt8
+            };
+            assert_eq!(&owned, expected, "owned mt{workers} equals bulk");
+            assert_eq!(&read, expected, "read pledged mt{workers} equals bulk");
+            assert_eq!(&written, expected, "write pledged mt{workers} equals bulk");
+            let control_owned = owned_frame(control.clone().into(), mt_opts(workers, true));
+            assert!(
+                owned.len() + 1_000_000 < control_owned.len(),
+                "owned mt{workers} fixture {} against control {}",
+                owned.len(),
+                control_owned.len()
+            );
+        }
+        // ST streaming: owned and pledged forms resolve the body class and
+        // shrink; write chunking stays byte-neutral. Open unpledged keeps
+        // the head-only fallback and never runs the body probe.
+        let st_opts = |pledged: bool| {
+            let opts = EncoderOptions::new(Level::Best).workers(0).checksum(false);
+            if pledged {
+                opts.pledged_size(Some(len))
+            } else {
+                opts
+            }
+        };
+        reset_body_probe_count();
+        let st_owned = owned_frame(with_copy.clone().into(), st_opts(true));
+        assert_eq!(body_probe_count(), 1, "ST owned pledged");
+        let st_read = read_frame(&with_copy, st_opts(true));
+        reset_body_probe_count();
+        let st_whole = encode_write(&with_copy, usize::MAX, Level::Best, 0, false, Some(len));
+        assert_eq!(body_probe_count(), 1, "ST pledged write");
+        let st_chunked = encode_write(&with_copy, 1024 * 1024, Level::Best, 0, false, Some(len));
+        assert_eq!(st_owned, st_read, "ST owned equals read pledged");
+        assert_eq!(st_whole, st_read, "ST whole write equals read pledged");
+        assert_eq!(st_chunked, st_read, "ST chunked write equals read pledged");
+        assert_both_decoders(&st_owned, &with_copy, "ST owned pledged fixture");
+        let st_control = owned_frame(control.clone().into(), st_opts(true));
+        assert!(
+            st_owned.len() + 1_000_000 < st_control.len(),
+            "ST owned fixture {} against control {}",
+            st_owned.len(),
+            st_control.len()
+        );
+        // Open unpledged streams fall back to the head verdict: no body
+        // probe runs, the frame roundtrips, and the MT open frame keeps its
+        // copy-free-control size class.
+        for workers in [0u32, 4] {
+            reset_body_probe_count();
+            let open = encode_write(&with_copy, 1024 * 1024, Level::Best, workers, false, None);
+            assert_eq!(body_probe_count(), 0, "open unpledged w{workers} probes");
+            assert_both_decoders(&open, &with_copy, "open unpledged fixture");
+            if workers == 4 {
+                let open_control =
+                    encode_write(&control, 1024 * 1024, Level::Best, workers, false, None);
+                assert!(
+                    open.len() + 500_000 > open_control.len(),
+                    "open mt fallback stays Dense: {} against {}",
+                    open.len(),
+                    open_control.len()
+                );
+            }
+        }
+    }
+
     /// A stream written exactly to its pledge and the bulk slice entry with
     /// the size declared produce byte-identical frames — the equivalence the
     /// FFI one-shot rides. Covers both header forms (single-segment below

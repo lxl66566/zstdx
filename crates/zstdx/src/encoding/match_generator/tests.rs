@@ -755,48 +755,6 @@ fn bt_domain_class_separates_head_classes() {
     assert_eq!(bt_domain_class(&short), BtDomain::Dense);
 }
 
-/// A bounded, non-periodic structured filler for the body-probe fixture:
-/// a small printable alphabet (distinct below the structured-spot bar)
-/// whose 64-byte windows never repeat.
-fn body_probe_filler(len: usize, seed: u64) -> Vec<u8> {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789 .,;:-_=/";
-    let mut s = seed;
-    let mut out = Vec::with_capacity(len);
-    for _ in 0..len {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        out.push(ALPHABET[((s >> 32) as usize) % ALPHABET.len()]);
-    }
-    out
-}
-
-/// The sparse-head body fixture: 128 KiB of wide-alphabet sparse bytes
-/// followed by a structured body whose copied 2 MiB region sits 6 MiB
-/// plus an arbitrary misaligning offset later. The head-only class is
-/// Dense; the body probe promotes the copy to Far and leaves the copy-free
-/// control on Dense.
-fn sparse_head_body_fixture(copy: bool) -> Vec<u8> {
-    let len = 12usize << 20;
-    let head_len = 128 << 10;
-    let mut frame = body_probe_filler(len, 0x1234_5678_9abc_def0);
-    let mut s = 0x0fed_cba9_8765_4321u64;
-    for b in &mut frame[..head_len] {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        *b = (s >> 32) as u8;
-    }
-    if copy {
-        let src = 1usize << 20;
-        let dup = 2usize << 20;
-        let dst = src + (6usize << 20) + 1234;
-        let region = frame[src..src + dup].to_vec();
-        frame[dst..dst + dup].copy_from_slice(&region);
-    }
-    frame
-}
-
 /// The body probe separates the sparse-head duplicated-body fixture from
 /// its copy-free control and keeps misaligned copies: the head-only
 /// verdict is Dense for both, the fixture promotes to Far, and the
@@ -804,21 +762,63 @@ fn sparse_head_body_fixture(copy: bool) -> Vec<u8> {
 #[test]
 fn bt_domain_body_probe_separates_sparse_head_duplicated_body() {
     let _mem = heavy_mem(HeavyMem::Mid);
-    use super::params::{bt_domain_class, bt_domain_class_frame};
-    use crate::encoding::far_screen::body_far_reading;
+    use super::params::{bt_domain_class, bt_domain_class_frame, bt_domain_needs_body};
+    use crate::encoding::far_screen::{body_far_reading, sparse_head_body_fixture};
 
     let with_copy = sparse_head_body_fixture(true);
     let no_copy = sparse_head_body_fixture(false);
     let head_len = 128 << 10;
+    let shape = crate::InputShape {
+        len: Some(with_copy.len() as u64),
+        window_log: None,
+    };
+    let frame_class = |frame: &[u8], shape, mode| {
+        bt_domain_class_frame(
+            &frame[..head_len],
+            frame,
+            crate::Level::Best,
+            shape,
+            mode,
+            LdmArming::Frame,
+        )
+    };
     assert_eq!(bt_domain_class(&with_copy[..head_len]), BtDomain::Dense);
     assert_eq!(bt_domain_class(&no_copy[..head_len]), BtDomain::Dense);
     assert_eq!(
-        bt_domain_class_frame(&with_copy[..head_len], &with_copy),
+        frame_class(&with_copy, shape, crate::LdmMode::Auto),
         BtDomain::Far
     );
     assert_eq!(
-        bt_domain_class_frame(&no_copy[..head_len], &no_copy),
+        frame_class(&no_copy, shape, crate::LdmMode::Auto),
         BtDomain::Dense
+    );
+    // The 32 MiB-window class arms the row's own LDM over this head, so
+    // the body promotion stands down; an explicit disable removes the arm.
+    let wide_shape = crate::InputShape {
+        len: Some(32 << 20),
+        window_log: None,
+    };
+    assert!(bt_domain_needs_body(
+        &with_copy[..head_len],
+        crate::Level::Best,
+        shape,
+        crate::LdmMode::Auto,
+        LdmArming::Frame,
+    ));
+    assert!(!bt_domain_needs_body(
+        &with_copy[..head_len],
+        crate::Level::Best,
+        wide_shape,
+        crate::LdmMode::Auto,
+        LdmArming::Frame,
+    ));
+    assert_eq!(
+        frame_class(&with_copy, wide_shape, crate::LdmMode::Auto),
+        BtDomain::Dense
+    );
+    assert_eq!(
+        frame_class(&with_copy, wide_shape, crate::LdmMode::Disable),
+        BtDomain::Far
     );
     let hit = body_far_reading(&with_copy);
     assert!(
@@ -3371,7 +3371,18 @@ fn bt_domain_class_reads_the_real_heads() {
         };
         let head = &raw[..raw.len().min(BT_DOMAIN_DENSE_SPAN)];
         let twins = head_twins(head);
-        let body_checked = bt_domain_class_frame(head, &raw);
+        let shape = crate::InputShape {
+            len: Some(raw.len() as u64),
+            window_log: None,
+        };
+        let body_checked = bt_domain_class_frame(
+            head,
+            &raw,
+            crate::Level::Best,
+            shape,
+            crate::LdmMode::Auto,
+            LdmArming::Frame,
+        );
         match name {
             // The armed side: the far-repeat bar is cleared with 2x margin.
             "bench/corpus/textreal.raw" | "bench/corpus/text.raw" => assert!(

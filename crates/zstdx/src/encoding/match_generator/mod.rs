@@ -2360,10 +2360,13 @@ impl MatchGeneratorDriver {
     /// The resolve runs at the frame's first matching entry, where the
     /// window holds the frame's first block — the same head span the job
     /// paths resolve from the caller's sample (the btlazy rows run no
-    /// pre-split, so the two spans are identical). The resolve's re-apply
-    /// takes the `tables_change` path (the ring log is part of the strategy
-    /// payload), and `strategy_phase_reset` re-arms the DUBT-stale clear so
-    /// the resized tables start from the frame's own fill.
+    /// pre-split, so the two spans are identical). Entry points holding a
+    /// frame body resolve the sparse wide head's promotion earlier through
+    /// [`Self::adopt_body_domain`]; the pending path is the head-only
+    /// fallback for open streams. The resolve's re-apply takes the
+    /// `tables_change` path (the ring log is part of the strategy payload),
+    /// and `strategy_phase_reset` re-arms the DUBT-stale clear so the
+    /// resized tables start from the frame's own fill.
     fn resolve_bt_domain(&mut self) {
         if let Some(level) = self.bt_domain_pending.take() {
             let head = window_slice(&self.win, self.ext.as_ref());
@@ -5978,10 +5981,12 @@ use params::params_for_level;
 // The row-band verdict's head sample feeds the job path alone.
 #[cfg(feature = "std")]
 pub(crate) use params::row_light_head_band;
+#[cfg(feature = "std")]
+pub(crate) use params::{BALANCED_ROW_REACH, bt_domain_class_frame, bt_domain_needs_body};
 pub(crate) use params::{
-    BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain,
-    LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill,
-    ROW_ATTEMPTS_HEAD_SPAN, balanced_store, bt_domain_class,
+    BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
+    LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, ROW_ATTEMPTS_HEAD_SPAN,
+    balanced_store, bt_domain_class,
 };
 use params::{
     BT_DENSE_LIMIT, BtStepPhase, DEEP_EFFORT_HEAD_SPAN, DeepEffort, HEAD_HASH_LOG, HEAD_KNOBS,

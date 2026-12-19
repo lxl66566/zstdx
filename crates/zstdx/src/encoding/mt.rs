@@ -42,7 +42,7 @@ use super::{
         BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
         OptStripFill, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate, SharedStripEntry,
         SharedStripPublish, StripSnapshot, await_shared_strip_demand, balanced_store,
-        bt_domain_class, ldm_head_parses, publish_row_strip_snapshot,
+        bt_domain_class_frame, ldm_head_parses, publish_row_strip_snapshot,
     },
     reach_probe,
 };
@@ -186,7 +186,14 @@ pub fn mt_job_size_for(
     } else {
         reach_probe::probe_reach_choice(head, level, shape)
     };
-    let bt_domain = bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)]);
+    let bt_domain = bt_domain_class_frame(
+        &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)],
+        head,
+        level,
+        shape,
+        crate::LdmMode::Auto,
+        LdmArming::Job,
+    );
     let strip = MatchGeneratorDriver::strip_for_choice(level, shape, choice, bt_domain) as usize;
     // Capture frames pin the grid at the reach floor (worker-independent
     // — see `capture_grid`); the analysis tools must cut at the grid the
@@ -230,7 +237,14 @@ pub fn mt_job_overlap_for(
     } else {
         reach_probe::probe_reach_choice(head, level, shape)
     };
-    let bt_domain = bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)]);
+    let bt_domain = bt_domain_class_frame(
+        &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)],
+        head,
+        level,
+        shape,
+        crate::LdmMode::Auto,
+        LdmArming::Job,
+    );
     let strip = MatchGeneratorDriver::strip_for_choice(level, shape, choice, bt_domain) as usize;
     let fast_window = far_screen::mt_capture_window(level, shape, head);
     let deep_ldm = deep_ldm_band(level, shape, choice, head, crate::LdmMode::Auto);
@@ -303,7 +317,14 @@ pub fn mt_frame_strip_for(level: Level, shape: crate::InputShape, head: &[u8]) -
     } else {
         reach_probe::probe_reach_choice(head, level, shape)
     };
-    let bt_domain = bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)]);
+    let bt_domain = bt_domain_class_frame(
+        &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)],
+        head,
+        level,
+        shape,
+        crate::LdmMode::Auto,
+        LdmArming::Job,
+    );
     MatchGeneratorDriver::strip_for_choice(level, shape, choice, bt_domain)
 }
 
@@ -419,7 +440,14 @@ pub fn compress_slice_mt(
     let bt_domain = if dict.is_some() || !(13..=15).contains(&level.as_i32()) {
         BtDomain::Far
     } else {
-        bt_domain_class(&head[..head.len().min(BT_DOMAIN_DENSE_SPAN)])
+        bt_domain_class_frame(
+            &head[..head.len().min(BT_DOMAIN_DENSE_SPAN)],
+            src,
+            level,
+            shape,
+            ldm_mode,
+            LdmArming::Job,
+        )
     };
     // The opt rows' MT strip tree-fill bound (see `OptStripFill`): the frame
     // head's far-twin density, resolved before any job posts so every job

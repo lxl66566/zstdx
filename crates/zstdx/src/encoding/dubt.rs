@@ -68,6 +68,31 @@ fn ord_word(cand: u64, own: u64) -> bool {
     }
 }
 
+/// Window hash at `MLS` width, with the log folded when `HASH_LOG` is a
+/// profile constant and the runtime field read otherwise. `HASH_LOG` 0 is
+/// the runtime sentinel.
+#[inline(always)]
+fn hash_at<const MLS: usize, const HASH_LOG: u32>(win: &[u8], idx: usize, table_log: u32) -> usize {
+    if HASH_LOG == 0 {
+        match MLS {
+            3 => hash3_at(win, idx, table_log),
+            4 => hash4_at(win, idx, table_log),
+            _ => hash5_at(win, idx, table_log),
+        }
+    } else {
+        match MLS {
+            3 => (((read4(win, idx) << 8).wrapping_mul(506832829)) >> (32 - HASH_LOG)) as usize,
+            4 => ((read4(win, idx).wrapping_mul(2654435761)) >> (32 - HASH_LOG)) as usize,
+            _ => {
+                // SAFETY: callers bound-check `idx + HASH_READ <= win.len()`;
+                // `read8` is the same unaligned little-endian load.
+                let v = unsafe { crate::bit_io::load_le64(win.as_ptr().add(idx)) } & 0xff_ffff_ffff;
+                (((v << 24).wrapping_mul(889523592379)) >> (64 - HASH_LOG)) as usize
+            },
+        }
+    }
+}
+
 /// Offset price class (`highbit32(offBase)`); ~free for repcodes and for
 /// "no candidate".
 #[inline(always)]
@@ -278,12 +303,25 @@ impl Admit {
 /// `true` probes all three codes, `false` rep0 alone at ll0-0 searches and
 /// nothing at ll0-1. The dead form compiles the rep loop's bound to one,
 /// leaving every other path of this body source-identical.
+///
+/// The remaining const parameters carry the stock Best-row profiles: a
+/// non-zero `HASH_LOG`, `BT_LOG` or `SEARCH_LOG` folds the corresponding
+/// runtime field to a literal, and `STOCK` folds `min_match` to 4,
+/// `sufficient_len` to 32 and the store gate on. `ZERO_BASE` folds
+/// `win_base` to zero. The 0 / false values are the runtime sentinels; the
+/// dispatcher verifies every profile field against the block parameters, and
+/// the stock rows' search domain equals `1 << bt_log`.
 pub(crate) struct DubtFinder<
     'a,
     'b,
     const MLS: usize,
     const LONG: bool = false,
     const REPS: bool = true,
+    const HASH_LOG: u32 = 0,
+    const BT_LOG: u32 = 0,
+    const SEARCH_LOG: u32 = 0,
+    const STOCK: bool = false,
+    const ZERO_BASE: bool = false,
 > {
     pub(crate) win: &'a [u8],
     pub(crate) win_base: u64,
@@ -299,7 +337,98 @@ pub(crate) struct DubtFinder<
     pub(crate) next_update: &'b mut u64,
 }
 
-impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, MLS, LONG, REPS> {
+impl<
+    const MLS: usize,
+    const LONG: bool,
+    const REPS: bool,
+    const HASH_LOG: u32,
+    const BT_LOG: u32,
+    const SEARCH_LOG: u32,
+    const STOCK: bool,
+    const ZERO_BASE: bool,
+> DubtFinder<'_, '_, MLS, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, STOCK, ZERO_BASE>
+{
+    /// The window base, literal zero in the single-threaded zero-base
+    /// profile.
+    #[inline(always)]
+    fn win_base(&self) -> u64 {
+        if ZERO_BASE {
+            0
+        } else {
+            self.win_base
+        }
+    }
+
+    /// The row hash log: the const profile's literal, or the block field in
+    /// the runtime profile.
+    #[inline(always)]
+    fn hash_log(&self) -> u32 {
+        if HASH_LOG == 0 {
+            self.table_log
+        } else {
+            HASH_LOG
+        }
+    }
+
+    /// Ring position mask (`2^BT_LOG - 1`), literal in a stock profile.
+    #[inline(always)]
+    fn bt_mask(&self) -> usize {
+        if BT_LOG == 0 {
+            self.bt_mask
+        } else {
+            (1usize << BT_LOG) - 1
+        }
+    }
+
+    /// The stock btlazy rows' search domain equals their ring reach (`1 <<
+    /// bt_log`); dispatch verifies that equality, so the const profile folds
+    /// the reach to a literal.
+    #[inline(always)]
+    pub(crate) fn max_window(&self) -> u64 {
+        if BT_LOG == 0 {
+            self.max_window
+        } else {
+            1u64 << BT_LOG
+        }
+    }
+
+    /// Ring positions per half.
+    #[inline(always)]
+    fn ring_half(&self) -> usize {
+        if BT_LOG == 0 {
+            self.bt.len() / 2
+        } else {
+            1usize << BT_LOG
+        }
+    }
+
+    #[inline(always)]
+    fn nb_compares(&self) -> usize {
+        if SEARCH_LOG == 0 {
+            self.nb_compares
+        } else {
+            1usize << SEARCH_LOG
+        }
+    }
+
+    #[inline(always)]
+    fn min_match(&self) -> usize {
+        if STOCK {
+            4
+        } else {
+            self.min_match
+        }
+    }
+
+    #[inline(always)]
+    fn sufficient_len(&self) -> usize {
+        if STOCK {
+            32
+        } else {
+            self.sufficient_len
+        }
+    }
+
     /// The compare proper, in the instantiation's form.
     #[inline(always)]
     fn count(win: &[u8], idx: usize, cand: usize, start: usize, limit: usize) -> usize {
@@ -327,16 +456,12 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
     /// Lowest absolute position usable as a candidate when scanning `pos`.
     #[inline]
     fn cand_floor(&self, pos: u64) -> u64 {
-        pos.saturating_sub(self.max_window).max(self.win_base)
+        pos.saturating_sub(self.max_window()).max(self.win_base())
     }
 
     #[inline(always)]
     fn hash_main(&self, idx: usize) -> usize {
-        match MLS {
-            3 => hash3_at(self.win, idx, self.table_log),
-            4 => hash4_at(self.win, idx, self.table_log),
-            _ => hash5_at(self.win, idx, self.table_log),
-        }
+        hash_at::<MLS, HASH_LOG>(self.win, idx, self.hash_log())
     }
 
     /// `ZSTD_updateDUBT`: fill `[next_update, target)` at three stores per
@@ -347,7 +472,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         {
             let rec = super::job_trace::descent_capture::CallRecord::fill(
                 target_idx,
-                self.win_base,
+                self.win_base(),
                 *self.next_update,
             );
             self.fill_to_inner(target_idx);
@@ -359,16 +484,17 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
 
     fn fill_to_inner(&mut self, target_idx: usize) {
         debug_assert!(target_idx + super::match_generator::HASH_READ <= self.block_end_idx);
-        let target_abs = self.win_base + target_idx as u64;
-        let fill_floor = target_abs.saturating_sub(self.max_window);
-        let idx = ((*self.next_update).max(self.win_base).max(fill_floor) - self.win_base) as usize;
-        fill_range::<MLS>(
+        let target_abs = self.win_base() + target_idx as u64;
+        let fill_floor = target_abs.saturating_sub(self.max_window());
+        let idx =
+            ((*self.next_update).max(self.win_base()).max(fill_floor) - self.win_base()) as usize;
+        fill_range::<MLS, HASH_LOG, BT_LOG>(
             self.win,
             self.table,
             self.bt,
-            self.win_base,
-            self.table_log,
-            self.bt_mask,
+            self.win_base(),
+            self.hash_log(),
+            self.bt_mask(),
             idx,
             target_idx,
         );
@@ -390,8 +516,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             1,
         );
         // `floor < cand < curr` is `d < span_d` with the floor's span.
-        let span_d = curr_idx.min(self.max_window as usize).min(SORT_AGE_CAP);
-        let win_low = self.win_base as u32;
+        let span_d = curr_idx.min(self.max_window() as usize).min(SORT_AGE_CAP);
+        let win_low = self.win_base() as u32;
         let curr_low = win_low.wrapping_add(curr_idx as u32);
         let admit = Admit::new(curr_low, span_d as u32);
         // The argument is the chain walk's window index, and that walk
@@ -438,7 +564,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         unsafe {
             let win = self.win.as_ptr();
             let bt = self.bt.as_mut_ptr();
-            let own = 2 * (curr_low as usize & self.bt_mask);
+            let own = 2 * (curr_low as usize & self.bt_mask());
             debug_assert!(own + 1 < self.bt.len());
             let own = bt.add(own);
             let mut smaller: *mut u32 = own;
@@ -509,8 +635,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     break;
                 }
                 debug_assert!(cidx + ml < self.win.len() && curr_idx + ml < self.win.len());
-                debug_assert!(2 * (v as usize & self.bt_mask) + 1 < self.bt.len());
-                let node = bt.add(2 * (v as usize & self.bt_mask));
+                debug_assert!(2 * (v as usize & self.bt_mask()) + 1 < self.bt.len());
+                let node = bt.add(2 * (v as usize & self.bt_mask()));
                 let cand_below = match below {
                     Some(b) => b,
                     None => {
@@ -558,18 +684,18 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
         {
             super::job_trace::descent_capture::maybe_arm(
                 self.win,
-                self.win_base,
+                self.win_base(),
                 self.table,
                 self.table_log,
                 self.bt,
-                self.bt_mask,
+                self.bt_mask(),
                 self.nb_compares,
                 self.min_match,
                 self.sufficient_len,
                 self.max_window,
                 self.block_end_idx,
                 *self.next_update,
-                self.win_base + idx as u64,
+                self.win_base() + idx as u64,
             );
             let mut rec = super::job_trace::descent_capture::CallRecord::find_best(
                 idx,
@@ -579,7 +705,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 rep_gated,
                 length_to_beat,
                 scale,
-                self.win_base,
+                self.win_base(),
                 *self.next_update,
             );
             let found = self.find_best_inner(idx, rep, ll0, length_to_beat, rep_gated, scale);
@@ -615,7 +741,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             crate::encoding::match_generator::census::Ev::DubtSearches,
             1,
         );
-        let pos = self.win_base + idx as u64;
+        let pos = self.win_base() + idx as u64;
         let floor = self.cand_floor(pos);
         let mut best_len = length_to_beat - 1;
         let mut found = Found {
@@ -655,20 +781,20 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if rep_offset == 0 || cand_abs < floor {
                     continue;
                 }
-                let cand = (cand_abs - self.win_base) as usize;
-                let hit = if self.min_match == 3 {
+                let cand = (cand_abs - self.win_base()) as usize;
+                let min_match = self.min_match();
+                let hit = if min_match == 3 {
                     hit3(self.win, cand, idx)
                 } else {
                     read4(self.win, cand) == read4(self.win, idx)
                 };
                 if hit {
-                    let rep_len =
-                        Self::count(self.win, idx, cand, self.min_match, self.block_end_idx);
+                    let rep_len = Self::count(self.win, idx, cand, min_match, self.block_end_idx);
                     #[cfg(feature = "scan_census")]
                     crate::encoding::match_generator::census::cmp(
                         crate::encoding::match_generator::census::CmpSite::Rep,
                         rep_len as u64,
-                        self.min_match as u64,
+                        self.min_match() as u64,
                     );
                     if rep_len > best_len {
                         found.rep = Some(Match {
@@ -676,7 +802,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                             len: rep_len as u32,
                         });
                         best_len = rep_len;
-                        if rep_len > self.sufficient_len || idx + rep_len >= self.block_end_idx {
+                        if rep_len > self.sufficient_len() || idx + rep_len >= self.block_end_idx {
                             // Same table contract as the normal exit: the searched
                             // position is inserted — fill form, head + chain link
                             // + unsorted mark, exactly what the next fill_to would
@@ -684,7 +810,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                             // fill re-inserts it. (Runs before the main hash/head
                             // handling below; cold path.)
                             let v = PackedPos::pack(pos);
-                            let slot = v.ring_base(self.bt_mask);
+                            let slot = v.ring_base(self.bt_mask());
                             self.bt[slot] = self.table[h];
                             self.bt[slot + 1] = UNSORTED;
                             self.table[h] = v.slot();
@@ -698,11 +824,11 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
 
         // Ring reach, the smallest candidate the tree keeps: `cand <= bt_low`
         // is `cidx <= idx - ring_half` in the window-index domain.
-        let ring_half = self.bt.len() / 2;
+        let ring_half = self.ring_half();
         let bt_low = pos.saturating_sub(ring_half as u64);
         let unsort_limit = bt_low.max(floor);
-        let mut nb_candidates = self.nb_compares;
-        let win_low = self.win_base as u32;
+        let mut nb_candidates = self.nb_compares();
+        let win_low = self.win_base() as u32;
         let pos_low = pos as u32;
 
         let mut match_end = pos + 9;
@@ -724,8 +850,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if !unsort_admit.admits(cand) {
                     break;
                 }
-                debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
-                let node = bt.add(cand.ring_base(self.bt_mask));
+                debug_assert!(cand.ring_base(self.bt_mask()) + 1 < self.bt.len());
+                let node = bt.add(cand.ring_base(self.bt_mask()));
                 if *node.add(1) != UNSORTED || nb_candidates <= 1 {
                     break;
                 }
@@ -741,8 +867,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 // The admission rejects the null link by its stored form, so
                 // it skips the nullify block too.
                 if unsort_admit.admits(cand) {
-                    debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
-                    let node = bt.add(cand.ring_base(self.bt_mask));
+                    debug_assert!(cand.ring_base(self.bt_mask()) + 1 < self.bt.len());
+                    let node = bt.add(cand.ring_base(self.bt_mask()));
                     if *node.add(1) == UNSORTED {
                         *node = PackedPos::NULL.slot();
                         *node.add(1) = PackedPos::NULL.slot();
@@ -753,8 +879,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // link must be read before the sort overwrites the slot.
             let mut m = prev;
             while m != PackedPos::NULL {
-                debug_assert!(m.ring_base(self.bt_mask) + 1 < self.bt.len());
-                let node = bt.add(m.ring_base(self.bt_mask));
+                debug_assert!(m.ring_base(self.bt_mask()) + 1 < self.bt.len());
+                let node = bt.add(m.ring_base(self.bt_mask()));
                 let newer = PackedPos::from_slot(*node.add(1));
                 // `m` passed the admission above, so it sits inside the
                 // window; `unsort_limit >= floor >= win_base` (see
@@ -762,7 +888,7 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 self.insert_dubt1(
                     m.index(win_low),
                     nb_candidates,
-                    (unsort_limit - self.win_base) as usize,
+                    (unsort_limit - self.win_base()) as usize,
                 );
                 m = newer;
                 nb_candidates += 1;
@@ -774,16 +900,16 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // tie-breaks) of the array loop the fusion replaced.
             *self.table.as_mut_ptr().add(h) = PackedPos::pack(pos).slot();
             let mut cand = head;
-            let mut nb = self.nb_compares;
+            let mut nb = self.nb_compares();
             let mut dummy = 0u32;
-            let own = PackedPos::pack(pos).ring_base(self.bt_mask);
+            let own = PackedPos::pack(pos).ring_base(self.bt_mask());
             debug_assert!(own + 1 < self.bt.len());
             let own = bt.add(own);
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
             // The descent's entry floor, as in insert_dubt1: the candidate
             // is older than `pos` by the tree's invariant.
-            let admit = Admit::new(pos_low, (idx as u64).min(self.max_window) as u32);
+            let admit = Admit::new(pos_low, (idx as u64).min(self.max_window()) as u32);
             #[cfg(feature = "scan_census")]
             let mut step = 0usize;
             // `d >= ring_half` is `cidx <= idx - ring_half` in the
@@ -869,8 +995,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     step += 1;
                 }
                 if ml > best_len {
-                    if self.win_base + cidx as u64 + ml as u64 > match_end {
-                        match_end = self.win_base + cidx as u64 + ml as u64;
+                    if self.win_base() + cidx as u64 + ml as u64 > match_end {
+                        match_end = self.win_base() + cidx as u64 + ml as u64;
                     }
                     best_len = ml;
                     // The admission admits only values below `pos`, so
@@ -893,8 +1019,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 if at_end {
                     break;
                 }
-                debug_assert!(cand.ring_base(self.bt_mask) + 1 < self.bt.len());
-                let node = bt.add(cand.ring_base(self.bt_mask));
+                debug_assert!(cand.ring_base(self.bt_mask()) + 1 < self.bt.len());
+                let node = bt.add(cand.ring_base(self.bt_mask()));
                 // Both child links share the ring's 8-byte pair, so one
                 // unaligned read yields both and the ordering compare only
                 // selects the half. The slots are native u32s, so the
@@ -906,9 +1032,9 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                 // Both children's ring lines are hinted here: the compare and
                 // the ordering read stand between this pair and the child the
                 // next step dereferences.
-                prefetch_l1(bt.add(PackedPos::from_slot(pair as u32).ring_base(self.bt_mask)));
+                prefetch_l1(bt.add(PackedPos::from_slot(pair as u32).ring_base(self.bt_mask())));
                 prefetch_l1(
-                    bt.add(PackedPos::from_slot((pair >> 32) as u32).ring_base(self.bt_mask)),
+                    bt.add(PackedPos::from_slot((pair >> 32) as u32).ring_base(self.bt_mask())),
                 );
                 debug_assert!(cidx + ml < self.win.len() && idx + ml < self.win.len());
                 let cand_below = match below {
@@ -964,14 +1090,14 @@ pub(crate) fn fill_dict_range(
     let table_log = table.len().trailing_zeros();
     let bt_mask = bt.len() / 2 - 1;
     match mls {
-        3 => fill_range::<3>(win, table, bt, 0, table_log, bt_mask, 0, target),
-        4 => fill_range::<4>(win, table, bt, 0, table_log, bt_mask, 0, target),
-        _ => fill_range::<5>(win, table, bt, 0, table_log, bt_mask, 0, target),
+        3 => fill_range::<3, 0, 0>(win, table, bt, 0, table_log, bt_mask, 0, target),
+        4 => fill_range::<4, 0, 0>(win, table, bt, 0, table_log, bt_mask, 0, target),
+        _ => fill_range::<5, 0, 0>(win, table, bt, 0, table_log, bt_mask, 0, target),
     }
 }
 
 #[inline]
-fn fill_range<const MLS: usize>(
+fn fill_range<const MLS: usize, const HASH_LOG: u32, const BT_LOG: u32>(
     win: &[u8],
     table: &mut [u32],
     bt: &mut [u32],
@@ -981,6 +1107,16 @@ fn fill_range<const MLS: usize>(
     mut idx: usize,
     target_idx: usize,
 ) {
+    let table_log = if HASH_LOG == 0 {
+        table_log
+    } else {
+        HASH_LOG
+    };
+    let bt_mask = if BT_LOG == 0 {
+        bt_mask
+    } else {
+        (1usize << BT_LOG) - 1
+    };
     let (table_len, bt_len) = (table.len(), bt.len());
     // SAFETY: the hash masks to the table size and the ring slot to the
     // ring by construction (debug-pinned below); positions are live window
@@ -989,11 +1125,7 @@ fn fill_range<const MLS: usize>(
         let table = table.as_mut_ptr();
         let bt = bt.as_mut_ptr();
         while idx < target_idx {
-            let h = match MLS {
-                3 => hash3_at(win, idx, table_log),
-                4 => hash4_at(win, idx, table_log),
-                _ => hash5_at(win, idx, table_log),
-            };
+            let h = hash_at::<MLS, HASH_LOG>(win, idx, table_log);
             debug_assert!(h < table_len);
             let v = PackedPos::pack(win_base + idx as u64);
             let slot = v.ring_base(bt_mask);

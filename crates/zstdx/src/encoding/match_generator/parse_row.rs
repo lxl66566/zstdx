@@ -65,6 +65,27 @@ pub(super) fn row_hash_at(
     }
 }
 
+/// [`row_hash_at`] with a compile-time hash width; `HASH_LOG` 0 keeps the
+/// runtime width.
+#[inline(always)]
+fn row_hash_at_log<const HASH_LOG: u32, const ROW_LOG: u32>(
+    win: &[u8],
+    idx: usize,
+    hash_log: u32,
+    width: ChainHashWidth,
+) -> u32 {
+    if HASH_LOG == 0 {
+        return row_hash_at(win, idx, hash_log, ROW_LOG, width);
+    }
+    let hbits = HASH_LOG - ROW_LOG + ROW_TAG_BITS;
+    debug_assert!(hbits <= 32);
+    // SAFETY: same read contract as row_hash_at.
+    unsafe {
+        let v = crate::bit_io::load_le64(win.as_ptr().add(idx)) & width.mask();
+        (v.wrapping_mul(HASH_PRIME) >> (64 - hbits)) as u32
+    }
+}
+
 /// L1 prefetch hint (no-op off x86_64).
 #[inline(always)]
 pub(super) unsafe fn prefetch_l1(p: *const u8) {
@@ -575,7 +596,7 @@ pub(super) fn row_fill_grid<const ROW_LOG: u32>(
 /// same two base pointers raw-pointer fields kept, so the emit helpers'
 /// register behavior is unchanged), the output streams and the
 /// per-block constants.
-pub(super) struct RowEmit<'a> {
+pub(super) struct RowEmit<'a, const HASH_LOG: u32> {
     pub(super) tables: RowHandle,
     pub(super) literals: &'a mut Vec<u8>,
     pub(super) seqs: &'a mut Vec<SeqWord>,
@@ -586,7 +607,12 @@ pub(super) struct RowEmit<'a> {
     pub(super) width: ChainHashWidth,
 }
 
-impl RowEmit<'_> {
+impl<const HASH_LOG: u32> RowEmit<'_, HASH_LOG> {
+    #[inline(always)]
+    fn hash_at<const ROW_LOG: u32>(&self, win: &[u8], idx: usize) -> u32 {
+        row_hash_at_log::<HASH_LOG, ROW_LOG>(win, idx, self.hash_log, self.width)
+    }
+
     /// Emit the sequence for a match covering `match_len` bytes at window
     /// index `start` and index the covered range into the rows — libzstd's
     /// update policy (`ZSTD_row_update_internal`): dense through a 384-byte
@@ -640,7 +666,7 @@ impl RowEmit<'_> {
         let mut p = from;
         while p < seg_end {
             let i = (p - self.win_base) as usize;
-            let h = row_hash_at(win, i, self.hash_log, ROW_LOG, self.width);
+            let h = self.hash_at::<ROW_LOG>(win, i);
             row_insert_fill::<ROW_LOG>(self.tables, h, p);
             p += 1;
         }
@@ -648,7 +674,7 @@ impl RowEmit<'_> {
             p = end_abs - 32;
             while p < end_abs {
                 let i = (p - self.win_base) as usize;
-                let h = row_hash_at(win, i, self.hash_log, ROW_LOG, self.width);
+                let h = self.hash_at::<ROW_LOG>(win, i);
                 row_insert_fill::<ROW_LOG>(self.tables, h, p);
                 p += 1;
             }
@@ -703,7 +729,7 @@ impl RowEmit<'_> {
             // span has no full hash over in-window bytes, so it leaves no
             // table entry (the scan tail never searches one).
             if pidx + HASH_READ <= win.len() {
-                let h = row_hash_at(win, pidx, self.hash_log, ROW_LOG, self.width);
+                let h = self.hash_at::<ROW_LOG>(win, pidx);
                 row_insert_fill::<ROW_LOG>(self.tables, h, pos);
             }
             pos = self.emit::<ROW_LOG>(win, pos, pidx, ml, 1, rep);
@@ -718,14 +744,136 @@ impl RowEmit<'_> {
     }
 }
 
+/// Compile-time scan profiles for the `ROW_LOG` 4 band's stock ladder rows
+/// (levels 5-9, the balanced row twin's `L9` and its dieted attempts):
+/// each folds the row-invariant parameters to literals. The runtime
+/// profile keeps the block parameters for clamped, dictionary and dieted
+/// geometries.
+mod row_profile {
+    pub(super) const RUNTIME: u32 = 0;
+    pub(super) const L5: u32 = 1;
+    pub(super) const L6: u32 = 2;
+    pub(super) const L7: u32 = 3;
+    pub(super) const L8: u32 = 4;
+    pub(super) const L9: u32 = 5;
+    pub(super) const L9_LIGHT: u32 = 6;
+
+    // Zero is the runtime sentinel for every field; the lazy depth is
+    // encoded plus one so the valid depth 0 stays representable.
+    #[inline(always)]
+    pub(super) const fn attempts(p: u32) -> usize {
+        match p {
+            L5 | L6 | L9_LIGHT => 8,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn lazy_depth_plus1(p: u32) -> u32 {
+        match p {
+            L5 => 1,
+            L6 | L7 => 2,
+            L8 | L9 | L9_LIGHT => 3,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn min_match(p: u32) -> usize {
+        match p {
+            L5 | L6 | L7 | L8 | L9 | L9_LIGHT => 5,
+            _ => 0,
+        }
+    }
+
+    #[inline(always)]
+    pub(super) const fn max_window(p: u32) -> u64 {
+        match p {
+            L5 | L6 | L7 | L8 => 1 << 21,
+            L9 | L9_LIGHT => 1 << 24,
+            _ => 0,
+        }
+    }
+}
+
 impl MatchGeneratorDriver {
     /// The tagged row-matcher strategy loop: the chain scan's selection
     /// semantics (rep probes, the job-start seed, the literal-aware lazy
     /// walk, the store gate, backward extension, the miss ramp) over row
     /// storage — the candidate source swaps from a chain-link chase to a
     /// one-cache-line row scan.
-    #[allow(clippy::too_many_lines)]
     pub(super) fn start_matching_row<const ROW_LOG: u32, const RAMPED: bool, const LDM: bool>(
+        &mut self,
+        literals: &mut Vec<u8>,
+        seqs: &mut Vec<SeqWord>,
+    ) {
+        if ROW_LOG == 4 && !RAMPED {
+            let attempts = (self.params.search_depth as usize).min((1usize << ROW_LOG) - 1);
+            let profile = match (
+                self.params.hash_log,
+                attempts,
+                self.params.lazy_depth,
+                self.params.min_match,
+                self.params.chain_reach.unwrap_or(self.params.window) as u64,
+            ) {
+                (19, 8, 0, 5, 0x200000) => row_profile::L5,
+                (19, 8, 1, 5, 0x200000) => row_profile::L6,
+                (20, 15, 1, 5, 0x200000) => row_profile::L7,
+                (20, 15, 2, 5, 0x200000) => row_profile::L8,
+                (21, 15, 2, 5, 0x1000000) => row_profile::L9,
+                (21, 8, 2, 5, 0x1000000) => row_profile::L9_LIGHT,
+                _ => row_profile::RUNTIME,
+            };
+            match profile {
+                row_profile::L5 => self
+                    .start_matching_row_impl::<19, { row_profile::L5 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L6 => self
+                    .start_matching_row_impl::<19, { row_profile::L6 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L7 => self
+                    .start_matching_row_impl::<20, { row_profile::L7 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L8 => self
+                    .start_matching_row_impl::<20, { row_profile::L8 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L9 => self
+                    .start_matching_row_impl::<21, { row_profile::L9 }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                row_profile::L9_LIGHT => self
+                    .start_matching_row_impl::<21, { row_profile::L9_LIGHT }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+                _ => self
+                    .start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM>(
+                        literals, seqs,
+                    ),
+            }
+        } else {
+            self.start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM>(
+                literals, seqs,
+            );
+        }
+    }
+
+    /// [`Self::start_matching_row`] body at a fixed hash width and profile;
+    /// hash width 0 and profile 0 read the block parameters.
+    /// Each profile compiles as its own function so the dispatch wrapper's
+    /// live set does not re-roll the fallback body's register allocation.
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn start_matching_row_impl<
+        const HASH_LOG: u32,
+        const PROFILE: u32,
+        const ROW_LOG: u32,
+        const RAMPED: bool,
+        const LDM: bool,
+    >(
         &mut self,
         literals: &mut Vec<u8>,
         seqs: &mut Vec<SeqWord>,
@@ -734,13 +882,29 @@ impl MatchGeneratorDriver {
         let win_base = self.win_base;
         let ramp = self.ramp;
         let block_end = self.block_end;
-        let hash_log = self.params.hash_log;
-        let attempts = (self.params.search_depth as usize).min((1usize << ROW_LOG) - 1);
-        let lazy_depth = self.params.lazy_depth;
-        let min_match = self.params.min_match as usize;
+        let hash_log = if HASH_LOG == 0 {
+            self.params.hash_log
+        } else {
+            HASH_LOG
+        };
+        let attempts = match row_profile::attempts(PROFILE) {
+            0 => (self.params.search_depth as usize).min((1usize << ROW_LOG) - 1),
+            v => v,
+        };
+        let lazy_depth = match row_profile::lazy_depth_plus1(PROFILE) {
+            0 => self.params.lazy_depth,
+            v => v - 1,
+        };
+        let min_match = match row_profile::min_match(PROFILE) {
+            0 => self.params.min_match as usize,
+            v => v,
+        };
         let dict_row = self.dict_row;
         let width = ChainHashWidth::of(dict_row);
-        let max_window = self.params.chain_reach.unwrap_or(self.params.window) as u64;
+        let max_window = match row_profile::max_window(PROFILE) {
+            0 => self.params.chain_reach.unwrap_or(self.params.window) as u64,
+            v => v,
+        };
         // The span end is trivially at/after its start; tiny first blocks
         // never reach an emit, so the bound is never consulted when
         // `win.len() < HASH_READ`.
@@ -756,7 +920,7 @@ impl MatchGeneratorDriver {
             self.row_heads.as_mut_ptr(),
             self.row_heads.len(),
         );
-        let mut emit = RowEmit {
+        let mut emit = RowEmit::<HASH_LOG> {
             tables,
             literals,
             seqs,
@@ -821,7 +985,7 @@ impl MatchGeneratorDriver {
                 census::Ev::RowSpecTailSteps,
                 (end - pos <= SPEC_TAIL_BYTES) as u64,
             );
-            let h = row_hash_at(win, idx, hash_log, ROW_LOG, width);
+            let h = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, idx, hash_log, width);
             let pos0 = pos;
             // The step a store-gate miss takes here: `1 + miss_count >> 2`
             // after the increment is this value. The ramp prefetch below
@@ -833,7 +997,7 @@ impl MatchGeneratorDriver {
             // search's shadow (issue placement is load-bearing — the LDM
             // lesson). The hash is carried into the lazy walk's first probe.
             let hn = if end - pos > hash_read {
-                let hn = row_hash_at(win, idx + 1, hash_log, ROW_LOG, width);
+                let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, idx + 1, hash_log, width);
                 row_prefetch::<ROW_LOG>(tables, hn);
                 // A store-gate miss steps `miss_step` positions, so once
                 // the ramp has grown the next scan position is `pos +
@@ -841,7 +1005,12 @@ impl MatchGeneratorDriver {
                 // consumer. The gate's outcome is unknown here, so both rows
                 // are faulted; an emit leaves the ramp target wasted.
                 if miss_step > 1 && pos + miss_step + hash_read <= end {
-                    let hs = row_hash_at(win, idx + miss_step as usize, hash_log, ROW_LOG, width);
+                    let hs = row_hash_at_log::<HASH_LOG, ROW_LOG>(
+                        win,
+                        idx + miss_step as usize,
+                        hash_log,
+                        width,
+                    );
                     row_prefetch::<ROW_LOG>(tables, hs);
                 }
                 hn
@@ -1028,11 +1197,10 @@ impl MatchGeneratorDriver {
                     let mut h_cur = if pos == pos0 {
                         hn
                     } else {
-                        row_hash_at(
+                        row_hash_at_log::<HASH_LOG, ROW_LOG>(
                             win,
                             (pos + 1 - win_base) as usize,
                             hash_log,
-                            ROW_LOG,
                             width,
                         )
                     };
@@ -1046,7 +1214,12 @@ impl MatchGeneratorDriver {
                         // now, and carry it into the next turn.
                         let more = p2 + hash_read < end;
                         if more {
-                            let hn = row_hash_at(win, idx2 + 1, hash_log, ROW_LOG, width);
+                            let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(
+                                win,
+                                idx2 + 1,
+                                hash_log,
+                                width,
+                            );
                             row_prefetch::<ROW_LOG>(tables, hn);
                             h_cur = hn;
                         }
@@ -1166,7 +1339,7 @@ impl MatchGeneratorDriver {
             // from the next step.
             let next = win_base + (start + ml) as u64;
             if next + hash_read < end {
-                let hn = row_hash_at(win, start + ml, hash_log, ROW_LOG, width);
+                let hn = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, start + ml, hash_log, width);
                 row_prefetch::<ROW_LOG>(tables, hn);
             }
             anchor = emit.emit::<ROW_LOG>(win, anchor, start, ml, of_value, &mut rep);
@@ -1298,7 +1471,7 @@ impl MatchGeneratorDriver {
                 let mut p = (next - 512).max(end).max(win_base);
                 while p < to {
                     let i = (p - win_base) as usize;
-                    let h = row_hash_at(win, i, hash_log, ROW_LOG, width);
+                    let h = row_hash_at_log::<HASH_LOG, ROW_LOG>(win, i, hash_log, width);
                     row_insert_fill::<ROW_LOG>(tables, h, p);
                     p += 1;
                 }
