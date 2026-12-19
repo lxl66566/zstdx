@@ -823,8 +823,26 @@ impl CCtx {
                 // cadence the write encoder ships. An undrained remainder
                 // waits for the caller's next call instead.
                 if !state.frame_closed && in_pos == input.size && state.pending() == 0 {
-                    state.encoder.finish().map_err(|e| map_encode(&e))?;
-                    state.frame_closed = true;
+                    if state.encoder.keeps_pending_output() {
+                        // Stepped close: deliver each assembled tail slice
+                        // into the caller's buffer while the remaining tail
+                        // jobs run. Stop when the slice fills; the next call
+                        // resumes.
+                        loop {
+                            state.encoder.finish_slice().map_err(|e| map_encode(&e))?;
+                            state.deliver(out, &mut output.pos);
+                            if state.encoder.is_finished() {
+                                state.frame_closed = true;
+                                break;
+                            }
+                            if state.pending() != 0 {
+                                break;
+                            }
+                        }
+                    } else {
+                        state.encoder.finish().map_err(|e| map_encode(&e))?;
+                        state.frame_closed = true;
+                    }
                 }
             },
         }

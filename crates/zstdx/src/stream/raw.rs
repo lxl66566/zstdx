@@ -82,6 +82,15 @@ impl Encoder {
         self.core.finish()
     }
 
+    /// Advance the frame close by one slice, handing assembled output
+    /// back for delivery between slices. A multithreaded Growing-grid
+    /// core returns with bytes pending while the tail jobs still run;
+    /// call again until [`Encoder::is_finished`]. Other cores close the
+    /// frame in this one call, matching [`Encoder::finish`].
+    pub fn finish_slice(&mut self) -> Result<()> {
+        self.core.finish_slice(true)
+    }
+
     /// Whether [`Encoder::finish`] closed the frame.
     pub fn is_finished(&self) -> bool {
         self.core.is_finished()

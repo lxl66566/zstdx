@@ -1349,6 +1349,16 @@ impl FrameEncoderCore {
         }
     }
 
+    /// One finish slice with output handoff for the write path's stepped
+    /// drain; the single-threaded core closes the frame in one call.
+    pub(crate) fn finish_slice(&mut self, handoff: bool) -> Result<()> {
+        match self {
+            Self::Single(core) => core.finish(),
+            #[cfg(feature = "std")]
+            Self::Mt(core) => core.finish_slice(handoff),
+        }
+    }
+
     /// Emit the staged bytes early as a non-last block. A no-op when nothing
     /// is staged.
     pub(crate) fn flush_block(&mut self) {

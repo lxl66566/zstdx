@@ -101,7 +101,13 @@ impl<W: Write> Encoder<W> {
     /// pledged content size was not met (the closing block is not emitted;
     /// over-runs are already refused by [`Write::write`] itself).
     pub fn do_finish(&mut self) -> Result<()> {
-        self.core.finish()?;
+        // Step the Growing-grid close so each assembled slice reaches the
+        // writer while the remaining tail jobs run; a blocking close would
+        // hold the whole tail's output until the last job lands.
+        while !self.core.is_finished() {
+            self.core.finish_slice(true)?;
+            self.drain()?;
+        }
         self.drain()
     }
 

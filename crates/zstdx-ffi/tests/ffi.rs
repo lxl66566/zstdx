@@ -540,7 +540,20 @@ fn stream_compress_flushy(input: &[u8], level: c_int, in_size: usize, out_size: 
 /// `stream_compress` with a `ZSTD_c_srcSizeHint` set and no pledge, the
 /// field caller's parameter shape.
 fn stream_compress_hinted(input: &[u8], level: c_int, in_size: usize, out_size: usize) -> Vec<u8> {
+    stream_compress_hinted_workers(input, level, 0, in_size, out_size)
+}
+
+fn stream_compress_hinted_workers(
+    input: &[u8],
+    level: c_int,
+    workers: c_int,
+    in_size: usize,
+    out_size: usize,
+) -> Vec<u8> {
     let cctx = cctx_with(level, 0);
+    if workers > 0 {
+        assert_eq!(workers as usize, set_param(cctx, 400, workers));
+    }
     set_param(cctx, 1004, input.len() as c_int);
     let mut in_buf = vec![0u8; in_size.max(1)];
     let mut out_buf = vec![0u8; out_size.max(1)];
@@ -631,6 +644,41 @@ fn hinted_stream_small_slices_keep_the_frame() {
             );
         }
     }
+}
+
+/// The multithreaded hinted feed's stepped close: a slice smaller than the
+/// tail leaves output pending across e_end calls. The frame must stay the
+/// covering slice's frame and roundtrip.
+#[test]
+fn mt_hinted_stream_small_slices_keep_the_frame() {
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let input: Vec<u8> = (0..3 * 1024 * 1024u32)
+        .map(|i| {
+            if i % 5 == 0 {
+                (rand() & 0xff) as u8
+            } else {
+                (i % 97) as u8
+            }
+        })
+        .collect();
+    let reference =
+        stream_compress_hinted_workers(&input, 1, 4, 128 * 1024, compress_bound(input.len()));
+    for out_size in [977, 65_536, 131_072] {
+        let frame = stream_compress_hinted_workers(&input, 1, 4, 128 * 1024, out_size);
+        assert_eq!(
+            frame, reference,
+            "out {out_size}: the delivery geometry moved the MT frame bytes"
+        );
+    }
+    let mut plain = vec![0u8; input.len()];
+    assert_eq!(decompress(&mut plain, &reference), input.len());
+    assert_eq!(plain, input);
 }
 
 #[test]

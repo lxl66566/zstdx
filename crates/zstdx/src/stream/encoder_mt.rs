@@ -2780,13 +2780,30 @@ impl MtEncoderCore {
         if !self.finishing {
             self.finish_begin()?;
         }
-        // The write side drains to completion inside one call: its caller
-        // has no delivery loop to hand control back to (the read path's
-        // step form is what overlaps delivery with the drain).
+        // Blocking close for callers without a delivery loop: the raw
+        // encoder's finish and the non-stepped paths drain the whole tail
+        // before returning.
         while !self.finished {
             self.finish_step(false)?;
         }
         Ok(())
+    }
+
+    /// One finish slice, handing assembled output back for delivery
+    /// between slices when `handoff` is set: the write encoder's finish
+    /// loop and the FFI end-directive delivery loop step on it so the
+    /// tail's assembled output is copied while the remaining tail jobs
+    /// still run. Only the Growing grid stages its finish tail at EOF
+    /// (`build_bounds`' re-slice); the fixed and capture grids post as
+    /// their bytes complete and keep the blocking close.
+    pub(crate) fn finish_slice(&mut self, handoff: bool) -> crate::Result<()> {
+        if self.finished {
+            return Ok(());
+        }
+        if !self.finishing {
+            self.finish_begin()?;
+        }
+        self.finish_step(handoff && matches!(self.grid, JobGrid::Growing))
     }
 
     /// The finish's entry slice, run once at EOF or at an explicit finish:

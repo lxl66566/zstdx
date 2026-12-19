@@ -194,6 +194,29 @@ pub(in crate::encoding) fn extend_match_gap(win: &[u8], i: usize, j: usize, cap:
     extend_match_lim(win, i, j, cap.min(win.len() - i))
 }
 
+/// [`extend_match`] for a caller that already verified the first 8 bytes
+/// equal (the dfast long and upgrade probes): the compare starts at the
+/// unknown tail, and the known prefix is added back.
+#[inline(always)]
+pub(in crate::encoding) fn extend_match_after8(win: &[u8], i: usize, j: usize) -> usize {
+    8 + extend_match(win, i + 8, j + 8)
+}
+
+/// [`extend_match_gap`] for a caller that already verified the first 8
+/// bytes equal; `cap` covers the full match including the prefix.
+#[inline(always)]
+pub(in crate::encoding) fn extend_match_gap_after8(
+    win: &[u8],
+    i: usize,
+    j: usize,
+    cap: usize,
+) -> usize {
+    if cap <= 8 {
+        return cap;
+    }
+    8 + extend_match_gap(win, i + 8, j + 8, cap - 8)
+}
+
 #[inline(always)]
 fn extend_match_lim(win: &[u8], i: usize, j: usize, limit: usize) -> usize {
     #[cfg(target_arch = "x86_64")]

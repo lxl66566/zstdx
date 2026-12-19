@@ -248,6 +248,90 @@ pub(super) fn row_match_mask<const ROW_LOG: u32>(row: *const u32, tag: u8) -> u6
     m
 }
 
+/// Whether this CPU takes the AVX-512 row collection (under the runtime tier
+/// clamp). Resolved once per block.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline]
+fn row_avx512_ok() -> bool {
+    use crate::common::simd::{self, SimdTier};
+    simd::allows(SimdTier::Avx512)
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("bmi2")
+        && std::is_x86_feature_detected!("popcnt")
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "std")))]
+#[inline]
+fn row_avx512_ok() -> bool {
+    false
+}
+
+/// Collect the row's in-window tag matches (age order, capped at `attempts`)
+/// into `cands` with one AVX-512 tag/distance pass, lane compress and a window
+/// line prefetch per lane. Exact for the packed u32 entry layout, including
+/// the zero sentinel and the `tag == 0` searches.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx512f,bmi2,popcnt")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn row_collect_avx512(
+    row: *const u32,
+    win_p: *const u8,
+    cands: *mut MaybeUninit<u32>,
+    tag: u32,
+    pos32m1: u32,
+    idxm1: u32,
+    reach: u32,
+    head: u32,
+    attempts: usize,
+) -> usize {
+    use core::arch::x86_64::*;
+    // SAFETY: the row spans 16 u32 slots and the caller checked the feature.
+    unsafe {
+        let e = _mm512_loadu_si512(row.cast());
+        let tags = _mm512_srli_epi32(e, 24);
+        let tmask = _mm512_cmpeq_epi32_mask(tags, _mm512_set1_epi32(tag as i32));
+        let dist = _mm512_and_si512(
+            _mm512_sub_epi32(_mm512_set1_epi32(pos32m1 as i32), e),
+            _mm512_set1_epi32(POS24_MASK as i32),
+        );
+        let rmask = _mm512_cmp_epu32_mask(dist, _mm512_set1_epi32(reach as i32), _MM_CMPINT_LT);
+        let nzmask = _mm512_cmpneq_epi32_mask(e, _mm512_setzero_si512());
+        let raw: u16 = tmask & rmask & nzmask;
+        let mut vmask = raw.rotate_right(head & 15);
+        if attempts < 16 {
+            let src = (1u32 << attempts) - 1;
+            vmask = _pdep_u32(src, vmask as u32) as u16;
+        }
+        let hidx = _mm512_and_si512(
+            _mm512_add_epi32(
+                _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                _mm512_set1_epi32(head as i32),
+            ),
+            _mm512_set1_epi32(15),
+        );
+        let cand = _mm512_sub_epi32(_mm512_set1_epi32(idxm1 as i32), dist);
+        let cand_age = _mm512_permutexvar_epi32(hidx, cand);
+        let packed = _mm512_maskz_compress_epi32(vmask, cand_age);
+        _mm512_storeu_si512(cands.cast(), packed);
+        macro_rules! pf4 {
+            ($ch:expr) => {{
+                let c0 = _mm_cvtsi128_si32($ch) as u32 as usize;
+                let c1 = _mm_extract_epi32::<1>($ch) as u32 as usize;
+                let c2 = _mm_extract_epi32::<2>($ch) as u32 as usize;
+                let c3 = _mm_extract_epi32::<3>($ch) as u32 as usize;
+                prefetch_l1(win_p.add(c0));
+                prefetch_l1(win_p.add(c1));
+                prefetch_l1(win_p.add(c2));
+                prefetch_l1(win_p.add(c3));
+            }};
+        }
+        pf4!(_mm512_castsi512_si128(packed));
+        pf4!(_mm512_extracti32x4_epi32::<1>(packed));
+        pf4!(_mm512_extracti32x4_epi32::<2>(packed));
+        pf4!(_mm512_extracti32x4_epi32::<3>(packed));
+        (vmask as u32).count_ones() as usize
+    }
+}
 /// Row search from the scan position's full hash, returning the longest
 /// match's (length, candidate window index) — `(0, usize::MAX)` when
 /// nothing matched. The tag mask filters the row's entries first; the
@@ -479,6 +563,114 @@ fn row_search_cap<
                         probe_base = win_p.add(probe);
                         probe_word = crate::bit_io::load_le32(probe_base.add(idx));
                     }
+                }
+            }
+        }
+    }
+    (best_len, best_cand)
+}
+
+/// [`row_search`] for the stock `ROW_LOG` 4 profiles that take the AVX-512
+/// collect on capable CPUs. The phase-2 verify mirrors `row_search_cap`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_search_avx<const ROW_LOG: u32, const RAMPED: bool, const LDM: bool>(
+    win: &[u8],
+    t: RowHandle,
+    pos: WinPos,
+    hash: u32,
+    block_end: u64,
+    attempts: usize,
+    max_window: u64,
+    ramp: RampGate,
+) -> (usize, usize) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if ROW_LOG == 4 && !LDM {
+        return row_search_cap4_avx::<RAMPED>(
+            win, t, pos, hash, block_end, attempts, max_window, ramp,
+        );
+    }
+    row_search::<ROW_LOG, RAMPED, LDM>(win, t, pos, hash, block_end, attempts, max_window, ramp)
+}
+
+/// AVX-512 collect + the stock phase-2 verify for a `ROW_LOG` 4 row search.
+/// Kept separate from `row_search_cap` so the scalar profile bodies keep their
+/// compiled shape.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn row_search_cap4_avx<const RAMPED: bool>(
+    win: &[u8],
+    t: RowHandle,
+    pos: WinPos,
+    hash: u32,
+    block_end: u64,
+    attempts: usize,
+    max_window: u64,
+    ramp: RampGate,
+) -> (usize, usize) {
+    let idx = pos.idx();
+    let pos_abs = pos.abs();
+    let win_base = pos.base();
+    #[cfg(feature = "scan_census")]
+    census::add(census::Ev::RowSearches, 1);
+    let row = t.row_base::<4>(hash);
+    let tag = (hash & ROW_TAG_MASK) as u8;
+    let head = t.head(hash) as usize & 15;
+    let reach = (pos_abs - win_base).min(max_window) as u32;
+    let pos32m1 = (idx as u32).wrapping_add(win_base as u32);
+    let idxm1 = (idx as u32).wrapping_sub(1);
+    let mut cands = [const { MaybeUninit::<u32>::uninit() }; 16];
+    // SAFETY: the runtime feature check covers avx512f/bmi2/popcnt, the row
+    // holds 16 u32 entries and the buffer carries 16 slots.
+    let n = unsafe {
+        row_collect_avx512(
+            row.cast_const(),
+            win.as_ptr(),
+            cands.as_mut_ptr(),
+            u32::from(tag),
+            pos32m1,
+            idxm1,
+            reach,
+            head as u32,
+            attempts.min(16),
+        )
+    };
+    #[cfg(feature = "scan_census")]
+    census::add(census::Ev::RowCands, n as u64);
+    let mut best_len = 0usize;
+    let mut best_cand = usize::MAX;
+    // SAFETY: the collect wrote `n <= 16` initialized slots into `cands`.
+    let filled = unsafe { core::slice::from_raw_parts(cands.as_ptr().cast::<u32>(), n) };
+    let win_p = win.as_ptr();
+    // SAFETY: `idx` is the scan position inside the window.
+    let mut probe_word = unsafe { crate::bit_io::load_le32(win_p.add(idx)) };
+    let mut probe_base = win_p;
+    for &cand in filled {
+        let cand = cand as usize;
+        // SAFETY: `probe_base.add(cand)` is the probe's own candidate word,
+        // inside the window by the carried-probe argument.
+        let hit = !(RAMPED && ramp.blocks(pos_abs, win_base + cand as u64))
+            && unsafe { crate::bit_io::load_le32(probe_base.add(cand)) } == probe_word;
+        if hit {
+            #[cfg(feature = "scan_census")]
+            census::add(census::Ev::RowGates, 1);
+            let ml = extend_match(win, idx, cand);
+            if ml > best_len {
+                #[cfg(feature = "scan_census")]
+                census::add(census::Ev::RowImproves, 1);
+                best_len = ml;
+                best_cand = cand;
+                if pos_abs + ml as u64 >= block_end {
+                    break;
+                }
+                let probe = ml - 3;
+                // SAFETY: without the break above, `idx + ml` stays short of
+                // the block end, so `idx + probe + 4` and `cand + probe + 4`
+                // stay inside the window.
+                unsafe {
+                    probe_base = win_p.add(probe);
+                    probe_word = crate::bit_io::load_le32(probe_base.add(idx));
                 }
             }
         }
@@ -843,48 +1035,99 @@ impl MatchGeneratorDriver {
             };
             match profile {
                 row_profile::L5 => self
-                    .start_matching_row_impl::<19, { row_profile::L5 }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<19, { row_profile::L5 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
                 row_profile::L6 => self
-                    .start_matching_row_impl::<19, { row_profile::L6 }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<19, { row_profile::L6 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
-                row_profile::L7 => self
-                    .start_matching_row_impl::<20, { row_profile::L7 }, ROW_LOG, RAMPED, LDM>(
-                        literals, seqs,
-                    ),
-                row_profile::L8 => self
-                    .start_matching_row_impl::<20, { row_profile::L8 }, ROW_LOG, RAMPED, LDM>(
-                        literals, seqs,
-                    ),
-                row_profile::L9 => self
-                    .start_matching_row_impl::<21, { row_profile::L9 }, ROW_LOG, RAMPED, LDM>(
-                        literals, seqs,
-                    ),
+                row_profile::L7 => {
+                    if !LDM && row_avx512_ok() {
+                        self.start_matching_row_impl::<
+                            20,
+                            { row_profile::L7 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            true,
+                        >(literals, seqs);
+                    } else {
+                        self.start_matching_row_impl::<
+                            20,
+                            { row_profile::L7 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            false,
+                        >(literals, seqs);
+                    }
+                }
+                row_profile::L8 => {
+                    if !LDM && row_avx512_ok() {
+                        self.start_matching_row_impl::<
+                            20,
+                            { row_profile::L8 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            true,
+                        >(literals, seqs);
+                    } else {
+                        self.start_matching_row_impl::<
+                            20,
+                            { row_profile::L8 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            false,
+                        >(literals, seqs);
+                    }
+                }
+                row_profile::L9 => {
+                    if !LDM && row_avx512_ok() {
+                        self.start_matching_row_impl::<
+                            21,
+                            { row_profile::L9 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            true,
+                        >(literals, seqs);
+                    } else {
+                        self.start_matching_row_impl::<
+                            21,
+                            { row_profile::L9 },
+                            ROW_LOG,
+                            RAMPED,
+                            LDM,
+                            false,
+                        >(literals, seqs);
+                    }
+                }
                 row_profile::L9_LIGHT => self
-                    .start_matching_row_impl::<21, { row_profile::L9_LIGHT }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<21, { row_profile::L9_LIGHT }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
                 row_profile::L10 => self
-                    .start_matching_row_impl::<21, { row_profile::L10 }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<21, { row_profile::L10 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
                 row_profile::L11 => self
-                    .start_matching_row_impl::<21, { row_profile::L11 }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<21, { row_profile::L11 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
                 row_profile::L12 => self
-                    .start_matching_row_impl::<22, { row_profile::L12 }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<22, { row_profile::L12 }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
                 _ => self
-                    .start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM>(
+                    .start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM, false>(
                         literals, seqs,
                     ),
             }
         } else {
-            self.start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM>(
+            self.start_matching_row_impl::<0, { row_profile::RUNTIME }, ROW_LOG, RAMPED, LDM, false>(
                 literals, seqs,
             );
         }
@@ -902,6 +1145,7 @@ impl MatchGeneratorDriver {
         const ROW_LOG: u32,
         const RAMPED: bool,
         const LDM: bool,
+        const AVX_ROW: bool,
     >(
         &mut self,
         literals: &mut Vec<u8>,
@@ -1062,16 +1306,29 @@ impl MatchGeneratorDriver {
             // chain loop's chain_search discipline: an outlined search pays its
             // calling convention per position, and the closure form was
             // outlined by LLVM).
-            let (mut best_len, mut best_cand) = row_search::<ROW_LOG, RAMPED, LDM>(
-                win,
-                tables,
-                WinPos::new(win_base, pos),
-                h,
-                end,
-                attempts,
-                max_window,
-                ramp,
-            );
+            let (mut best_len, mut best_cand) = if AVX_ROW {
+                row_search_avx::<ROW_LOG, RAMPED, LDM>(
+                    win,
+                    tables,
+                    WinPos::new(win_base, pos),
+                    h,
+                    end,
+                    attempts,
+                    max_window,
+                    ramp,
+                )
+            } else {
+                row_search::<ROW_LOG, RAMPED, LDM>(
+                    win,
+                    tables,
+                    WinPos::new(win_base, pos),
+                    h,
+                    end,
+                    attempts,
+                    max_window,
+                    ramp,
+                )
+            };
             // Gap bound (C's per-gap compressor call counts to the gap
             // end): a row candidate's forward run stops at the split —
             // the wholesale emission owns the bytes from there.
@@ -1294,16 +1551,29 @@ impl MatchGeneratorDriver {
                         }
                         // Row search at the stepped position, on the piped
                         // hash above.
-                        let (mut len2, cand2) = row_search::<ROW_LOG, RAMPED, LDM>(
-                            win,
-                            tables,
-                            WinPos::new(win_base, p2),
-                            hash2,
-                            end,
-                            attempts,
-                            max_window,
-                            ramp,
-                        );
+                        let (mut len2, cand2) = if AVX_ROW {
+                            row_search_avx::<ROW_LOG, RAMPED, LDM>(
+                                win,
+                                tables,
+                                WinPos::new(win_base, p2),
+                                hash2,
+                                end,
+                                attempts,
+                                max_window,
+                                ramp,
+                            )
+                        } else {
+                            row_search::<ROW_LOG, RAMPED, LDM>(
+                                win,
+                                tables,
+                                WinPos::new(win_base, p2),
+                                hash2,
+                                end,
+                                attempts,
+                                max_window,
+                                ramp,
+                            )
+                        };
                         if $ldm {
                             len2 = len2.min((end - p2) as usize);
                         }

@@ -430,7 +430,7 @@ The peak's actual terms are the working set: the accumulate live extent, the ret
 
 The stepped form is `stream::write::Encoder` draining between `finish_step` slices, the shape the read path already runs (R95); the ratio column is throughput, so the stepped arm reads 3.8 to 5.0 percent ahead, and the same cell read 2.3 percent behind in an earlier mirror session — the box does not resolve this class, which is why the decision below does not rest on it. The tail release `MADV_DONTNEED`s the accumulate pages above the live extent at `finish_begin`, where no append can reach them; it pays only on the in-place recycle arm (an earlier session read 818.6 to 745.3 at l1 w16) because a swap-built generation's resident already tracks its extent.
 
-Neither landed. The peak is the fast schedule's working set: the buffer runs to the cap on every lap, the retired generation's resident part is exactly its readers' frozen spans, and the out queue is the tail jobs' own buffers in post order, so both forms only delete pages that the next stream on the thread re-faults (the tail release directly spends `BUF_POOL`'s warm extent, the first-touch bimodality the pool exists to remove) or that move the drain under the workers' parse (the stepped form, this host's constrained resource — see [negative](../negative/mt-stream.md)). R95's blocking write-path drain stands; the forms above are the priced reopening.
+Neither landed. The peak is the fast schedule's working set: the buffer runs to the cap on every lap, the retired generation's resident part is exactly its readers' frozen spans, and the out queue is the tail jobs' own buffers in post order, so both forms only delete pages that the next stream on the thread re-faults (the tail release directly spends `BUF_POOL`'s warm extent, the first-touch bimodality the pool exists to remove) or that move the drain under the workers' parse (the stepped form, this host's constrained resource — see [negative](../negative/mt-stream.md)). R156 lane R later landed the stepped write finish drain for the Growing grid's write and FFI close (see [the write feed's stepped finish drain](#the-write-feeds-stepped-finish-drain-on-the-growing-grid-r156-lane-r)); the fixed and capture grids keep the blocking close, and the tail release stays unlanded.
 
 ### Fastest's residue re-attributed
 
@@ -2223,3 +2223,80 @@ The unarmed `text` and `json` w8 controls read 0.9987 and 1.0126 in the cross-bi
 **Bytes.** The carried state at a job start is the frame-continuous fill at that start for every cadence and every covering snapshot boundary, so the publish form does not move the frame toward the ST parse. The field write cells read 72,756,630 B at w16 (+19,253 B) and 72,570,390 B at w8 (+28,403 B) against 72,737,377 and 72,541,987 B base, both farther from the 72,119,855 B ST frame. The open read row cells read 72,138,064 B at w16 (+79,704) and 71,884,171 B at w8 (-164,554), the same deltas as R154-J's worker-ticket walk. All three cadences read 72,756,630 B on the field cell. The carrier roundtripped every measured cell and the level-9 w4 stream dump (28 frames) diffed empty against base.
 
 **Verdict.** Refused. The recycled pool with latest-only retention and the NT copy kernel closes the publish term and clears the w16 write-feed and open-stream cells by 7.7 to 12.1 percent, and w8 write-feed by 4.4 percent. The byte axis fails on the field write cells and the w8 open-stream cell reads 0.9923 median, so no code lands. The reopening conditions are in [negative MT](../negative/mt-stream.md#the-field-shape-ldm-carrier-refused-on-the-bytes-and-the-w8-open-stream-wall-r156-lane-q).
+
+## The write feed's stepped finish drain on the Growing grid (R156 lane R)
+
+Recorded 2026-12-18 (R156 lane R). Base `7e221500`. Binaries, raw logs and the WIP patch are under `/root/programs/fork/zstdx-targets/r156-r/` (`zstdx-bench-base`, `zstdx-bench-cand`, `zstdx-bench-jt-base`, `zstdx-bench-jt-cand`, `ab-final.log`, `r156r-wip.patch`). The FFI write-feed light-row cells on `bench/big/dll400.raw` (419,430,400 B, fingerprint `8a69a56fa017a9d5`) spent their wall on the calling thread: the feed copies 400.0 MiB in 128 KiB chunks, the scheduler's tail posts at EOF, and the encoded frame was delivered only after the core had waited out every tail job.
+
+**Current main.** `matrix --mode enc-feed --file bench/big/dll400.raw --level 1,3,9 --workers 8,16 --parallel 1` on the base binary reads dll400 l1 w8 1474 MiB/s (x2.301 against libzstd's 3064), l1 w16 1512 (x1.888), l3 w8 1751 (x1.248), l3 w16 1379 (x1.774), l9 w8 256 (x1.689) and l9 w16 288 (x1.763) on this shared-host window; the R141 field table's 1121/1831/1141/2159/232/272 are another window, and the zstd side stays at 3020-3065 MiB/s across both. The split below is stable across windows.
+
+**Decomposition.** `jobdecomp bench/big/dll400.raw --level fastest,fast --workers 8,16 --modes stream-mt --hint --iters 2` on base, milliseconds (two iterations, shared host):
+
+| cell | jobs | job sum | wall | chunk copy (400 MiB) | recycle | finish | drain gap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| l1 w8 | 72 | 963-984 | 288-361 | 60-215 | 9 MiB, 12-95 | 47-48 | 84-87 |
+| l1 w16 | 128 | 1041-1082 | 286-289 | 55-112 | 17 MiB, 64-114 | 29 | 80-90 |
+| l3 w8 | 64 | 1186-1224 | 308-320 | 142-178 | 18 MiB, 4-53 | 68 | 56-58 |
+| l3 w16 | 64 | 1307-1389 | 267-306 | 143-167 | 34 MiB, 13-35 | 47-52 | 56-58 |
+
+The geometry is the Growing grid's: l1 w8 cuts 8 x 1, 2, 4, 8, 16 MiB plus 32 x 4.75 MiB tail jobs, l1 w16 16 x 1, 2, 4, 8 MiB plus 64 x 2.5 MiB, l3 w8 8 x 2, 4, 8, 16 MiB plus 32 x 5 MiB, and l3 w16 16 x 2, 4, 8 MiB plus 16 x 11 MiB. The drain gap is `wall - wloop write - finish span`, the bytes `stream::write::Encoder::do_finish` copies into the caller's writer after `MtEncoderCore::finish` returns; it tracks the frame size (l1 195.87/196.14 MB against l3 120.27/120.33 MB, 2.2-2.3 GB/s with fresh Vec pages). The write loop's own chunk copy and the finish wait end before that drain, and the finish tail jobs are posted at EOF by `build_bounds`' Growing re-slice, so the drain sits after the last tail job instead of overlapping it.
+
+**Mechanism.** `MtEncoderCore::finish_slice` steps one finish slice with the existing output-handoff gate (`finish_step(true)`). `stream::write::Encoder::do_finish` loops `finish_slice(true)` and drains the writer between slices, so each assembled prefix of the tail reaches the caller while later tail jobs run; `zstdx-ffi`'s `ZSTD_compressStream2` e_end loop steps `raw::Encoder::finish_slice` and calls `split_output` between slices, resuming when the caller's output slice fills, and `raw::Encoder::finish_slice` exposes the same step. The handoff applies to `JobGrid::Growing` only: the fixed and capture grids keep the blocking close, priced in [negative MT](../negative/mt-stream.md#the-stepped-finish-drain-on-the-fixed-and-capture-grids-refused-r156-lane-r). The delivery order is the existing post-order queue, so every frame is byte-identical.
+
+**Wall.** Locked position-balanced interleaved cross-binary A/B under `/tmp/myflock.lock` exclusive mode, base against candidate, six pairs per cell with the first arm alternating, `jobdecomp --hint --iters 3` (`--iters 2` for l9), median of each invocation's timed iteration walls; ratio = base / candidate, above 1 means the candidate is faster:
+
+| cell | pairs | base ms | cand ms | pair median | mean | range |
+|---|---:|---:|---:|---:|---:|---|
+| dll400 l1 w8 | 6 | 419.99 | 333.19 | 1.2446 | 1.2219 | 0.9799..1.3689 |
+| dll400 l3 w8 | 6 | 372.99 | 314.06 | 1.1852 | 1.1836 | 1.0688..1.2705 |
+| dll400 l1 w16 | 6 | 300.98 | 269.18 | 1.1444 | 1.1061 | 0.9225..1.2911 |
+| dll400 l3 w16 | 6 | 320.13 | 273.54 | 1.1249 | 1.1381 | 1.0345..1.2846 |
+| dll400 l9 w8 control | 6 | 1566.39 | 1528.59 | 1.0243 | 1.0213 | 1.0022..1.0335 |
+| dll400 l9 w16 control | 6 | 1360.56 | 1370.78 | 0.9827 | 0.9864 | 0.9724..1.0106 |
+| json fastest w8 control | 6 | 10.11 | 8.54 | 1.1888 | 1.1963 | 1.0333..1.3614 |
+| json fast w8 control | 6 | 13.75 | 13.24 | 1.0305 | 1.0251 | 0.9756..1.0821 |
+| text fastest w8 control | 6 | 15.89 | 14.04 | 1.1948 | 1.1910 | 1.0712..1.3072 |
+| text fast w8 control | 6 | 16.31 | 15.96 | 1.0226 | 1.0130 | 0.9397..1.0757 |
+| dll32 fastest w8 control | 6 | 20.82 | 20.27 | 1.0043 | 1.0150 | 0.9859..1.0545 |
+| dll32 fast w8 control | 6 | 23.91 | 24.06 | 1.0244 | 1.0187 | 0.9549..1.0834 |
+| dll32 fastest w16 control | 6 | 25.74 | 24.54 | 1.0641 | 1.0504 | 0.7593..1.3335 |
+| dll32 fast w16 control | 6 | 24.92 | 26.12 | 0.9535 | 0.9877 | 0.9163..1.1337 |
+
+The l1/l3 field cells clear the 2 percent bar on every median, from +12.5 to +24.5 percent, and the l3/l1 pair ranges hold despite the host's per-pair spread. The l9 control is worker-bound and reads 1.0243 at w8 (6/6 pairs positive) and 0.9827 at w16 in this session, inside the 2 percent bar; an earlier six-pair session read l9 w16 1.0145 (mean 1.0227, 5/6 positive). The 32 MiB corpus controls on the same Growing grid read +18.9 percent (json fastest), +19.5 (text fastest), +3.1 (json fast) and +2.3 (text fast); same-binary latch pairs on `r156-r` read json 1.0550/1.0135 and text 1.1388/1.0102 (fastest/fast). The dll32 hint runs the capture grid, which keeps the blocking close: its six-pair final session is noisy at 20-26 ms (fast w16 0.9535), and a focused 12-pair rerun reads dll32 w16 fastest 1.0751 median (mean 1.1172, 8/12 positive) and fast 0.9907 (mean 0.9772, 5/12), inside the cell's placement spread.
+
+**Gates.** The 98-frame bulk `dump --all-levels` (14 levels x 7 shapes) and the 392-frame `dump --stream --all-levels --workers 4` (14 levels x 7 shapes x 4 modes) diff empty against the base binary, both emitted per level in short shared windows. The 120-cell `ratio --no-ref --parallel 4 --mt-workers 4` sweep is diff-empty cell for cell. `mtcheck --workers 2,8` reads ALL OK over `bench/corpus` and `bench/big`. The `zstdx` suites pass: debug 701 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 25 doctests (1 ignored), release 695 lib + the recorded `encoding::ldm::tests::the_fill_registration_spans_the_scan` scheduler flake (passing alone under `-- --test-threads=1`) + 2 + 14 + 25 doctests, no-default-features 359 lib + 2 + 23 doctests, paranoid 701 lib + 2 + 14 + 25 doctests. The `zstdx-ffi` suite runs 59 + 11 tests in debug and release and includes the new `mt_hinted_stream_small_slices_keep_the_frame`, which pins the multithreaded hinted frame against the covering slice across 977 B, 64 KiB and 128 KiB output slices; `cargo fmt --all -- --check` is clean and clippy exits 0.
+
+**Residue.** The field write feed's remaining caller terms are the 400 MiB input chunk copy (55-60 ms quiet), the rest of the delivery copy after the tail wait (the l1 w8 finish wait is 47 ms against 85 ms of delivery), and the worker parse; the delivery overlap recovers the smaller of the tail wait and the copy. The l9 field cell stays worker-bound and its +1 to +2 percent move is inside the bar. The wrap, reserve and prefill terms keep their recorded state; the fixed and capture grids keep the blocking close.
+
+## R156 lane V: the landed stepped finish memory effect and the remaining peak forms
+
+Recorded 2026-12-18 (R156 lane V). Base after lane R's landing `d95b5201` on `bench/big/dll400.raw` (419,430,400 B, fingerprint `8a69a56fa017a9d5`). Binaries, probe latches and logs are under `/root/programs/fork/zstdx-targets/r156-v/` (`zstdx-bench-base` built at `9e9830ec`, `zstdx-bench-main`, `zstdx-bench-main-latch`, `main-memat.txt`, `ledger-l1w16.txt`, `ledger-l3w16.txt`, `ledger-l1w8.txt`, `ledger-l3w8.txt`, `qcap-sweep.txt`).
+
+**Landed step effect on `memat`.** Two runs per cell on the unstepped base against two runs on the landed tree, output discarded, `--iters 1`. The stepped finish drain removes the finish queue from the peak, so the light w8 cells fall 77 to 98 MiB at l1 and 41 to 89 at l3 (the pre-step w8 cells are bimodal between the in-place and retired arms). The w16 cells fall 17 MiB at l1 and 6 to 9 at l3 because the mid-stream instant becomes the peak: the full 256 MiB buffer, the tiny first wrap buffer parked as spare (17 MiB at l1, 34 at l3), the previous epoch's published outputs (60.3 MiB at l1, 36.5 at l3) and the table set. l9 stays inside the shared-host spread.
+
+| cell | pre-step `9e9830ec` | stepped `d95b5201` | delta |
+|---|---:|---:|---:|
+| l1 w16 | 763.3-763.6 | 746.4-746.8 | -17 |
+| l3 w16 | 765.7-771.2 | 762.5-762.6 | -6 to -9 |
+| l1 w8 | 829.6-850.8 | 752.4-752.9 | -77 to -98 |
+| l3 w8 | 765.3-813.3 | 724.1-729.9 | -41 to -89 |
+| l9 w16 | 1426.1-1467.9 | 1374.7-1390.7 | window spread |
+| l9 w8 | 1140.2-1148.1 | 1130.3-1143.5 | flat |
+
+All cells emit the same frame sizes in every arm: l1 w16 196,140,353 B, l1 w8 195,866,804 B, l3 w16 120,330,316 B, l3 w8 120,272,216 B, l9 w16 72,737,377 B and l9 w8 72,541,987 B.
+
+**Remaining forms at w16 on the landed tree.** Same-binary latch arms on `zstdx-bench-main-latch`, two runs per arm, process peak MiB. `off` is the landed stepped tree.
+
+| arm | l1 w16 | l3 w16 | delta against off |
+|---|---:|---:|---|
+| off | 744.8-745.9 | 759.8-762.5 | - |
+| assemble-on-write (`ZSTDX_ASSEMBLE_WRITE`) | 728.7-732.1 | 761.6-764.3 | l1 -15, l3 flat |
+| reserve at first post (`ZSTDX_RESERVE_FIRST_POST`) | 763.5-764.0 | 728.0-730.5 | l1 +18, l3 -32 |
+| finish-tail release (`ZSTDX_FINISH_RELEASE`) | 746.0-746.2 | 750.0 | l1 flat, l3 -11 |
+| assemble + reserve | 718.0-748.0 | 729.1-729.5 | l1 bimodal, l3 -32 |
+| assemble + release | 727.9-728.2 | 713.7-718.5 | l1 -18, l3 -45 |
+| reserve + release | 746.8-747.0 | 751.1-752.1 | l1 flat, l3 -10 |
+
+The strongest combination is assemble-on-write plus finish-tail release at l3 w16, 762.5 to 713.7-718.5 MiB (-44 to -49 MiB, -5.8 to -6.4 percent). l1 w16 tops out at 728 MiB for assemble plus release (-2.5 percent), with the reserve combinations bimodal at 718 to 748 MiB. No arm reaches the 10 percent w16 target. Both of the strongest components already carry wall refusals: assemble-on-write moves output delivery under the workers' parse (R152 measured -2.4 to -7.7 percent on the field cells), and the tail release spends the buffer pool's warm extent that the next stream on the thread re-faults (R133 and R152). The `memat` peak therefore stays on the schedule's mid-stream working set, and no source lands from this lane.
+
+**Cap sweep and first-reserve decomposition.** The small first wrap (17 MiB at l1 w16, 34 at l3 w16) exists because an open fast-row hinted stream outside the capture band never calls `reserve_decided`; the first `make_space` wraps at the initial 16/32 MiB epoch plus strip and reaps the retired buffer into the spare. Calling `reserve_decided` at the first post removes that spare but moves the full-buffer point from base-offset 271 to 256 at l1 w16, which flips that cell to a swap arm (763.5-764.0 against 745) while cutting l3 w16 to 728-730.5. A physical accumulate cap sweep on a same-binary `ZSTDX_BUF_CAP_MIB` latch (160, 176, 184, 192, 208, 224, 240, 256) reads l1 w16 925.0, 837.5, 837.5, 837.7, 837.4, 837.8, 836.0, 762.9 MiB and l3 w16 948.4, 947.9, 820.9, 821.5, 820.9, 796.3, 748.5, 763.8 MiB: every smaller cap raises the l1 peak through the extra retired generation and the l3 peak stays at or above the stock value until the 240 MiB point, which leaves l1 at 836.0. The job-size ceiling that sets the frame bytes stays at `BUF_CAP_MAX`, so the sweep is byte-identical on these cells and still buys nothing.

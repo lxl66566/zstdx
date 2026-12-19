@@ -46,6 +46,17 @@ fn select_candidate_ptr(idx: u32, ip: u32, win: *const u8, dummy_ptr: *const u8)
     }
 }
 
+/// Whether a resolved table index is a live candidate for the probe at
+/// window index `ip`: strictly below `ip` and no farther back than
+/// `max_window`. The wrapping u64 distance rejects the empty sentinel,
+/// previous-cycle entries and entries at or past `ip` in one compare, and
+/// `idx + max` cannot wrap for an admitted index (`ip + max_window < 2^32`).
+#[inline(always)]
+pub(super) fn candidate_in_window(idx: u32, ip: usize, max_window: u64) -> bool {
+    let dist = (ip as u64).wrapping_sub(idx as u64);
+    dist.wrapping_sub(1) < max_window
+}
+
 /// Candidate word load kept behind the address select: the asm load cannot
 /// be sunk or reordered under the branch, so the probe keeps one branch on
 /// the byte compare.
@@ -69,6 +80,30 @@ unsafe fn load_candidate_u64(p: *const u8) -> u64 {
     {
         // SAFETY: see the call site contract.
         unsafe { crate::bit_io::load_le64(p) }
+    }
+}
+
+/// [`load_candidate_u64`]'s 4-byte twin, for the short probe.
+#[inline(always)]
+unsafe fn load_candidate_u32(p: *const u8) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut v: u32;
+        // SAFETY: see the call site contract; the asm reads 4 bytes at `p`.
+        unsafe {
+            core::arch::asm!(
+                "movl ({p}), {v:e}",
+                p = in(reg) p,
+                v = out(reg) v,
+                options(nostack, att_syntax),
+            );
+        }
+        v
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: see the call site contract.
+        unsafe { crate::bit_io::load_le32(p) }
     }
 }
 
@@ -423,8 +458,7 @@ impl MatchGeneratorDriver {
                     // in the window, and `DFAST_DUMMY` otherwise.
                     let word = unsafe { load_candidate_u64(cand_ptr) };
                     if word == v0 {
-                        if idx < ip_idx as u32
-                            && idx.wrapping_add(max_window_u32) >= ip_idx as u32
+                        if candidate_in_window(idx, ip_idx, max_window)
                             && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + idx as u64)
                         {
                             let cand = idx as usize;
@@ -432,9 +466,9 @@ impl MatchGeneratorDriver {
                             let mut c = cand;
                             // Gap bound folded into the extend, as above.
                             let mut ml = if $ldm {
-                                extend_match_gap(win, ip_idx, cand, seg_end - ip_idx)
+                                extend_match_gap_after8(win, ip_idx, cand, seg_end - ip_idx)
                             } else {
-                                extend_match(win, ip_idx, cand)
+                                extend_match_after8(win, ip_idx, cand)
                             };
                             let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
                             // Backward catch-up into the pending literals; the
@@ -486,10 +520,18 @@ impl MatchGeneratorDriver {
                     } else {
                         entry_s0.wrapping_sub(lo)
                     };
-                    if idx < ip_idx as u32
-                        && idx.wrapping_add(max_window_u32) >= ip_idx as u32
-                        && read4(win, idx as usize) == v0 as u32
-                    {
+                    let cand_ptr = select_candidate_ptr(
+                        idx,
+                        ip_idx as u32,
+                        win.as_ptr(),
+                        DFAST_DUMMY.as_ptr(),
+                    );
+                    // SAFETY: `select_candidate_ptr` picks `win + idx` only
+                    // for `idx < ip_idx <= limit_idx`, so the 4-byte word lies
+                    // in the window, and `DFAST_DUMMY` otherwise.
+                    let word = unsafe { load_candidate_u32(cand_ptr) };
+                    if word == v0 as u32 {
+                        if candidate_in_window(idx, ip_idx, max_window) {
                         let cand = idx as usize;
                         let mut start = ip_idx;
                         let mut c = cand;
@@ -514,9 +556,9 @@ impl MatchGeneratorDriver {
                             // Gap bound folded into the extend for the
                             // upgrade candidate (its match starts at ip1).
                             let l1len = if $ldm {
-                                extend_match_gap(win, ip1_idx, c1, seg_end - ip1_idx)
+                                extend_match_gap_after8(win, ip1_idx, c1, seg_end - ip1_idx)
                             } else {
-                                extend_match(win, ip1_idx, c1)
+                                extend_match_after8(win, ip1_idx, c1)
                             };
                             if l1len > ml {
                                 start = ip1_idx;
@@ -557,6 +599,7 @@ impl MatchGeneratorDriver {
                             anchor_idx = ip_idx;
                             continue $outer;
                         }
+                    }
                     }
                 }
 

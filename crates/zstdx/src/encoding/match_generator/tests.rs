@@ -2565,6 +2565,126 @@ fn extend_match_asm_matches_portable() {
     }
 }
 
+/// The dfast probe admission (`candidate_in_window`) folds the strict
+/// `idx < ip && idx + max_window >= ip` bounds into one wrapping u64
+/// distance compare. It must agree with the strict form on every live
+/// index, the ip boundary and the wrapped sentinel/previous-cycle values
+/// while `ip + max_window` stays inside u32 (the scan's debug assert).
+#[test]
+fn candidate_window_matches_strict_bounds() {
+    use super::parse_dfast::candidate_in_window;
+    let strict = |idx: u32, ip: u32, max_window: u64| {
+        let w = max_window as u32;
+        idx < ip && idx.wrapping_add(w) >= ip
+    };
+    let windows = [1u64, 2, 21, 1 << 8, 1 << 16, 1 << 21, (1 << 26) - 1];
+    let ips = [1u32, 2, 3, 9, 255, 1024, 1 << 16, 1 << 20, (1 << 31) - 1];
+    for &max_window in &windows {
+        for &ip in &ips {
+            assert!((ip as u64) + max_window < (1 << 32));
+            let mut idxs = alloc::vec![
+                0,
+                1,
+                ip.saturating_sub(1),
+                ip,
+                ip.wrapping_add(1),
+                u32::MAX,
+                u32::MAX - 1,
+                0u32.wrapping_sub(ip),
+                0u32.wrapping_sub(ip + 1),
+            ];
+            for back in [max_window as u32, max_window as u32 + 1] {
+                idxs.push(ip.wrapping_sub(back));
+            }
+            for idx in idxs {
+                assert_eq!(
+                    candidate_in_window(idx, ip as usize, max_window),
+                    strict(idx, ip, max_window),
+                    "idx {idx} ip {ip} max_window {max_window}"
+                );
+            }
+            // The empty sentinel (`entry == 0` at `lo = win_base + 1`)
+            // resolves past `ip` and must stay rejected.
+            let sentinel_idx = 0u32.wrapping_sub(1);
+            assert!(!candidate_in_window(sentinel_idx, ip as usize, max_window));
+            // A live entry exactly one window back is admitted and one
+            // byte farther is not.
+            if (ip as u64) > max_window {
+                let edge = ip - max_window as u32;
+                assert!(candidate_in_window(edge, ip as usize, max_window));
+                assert!(!candidate_in_window(edge - 1, ip as usize, max_window));
+            }
+        }
+    }
+}
+
+/// [`extend_match_after8`] and [`extend_match_gap_after8`] start the
+/// compare after a known-equal 8-byte prefix; the full `extend_match`
+/// forms are the semantic reference over planted run lengths, the window
+/// tail and every cap regime.
+#[test]
+fn extend_match_after8_matches_full_lcp() {
+    use super::hash::{
+        extend_match, extend_match_after8, extend_match_gap, extend_match_gap_after8,
+    };
+    let mut s = 0x243f_6a88_85a3_08d3u64;
+    let mut rand = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut win: Vec<u8> = (0..16 * 1024).map(|_| (rand() & 0xff) as u8).collect();
+    let check = |win: &[u8], i: usize, j: usize| {
+        let full = extend_match(win, i, j);
+        assert!(full >= 8, "planted prefix at ({i}, {j})");
+        assert_eq!(extend_match_after8(win, i, j), full, "after8({i}, {j})");
+        for cap in [
+            0,
+            1,
+            4,
+            7,
+            8,
+            9,
+            16,
+            full.saturating_sub(1),
+            full,
+            full + 1,
+            win.len() - i + 8,
+        ] {
+            assert_eq!(
+                extend_match_gap(win, i, j, cap),
+                full.min(cap),
+                "gap({i}, {j}, cap {cap})"
+            );
+            assert_eq!(
+                extend_match_gap_after8(win, i, j, cap),
+                full.min(cap),
+                "gap_after8({i}, {j}, cap {cap})"
+            );
+        }
+    };
+    for len in [
+        8usize, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 47, 63, 80, 129,
+    ] {
+        let i = 4096usize;
+        let j = 512usize;
+        win.copy_within(i..i + len, j);
+        if j + len < win.len() {
+            win[j + len] = win[i + len] ^ 0x55;
+        }
+        check(&win, i, j);
+    }
+    // Window-tail cases: the known prefix reaches the end of the window.
+    for tail in [8usize, 9, 16, 24, 33] {
+        let end = win.len();
+        let i = end - tail;
+        let j = 128usize;
+        win.copy_within(i..end, j);
+        check(&win, i, j);
+    }
+}
+
 /// `back_extend_len` resolves a short run from one word and continues
 /// word-at-a-time past it; the byte loop is the semantic reference. The
 /// cases cover a planted mismatch at every offset of the first eight u64
@@ -4400,4 +4520,131 @@ fn shared_row_strip_gate_abort_poison_and_no_demand_paths() {
         assert!(g.published.is_empty());
     }
     assert!(!super::await_shared_strip_demand(&share, &poison));
+}
+
+/// The AVX-512 row collect must return the same candidate result as the
+/// scalar collection across tag 0, sentinel slots, head positions, attempt
+/// caps, reach rejects and the 16 MiB position wrap.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[test]
+fn avx512_row_collect_matches_scalar() {
+    use alloc::vec;
+
+    use super::{
+        RampGate, WinPos,
+        parse_row::{RowHandle, row_entry, row_search, row_search_avx},
+    };
+    let mut win = vec![0u8; 8192];
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    for chunk in win.chunks_mut(16) {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        let bytes = s.to_le_bytes();
+        for (i, b) in chunk.iter_mut().enumerate() {
+            *b = bytes[i % 8] ^ (i as u8).wrapping_mul(37);
+        }
+    }
+    // Plant repeat twins at every candidate position for the search at 4096.
+    let tail: Vec<u8> = win[4096..4224].to_vec();
+    for off in [0usize, 1, 7, 64, 511, 1024, 2048, 4090] {
+        win[off..off + 64].copy_from_slice(&tail[..64]);
+    }
+    let base = 0x00ff_ff00u64;
+    let pos_abs = base + 4096;
+    let rows = 8usize;
+    let mut table = vec![0u32; rows << 4];
+    let mut heads = vec![0u8; rows];
+    for head in [0u8, 1, 7, 15] {
+        for attempts in [1usize, 8, 15, 16] {
+            for max_window in [0x200000u64, 0x1000000] {
+                for &tag in &[0u32, 0x5a] {
+                    table.fill(0);
+                    heads.fill(0);
+                    let hash = (1u32 << 8) | tag;
+                    let row = ((hash >> 8) << 4) as usize;
+                    let slots = [
+                        row_entry(hash, base + 64),
+                        0,
+                        row_entry(hash, base + 2048),
+                        row_entry(hash, base + 4090),
+                        row_entry(hash, base + 7),
+                        row_entry(hash, 0x00ff_ffff),
+                        row_entry(hash, base + 1024),
+                        row_entry(hash, base + 511),
+                        row_entry(hash, base + 4095),
+                        row_entry(hash, base + 1),
+                        row_entry(hash, base + 4096),
+                        row_entry(hash, 0x0100_0000),
+                        row_entry(hash, base + 2047),
+                        row_entry(hash, base),
+                        row_entry(hash, base + 4093),
+                        row_entry(hash, base + 1023),
+                    ];
+                    table[row..row + 16].copy_from_slice(&slots);
+                    for (r, h) in heads.iter_mut().enumerate() {
+                        *h = head.wrapping_add(r as u8 * 3);
+                    }
+                    let handle = RowHandle::at(table.as_mut_ptr(), heads.as_mut_ptr(), rows);
+                    let pos = WinPos::new(base, pos_abs);
+                    let scalar = row_search::<4, false, false>(
+                        &win,
+                        handle,
+                        pos,
+                        hash,
+                        pos_abs + 300,
+                        attempts,
+                        max_window,
+                        RampGate::OFF,
+                    );
+                    let avx = row_search_avx::<4, false, false>(
+                        &win,
+                        handle,
+                        pos,
+                        hash,
+                        pos_abs + 300,
+                        attempts,
+                        max_window,
+                        RampGate::OFF,
+                    );
+                    assert_eq!(avx, scalar, "head={head} attempts={attempts} tag={tag}");
+                }
+            }
+        }
+    }
+    // Also check one rotated-head sweep with the row at index 0.
+    for head in 0..16u8 {
+        table.fill(0);
+        heads.fill(0);
+        let hash = 0x00abu32 | (2u32 << 8);
+        let row = ((hash >> 8) << 4) as usize;
+        for slot in 0..16 {
+            let cand_abs = base + 3000 + slot as u64 * 13;
+            table[row + slot] = row_entry(hash, cand_abs);
+        }
+        heads[2] = head;
+        let handle = RowHandle::at(table.as_mut_ptr(), heads.as_mut_ptr(), rows);
+        let pos = WinPos::new(base, pos_abs);
+        let scalar = row_search::<4, false, false>(
+            &win,
+            handle,
+            pos,
+            hash,
+            pos_abs + 600,
+            15,
+            0x1000000,
+            RampGate::OFF,
+        );
+        let avx = row_search_avx::<4, false, false>(
+            &win,
+            handle,
+            pos,
+            hash,
+            pos_abs + 600,
+            15,
+            0x1000000,
+            RampGate::OFF,
+        );
+        assert_eq!(avx, scalar, "rotated head={head}");
+    }
 }

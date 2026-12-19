@@ -880,3 +880,41 @@ The stage-first arithmetic is already above the baseline wall. Staging the frame
 Error and checksum semantics stay a serial floor. The probe's release/acquire watermarks and repcode-cut resolution kept output byte-exact on every measured cell, and a production form could pre-validate resolved offsets in the repcode walk and fall back to the serial executor over the staged segments for the exact error order. The frame xxh64 absorb cannot split across out-of-order pieces; the ordered 1.6 ms absorb stays a serial floor on this placement. The probe compiles under `cfg(test)` and touches no production path, so the serial, SIMD and single-thread controls are unchanged by construction; any landed executor in its own compilation unit still faces the R151 placement question, where an `mt.rs` extension cost the single-thread `skewed.zst9` control 8.25 percent.
 
 Verdict: refused, no code lands. Live per-byte and chunked publication reduces the crossing wait to the source range, and the measured execute gain on `skewed.zst19` stays inside the 0.2 to 0.4 ms memory-bandwidth margin while the measured spinning, publication-store and startup costs exceed it on `text.zst19` and lose the stage-A overlap on both frames. The probe patch, binary and logs stay under `/root/programs/fork/zstdx-targets/r156-n/`; the architecture facts are in [decoding](../perf/decoding.md). Reopening needs an encoder-side deep-offset guarantee at decoder cuts, or a waiting piece that hands its worker to stage A without spinning or parking (work-stealing across piece waits) together with a copy path that approaches the one-core literal streaming ceiling on `skewed.zst19`; the target cells also require `text.zst19` to clear the same 2 percent wall bar with the single-thread controls inside 2 percent, which the dense startup prefix measured above denies to the per-crossing wait form.
+
+### The block-granular stage A to B handoff reopen (R156 lane X)
+
+Recorded 2026-12-18 (R156 lane X). The lane reopened the R151 handoff along its recorded condition: keep the whole-segment execute shape, keep producer writes off the consumer's staging lines, and move `skewed.zst9` mt8 to at most 16.5 ms with the single-thread control inside 2 percent. Two forms were built on base `d95b5201` in a new `decoding/mt_handoff.rs` module declared last in `decoding/mod.rs`, with a `LeaseJob::Handoff` pool lease and visibility-only edits in `mt.rs`. Stage A stages one scanned block at a time into its own pooled staging buffer with the same literal, sequence and error handling as `decode_segment`, and publishes the owned block to its segment's feed through a release ready counter and a mutex-protected queue. Producer writes land only in unpublished buffers. Stage B consumes the blocks of each segment in order, carries the repcode history and checksum absorb per segment, and waits the segment's staging out before returning an error, so a staging error keeps precedence over a target or execute error in the same segment. The fixed-target `decode_all_mt` single-frame serial path routes here; the growing-target entry, the frame lanes and the piece executor keep their existing paths.
+
+The `cfg(test)` block-handoff probe first priced the current tree. `skewed.zst9` carries 256 blocks; at mt8 the 15-segment plan has a 16-block segment 0, a 48-block restart-snapped segment 5 and 13 further segments. The probe staged the plan in 28.95 ms of serial CPU and 7.67 ms of parallel wall: segment 0's blocks completed one every 0.10 to 0.16 ms with the last at 2.38 ms, the 48-block segment 5 ended at 7.50 ms, and warm whole-segment execute summed 13.40 ms with 1.59 ms absorb. An ideal in-loop handoff simulation with zero synchronization cost saved 0.85 to 1.1 ms of wall over the whole-segment schedule. The candidate's first form called the existing `execute_blocks` per block; the second added `execute_fed_segment` to the carrier with the compressed block loop shape and its per-block wait between blocks, which removed the per-block re-entry cost and recovered the `dll100` controls. The measured form is the second one.
+
+The locked position-balanced interleaved A/B ran six alternating pairs per side at a 200 ms cell budget, `flock -x /tmp/myflock.lock`, `files --threads 4,8,16` over `skewed.zst9`, `skewed.zst19`, `json.zst3`, `text.zst3` and `dll100.zst3`, medians in MiB/s. The base and candidate columns are the six-run medians and the paired median is the per-round candidate/base ratio:
+
+<!-- prettier-ignore -->
+| cell | base | candidate | delta | paired median |
+|---|---:|---:|---:|---:|
+| skewed.zst9 st | 942 | 959 | +1.80% | 1.016 |
+| skewed.zst9 mt4 | 1405 | 1847 | +31.46% | 1.284 |
+| skewed.zst9 mt8 | 1691 | 1884 | +11.38% | 1.084 |
+| skewed.zst9 mt16 | 1627 | 1834 | +12.69% | 1.134 |
+| skewed.zst19 st | 4404 | 4397 | -0.16% | 0.997 |
+| skewed.zst19 mt4 | 6992 | 7727 | +10.51% | 1.109 |
+| skewed.zst19 mt8 | 7038 | 7457 | +5.95% | 1.050 |
+| skewed.zst19 mt16 | 6786 | 6867 | +1.20% | 1.003 |
+| json.zst3 st | 2085 | 2048 | -1.80% | 0.968 |
+| json.zst3 mt4 | 3066 | 3420 | +11.54% | 1.119 |
+| json.zst3 mt8 | 3316 | 3430 | +3.44% | 1.035 |
+| json.zst3 mt16 | 3338 | 3392 | +1.59% | 1.025 |
+| text.zst3 st | 1974 | 1981 | +0.38% | 1.003 |
+| text.zst3 mt4 | 2510 | 3110 | +23.93% | 1.181 |
+| text.zst3 mt8 | 3036 | 3124 | +2.90% | 1.024 |
+| text.zst3 mt16 | 3072 | 2782 | -9.43% | 0.915 |
+| dll100.zst3 st | 1872 | 1870 | -0.11% | 0.998 |
+| dll100.zst3 mt4 | 2900 | 2938 | +1.31% | 1.010 |
+| dll100.zst3 mt8 | 3088 | 3002 | -2.79% | 0.962 |
+| dll100.zst3 mt16 | 3154 | 3071 | -2.63% | 0.967 |
+
+The candidate's `skewed.zst9` mt8 median reads 16.99 ms, its mt4 17.33 ms and its mt16 17.45 ms, against the 16.5 ms target. A core-pinned 0-7 session read candidate mt8 at 1938 to 1963 MiB/s against base 1857 to 1874, with a repeat pinned session at 1860 to 1900, so the machine's placement band brackets the target and the unpinned required A/B misses it. The single-thread controls stay inside 2 percent on all five frames. The controls also locate the residue: the handoff gains on the shapes whose first-segment staging gates the consumer, and pays its per-block feed cost where staging was already cheap, with `text.zst3` mt16 at -9.43 percent and `dll100.zst3` mt8 and mt16 at -2.79 and -2.63 percent.
+
+The candidate is byte-exact: every measured `files` cell compares its output with the raw counterpart at workers 4, 8 and 16, `mtcheck bench/corpus` and `mtcheck bench/big` read ALL OK, and `parity --cases 1000 --mt 2,4,8,16` reports 0 hard divergences with 15 oneshot-asymmetry and 14 block-cap cases.
+
+Verdict: refused, no code lands. The separate-buffer feed and the placement-neutral carrier are correct and move the target cells, and the candidate stops at the execute-plus-absorb floor. Its pinned no-verify mt8 wall reads 2092 to 2134 MiB/s, 15.0 to 15.3 ms, and the checksummed arm adds 1.6 to 1.9 ms of serial absorb, so the 16.5 ms target sits at the no-wait floor before any feed overhead. The per-block feed cost also fails the 2 percent control bar on `text.zst3` mt16 and `dll100.zst3` mt8 and mt16. The patch, binaries and logs stay under `/root/programs/fork/zstdx-targets/r156-x/` (`r156x-block-handoff.patch`, `zstdx-bench-base`, `zstdx-bench-cand`, `ab-cand3-6p.log`, `ab-cand3-pin07-*.log`, `parity-1000-cand3.log`, `mtcheck-*.log`, `probe*.log`). Reopening needs a handoff that delivers staged blocks into the existing whole-segment executor without per-block buffer hand-off and re-entry cost on staging-cheap shapes, plus a smaller first-segment cut or faster first-segment staging to remove the 2.4 ms segment-0 gate, and a checksum placement that hides or shrinks the 1.6 to 1.9 ms serial absorb.

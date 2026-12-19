@@ -106,6 +106,19 @@ Where the spill did run, it also moved the frame bytes. The old `e_end` arm clos
 
 The light rows' peak is attributed on Linux, measured 2026-11-30 on the R131 worktree and re-measured 2026-12-08 on the R133 worktree (32 cores, 13 GB RAM, THP=madvise) with `zstdx-bench memat`: the field caller shape with the output discarded, so the process peak holds the payload plus the encoder. `memat --file bench/big/dll400.raw --level N --workers 16` on 400 MiB reads 837.5 MiB at l1, 885.3 at l3 and 1289.0 at l9 against libzstd's 65.6, 221.9 and 541.3 MiB on the same payload and worker count through `zstd -T16 -N -c` into `/dev/null`. The same ordering holds through the CLI (`zstdx -T16 -N -c`, 616.4 / 631.2 / 943.9 against 65.6 / 221.9 / 541.3): the deficit is a resident-set one on Linux, not a commit-charge artifact of the field platform, and it is level-shaped rather than flat. The host's between-session spread is about 5 percent and the l1/l3 cells are bimodal: the second recycle runs in place when the in-flight batch has drained and retires a generation otherwise, reading 800-820 MiB on the in-place arm against 837-885 on the retired arm at the same level; the table below is the retired mode at w16, which is the higher one.
 
+R156 lane R landed the Growing-grid stepped finish drain on main, and R156 lane V re-measured the same `memat` cell on `d95b5201` against the unstepped `9e9830ec` base over two runs per cell with `--iters 1`, payload held by the harness. The landing moves the give-away out queue off the finish peak and pays on the light w8 cells, while the w16 cells move little because the mid-stream working set takes over the peak:
+
+| cell | pre-step `9e9830ec` MiB | stepped `d95b5201` MiB | delta MiB |
+|---|---:|---:|---:|
+| l1 w16 | 763.3-763.6 | 746.4-746.8 | -17 |
+| l3 w16 | 765.7-771.2 | 762.5-762.6 | -6 to -9 |
+| l1 w8 | 829.6-850.8 | 752.4-752.9 | -77 to -98 |
+| l3 w8 | 765.3-813.3 | 724.1-729.9 | -41 to -89 |
+| l9 w16 | 1426.1-1467.9 | 1374.7-1390.7 | window spread |
+| l9 w8 | 1140.2-1148.1 | 1130.3-1143.5 | flat |
+
+The stepped ledger on the landed tree reads the finish drain's queue at 1.3 MiB at `finish_begin` and at most 14.5 MiB across the finish slices at l1 w16 (1.2 MiB at `finish_end`) against 73.7 MiB at the old blocking finish end. The residual w16 peak is the mid-stream instant at the full buffer: 256 MiB of touched buffer pages (the live extent is 161.0 MiB at l1 and 178.0 MiB at l3), the 17 or 34 MiB small first buffer parked as spare, the previous epoch's 60.3 or 36.5 MiB of published job outputs still sitting in job slots, and the 2.1 or 14.7 MiB table set. The remaining byte-preserving forms are priced in [mt-stream](../perf/mt-stream.md#r156-lane-v-the-landed-step-s-memory-effect-and-the-remaining-peak-forms) and [negative mt-stream](../negative/mt-stream.md#the-light-rows-post-step-peak-forms-refused-r156-lane-v).
+
 The per-component ledger comes from a temporary `eprintln` at the presence of `ZSTDX_MEM_LEDGER`, sampling the core's extents at each reserve, post, wrap, reap and finish step next to `VmHWM`. At the peak:
 
 | component | l1 w16 | l3 w16 | l1 w8 |
