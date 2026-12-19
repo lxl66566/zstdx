@@ -4425,9 +4425,10 @@ mod mt_dict {
     /// write chunking, and stays fixed across encoders (the pooled
     /// states must not carry another frame's candidates). The unpledged
     /// twin keeps the growing grid's stock bytes whatever the switch
-    /// says (the R89 map's exclusion), a single-job pledge never arms,
-    /// and the armed frame beats the stock per-job model on the far
-    /// fixture.
+    /// says (the open arm's content key is the dense-long binary class,
+    /// which the far-repeat fixture does not take), a single-job pledge
+    /// never arms, and the armed frame beats the stock per-job model on
+    /// the far fixture.
     #[test]
     fn opt_serial_ldm_feed_pledged_stream_matches_bulk() {
         const MIB: usize = 1024 * 1024;
@@ -4478,12 +4479,11 @@ mod mt_dict {
             stream(Level::Opt, 4, MIB),
             "frame determinism across encoders"
         );
-        // The stock per-job model is the reference the stream arm must
-        // beat, and the unpledged twin never arms: its bytes are the
-        // growing grid's stock ones with the switch on or off.
-        encoding::set_ldm_feed_for_tests(false);
-        let stock = stream(Level::Opt, 4, MIB);
-        let open = {
+        // The stock per-job model is the reference the pledged stream arm
+        // must beat; the unpledged twin does not take the dense-long key on
+        // this far-repeat fixture, so its bytes stay stock with the switch
+        // on or off.
+        let open_frame = || {
             let mut sink = Vec::new();
             let mut enc = write::Encoder::with_options(
                 &mut sink,
@@ -4496,6 +4496,9 @@ mod mt_dict {
             enc.finish().unwrap();
             sink
         };
+        encoding::set_ldm_feed_for_tests(false);
+        let stock = stream(Level::Opt, 4, MIB);
+        let open = open_frame();
         encoding::set_ldm_feed_for_tests(true);
         let armed = stream(Level::Opt, 4, MIB);
         assert_ne!(stock, armed, "the stream arm must move the armed cells");
@@ -4505,22 +4508,10 @@ mod mt_dict {
             armed.len(),
             stock.len()
         );
-        let open_armed = {
-            let mut sink = Vec::new();
-            let mut enc = write::Encoder::with_options(
-                &mut sink,
-                EncoderOptions::new(Level::Opt).workers(4).checksum(true),
-            )
-            .unwrap();
-            for piece in data.chunks(MIB) {
-                enc.write_all(piece).unwrap();
-            }
-            enc.finish().unwrap();
-            sink
-        };
         assert_eq!(
-            open, open_armed,
-            "an unpledged stream keeps the per-job model"
+            open,
+            open_frame(),
+            "the open far-repeat frame keeps the per-job model"
         );
         // A pledge below one job never arms (job zero already runs the
         // frame-continuous LDM of a frame start): the bytes stay stock.
@@ -4674,15 +4665,20 @@ mod mt_dict {
         let _mem = heavy_mem(HeavyMem::Mid);
         let _switch = encoding::mt::FEED_TEST_SWITCH.lock().unwrap();
         let data = &DEEP_BAND_FAR[..];
-        let options = || {
-            EncoderOptions::new(Level::Opt)
-                .workers(4)
-                .checksum(true)
-                .pledged_size(Some(data.len() as u64))
-        };
-        let (owned, reference) = owned_vs_read_frame(data, data.to_vec().into(), options);
-        assert_eq!(owned, reference, "opt feed: owned feed diverged");
-        let back = bulk::decompress(&owned, 0).unwrap();
-        assert_eq!(back, data, "owned opt feed roundtrip");
+        for pledged in [false, true] {
+            let options = || {
+                EncoderOptions::new(Level::Opt)
+                    .workers(4)
+                    .checksum(true)
+                    .pledged_size(pledged.then_some(data.len() as u64))
+            };
+            let (owned, reference) = owned_vs_read_frame(data, data.to_vec().into(), options);
+            assert_eq!(
+                owned, reference,
+                "opt feed pledged {pledged}: owned feed diverged"
+            );
+            let back = bulk::decompress(&owned, 0).unwrap();
+            assert_eq!(back, data, "owned opt feed roundtrip");
+        }
     }
 }

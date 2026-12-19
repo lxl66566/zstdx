@@ -1350,6 +1350,13 @@ impl MatchGeneratorDriver {
     /// the whole strip (the far class's server on armed frames). Ultra
     /// keeps the full domain — the density flagship's row, C's btultra2
     /// parity.
+    /// The frame-level [`Self::opt_tree_strip`] over the resolved shape and
+    /// fill verdict (the opt rows' pinned-grid key reads the same strip).
+    #[cfg(feature = "std")]
+    pub(crate) fn opt_tree_strip_for(level: Level, shape: InputShape, fill: OptStripFill) -> u64 {
+        Self::opt_tree_strip(&params_for(level, shape), fill)
+    }
+
     #[cfg(feature = "std")]
     fn opt_tree_strip(p: &LevelParams, fill: OptStripFill) -> u64 {
         let reach = p.chain_reach.unwrap_or(p.window) as u64;
@@ -1406,6 +1413,13 @@ impl MatchGeneratorDriver {
             params_for(level, InputShape::default()).strategy,
             Strategy::BtLazy(_)
         )
+    }
+
+    /// Whether the level runs an opt-family row (levels 16-19 and their
+    /// small-src swaps resolved through the frame's shape).
+    #[cfg(feature = "std")]
+    pub(crate) fn opt_row(level: Level, shape: InputShape) -> bool {
+        matches!(params_for(level, shape).strategy, Strategy::Opt(_))
     }
 
     /// The multithreaded job strip: the dense matchers' search domain.
@@ -6395,10 +6409,23 @@ impl MatchGeneratorDriver {
             // The serial feed: candidates were generated frame-continuously
             // ahead of every job (the beyond-reach filter ran at
             // publication), so this block's set is the published span's
-            // slice by split position.
+            // slice by split position. The publication chunk bounds a
+            // span's length at a global block lattice; a job's own block
+            // end can sit earlier (a start off that lattice), so clip the
+            // stored span at this block's end exactly as a same-block
+            // generation would.
             let lo = feed.partition_point(|s| s.split < self.pos);
             let hi = feed.partition_point(|s| s.split < self.block_end);
-            self.ldm_seqs.extend_from_slice(&feed[lo..hi]);
+            for s in &feed[lo..hi] {
+                let end = (s.split + s.len as u64).min(self.block_end);
+                if end > s.split {
+                    self.ldm_seqs.push(LdmSeq {
+                        split: s.split,
+                        offset: s.offset,
+                        len: (end - s.split) as u32,
+                    });
+                }
+            }
             return;
         }
         // The gated run below comes first: a latched-off generator still
@@ -6649,7 +6676,9 @@ use params::params_for_level;
 #[cfg(feature = "std")]
 pub(crate) use params::row_light_head_band;
 #[cfg(feature = "std")]
-pub(crate) use params::{BALANCED_ROW_REACH, bt_domain_class_frame, bt_domain_needs_body};
+pub(crate) use params::{
+    BALANCED_ROW_REACH, bt_domain_class_frame, bt_domain_needs_body, bt_domain_sparse_wide,
+};
 pub(crate) use params::{
     BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore, BtDomain, LDM_FULL_WINDOW,
     LDM_MIDSIZE_WINDOW, LDM_SYMS_MIN, LdmArming, OptStripFill, ROW_ATTEMPTS_HEAD_SPAN,

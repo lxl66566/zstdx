@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt, stream, wall]
 created_at: 2026-12-11T16:44:04.651228847Z
-updated_at: 2026-12-17T14:04:00.702380559Z
+updated_at: 2026-12-17T17:01:03.554534008Z
 ---
 State: target. The DLL payloads lose their lead on the streaming MT schedule while the same rows stay ahead single-threaded:
 
@@ -41,3 +41,5 @@ R155 lane D (2026-12-17): the open best-row scheduler residue is closed. Open bt
 ## R155 lane A state (2026-12-17)
 
 Fastest-row dll stream cell gained without a schedule change: `windowed_ldm_adopted` skips the per-job O(window) seed scan on the armed open capture (the shared LDM prefix walk already indexes the far class). Locked A/B: dll100 fastest stream-mt8 +5.35% (1326 to 1401 MiB/s, range 1.048..1.058; matrix x medians 1.478 to 1.418), w4 +4.02%, dll400 w8 +7.55%, dll32 w8 +2.13%, dll100 l3 w8 +4.07%; bytes +0.0016% dll100, +0.00065% dll400, +0.0072% dll32; corpus bulk/stream dump ladders diff empty. The remaining fastest-row capture residue is the gate replay (~1.15 ms/job; skipping it breaks far-only fixtures) plus the R141/R151 lattice reopen. Record in docs/src/dev/perf/mt-stream.md.
+
+R155 lane G (2026-12-17): the open opt/ultra stream cells moved on both axes. Content-keyed open grid pin on the sparse-wide tiled class: `text.ultra` w8 +19.4% median, w16 +53.5%, w4 +4.0%; `text.opt` w8 +5.0%, w16 +15.3%, w4 +0.1%; `text.l16` w8 +16.3%, `text.l18` w8 +28.6%, bytes denser. Open dense-binary serial LDM feed: `dll32.opt` w8 +10.7% at -15.50% bytes, `dll32.ultra` w8 +4.3%/-15.60% and w4 +7.8%/-3.66%; `dll100.opt` w8 +5.0% at -13.46%, w4 +4.5%; `dll100.ultra` w8 flat at -13.73% bytes, w4 +2.0% at -13.68%. The R138 open-frame byte gap on dll is closed on these cells (open dll100 ultra 19,296,191 -> 16,646,292 B). Remaining dll ultra w8 wall is the body compare volume (`r146-dll100-best-body-wall`) and the open feed's near-band gap (`r155-g-open-opt-feed-near-guard`). Record: docs/src/dev/perf/mt-stream.md `## The open opt rows' pinned tiled grid and dense-binary feed (R155 lane G)`.

@@ -154,16 +154,16 @@ use crate::{
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
             MatchGeneratorDriver, OptStripFill, PREFILL_STRIDE, PoisonSlot, SPF_MIN_PREFIX,
             SPF_SEG, SharedRowStripGate, SharedStripEntry, SharedStripPublish, bt_domain_class,
-            bt_domain_class_frame, bt_domain_needs_body, far_repeat_dominant,
-            fast_row_screen_pending, ldm_head_parses, publish_row_strip_snapshot,
-            publish_row_strip_snapshot_move,
+            bt_domain_class_frame, bt_domain_needs_body, bt_domain_sparse_wide,
+            far_repeat_dominant, fast_row_screen_pending, ldm_head_parses,
+            publish_row_strip_snapshot, publish_row_strip_snapshot_move,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
             capture_band, capture_job_size, deep_ldm_band, donate_keep_span, fast_capture_schedule,
             head_predicts_keep, job_size_for, job_size_for_level, job_size_for_level_pin,
-            opt_ldm_feed_band, plain_job_balanced_store, prepare_job_state, put_shared_row_spare,
-            run_job_with, take_shared_row_spare, windowed_plan_constants,
+            opt_ldm_feed_band, opt_pinned_job_size, plain_job_balanced_store, prepare_job_state,
+            put_shared_row_spare, run_job_with, take_shared_row_spare, windowed_plan_constants,
         },
         reach_probe::{self, ProbeFeedback, ReachChoice},
     },
@@ -172,6 +172,12 @@ use crate::{
 /// Job boundary schedule. Every variant cuts jobs on absolute stream
 /// offsets alone, so without a flush the frame bytes never depend on how
 /// the input was written.
+impl JobGrid {
+    fn is_fixed(&self) -> bool {
+        matches!(self, JobGrid::Fixed(_))
+    }
+}
+
 enum JobGrid {
     /// Pledged stream: one fixed job size from the shared bulk formula over
     /// the pledge, so an exactly-pledged stream is byte-identical to the
@@ -265,9 +271,10 @@ enum DeepLdm {
 }
 
 /// The opt family's serial-LDM feed schedule state (see
-/// `mt::opt_ldm_feed_band` and [`MtEncoderCore::resolve_opt_feed`]):
-/// pledged only — the open frame's growing grid keeps the per-job model,
-/// its tail re-slice keyed on the worker count (the R89 map's stance).
+/// `mt::opt_ldm_feed_band` and [`MtEncoderCore::resolve_opt_feed`]): the
+/// pledged fixed-grid arm resolves at the first post, and the open growing
+/// arm stages the frame head to the grid's strip plus one byte so the
+/// multi-job bar is known and the verdict lands before any post.
 enum OptFeed {
     /// The resolution has not run yet: the first post resolves it.
     Pending,
@@ -1672,6 +1679,10 @@ pub(crate) struct MtEncoderCore {
     /// the level's whole window on an open-ended one (see
     /// `MatchGeneratorDriver::stream_overlap_for`).
     overlap: usize,
+    /// The open Growing grid's job-geometry strip: the constructor overlap
+    /// (or the resolved domain strip), kept apart from `overlap`'s history
+    /// window so a mid-stream window widening cannot re-cut the epochs.
+    grid_overlap: usize,
     /// The jobs' LDM arming context: flipped to [`LdmArming::JobPrefix`]
     /// when a pledged keep-class frame's verdict re-grids it onto the bulk
     /// mid-size capture (see [`Self::resolve_probe`]), or to
@@ -1755,6 +1766,8 @@ pub(crate) struct MtEncoderCore {
     /// The opt rows' strip tree-fill bound (see [`OptStripFill`]): resolved
     /// with [`Self::bt_domain`] and handed to every job alike.
     opt_fill: Option<OptStripFill>,
+    /// Whether the open opt rows' pinned-grid resolve is still pending.
+    opt_grid_pending: bool,
     /// The frame's balanced-row storage verdict (see [`FrameBalStore`]),
     /// resolved by the first job preparation from the frame's head bytes
     /// the buffer holds then and handed to every job, so no job resolves
@@ -2043,6 +2056,50 @@ impl MtEncoderCore {
         self.bal_store.head()
     }
 
+    /// Pin the open opt rows' Growing grid at two tree-fill strips per job
+    /// on the sparse-wide, content-twin-dense head class (the tiled-prose
+    /// population): that class's parse is crossing-dominated, so the
+    /// worker-keyed finish-tail re-slice (sub-strip bodies, one full strip
+    /// tree crossing each) costs far more wall than it buys parallelism,
+    /// and the pinned lattice matches the bulk grid's strip floor. The key
+    /// reuses the btlazy pin's sparse-wide/twin verdict pair (see
+    /// `bt_domain_sparse_wide` and `far_screen::far_twin_density`); the
+    /// dense-long head class and every other shape keep the stock grid.
+    /// Resolved once before any post over the frame head, so the grid stays
+    /// a pure function of the input.
+    fn resolve_opt_grid(&mut self) {
+        if !self.opt_grid_pending {
+            return;
+        }
+        if self.pos < far_screen::SCREEN_SPAN as u64 {
+            return;
+        }
+        self.opt_grid_pending = false;
+        if self.grid.is_fixed() {
+            return;
+        }
+        if self.job_start != 0
+            || self.buf_base != 0
+            || self.dict.is_some()
+            || self.ldm_mode != crate::LdmMode::Auto
+            || !MatchGeneratorDriver::opt_row(self.level, self.shape)
+        {
+            return;
+        }
+        let input = self.input();
+        let span = input.len().min(far_screen::SCREEN_SPAN);
+        let dense_span = input.len().min(BT_DOMAIN_DENSE_SPAN);
+        if !bt_domain_sparse_wide(&input[..dense_span])
+            || !far_screen::far_twin_density(&input[..span])
+        {
+            return;
+        }
+        let tree_strip =
+            MatchGeneratorDriver::opt_tree_strip_for(self.level, self.shape, self.frame_opt_fill())
+                as usize;
+        self.grid = JobGrid::Fixed(opt_pinned_job_size(tree_strip));
+    }
+
     /// Re-derive the domain-keyed schedule at the class's resolution
     /// (see [`Self::bt_domain`]): the strip each job borrows and the
     /// pledged grid's job size both scale with the class's search domain
@@ -2069,6 +2126,7 @@ impl MtEncoderCore {
         let strip = MatchGeneratorDriver::stream_overlap_domain_for(self.level, self.shape, domain)
             as usize;
         self.overlap = strip;
+        self.grid_overlap = strip;
         let head = &self.input()[..self.input_len().min(far_screen::SCREEN_SPAN)];
         match self.grid {
             JobGrid::Fixed(_) => {
@@ -2329,6 +2387,7 @@ impl MtEncoderCore {
             job_start: 0,
             grid,
             overlap,
+            grid_overlap: overlap,
             job_ldm: LdmArming::Job,
             ldm_mode,
             // Dictionary frames screen too (R54): the verdict is a pure
@@ -2358,6 +2417,9 @@ impl MtEncoderCore {
             bt_domain: None,
             bt_body_wait: false,
             opt_fill: None,
+            opt_grid_pending: options.pledged_size.is_none()
+                && matches!(options.level.as_i32(), 16..=19)
+                && dict.is_none(),
             bal_store: FrameBalStore::Pending,
             dict,
             header_dict_id,
@@ -2638,6 +2700,15 @@ impl MtEncoderCore {
         }
         self.surface_poison();
         self.cancel_deep_staging();
+        if matches!(self.opt_feed, OptFeed::Pending) {
+            self.resolve_opt_feed();
+        }
+        if self.feed.is_some() {
+            if let Some(feed) = &mut self.feed {
+                feed.set_frame_end(self.pos);
+            }
+            self.advance_feed(self.pos);
+        }
         if self.pos > self.job_start {
             // Post the tail before waiting: posting first lets workers
             // claim tail jobs the moment earlier ones free them, instead
@@ -3085,6 +3156,14 @@ impl MtEncoderCore {
             self.deep_ldm = DeepLdm::Off;
             self.post_ready();
         }
+        if matches!(self.opt_feed, OptFeed::Pending)
+            && self.pledged.is_none()
+            && self.opt_open_feed_subject()
+            && self.pos < self.opt_open_feed_stage()
+        {
+            self.opt_feed = OptFeed::Off;
+            self.post_ready();
+        }
     }
 
     /// Settle a pledged dictionary frame's mid-size capture engagement
@@ -3165,6 +3244,7 @@ impl MtEncoderCore {
         if choice == ReachChoice::Shrink {
             crate::encoding::mt::return_donation_state(keep.donation.state);
             self.overlap = reach_probe::SHRINK_REACH;
+            self.grid_overlap = self.grid_overlap.min(reach_probe::SHRINK_REACH);
             if let JobGrid::Fixed(_) = self.grid {
                 let n = self.pledged.expect("the gate saw a pledge");
                 self.grid = JobGrid::Fixed(job_size_for(n, self.workers, self.overlap));
@@ -3522,32 +3602,103 @@ impl MtEncoderCore {
         self.reserve_decided();
     }
 
+    fn opt_open_feed_stage(&self) -> u64 {
+        (self.grid_overlap as u64).max(MAX_BLOCK_SIZE as u64) + 1
+    }
+
+    fn opt_open_feed_subject(&self) -> bool {
+        self.pledged.is_none()
+            && self.dict.is_none()
+            && self.ldm_mode == crate::LdmMode::Auto
+            && matches!(self.level.as_i32(), 16..=19)
+            && MatchGeneratorDriver::opt_row(self.level, self.shape)
+            && matches!(self.fast_capture, FastCapture::Stock)
+            && matches!(self.grid, JobGrid::Growing | JobGrid::Fixed(_))
+            && !matches!(self.deep_ldm, DeepLdm::Engaged)
+    }
+
     /// Resolve the opt family's serial-LDM feed once per frame (see
     /// `mt::opt_ldm_feed_band`): the pledged twin of the bulk dispatch's
-    /// arming, resolved at the same first-post site the deep band uses,
-    /// so the head block the predicate screens is long since buffered
-    /// and the verdict is a pure function of the input. The bars mirror
-    /// the bulk side's — more than one job (a single job already runs
-    /// the frame-continuous LDM of a frame start) and no dictionary (its
-    /// job zero is the seed job) — plus the stream's own two: the fixed
-    /// grid the constructor cut is the bulk one, and the buffer feeds'
-    /// pledge must fit the accumulate buffer's cap, because their feed
-    /// window view is the buffer itself (a wrapping stream loses the
-    /// head the bulk gate keeps, and which span a wrap keeps is a
-    /// recycling-timing function). An owned source is resident for the
-    /// frame's lifetime by construction — no buffer, no recycle — so
-    /// the cap keys on the feed shape and not the pledge: a
+    /// arming resolves at the first post, and the open growing-grid arm
+    /// stages the frame head to one grid strip plus one byte (every
+    /// stream reaching that span has at least two jobs) before resolving
+    /// over the staged head, so both verdicts are pure functions of the
+    /// input. The bars mirror the bulk side's — more than one job (a
+    /// single job already runs the frame-continuous LDM of a frame start)
+    /// and no dictionary (its job zero is the seed job) — plus the
+    /// stream's own: for buffered pledged feeds the pledge plus slack must
+    /// fit the accumulate buffer's cap (the walk's span is the buffer, and
+    /// the decided reserve then holds the whole stream); the open arm's
+    /// content key admits only the dense-long binary head class (the
+    /// compare-volume `BtDomain::Dense` branch, not the sparse-wide tiled
+    /// prose class and not the Far repeat class, which keeps its per-job
+    /// LDM for the within-reach mass the feed's beyond-reach filter
+    /// drops), and its wrapped buffer carries the feed's full window
+    /// behind the published extent (`movable_lo`). An owned source is
+    /// resident for the frame's lifetime by construction — no buffer, no
+    /// recycle — so the cap keys on the feed shape and not the pledge: a
     /// resident-source frame past the cap arms the feed and walks the
-    /// owned view. The engagement widens `overlap` to the row window
-    /// (the R95 widened adoption) and the jobs' published spans replace
-    /// the per-job LDM restart, so the pledged stream keeps matching the
-    /// bulk frame byte for byte on the class.
+    /// owned view. The engagement widens `overlap` to the row window (the
+    /// R95 widened adoption) and the jobs' published spans replace the
+    /// per-job LDM restart, so the pledged stream keeps matching the bulk
+    /// frame byte for byte on the class and the open dense binary stream
+    /// closes the same far-class byte and parse gap. The grid geometry
+    /// keeps its own `grid_overlap`, so the window widening never re-cuts
+    /// the Growing epochs.
     fn resolve_opt_feed(&mut self) {
         if !matches!(self.opt_feed, OptFeed::Pending) {
             return;
         }
-        let Some(n) = self.pledged else {
+        if self.pledged.is_none() && !self.opt_open_feed_subject() {
             self.opt_feed = OptFeed::Off;
+            return;
+        }
+        if self.pledged.is_none() && self.pos < self.opt_open_feed_stage() {
+            return;
+        }
+        let Some(n) = self.pledged else {
+            if self.job_start != 0 || self.buf_base != 0 {
+                self.opt_feed = OptFeed::Off;
+                return;
+            }
+            if self.input_len() < MAX_BLOCK_SIZE as usize {
+                return;
+            }
+            if let JobGrid::Fixed(size) = self.grid
+                && self.pos <= size as u64
+            {
+                self.opt_feed = OptFeed::Off;
+                return;
+            }
+            // Length-free content key for the open arm: only the dense-long
+            // binary head class arms (the compare-volume `BtDomain::Dense`
+            // branch with `bt_domain_sparse_wide` false — dll-class heads).
+            // The sparse-wide tiled prose class takes the grid pin instead,
+            // and the Far repeat class keeps its per-job LDM, which serves
+            // the within-reach match mass the feed's beyond-reach filter
+            // drops.
+            let head = &self.input()[..self.input_len().min(BT_DOMAIN_DENSE_SPAN)];
+            if bt_domain_class(head) != BtDomain::Dense || bt_domain_sparse_wide(head) {
+                self.opt_feed = OptFeed::Off;
+                return;
+            }
+            let head = &self.input()[..self.input_len().min(MAX_BLOCK_SIZE as usize)];
+            let Some(window) =
+                opt_ldm_feed_band(self.level, self.shape, self.choice, head, self.ldm_mode)
+            else {
+                self.opt_feed = OptFeed::Off;
+                return;
+            };
+            let reach = MatchGeneratorDriver::strip_for_choice(
+                self.level,
+                self.shape,
+                self.choice,
+                BtDomain::Far,
+            );
+            self.feed = Some(SerialLdmFeed::new_open(window, reach));
+            self.overlap = window as usize;
+            self.opt_feed = OptFeed::Engaged;
+            self.reserve_decided();
             return;
         };
         // The whole stream must stay resident under the buffer feeds: the
@@ -3612,22 +3763,22 @@ impl MtEncoderCore {
         }
         #[cfg(feature = "job_trace")]
         let trace_feed = std::time::Instant::now();
-        debug_assert_eq!(self.buf_base, 0);
         // Disjoint field borrows: the state mutates while the input
         // only reads.
         let Self {
             feed,
             owned,
             buf,
+            buf_base: buf_base_ref,
             pos,
             ..
         } = self;
         let feed = feed.as_mut().expect("checked above");
-        let input = match owned {
-            Some(view) => Self::view_bytes(view),
-            None => buf,
+        let (input, buf_base) = match owned {
+            Some(view) => (Self::view_bytes(view), 0u64),
+            None => (buf.as_slice(), *buf_base_ref),
         };
-        feed.advance(input, upto.min(*pos));
+        feed.advance(input, buf_base, upto.min(*pos));
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_feed_gen(trace_feed);
     }
@@ -4103,7 +4254,7 @@ impl MtEncoderCore {
     /// `overlap`, not `strip_span`: the far-class screen resolves only at the
     /// first post, and the grid must stay a pure function of offset.
     fn growing_job_cap(&self) -> usize {
-        (BUF_CAP_MAX.saturating_sub(self.overlap) / self.burst_jobs).max(MIN_JOB_SIZE)
+        (BUF_CAP_MAX.saturating_sub(self.grid_overlap) / self.burst_jobs).max(MIN_JOB_SIZE)
     }
 
     /// Growing grid: start offset and job size of the epoch containing `o`.
@@ -4112,7 +4263,7 @@ impl MtEncoderCore {
     /// first epoch starts at the cap too when the overlap alone exceeds it).
     fn growing_epoch(&self, o: u64) -> (u64, u64) {
         let cap = self.growing_job_cap();
-        let mut size = MIN_JOB_SIZE.max(self.overlap).min(cap) as u64;
+        let mut size = MIN_JOB_SIZE.max(self.grid_overlap).min(cap) as u64;
         let mut lo = 0u64;
         loop {
             let hi = lo + self.burst_jobs as u64 * size;
@@ -4128,7 +4279,7 @@ impl MtEncoderCore {
     /// boundary when `o` is one).
     fn growing_epoch_floor(&self, o: u64) -> u64 {
         let cap = self.growing_job_cap();
-        let mut size = MIN_JOB_SIZE.max(self.overlap).min(cap) as u64;
+        let mut size = MIN_JOB_SIZE.max(self.grid_overlap).min(cap) as u64;
         let mut lo = 0u64;
         loop {
             let hi = lo + self.burst_jobs as u64 * size;
@@ -4182,6 +4333,9 @@ impl MtEncoderCore {
             }
             self.resolve_bt_domain();
         }
+        if self.opt_grid_pending && self.pos >= far_screen::SCREEN_SPAN as u64 {
+            self.resolve_opt_grid();
+        }
         if self.probe_pending {
             // Nothing posts until the probe's head is staged and decided
             // (see the module docs) — the schedule below must never see a
@@ -4220,6 +4374,13 @@ impl MtEncoderCore {
         // chunk boundaries). The resolve itself waits for the head block,
         // so an early call off a short buffer is a no-op.
         self.resolve_opt_feed();
+        if matches!(self.opt_feed, OptFeed::Pending)
+            && self.pledged.is_none()
+            && self.opt_open_feed_subject()
+            && self.pos < self.opt_open_feed_stage()
+        {
+            return;
+        }
         loop {
             // A verdict that already landed is consumed for free here (the
             // finish path then never waits on it); a pending one is only
@@ -4267,7 +4428,13 @@ impl MtEncoderCore {
     /// covers a `finish`-tail job too).
     fn feed_cover(&self, end: u64) -> u64 {
         let mbs = MAX_BLOCK_SIZE as u64;
-        (end.div_ceil(mbs) * mbs).min(self.pledged.unwrap_or(u64::MAX))
+        let cap = self
+            .feed
+            .as_ref()
+            .and_then(SerialLdmFeed::frame_end)
+            .or(self.pledged)
+            .unwrap_or(u64::MAX);
+        (end.div_ceil(mbs) * mbs).min(cap)
     }
 
     /// Whether the job starting at `job_start` (ending at `end`) may post
@@ -4375,7 +4542,7 @@ impl MtEncoderCore {
                     // schedule can remove. Split it while the finer slice
                     // still covers several strips (see [`TAIL_SPLIT_COVER`]).
                     let n0 = tail.div_ceil(target);
-                    let strip = (self.overlap as u64).max(MIN_JOB_SIZE as u64);
+                    let strip = (self.grid_overlap as u64).max(MIN_JOB_SIZE as u64);
                     let n = if tail / n0 >= TAIL_SPLIT * TAIL_SPLIT_COVER * strip {
                         n0 * TAIL_SPLIT
                     } else {
@@ -4634,6 +4801,13 @@ impl MtEncoderCore {
     /// never spin up the pool).
     fn encode_jobs(&mut self, hi: u64, last_frame_block: bool, drain: bool) {
         debug_assert!(self.job_start < hi && hi <= self.pos);
+        if self.opt_grid_pending {
+            if self.pos >= far_screen::SCREEN_SPAN as u64 {
+                self.resolve_opt_grid();
+            } else {
+                self.opt_grid_pending = false;
+            }
+        }
         // The finish tail's shared prefix fill builds before the probe
         // settles: the build (a full strip fill) runs on this thread while
         // the donation tasks finish on the workers — time the settle would
@@ -5365,11 +5539,16 @@ impl MtEncoderCore {
     /// a wrap past it would drop the bytes the next segment scans — so
     /// the floor follows the walk until it finishes at `stop`.
     fn movable_lo(&self) -> u64 {
-        let lo = self.job_start.saturating_sub(self.strip_span() as u64);
-        match &self.ldm_chain {
-            Some(chain) if !chain.done => lo.min(chain.upto),
-            _ => lo,
+        let mut lo = self.job_start.saturating_sub(self.strip_span() as u64);
+        if let Some(chain) = &self.ldm_chain
+            && !chain.done
+        {
+            lo = lo.min(chain.upto);
         }
+        if let Some(feed) = &self.feed {
+            lo = lo.min(feed.retain_lo());
+        }
+        lo
     }
 
     /// Whether every posted job has completed (no resolved pointers into
@@ -6095,6 +6274,97 @@ mod tests {
             out.extend_from_slice(&w[..take]);
         }
         out
+    }
+
+    /// Deterministic tiled content: a pseudo-random tile repeated, so the
+    /// 128 KiB head is repeat-free across its scan but the 4 MiB sample
+    /// carries the far-twin density (`bt_domain_sparse_wide` +
+    /// `far_twin_density`) without the LDM head screen.
+    fn tiled_wide(len: usize, period: usize) -> Vec<u8> {
+        let mut tile = Vec::with_capacity(period);
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        while tile.len() < period {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            tile.extend_from_slice(&state.to_le_bytes());
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let take = period.min(len - out.len());
+            out.extend_from_slice(&tile[..take]);
+        }
+        out
+    }
+
+    #[test]
+    fn open_opt_grid_pins_the_sparse_wide_tiled_head() {
+        let mib = 1024 * 1024usize;
+        let tiled = tiled_wide(far_screen::SCREEN_SPAN + 16, 300 * 1024);
+        assert!(bt_domain_sparse_wide(
+            &tiled[..tiled.len().min(BT_DOMAIN_DENSE_SPAN)]
+        ));
+        assert!(far_screen::far_twin_density(
+            &tiled[..far_screen::SCREEN_SPAN]
+        ));
+        assert!(!ldm_head_parses(&tiled[..MAX_BLOCK_SIZE as usize]));
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(8));
+        core.write(&tiled[..mib * 4]).unwrap();
+        let tree_strip =
+            MatchGeneratorDriver::opt_tree_strip_for(Level::Opt, core.shape, core.frame_opt_fill())
+                as usize;
+        assert!(matches!(
+            core.grid,
+            JobGrid::Fixed(size) if size == opt_pinned_job_size(tree_strip)
+        ));
+        drop(core);
+        assert!(matches!(
+            MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(8)).grid,
+            JobGrid::Growing
+        ));
+    }
+
+    /// Dense-long binary head for the open feed arming test: 1 KiB
+    /// pseudo-random blocks cycled so the head's sampled twins carry
+    /// common lengths past the dense-class bar (the `BtDomain::Dense`
+    /// non-sparse branch the open feed key reads).
+    fn feed_dense_head(len: usize) -> Vec<u8> {
+        let mut blocks = Vec::new();
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        for _ in 0..8 {
+            let mut block = Vec::with_capacity(1024);
+            while block.len() < 1024 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                block.extend_from_slice(&state.to_le_bytes());
+            }
+            blocks.push(block);
+        }
+        let mut head = Vec::with_capacity(len);
+        let mut pick = 0xdead_beef_cafeu64;
+        while head.len() < len {
+            pick = pick.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let b = &blocks[(pick >> 33) as usize % blocks.len()];
+            let take = b.len().min(len - head.len());
+            head.extend_from_slice(&b[..take]);
+        }
+        head
+    }
+
+    #[test]
+    fn open_opt_feed_arms_at_the_grid_strip_span() {
+        let mib = 1024 * 1024usize;
+        let head = feed_dense_head(mib);
+        assert!(!bt_domain_sparse_wide(&head[..BT_DOMAIN_DENSE_SPAN]));
+        let mut data = Vec::with_capacity(9 * mib);
+        while data.len() < 9 * mib {
+            data.extend_from_slice(&head);
+        }
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(4));
+        core.write(&data[..8 * mib]).unwrap();
+        assert!(matches!(core.opt_feed, OptFeed::Pending));
+        core.write(&data[8 * mib..9 * mib]).unwrap();
+        assert!(matches!(core.opt_feed, OptFeed::Engaged));
+        assert_eq!(core.feed.as_ref().map(SerialLdmFeed::window), Some(1 << 26));
+        assert_eq!(core.overlap, 1 << 26);
+        assert_eq!(core.grid_overlap, 8 * mib);
     }
 
     /// The feed's stream-side arming bars at the core level: a multi-job

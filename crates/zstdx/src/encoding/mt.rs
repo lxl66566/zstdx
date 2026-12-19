@@ -127,6 +127,16 @@ pub(crate) fn btlazy_job_size(strip: usize) -> usize {
     (strip * 4).clamp(MIN_JOB_SIZE, MAX_JOB_SIZE)
 }
 
+/// The open opt rows' pinned job size on the tiled sparse-wide class: two
+/// of the row's tree-fill strips (`opt_tree_strip` — one ring on the
+/// non-ultra rows, the full domain on the ultra rows). A job body of one
+/// fill strip keeps the crossing amortized over at least one strip of new
+/// input while the worker-independent lattice stays coarse enough for the
+/// 32 MiB class to drop the sub-strip finish-tail jobs.
+pub(crate) fn opt_pinned_job_size(tree_strip: usize) -> usize {
+    (tree_strip * 2).clamp(MIN_JOB_SIZE, MAX_JOB_SIZE)
+}
+
 /// The btlazy rows' MT job size once the frame head is resolved, R147:
 /// one equal segment per worker unless the frame's job strips carry the
 /// tile class the pinned grid's amortization serves. Equal segments fill
@@ -2053,9 +2063,9 @@ pub(crate) struct SerialLdmFeed {
     /// The beyond-reach retain's bar (the stock strip) — the same filter
     /// `take_feed_span` applies on the bulk side.
     reach: u64,
-    /// The pledge: the one lattice boundary besides the block multiples
-    /// (the bulk walk's own final chunk truncates there).
-    frame_end: u64,
+    /// The declared frame end, or `None` for an open stream until its
+    /// finish fixes the final chunk boundary.
+    frame_end: Option<u64>,
 }
 
 impl SerialLdmFeed {
@@ -2066,7 +2076,30 @@ impl SerialLdmFeed {
             published: 0,
             window,
             reach,
-            frame_end,
+            frame_end: Some(frame_end),
+        }
+    }
+
+    pub(crate) fn new_open(window: u64, reach: u64) -> Self {
+        Self {
+            frame_end: None,
+            ..Self::new(window, reach, 0)
+        }
+    }
+
+    pub(crate) fn frame_end(&self) -> Option<u64> {
+        self.frame_end
+    }
+
+    /// Lowest absolute offset the feed's rolling generation may still read:
+    /// the full window behind the published extent.
+    pub(crate) fn retain_lo(&self) -> u64 {
+        self.published.saturating_sub(self.window)
+    }
+
+    pub(crate) fn set_frame_end(&mut self, end: u64) {
+        if self.frame_end.is_none() {
+            self.frame_end = Some(end);
         }
     }
 
@@ -2084,22 +2117,25 @@ impl SerialLdmFeed {
     /// would publish a different sequence set than the bulk gate. An
     /// `upto` short of the next boundary parks the walk there; the posts
     /// hold their jobs until the covering chunk is complete (see
-    /// `post_due`), so a span taken at post time is always final. The
-    /// armed class fits the accumulate buffer by construction (the pledge
-    /// sits at or below the buffer cap and the decided reserve covers it
-    /// whole), so the frame never wraps and offset zero stays the
-    /// buffer's own.
-    pub(crate) fn advance(&mut self, buf: &[u8], upto: u64) {
+    /// `post_due`), so a span taken at post time is always final. `buf`
+    /// starts at absolute `buf_base`; the generation window is sliced from
+    /// it, and a wrapped open stream keeps the feed's full `window` behind
+    /// `published` resident (see `movable_lo`). A pledged frame sets
+    /// `frame_end` at construction; an open frame's finish fixes it.
+    pub(crate) fn advance(&mut self, buf: &[u8], buf_base: u64, upto: u64) {
         let mut chunk = Vec::new();
         while self.published < upto {
             let next = (self.published / MAX_BLOCK_SIZE as u64 + 1) * MAX_BLOCK_SIZE as u64;
-            let end = next.min(self.frame_end);
+            let end = next.min(self.frame_end.unwrap_or(u64::MAX));
             if end > upto {
                 break;
             }
             chunk.clear();
+            let win_base = self.published.saturating_sub(self.window).max(buf_base);
+            debug_assert!(win_base <= end && end >= buf_base);
+            let win = &buf[(win_base - buf_base) as usize..(end - buf_base) as usize];
             self.state
-                .generate(&mut chunk, &buf[..end as usize], 0, self.published, end);
+                .generate(&mut chunk, win, win_base, self.published, end);
             self.seqs.extend_from_slice(&chunk);
             self.published = end;
         }
@@ -2120,7 +2156,7 @@ impl SerialLdmFeed {
     pub(crate) fn span_for(&self, start: u64, end: u64, view_base: u64) -> Vec<LdmSeq> {
         let lo = self.seqs.partition_point(|s| s.split < start);
         let hi = self.seqs.partition_point(|s| s.split < end);
-        self.seqs[lo..hi]
+        let out: Vec<LdmSeq> = self.seqs[lo..hi]
             .iter()
             .filter(|s| s.offset.get() as u64 > self.reach)
             .map(|s| LdmSeq {
@@ -2128,7 +2164,8 @@ impl SerialLdmFeed {
                 offset: s.offset,
                 len: s.len,
             })
-            .collect()
+            .collect();
+        out
     }
 }
 
