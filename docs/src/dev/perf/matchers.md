@@ -4777,4 +4777,54 @@ Controls on `textreal` over the same pinned core, candidate over base per-pair m
 
 Reproduction. Binaries are `/root/programs/fork/zstdx-targets/r153-optconst/zstdx-bench-base` and `zstdx-bench-cand`; wall cells use `taskset -c 16 <binary> prof enc <level> 1 <payload>`; counters use `perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u` around the same command. Corpus fingerprints match the J2 section: `textreal.raw` `7b761c83755b8efb`, `jsonreal.raw` `bd4618ad550291b3`, `json.raw` `7630a167b1692a09`, `text.raw` `f6d7f4f79cb4c8ac`, `dll100.raw` `5ef484e5138aa800`.
 
+## The DUBT batch sort's ring-line hints (R154 lane A)
+
+Recorded 2026-12-17 (R154). Base `da9b8fd8`. R143 landed the ring slot-pair read with two child ring-line hints in `find_best_inner`'s sorted descent. The batch sort in `insert_dubt1` owns the larger share of the tier's steps, 91,290,110 of textreal's 145,529,598 count calls, and loaded its child link after the ordering compare. `insert_dubt1` now reads the node's 8-byte slot pair and hints both child ring lines before the ordering compare, gated to the stock Dense and Far profiles (`BT_LOG >= 22`). The Near profile and the runtime profile keep the plain loads. Near's 32 KiB ring stays in L1 and its issue-bound cell loses to the added instructions, which measured `json.l13` +1.6 percent wall with the hints ungated. The pair halves swap on big-endian as in the sorted descent.
+
+**Mechanism.** Each batch-sort step reads a random child ring line from the 32 to 64 MiB ring behind the ordering compare. The pair read supplies both child addresses and the hints start both lines before the compare, so the next step's ring pair arrives warm. The hint trades instructions for fills. On `textreal.l13` whole-encode instructions rise 10,397.5M to 11,338.3M (+9.0 percent) while `ls_dmnd_fills_from_sys.all` falls 172.3M to 141.2M (-18.0 percent), and the wall follows the fill term as R143 recorded for the sorted descent.
+
+**Counters** (`perf stat -x, -e instructions:u,cycles:u,ls_dmnd_fills_from_sys.all -- prof enc 13 1 <payload>`, one pass per cell):
+
+<!-- prettier-ignore -->
+| cell | base Ir | cand Ir | base fills | cand fills |
+|---|---:|---:|---:|---:|
+| `textreal.l13` | 10,397.5M | 11,338.3M | 172.3M | 141.2M |
+| `text.l13` | 1,110.2M | 1,178.0M | 32.2M | 30.5M |
+| `dll100.l13` | 15,878.1M | 16,266.1M | 283.0M | 270.7M |
+
+`text.l13` cycles read 796.1M to 785.3M (-1.35 percent, single pass) and `dll100.l13` cycles read 13.001G to 12.916G (-0.66 percent).
+
+**Wall.** Position-balanced interleaved `prof enc` rounds on one pinned core under the exclusive machine lock, order swapped per pair, the mean of the two position medians as the ratio:
+
+<!-- prettier-ignore -->
+| cell (pairs) | base median s | cand median s | ratio | delta |
+|---|---:|---:|---:|---:|
+| `textreal.l13` (12) | 2.1270 | 2.0820 | 0.9783 | -2.17% |
+| `textreal.l14` (4) | 2.5710 | 2.4775 | 0.9657 | -3.43% |
+| `text.l13` (10, iters 10) | 1.5585 | 1.5380 | 0.9812 | -1.88% |
+| `dll100.l13` (8) | 2.6230 | 2.6030 | 0.9932 | -0.68% |
+| `jsonreal.l13` (6) | 0.6205 | 0.6195 | 0.9977 | -0.23% |
+| `json.l13` (10) | 0.3450 | 0.3490 | 1.0116 | +1.16% |
+
+Three further `textreal.l13` sessions on the same Dense code read a 0.9780 mean-of-position-median ratio over twelve pairs, a 0.9798 all-pair median over twelve pairs and a 0.9747 mean-of-position-median ratio over eight pairs. `skewed.l13` and `random.l13` read flat, and levels 1, 3, 6, 9 and 17 keep their base instruction counts to four decimal places. `json.l13` resolves Near and takes no hints, so its +1.16 percent is the shared function's layout roll.
+
+**Gates.** `dump --all-levels --parallel 3` (98 bulk frames) and `dump --stream --levels 13,14,15 --workers 4 --parallel 3` (84 stream frames) both `diff -r` empty against the base binary. `cargo test -p zstdx --lib` passes 652 tests, `--release` 647, `--profile paranoid` 652, and `--no-default-features` 343. `cargo fmt --all -- --check` is clean.
+
+The rejected hint placements are in [negative/matchers.md](../negative/matchers.md#r154-lane-a-the-dubt-batch-sort-hint-variants). Reproduction binaries are `zstdx-targets/r154-a/zstdx-bench-base` and `zstdx-bench-final`, with the patch at `zstdx-targets/r154-a/r154a-final.patch`.
+
+## The lazy band's level-6 cells at R154 (R154 lane E)
+
+Recorded 2026-12-17 (R154). Base `fac6c1e9`. The R153 row profiles moved the five level-6 cells to parity or ahead on three of the five shapes. `matrix --mode enc-st --full-ladder --level 5,6,7,9` over json, text, jsonreal, textreal and dll100 (`--parallel 1 --budget-ms 150`, two position-balanced stock rounds, cells are ruz bytes and MiB/s of raw against the bundled libzstd 1.6.0; x is `AbReport::print`'s duration ratio, zstdx time over zstd time):
+
+<!-- prettier-ignore -->
+| cell | ruz bytes | ruz MiB/s | zstd MiB/s | x |
+|---|---:|---:|---:|---:|
+| `textreal.l6` | 11,001,814 | 108.5 | 113.0 | 1.043 |
+| `text.l6` | 7,458,974 | 138.5 | 142.0 | 1.023 |
+| `dll100.l6` | 28,324,150 | 180.0 | 176.5 | 0.979 |
+| `json.l6` | 5,033,697 | 198.0 | 185.0 | 0.938 |
+| `jsonreal.l6` | 3,348,276 | 304.0 | 295.0 | 0.972 |
+
+The band's remaining wall is therefore the two prose cells, at 2.3 and 4.3 percent behind the reference in this session. The R150 chain-row substitution was re-measured on this base with the R129 throwaway `apply_level` arm latch, adding `dll100.l6` to the four shapes R150 measured. `chain(H19, C21, W21, 8, lazy 1)` loses 8.4 to 39.9 percent of wall on all five cells and sits 10.1 to 33.7 percent under the shipped ladder's chord, so the wider row lead closes the class axis on the fifth shape as well. Four structural alternatives were built and refused: the covered fill's write-intent and one-ahead read prefetch forms, the `row(H20)` const-profile geometry, the `L5`-`L9` dictionary-flag fold, and a seedless-phase ablation that halves the row body at identical bytes. No encoder code lands; the refusal records and artifacts are in [negative/matchers.md](../negative/matchers.md#r154-lane-e-the-level-6-chain-arm-and-structural-alternatives-refused).
+
 

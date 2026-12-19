@@ -637,6 +637,28 @@ impl<
                 debug_assert!(cidx + ml < self.win.len() && curr_idx + ml < self.win.len());
                 debug_assert!(2 * (v as usize & self.bt_mask()) + 1 < self.bt.len());
                 let node = bt.add(2 * (v as usize & self.bt_mask()));
+                // The wide classes' rings exceed L1, so the batch sort hints
+                // both child ring lines before the ordering compare. The
+                // compare and its byte read stand between the pair and the
+                // next step's child. Near's 32 KiB ring fits L1 and its
+                // issue-bound cell loses to the extra work, so its profile
+                // and the runtime one keep the plain child loads. One
+                // unaligned read of the ring's 8-byte slot pair yields both
+                // links, and the slots swap halves on big-endian.
+                let pair: u64 = if BT_LOG >= 22 {
+                    let pair = node.cast::<u64>().read_unaligned();
+                    #[cfg(target_endian = "big")]
+                    let pair = pair.rotate_left(32);
+                    prefetch_l1(
+                        bt.add(PackedPos::from_slot(pair as u32).ring_base(self.bt_mask())),
+                    );
+                    prefetch_l1(
+                        bt.add(PackedPos::from_slot((pair >> 32) as u32).ring_base(self.bt_mask())),
+                    );
+                    pair
+                } else {
+                    0
+                };
                 let cand_below = match below {
                     Some(b) => b,
                     None => {
@@ -650,7 +672,11 @@ impl<
                         break;
                     }
                     smaller = node.add(1);
-                    v = *node.add(1);
+                    v = if BT_LOG >= 22 {
+                        (pair >> 32) as u32
+                    } else {
+                        *node.add(1)
+                    };
                 } else {
                     *larger = v;
                     if cidx <= unsort_idx {
@@ -658,7 +684,11 @@ impl<
                         break;
                     }
                     larger = node;
-                    v = *node;
+                    v = if BT_LOG >= 22 {
+                        pair as u32
+                    } else {
+                        *node
+                    };
                 }
             }
             *smaller = PackedPos::NULL.slot();

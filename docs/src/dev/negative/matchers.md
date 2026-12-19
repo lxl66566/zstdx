@@ -2841,3 +2841,89 @@ Recorded 2026-12-17 (R153). The landed lane-10 profiles in [matchers](../perf/ma
 
 **Reopen condition.** A `ROW_LOG` 5/6 phase-1 collection form that unrolls or shrinks the 31/63-copy trip without the spill re-roll, or a chain profile extension for the deep narrow rows' 4 MiB reach (`L9_KEEP`) with the same wall read on a quiet machine; price with the rows-10-12 bulk and stream dump gates.
 
+## R154 lane A: the DUBT batch-sort hint variants
+
+Recorded 2026-12-17 (R154). Base `da9b8fd8`. The landed form in [matchers](../perf/matchers.md#the-dubt-batch-sorts-ring-line-hints-r154-lane-a) extends the slot-pair read and two child ring-line hints to `insert_dubt1`. Three variants were measured and rejected.
+
+**Ungated hints on the Near profile.** Applying the hints to every profile moved `json.l13` from 0.345 to 0.351 s, +1.6 percent over eight position-balanced pairs with every pair between 1.0116 and 1.0203. `json` resolves Near and its 32 KiB ring stays in L1, so the added instructions land on an issue-bound cell. The landed form gates the hints to `BT_LOG >= 22`, where `json.l13` reads +1.16 percent under the layout roll alone.
+
+**Candidate window-line prefetch during the chain walk.** Prefetching the head, walked-node and boundary-candidate window lines in `find_best_inner` cut demand fills further but read +0.71 percent slower than the landed form over twelve position-balanced `prof enc 13 1 textreal` pairs (mean of position medians, 1.0071). Ungated it also cost `json.l13` +1.45 percent wall. Rejected.
+
+**Pair and hints above the compare.** Loading the node pair and issuing both hints at the loop top before `cidx` and the compare cut `textreal.l13` instructions 0.75 percent (11,338.3M to 11,252.9M) and read +0.12 percent slower over eight pairs. The live pair across the compare costs more than the added lead. Rejected.
+
+## R154 lane E: the level-6 chain arm and structural alternatives refused
+
+Recorded 2026-12-17 (R154). Base `fac6c1e9`, after the R153 row profiles. Five forms were measured on the level-6 cells and all are refused; no encoder code lands. Wall deltas are candidate over base unless a table names the opposite direction.
+
+**The chain-row substitution at the band's W21 window.** R150 measured eight arms on json, text, jsonreal and textreal before the R151 and R153 row landings. This lane rebuilt the R129 throwaway `apply_level` latch on the current tree, one release binary toggled by `ZSTDX_L6_ARM`, and ran `matrix --mode enc-st --full-ladder --level 5,6,7,9 --shape json,text,jsonreal,textreal --file bench/big/dll100.raw --parallel 1 --budget-ms 150`, two position-balanced rounds per arm, medians, adding `dll100.l6` which R150 did not measure. The arm is `chain(H19, C21, W21, 8, lazy 1)`. Speed is MiB/s of raw; chord is the shipped ladder's interpolation at the arm's own frame size from the same session's stock rungs; margin is the arm's speed against that chord.
+
+<!-- prettier-ignore -->
+| shape | stock.l6 bytes | stock.l6 MiB/s | C21 bytes | C21 MiB/s | bytes Δ | speed Δ | chord MiB/s | margin |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `json` | 5,033,697 | 198.0 | 4,957,110 | 119.0 | -1.52% | -39.9% | 169.2 (l7-l9) | -29.7% |
+| `text` | 7,458,974 | 138.5 | 7,463,152 | 102.0 | +0.06% | -26.4% | 139.2 (l5-l6) | -26.7% |
+| `jsonreal` | 3,348,276 | 304.0 | 3,357,218 | 278.5 | +0.27% | -8.4% | 309.9 (l5-l6) | -10.1% |
+| `textreal` | 11,001,814 | 108.5 | 10,933,481 | 70.5 | -0.62% | -35.0% | 104.7 (l6-l7) | -32.7% |
+| `dll100` | 28,324,150 | 180.0 | 28,099,415 | 112.0 | -0.79% | -37.8% | 168.9 (l6-l7) | -33.7% |
+
+The chain arm is sparser on text and jsonreal and denser by only 0.62 to 1.52 percent on the other three, and it loses 8.4 to 39.9 percent of wall on every cell. Both R150 kill conditions fail by a wide margin: `textreal.l6` reads 70.5 MiB/s against the 92 bar and `text.l6` 102.0 against 116. C18, worse than C21 in R150, was not rebuilt. The class axis stays closed.
+
+**The covered fill's prefetch forms.** R151 AI refused a `prefetcht0` block of four on the covered fill (+2.20 percent instructions, +2.15 percent cycles at `textreal.l6`) and located the fill's cost in the entry store's write-allocate traffic. This lane built three forms on the dense fill's `ROW_LOG == 4` arm. The write-intent forms issue `prefetchw` through inline asm around the row base, available on this AMD host: a one-ahead pipeline that hashes the next position before the current insert, and a block-of-four that requests four row lines before inserting them. The read form is the same one-ahead pipeline with `prefetcht0`. All three preserve the insert order and bytes by construction, and the write-intent forms diff empty on `dump --levels 6 --parallel 2` over the seven-shape corpus. Ratios are position-balanced `prof enc 6 2` four-pair medians over the five level-6 cells.
+
+<!-- prettier-ignore -->
+| form | `textreal` | `text` | `json` | `jsonreal` | `dll100` |
+|---|---:|---:|---:|---:|---:|
+| `prefetchw` one-ahead | +1.53% | 0.00% | +0.31% | +0.49% | +0.64% |
+| `prefetchw` block-of-four | +2.13% | +2.78% | +2.30% | +0.95% | +1.36% |
+| `prefetcht0` one-ahead | +0.09% | -0.96% | -1.38% | -3.34% | -0.50% |
+
+The write-intent hint loses to the read hint at equal pipeline, and both block forms add issue work the fill cannot hide. The read one-ahead form is the first fill prefetch that moves a level-6 cell past the wall bar, `jsonreal.l6` at -3.34 percent with four pairs between -4.25 and -1.44 percent, and it also lifts `json.l6` -1.38 and `text.l6` -0.96 percent, while `textreal.l6` stays flat at +0.09 percent and `dll100.l6` moves -0.50 percent. The target prose cells stay under the 2 percent bar and the controls are mixed: three-pair `prof enc` controls read level 5 slower on all four shapes (+1.45 percent `textreal`, +0.60 `text`, +0.41 `json`, +0.61 `jsonreal`), level 7 `textreal` +0.15, `text` -1.29, `json` -0.78, `jsonreal` -3.33, level 8 -1.05 to -1.94, and level 9 `textreal` -1.43, `text` +3.12 on a 64 ms cell whose pairs span -1.5 to +3.2, `json` +0.30 and `jsonreal` -2.73. The form is refused under this lane's wall gate and the mixed control direction; it is kept as the checked candidate `zstdx-targets/r154-e/row-fill-prefetcht0-1ahead.patch` for an operator jsonreal-class decision.
+
+**The `row(H20)` geometry with a const profile.** R150 priced `row(H20, r4, W21, 8, lazy 1)` with the runtime body and refused it on json. This lane added a throwaway `L6_H20` const profile (hash_log 20, attempts 8, lazy 1, 2 MiB) in the same arm-latch binary so both arms carry the R153 immediate-shift and eight-copy phase-1 codegen, and ran the same five-shape matrix against the same stock rounds.
+
+<!-- prettier-ignore -->
+| shape | stock.l6 bytes | stock.l6 MiB/s | H20 bytes | H20 MiB/s | bytes Δ | speed Δ | chord MiB/s | margin |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `json` | 5,033,697 | 198.0 | 4,857,447 | 138.5 | -3.50% | -29.5% | 176.3 (l7-l9) | -21.4% |
+| `text` | 7,458,974 | 138.5 | 7,397,411 | 132.0 | -0.83% | -3.6% | 129.9 (l6-l7) | +1.6% |
+| `jsonreal` | 3,348,276 | 304.0 | 3,337,772 | 295.0 | -0.31% | -3.1% | 296.3 (l6-l7) | -0.5% |
+| `textreal` | 11,001,814 | 108.5 | 10,872,144 | 106.5 | -1.18% | -2.3% | 100.4 (l6-l7) | +6.1% |
+| `dll100` | 28,324,150 | 180.0 | 28,090,621 | 175.0 | -0.82% | -4.1% | 166.9 (l6-l7) | +4.8% |
+
+H20 is denser by 0.31 to 3.50 percent on every cell and slower by 2.3 to 4.1 percent on the four wide shapes and 29.5 percent on json. It clears the 92 and 116 MiB/s absolute floors at denser bytes on the two prose cells and sits above the shipped chord on textreal (+6.1 percent), dll100 (+4.8 percent) and text (+1.6 percent), but it is dominated on json (-21.4 percent) and sits 0.5 percent under the chord on jsonreal, and it slows the target cells themselves by 2.3 to 3.6 percent. A wide-alphabet per-class gate would still leave a prose/dll ratio trade that slows the target cells and a jsonreal arm on the chord, so the form is refused under the ladder-wide curve rule and the wall bar.
+
+**The `L5`-`L9` dictionary-flag fold.** R153 lane 10 folded the dictionary flag in the `ROW_LOG` 5/6 profiles but the dispatch also excludes dictionary rows from the `L5`-`L9` profiles, whose `folds_dict_row` still read false. Extending the fold to `L5`-`L9` and `L9_LIGHT` is byte-identical by the dispatch guard. Four-pair `prof enc 6 2` deltas: `textreal` -0.17%, `text` -0.21%, `json` -0.44%, `jsonreal` +0.48%, `dll100` -0.77%; the profile body grew 0x61e6 to 0x6291. Sub-bar and mixed, so refused.
+
+**The seedless phase ablation.** `start_matching_row_impl` expands the scan macro twice, once for the gated job-start phase and once for the steady phase. On bulk single-thread frames `rep_pending` and `seed_offset` are zero at every block, so the gated body is dead there. Two ablations cut `start_matching_row_impl::<19, 2, 4, false, false>` from 0x61e6 to 0x30bf (loop removed, seed state still live) and 0x307a (loop and seed locals removed). Both are byte-identical on `dump --levels 5,6,7,8 --parallel 2` over the seven-shape corpus (28 frames). Six-pair `prof enc 6 2` deltas for the first and second forms: `textreal` +0.34% and +0.09%, `text` -0.42% and +0.32%, `json` -1.52% and -1.54%, `jsonreal` 0.00% and +0.24%, `dll100` -0.86% and +0.05%. The prose targets stay flat and the cold duplicate carries no executed instructions or fetch stalls, so the code-size cut is refused.
+
+**Verdict: refused, no encoder code lands; the tree stays at `fac6c1e9`.** The level-6 row's remaining prose deficit sits in the byte-identical per-probe work the R151, R152 and R153 records leave open: the two inlined search copies at 44 percent of the function, the covered fill at 17.7 percent, and the lazy walk, price gate and emit prep in the remainder, each with its rejected spellings on record. **Reopen condition:** a byte-identical form inside `start_matching_row` that cuts the steady scan's executed per-probe instructions at the stock geometry and clears 2 percent wall on `textreal.l6` or `text.l6` over at least eight position-balanced pairs with l1, l3, l9 and l13 controls inside 2 percent, or a class substitution that is non-dominated on the five-shape ladder at denser-or-equal bytes. Artifacts: `zstdx-targets/r154-e/` holds `base-zstdx-bench`, `zstdx-bench-{armlatch,armlatch2,prefetchw-1,prefetchw-b4,prefetcht0-1,folddict,noseed,noseed2}`, the patches `chain-arm-latch.patch`, `arm-latch2.patch`, `row-fill-prefetchw-1ahead.patch`, `row-fill-prefetchw-block4.patch`, `row-fill-prefetcht0-1ahead.patch`, `row-profile-fold-dict.patch`, `row-seedless-ablation.patch` and `row-seedless2-ablation.patch`, and the session logs under `out/`.
+||||||| parent of 343a020c (docs(matchers): refuse the Fastest row's tagged table slot (R154))
+
+## R154 lane F: the Fastest row's tagged table slot refused
+
+Recorded 2026-12-17 (R154). Base `639c2ae5`. The Fastest row's per-pair critical chain ends in the hash fold, which waits on the random candidate word load `read8(win, cand)` behind the table load (R151 lane R priced the two fold shifts at 22.3 percent of the scan's cycles). A tagged table slot removes that load from the chain: the entry keeps the epoch-local position in 28 bits and a 4-bit candidate tag above it, the fold compares the tag against the probe word, and only a tag match enters the byte verify (a tag collision is the rare reject). A false reject cannot occur: the tag folds byte 0 and byte 5 (`((v >> 40) ^ v) & 0xf`), so an equal six-byte prefix — the plain row's accept bar — always yields an equal tag. The small-wide instantiation keeps the unconditional word compare because its four-byte bar sits below the tag's byte span.
+
+**Entry layout and epoch roll.** `entry = ((local + 1) << 4) | tag`; zero stays the dead sentinel. The 28 position bits cover every fast row's window with a rebasing epoch roll (`fast_tagged_advance`): when `pos - shift` passes 64 MiB plus the row's reach, every entry above the step moves down by it (tag kept, position minus the step), entries at or below it die because the trigger puts them beyond reach, and the step caps at the window base so the read window never slices. Fill writers anchor the epoch under the strip (`base` for a plain strip, `end - step - reach` for the windowed capture band), both at or below the adopted window floor, so the 28 bits hold the widest forced window (128 MiB) with room for the block. The tag costs one shift, one xor and one mask per position, the store places the position with shifts, and the fold unpacks with a shift and a mask.
+
+**Exactness.** The form is byte-identical: 14 bulk frames at levels 1-2 and 56 stream frames (`--workers 4`, levels 1-2) diff empty against the base binary, and the level-1 frames of the 100 MiB `dll100` and a 200 MiB concatenation carry equal `prof` xors (24066444 and 45418518), exercising the roll rebase across one and three epoch rolls.
+
+**Counters.** `perf stat -x, -e cycles,instructions,branches,branch-misses,L1-dcache-load-misses` over `prof enc 1 2` of each 32 MiB payload, base against candidate:
+
+| cell | instructions | cycles | branches | branch misses | L1D load misses |
+|---|---:|---:|---:|---:|---:|
+| `textreal` | 2,923.1M -> 3,394.0M (+16.1%) | 1,131.2M -> 1,211.5M (+7.1%) | 279.0M -> 294.0M (+5.4%) | 12.00M -> 13.66M (+13.9%) | 61.7M -> 46.4M (-24.8%) |
+| `text` | 2,449.4M -> 2,935.2M (+19.8%) | 1,005.8M -> 1,053.8M (+4.8%) | 239.1M -> 247.7M (+3.6%) | 12.64M -> 13.22M (+4.6%) | 48.7M -> 41.4M (-15.0%) |
+| `jsonreal` | 1,009.0M -> 1,167.0M (+15.7%) | 437.7M -> 466.1M (+6.5%) | 105.4M -> 109.1M (+3.5%) | 5.00M -> 5.42M (+8.6%) | 20.0M -> 17.0M (-14.9%) |
+| `json` | 1,819.8M -> 2,155.7M (+18.5%) | 550.5M -> 609.3M (+10.7%) | 179.0M -> 181.0M (+1.1%) | 4.19M -> 4.56M (+8.8%) | 19.3M -> 15.1M (-21.8%) |
+
+Callgrind over a 2 MiB `textreal` slice splits the growth: the scan 50.20M to 58.16M (+15.9%, simulated mispredicts 274,553 to 340,707) and `insert_covered_fast` 12.23M to 18.94M (+54.8%); the two bodies grow from 0x960c to 0x974b and from 0x1a3 to 0x248 bytes. The disassembly adds 13 instructions to the steady pair head and 4 to the fold block, about 6.5 per probed position, and about 8.5 per covered insert.
+
+**Wall.** Position-balanced interleaved `prof enc 1 6`, six pairs per cell, candidate over base elapsed time: `text.l1` 533.5 to 568.0 ms (+6.31 mean, +6.19 median, range +6.00..+6.95) and `textreal.l1` 610.5 to 653.5 ms (+6.88 mean, +6.93 median, +5.14..+8.46).
+
+**Mechanism.** The probe head and the covered fill are instruction-bound at the margin: one instruction at the pair head costs about a cycle (R151 lane R), and the cell's recorded exchange rate is 0.4 to 0.5 percent wall per percent of instructions. The tag removes 25 percent of `textreal`'s L1D load misses and takes the candidate load off the fold's chain, but the minimum cost is four extra instructions per position for the tag and the packed store, and the verify branch adds 0.15 to 0.32 branch misses per pair on the prose cells. Even a best-shaped layout (tag bits placed where no separate xor is needed, so about 7 percent more instructions instead of 16) stays negative: the verify branch alone prices at about 2.4 percent of cycles from the measured miss growth, against the 25 percent L1-miss cut.
+
+**Adjacent families stay closed on the same numbers.** The table geometry sweep (2^14/2^13/2^16) stays refused: at 2^14 `text.l1` grows 2.16 percent and flips the +0.09 percent zstd-1 parity to -2.03, `dll100.l1` grows 4.41 percent, the dominated rung the curve rule refuses. A two-entry bucket (2^14 buckets of 8 bytes) changes bytes and adds a second resolve and candidate compare to every rejected probe; its density gain is bounded above by the 2^16 table's -1.06 percent on text and -2.40 on dll100, which already cost 6.5 to 7.0 percent cycles.
+
+**Verdict: refused, no encoder code lands; the tree stays at `639c2ae5`.** The patch is `zstdx-targets/r154-f/tagged-slot-v1.patch`, the candidate binary `zstdx-targets/r154-f/zstdx-bench-tag1` with `zstdx-bench-base`, the drivers `ab.sh` and `stat.sh`, and the callgrind and perf captures under `zstdx-targets/r154-f/out/`.
+
+**Reopen condition.** A slot form whose position and tag unpack costs nothing in the pair head and the covered fill (a free-bit layout) and whose verify needs no second branch, with at least eight position-balanced pairs clearing 2 percent wall on `textreal.l1` or `text.l1` plus byte-identical bulk and stream dumps; or a measured candidate-load cut that lowers the cell's cycles at zero instruction growth. The fill floor (15 instructions per pair of inserts at the current 0.42 KiB body) and the 0.456 admission-miss floor remain the two priced barriers of this row.

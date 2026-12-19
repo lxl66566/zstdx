@@ -967,3 +967,50 @@ The locked position-balanced session for the two-shift spelling, twelve alternat
 | random.zst3 | 8867 | 8732 | -1.52% | 10856 | 10856 | +0.01% |
 
 The literal-only control moves 1.5 percent on bulk and nothing on stream, so the loss is the per-sequence dataflow and not a placement draw. The wall verdict is unanimous and at the wrong scale for a form whose only claim is a branch cut.
+
+### The R154 wrapped fast path and outlined instantiation
+
+The 2026-12-17 R154 lane built the structural combination the R142, R143 and R145 wrap records left open: the whole wrapped instantiation runs as its own `#[target_feature(enable = "bmi2")] #[inline(never)]` function so its register allocation is independent, the hot loop carries `prefix_start` only and derives `virtual_start` and `folded_base` at the cold call sites, and the previous generation's non-straddling fast path (`d >= ml && offset + ml <= seg_a_end`) is inlined ahead of `copy_wrapped_match`. The shared `execute_decoded_flat_inner`, `execute_decoded_flat_impl` and `execute_decoded_flat_bmi2` stay unchanged, so the never-wrapped bulk machine code is unchanged. The dispatch in `execute_decoded_flat` routes `view.origin != 0` to the specialized function and leaves the one-shot and first-generation path on the original code.
+
+The instruction side moves on every streaming frame. `perf stat -e instructions:u,branch-instructions:u` on `zstdx-bench prof dec` at five iterations plus its calibration decode, per decode, base against form:
+
+<!-- prettier-ignore -->
+| frame | Ir base | Ir form | x | Bc base | Bc form | x |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst1 | 192.883M | 189.973M | 0.985 | 21.070M | 19.687M | 0.934 |
+| jsonreal.zst3 | 190.998M | 185.750M | 0.973 | 21.488M | 19.930M | 0.927 |
+| jsonreal.zst9 | 171.510M | 165.440M | 0.965 | 19.158M | 17.711M | 0.924 |
+| textreal.zst3 | 511.612M | 498.379M | 0.974 | 61.824M | 57.580M | 0.931 |
+| dll100.zst3 | 1141.977M | 1124.240M | 0.985 | 121.870M | 113.138M | 0.928 |
+
+The `prof dec-bulk` control on jsonreal.zst3 reads 880,046,836 against 880,061,511 instructions over five decodes, +0.002 percent, so the bulk instantiation is untouched. A `perf record -F 8000 -e cycles:u` over 30 streaming iterations drops `copy_wrapped_match` from 5.9 percent of samples to below 1 percent, while the executor symbol rises from 56.7 percent to 60.9 percent once the separate first-generation symbol is included; the removed call's cycles overlap the remaining copy work.
+
+The wall does not follow. Two locked position-balanced `dec-st` sessions, `flock -x /tmp/myflock.lock`, `--parallel 1`, base against form in MiB/s with the same invocation's reference `x`:
+
+The first session is twelve alternating invocations, six a side, at `--shape jsonreal --level 1,3,9 --budget-ms 300`:
+
+<!-- prettier-ignore -->
+| cell | base | form | delta | base x | form x |
+|---|---:|---:|---:|---:|---:|
+| jsonreal.zst1.bulk | 3003.0 | 3015.5 | +0.42% | 0.987 | 0.983 |
+| jsonreal.zst1.stream | 2897.0 | 2864.0 | -1.14% | 1.006 | 1.016 |
+| jsonreal.zst3.bulk | 3019.0 | 3034.0 | +0.50% | 0.966 | 0.962 |
+| jsonreal.zst3.stream | 2913.5 | 2904.5 | -0.31% | 0.988 | 0.990 |
+| jsonreal.zst9.bulk | 2996.5 | 3020.5 | +0.80% | 0.968 | 0.962 |
+| jsonreal.zst9.stream | 3176.5 | 3188.0 | +0.36% | 0.994 | 0.990 |
+
+The second session is eight alternating invocations, four a side, at `--shape jsonreal,textreal --level 1,3,9 --file bench/big/dll100.zst3 --budget-ms 150`:
+
+<!-- prettier-ignore -->
+| cell | base | form | delta | base x | form x |
+|---|---:|---:|---:|---:|---:|
+| dll100.zst3.bulk | 1769.0 | 1767.0 | -0.11% | 0.942 | 0.942 |
+| dll100.zst3.stream | 1697.0 | 1669.0 | -1.65% | 0.962 | 0.977 |
+| textreal.zst1.bulk | 1830.0 | 1832.5 | +0.14% | 0.936 | 0.933 |
+| textreal.zst1.stream | 1733.0 | 1711.0 | -1.27% | 0.946 | 0.963 |
+| textreal.zst3.bulk | 1589.5 | 1585.0 | -0.28% | 0.859 | 0.859 |
+| textreal.zst3.stream | 1523.0 | 1516.5 | -0.43% | 0.864 | 0.869 |
+| textreal.zst9.bulk | 1708.5 | 1715.0 | +0.38% | 0.851 | 0.849 |
+| textreal.zst9.stream | 1510.5 | 1522.0 | +0.76% | 0.881 | 0.871 |
+
+Every stream cell stays in -1.65 to +0.76 percent and every bulk control in -0.28 to +0.80 percent, inside the placement band the identical-code bulk control measures. The instruction and branch cuts convert on neither jsonreal nor the literal-heavy axes. The gates are byte-identical: `tierdiff` 32 files and 96 cells ALL OK, `mtcheck` on `bench/corpus` and `bench/big` ALL OK, `parity --cases 2000 --mt 2,4` 0 hard divergences with 37 oneshot-asymmetry and 16 block-cap cases, and the debug and paranoid test suites pass. The patch and both binaries stay at `/root/programs/fork/zstdx-targets/r154-c/` (`r154-c-wrapped-fastpath-outline.patch`, `zstdx-bench-base`, `zstdx-bench-cand`, `ab-*.log`, `jr2-*.log`), and the refusal is in [negative](../negative/decoding.md#the-wrapped-fast-path-and-outlined-instantiation-at-the-streaming-wall-r154).
