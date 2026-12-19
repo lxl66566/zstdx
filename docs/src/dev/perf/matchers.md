@@ -4737,3 +4737,46 @@ The top instruction sites are 0x6860d2 `cmp $0x1,%edi` at 12.80 percent cycles (
 **E, `at_end` folded into the `below` state.** The descent's `at_end` bool was dropped and the count path leaves `below = None` only when it reached the block end, so the hot path's `xor %r8d,%r8d` and `test %r8b; jne` become a `cmp $2,%cl` and the smaller arm's three-instruction tag check becomes `test $1,%cl`. Instructions fall 1.32 percent on `textreal` and 0.97 percent on `dll100`, while branches rise 0.89 percent and branch misses 0.39 percent; locked four-pair cycle readings read `textreal` base 12.176/11.820/12.445/11.554G against candidate 12.348/13.182/12.112/12.191G (pair ratios 1.014, 1.115, 0.973, 1.055, median 1.035) and `jsonreal` median +0.8 percent. Refused on the cycle reading.
 
 The record and reopen conditions are in [negative matchers](../negative/matchers.md#r158-lane-g-the-dubt-compare-prefetch-outline-and-state-forms-refused). Base and candidate binaries, the perf captures, annotation dumps, per-form logs and the disassembly are under `/root/programs/fork/zstdx-targets/r158-g/`.
+
+## The dfast hash constant operands and probe-state hoist (R158 lane N)
+
+Recorded 2026-12-19 (R158 lane N). Base `c408f345`. R156 lane S closed the dfast probe admission and known-8 extend items and left the level-3 cells near libzstd parity. This lane re-attributed the remaining tier at HEAD on the 1 MiB `jsonreal` and `textreal` callgrind cells and priced three byte-identical forms in `hash.rs` and `parse_dfast.rs`. No encoder code lands; the tree returns to `c408f345`.
+
+**Attribution.** The 1 MiB `jsonreal` encode reads 14,992,867 instructions, 1,796,228 branches and 88,655 simulated mispredicts. Its inlined `start_matching_dfast_impl::<false, false, 17, 16, false, false>` body carries 10,088,224 instructions, 1,174,934 branches and 68,209 mispredicts, split across `parse_dfast.rs` 32,926, `hash.rs` 19,780, tables 5,519 and `seq_codes.rs` 8,273. The 1 MiB `textreal` encode reads 37,402,736 instructions, 4,172,697 branches and 218,132 mispredicts, with the scan body at 27,176,319 instructions, 3,339,637 branches and 196,937 mispredicts: word-compare exits 106,816, backward byte loops 44,710 and the upgrade admission and word test 23,902. The probe word compares and the backward runs are the data's own entropy and remain the largest branch sites.
+
+**Measured cells at HEAD.** Locked `matrix --mode enc-st --parallel 1 --shape jsonreal,textreal,json,text --file bench/big/dll100.raw --level fast --budget-ms 200` on one core reads `json.fast` x0.932 (496 against 462 MiB/s), `text.fast` x0.931 (367 against 342), `jsonreal.fast` x0.978 (872 against 855), `textreal.fast` x0.976 (268 against 261) and `dll100.fast` x0.811 (512 against 415), with `jsonreal.fast` 3,684,504 B (-0.183 percent) and `textreal.fast` 11,896,929 B (+0.010 percent).
+
+**Memory-operand hash constants.** On x86-64 `hash8_word` and `hash_width_word` were changed to multiply through `imulq sym(%rip), reg` and mask the 5-byte short hash through `andq sym(%rip), reg`, replacing the `movabs` pair that rematerialized the 64-bit primes and the 40-bit mask at every hash site. The steady scan loop's short hash drops from four instructions to two per probed position and the long-prime register is freed; the emit anchors lose their repeated constant reloads. On the 1 MiB cells alone: `jsonreal` 14,992,867 to 14,734,830 instructions (-258,037, -1.72 percent) with 87,959 mispredicts; `textreal` 37,402,736 to 36,676,040 (-726,696, -1.94 percent) with 220,123 mispredicts.
+
+**Repcode distance hoist.** In the inner scan loop `rep[0]` is read on every probed position. Every path that writes `rep` is an emission that leaves the loop through `continue $outer`, so `rep0 = rep[0] as usize` is loaded once at the macro entry and reused by the pre-probe guard and candidate subtraction. Alone: `jsonreal` 14,992,867 to 14,849,548 instructions (-143,319, -0.96 percent) with 89,065 mispredicts; `textreal` 37,402,736 to 37,275,660 (-127,076, -0.34 percent) with 217,539 mispredicts.
+
+**Upgrade admission.** The short-match upgrade replaces its strict `idx1 < ip1_idx && idx1.wrapping_add(max_window_u32) >= ip1_idx` pair with `candidate_in_window(idx1, ip1_idx, max_window)`, the wrapping predicate both probes already use, and drops `max_window_u32`. On top of the repcode hoist the form moves `jsonreal` 14,849,548 to 14,843,400 instructions (-6,148) with 88,795 mispredicts and `textreal` 37,275,660 to 37,178,782 (-96,878) with 216,984 mispredicts, removing one predictable bound branch per short hit.
+
+**Combined reading.** The three forms together read 14,471,207 instructions, 1,792,701 branches and 84,675 mispredicts on the 1 MiB `jsonreal` cell, down 3.48 percent, 0.20 percent and 4.49 percent, with the scan body at 9,566,789 instructions and 64,183 mispredicts. The 1 MiB `textreal` cell reads 36,135,828 instructions, 4,131,154 branches and 216,551 mispredicts, down 3.39 percent, 1.00 percent and 0.72 percent, with the scan body at 25,909,426 instructions and 195,280 mispredicts. The output is byte-identical on both 1 MiB cells (`jsonreal` 130747 xor, `textreal` 364021 xor). The `jsonreal` mispredict cut is 4,011 of the 8,273 headed by `pack_seq`'s length-class branch and follows the scan's new register allocation; the word-compare exits keep their recorded counts.
+
+**Wall.** Locked position-balanced `lanes --compare-bin` under `flock -x /tmp/myflock.lock`, `taskset` not applied in the first pass, base and candidate release binaries recorded with `--min-samples 8` and `--json` under `/root/programs/fork/zstdx-targets/r158-n/lanes-ops/`:
+
+| cell | max-time | pairs | delta | verdict |
+|---|---:|---:|---:|---|
+| `bulk/jsonreal/l3` pass 1 | 8s | 108 | -0.49% [±0.90%] | inconclusive (cap) |
+| `bulk/jsonreal/l3` pass 2 | 20s | 268 | +0.64% | inconclusive (cap) |
+| `bulk/json/l3` pass 1 | 8s | 64 | -1.47% | inconclusive (cap) |
+| `bulk/json/l3` pass 2 | 15s | 16 | +3.08% [±1.79%] | regressed |
+| `bulk/text/l3` pass 1 | 8s | 32 | -0.51% [±0.36%] | unchanged |
+| `bulk/textreal/l3` pass 1 | 8s | 8 | -3.71% [±0.49%] | improved |
+| `bulk/textreal/l3` pass 2 | 15s | 32 | +0.53% | unchanged |
+| `bulk/jsonreal/l1` control | 8s | 64 | +0.11% | unchanged |
+| `bulk/json/l1` control | 8s | 32 | +0.27% | unchanged |
+| `bulk/text/l1` control | 8s | 32 | -0.11% | unchanged |
+| `bulk/textreal/l1` control | 8s | 32 | +0.64% | unchanged |
+| `bulk/textreal/l6` control | 30s | 56 | +0.93% | inconclusive (cap) |
+| `stream/read/st/open/jsonreal/l3` | 10s | 32 | -2.15% | improved |
+| `stream/read/st/open/json/l3` | 10s | 16 | -3.02% | inconclusive (unconfirmed) |
+| `stream/read/st/open/text/l3` | 10s | 60 | -0.76% | inconclusive (cap) |
+| `stream/read/st/open/textreal/l3` | 10s | 8 | -2.34% | inconclusive (unconfirmed) |
+| `stream/read/st/open/jsonreal/l1` control | 10s | 32 | -0.05% | unchanged |
+| `stream/read/st/open/json/l1` control | 10s | 116 | +0.80% | inconclusive (cap) |
+
+The repeat bulk passes on the same binaries reverse sign with disjoint intervals (`json` -1.47 to +3.08, `textreal` -3.71 to +0.53, `jsonreal` -0.49 to +0.64), so the lane wall does not show a repeatable 2 percent signal on the target cells, and `jsonreal.fast` bulk alone does not move at all in either pass. The stream ST cells show negative deltas on all four shapes, with `jsonreal` improved at -2.15 percent on 32 pairs, but the unconfirmed and cap verdicts and the opposite bulk sign on the same binary keep the result out of the landing bar. The matrix `dll100` pair loop was not run because the helper script used a relative `--file` path; the baseline HEAD matrix cell above is the recorded reference.
+
+**Verdict: refused, no encoder code lands; the tree stays at `c408f345`.** The refused extend-loop, word-reuse and backward-word forms are recorded in [negative matchers](../negative/matchers.md#r158-lane-n-dfast-extend-word-reuse-and-backward-word-forms-refused), together with this combined refusal. Artifacts live under `/root/programs/fork/zstdx-targets/r158-n/`: base and candidate release binaries `zstdx-bench-{base,cand}`, `lanes-{base,cand}`, debug callgrind binaries `zstdx-bench-{base,candDEH}-dbg`, source snapshots `candA-extend32.patch`, `candB-v0shift.patch`, `candC-backword.patch`, `candD-rep0hoist.patch`, `candDE-rep0-upgrade.patch`, `candH-prime-mem.patch`, `candDEH-rep0-upgrade-prmem.patch`, callgrind outputs `cg-{base,candA,candB,candC,candD,candDE,candDEA,candDEH}-*.out`, annotations `annot-base-*.txt` and `annot-candD*.txt`, and lane logs `lanes-ops/`.

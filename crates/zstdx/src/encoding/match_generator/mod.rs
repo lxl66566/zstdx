@@ -1360,9 +1360,9 @@ fn dict_attach_ok(shape: InputShape, params: &LevelParams, dict_row: bool, dict_
     let payload = span.saturating_sub(dict_len);
     match params.strategy {
         Strategy::Fast => payload <= ATTACH_PAYLOAD_MAX_FAST,
-        // The dfast attached form runs the dictionary-row MM4 runtime
-        // instantiation so the dictionary fill's short-table width
-        // matches the scan's.
+        // The dfast attached form runs the dictionary-row MM4 body so the
+        // dictionary fill's short-table width matches the scan's; it folds
+        // the log only when the seeded tables match a full dfast row.
         Strategy::Dfast(_) => dict_row && payload <= ATTACH_PAYLOAD_MAX_DFAST,
         _ => false,
     }
@@ -6248,10 +6248,10 @@ impl MatchGeneratorDriver {
                 // derives): the two full rows cover every input the level
                 // clamp leaves at full tables; smaller inputs (clamped
                 // windows, shrunken logs) take the runtime-log
-                // instantiation. Dictionary frames take the `MM4` runtime-log
-                // body whatever their table sizes — dict frames are not a
-                // hot path, and keeping them off the const-log arms leaves
-                // every no-dict instantiation untouched.
+                // instantiation. Dictionary frames take the `MM4` body: an
+                // attached frame folds the log inside
+                // `start_matching_dfast` when its seeded tables match a
+                // full row, every other dictionary shape stays runtime-log.
                 // Small-input policy (libzstd's small-src rows run the
                 // dfast short table at minMatch 4, i.e. a 4-byte hash): a
                 // <= 128 KiB wide-alphabet frame takes the MM4 runtime-log body —
@@ -6331,8 +6331,9 @@ impl MatchGeneratorDriver {
                 }
                 if self.dict_attach_tables().is_some() {
                     // Attached dictionary frames are gated to the dict-row
-                    // geometry: the MM4 runtime-log body, with the payload
-                    // table beside the read-only dictionary pair.
+                    // geometry: the MM4 body, constant-log when the seeded
+                    // tables match a full dfast row, with the payload table
+                    // beside the read-only dictionary pair.
                     debug_assert!(self.dict_row);
                     if self.ldm.is_some() {
                         if self.ramp.is_armed() {

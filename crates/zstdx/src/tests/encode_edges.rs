@@ -899,3 +899,135 @@ fn pooled_job_strip_deferral_is_per_frame() {
         }
     }
 }
+
+/// Deterministic small-payload source over a bounded alphabet: head samples
+/// see roughly `alphabet` distinct symbols, and two copied spans seed the
+/// swap-row tree/rep paths.
+#[cfg(feature = "std")]
+fn alphabet_payload(alphabet: usize, len: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed | 1;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        out.push(((s >> 33) as usize % alphabet) as u8);
+    }
+    let take = (len / 8).max(16).min(len / 2);
+    if take > 0 {
+        let mid = len / 2 - take / 2;
+        out.copy_within(0..take, mid);
+        out.copy_within(mid..mid + take, len - take);
+    }
+    out
+}
+
+/// Small-payload screen thresholds and swap-row profiles on the pooled bulk
+/// state: sampled alphabets at 24/48/96 across 1/4/64 KiB sources and the
+/// swap rows (5, 9, 10) plus the deep rows (13, 15). Every pooled frame must
+/// equal the same frame on a fresh thread, so no screen verdict or swap
+/// geometry may survive the previous cell.
+#[cfg(feature = "std")]
+#[test]
+fn small_payload_screen_pooled_sequence() {
+    let opts_of = |level: i32| crate::EncoderOptions::new(crate::Level::from_zstd(level));
+    for &len in &[1024usize, 4096, 64 * 1024] {
+        for &alphabet in &[24usize, 48, 96] {
+            let payload =
+                alphabet_payload(alphabet, len, 0x51ed_0000 + len as u64 + alphabet as u64);
+            for &level in &[5i32, 9, 10, 13, 15] {
+                let opts = opts_of(level);
+                let want = {
+                    let payload = payload.clone();
+                    let opts = opts.clone();
+                    std::thread::spawn(move || crate::bulk::compress_with(&payload, &opts).unwrap())
+                        .join()
+                        .unwrap()
+                };
+                let got = crate::bulk::compress_with(&payload, &opts).unwrap();
+                assert_eq!(
+                    got, want,
+                    "pooled frame differs at len {len} alphabet {alphabet} level {level}"
+                );
+                // Burn the shared pool with a neighbor cell, then repeat.
+                let other = alphabet_payload(
+                    if alphabet == 48 {
+                        24
+                    } else {
+                        48
+                    },
+                    4096,
+                    0x1234,
+                );
+                let _ = crate::bulk::compress_with(
+                    &other,
+                    &opts_of(if level == 9 {
+                        10
+                    } else {
+                        9
+                    }),
+                )
+                .unwrap();
+                assert_eq!(
+                    crate::bulk::compress_with(&payload, &opts).unwrap(),
+                    want,
+                    "post-burn frame differs at len {len} alphabet {alphabet} level {level}"
+                );
+            }
+        }
+    }
+}
+
+/// A 97-symbol first block followed by a second block that opens with 32
+/// literals (largest symbol 96) and one long copy of the first block: the
+/// second block's previous Huffman table is in hand, its literal count sits
+/// in the description-floor arm, and the frame must match a fresh thread's
+/// bytes and roundtrip.
+#[cfg(feature = "std")]
+#[test]
+fn block_reuse_description_floor_sequence() {
+    const BLOCK: usize = 128 * 1024;
+    let mut s = 0x0123_4567_89ab_cdefu64;
+    let mut first = Vec::with_capacity(BLOCK);
+    for _ in 0..BLOCK {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        first.push(((s >> 33) as usize % 97) as u8);
+    }
+    let mut payload = Vec::with_capacity(2 * BLOCK);
+    payload.extend_from_slice(&first);
+    let lit_start = payload.len();
+    let mut l = 0x9e37_79b9u64;
+    for i in 0..32 {
+        l ^= l << 13;
+        l ^= l >> 7;
+        l ^= l << 17;
+        payload.push(((l >> 40) as usize % 89) as u8);
+        if i == 31 {
+            payload[lit_start + i] = 96;
+        }
+    }
+    payload.extend_from_slice(&first[..BLOCK - 32]);
+    assert_eq!(payload[lit_start + 31], 96);
+
+    for level in [1i32, 3, 9] {
+        let opts = crate::EncoderOptions::new(crate::Level::from_zstd(level));
+        let want = {
+            let payload = payload.clone();
+            let opts = opts.clone();
+            std::thread::spawn(move || crate::bulk::compress_with(&payload, &opts).unwrap())
+                .join()
+                .unwrap()
+        };
+        let got = crate::bulk::compress_with(&payload, &opts).unwrap();
+        assert_eq!(got, want, "pooled block-reuse frame at level {level}");
+        let back = crate::bulk::decompress(&got, payload.len()).unwrap();
+        assert_eq!(back, payload, "block-reuse roundtrip at level {level}");
+        let zback = zstd::stream::decode_all(got.as_slice()).unwrap();
+        assert_eq!(
+            zback, payload,
+            "reference block-reuse decode at level {level}"
+        );
+    }
+}

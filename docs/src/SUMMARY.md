@@ -79,6 +79,8 @@
 - [R154 audit: the merged landings and the round regression gates](dev/review/r154-audit.md)
 - [R155 audit: the merged landings and the round integration gates](dev/review/r155-audit.md)
 - [R156-R157 audit: the landed changes and the integration gates](dev/review/r156-r157-audit.md)
+- [R158 audit: the merged landings and the integration gates](dev/review/r158-audit.md)
+- [R158 emit audit: the shared sequence and literal writers](dev/review/r158-emit-audit.md)
 
 ## Falsified Directions
 

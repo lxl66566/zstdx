@@ -583,17 +583,34 @@ fn choose_tables_fast<'a>(
         let (chunks, remainder) = seqs.as_chunks::<4>();
         for chunk in chunks {
             for (l, w) in lanes.as_chunks_mut::<3>().0.iter_mut().zip(chunk) {
-                let packed = w.codes;
-                l[0][(packed & 0xff) as usize] += 1;
-                l[1][((packed >> 8) & 0xff) as usize] += 1;
-                l[2][((packed >> 16) & 0xff) as usize] += 1;
+                // SAFETY: the SeqWord layout is const-asserted below; the
+                // three code bytes lie inside the referenced word.
+                let (ll, ml, of) = unsafe {
+                    let b = core::ptr::from_ref(w).cast::<u8>();
+                    (
+                        *b.add(SEQ_CODES_OFF + SEQ_LL_CODE_BYTE) as usize,
+                        *b.add(SEQ_CODES_OFF + SEQ_ML_CODE_BYTE) as usize,
+                        *b.add(SEQ_CODES_OFF + SEQ_OF_CODE_BYTE) as usize,
+                    )
+                };
+                l[0][ll] += 1;
+                l[1][ml] += 1;
+                l[2][of] += 1;
             }
         }
-        for &w in remainder {
-            let packed = w.codes;
-            lanes[0][(packed & 0xff) as usize] += 1;
-            lanes[1][((packed >> 8) & 0xff) as usize] += 1;
-            lanes[2][((packed >> 16) & 0xff) as usize] += 1;
+        for w in remainder {
+            // SAFETY: same embedded-code-byte layout as the chunk loop.
+            let (ll, ml, of) = unsafe {
+                let b = core::ptr::from_ref(w).cast::<u8>();
+                (
+                    *b.add(SEQ_CODES_OFF + SEQ_LL_CODE_BYTE) as usize,
+                    *b.add(SEQ_CODES_OFF + SEQ_ML_CODE_BYTE) as usize,
+                    *b.add(SEQ_CODES_OFF + SEQ_OF_CODE_BYTE) as usize,
+                )
+            };
+            lanes[0][ll] += 1;
+            lanes[1][ml] += 1;
+            lanes[2][of] += 1;
         }
         for i in 0..SEQ_CODE_SPACE {
             let ll =
@@ -621,11 +638,16 @@ fn choose_tables_fast<'a>(
     } else {
         // 0x3f masks make the u8 codes provably in range for the 64-wide
         // histograms (identity on real codes, which never reach 64).
-        for &word in seqs {
-            let packed = word.codes;
-            let ll = (packed & 0x3f) as usize;
-            let ml = ((packed >> 8) & 0x3f) as usize;
-            let of = ((packed >> 16) & 0x3f) as usize;
+        for word in seqs {
+            // SAFETY: same embedded-code-byte layout as the chunk loop.
+            let (ll, ml, of) = unsafe {
+                let b = core::ptr::from_ref(word).cast::<u8>();
+                (
+                    *b.add(SEQ_CODES_OFF + SEQ_LL_CODE_BYTE) as usize & 0x3f,
+                    *b.add(SEQ_CODES_OFF + SEQ_ML_CODE_BYTE) as usize & 0x3f,
+                    *b.add(SEQ_CODES_OFF + SEQ_OF_CODE_BYTE) as usize & 0x3f,
+                )
+            };
             ll_counts[ll] += 1;
             ml_counts[ml] += 1;
             of_counts[of] += 1;
@@ -1504,9 +1526,10 @@ unsafe fn encode_sequences_bmi2(
 }
 
 /// Minimum sequence count for the combined arena path. The arena copies
-/// the three tables' hot parts (up to 9 KiB) per block, so shorter blocks
-/// keep the stock loop.
-const COMBINED_MIN_SEQ: usize = 512;
+/// only the live prefix of each table (the 64-code transition span and the
+/// state table) and builds 64 row pointers per table, so blocks from the
+/// small-payload band up use it; shorter blocks keep the stock loop.
+const COMBINED_MIN_SEQ: usize = 64;
 
 /// Whether the combined arena writer handles a block: it needs
 /// [`COMBINED_MIN_SEQ`] sequences, and the widest merged payload (the three
@@ -1517,7 +1540,9 @@ fn combined_eligible(nb_seq: usize, max_add_nb: u8, table_bits: usize) -> bool {
 }
 
 /// Sequence-section writer entry: blocks that pass [`combined_eligible`] take
-/// the combined arena writer, and every other block keeps
+/// the branchless combined arena writer, blocks above the sequence threshold
+/// whose widest payload overflows the 56-bit accumulator take the combined
+/// writer with a per-sequence width guard, and shorter blocks keep
 /// [`encode_sequences`].
 #[allow(clippy::too_many_arguments)]
 fn encode_sequences_guarded(
@@ -1529,23 +1554,40 @@ fn encode_sequences_guarded(
     of_table: &FSETable,
     max_add_nb: u8,
 ) {
-    let table_bits =
-        ll_table.acc_log() as usize + ml_table.acc_log() as usize + of_table.acc_log() as usize;
-    if !combined_eligible(nb_seq, max_add_nb, table_bits) {
+    if nb_seq < COMBINED_MIN_SEQ {
         encode_sequences(nb_seq, seqs, writer, ll_table, ml_table, of_table);
         return;
     }
+    let table_bits =
+        ll_table.acc_log() as usize + ml_table.acc_log() as usize + of_table.acc_log() as usize;
+    let branchless = combined_eligible(nb_seq, max_add_nb, table_bits);
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         if std::is_x86_feature_detected!("bmi2") {
             // SAFETY: bmi2 was just detected at runtime.
             unsafe {
-                encode_sequences_combined_bmi2(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+                if branchless {
+                    encode_sequences_combined_bmi2(
+                        nb_seq, seqs, writer, ll_table, ml_table, of_table,
+                    );
+                } else {
+                    encode_sequences_combined_wide_bmi2(
+                        nb_seq, seqs, writer, ll_table, ml_table, of_table,
+                    );
+                }
             }
             return;
         }
     }
-    encode_sequences_combined_impl::<false>(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+    if branchless {
+        encode_sequences_combined_impl::<false, false>(
+            nb_seq, seqs, writer, ll_table, ml_table, of_table,
+        );
+    } else {
+        encode_sequences_combined_impl::<false, true>(
+            nb_seq, seqs, writer, ll_table, ml_table, of_table,
+        );
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
@@ -1558,15 +1600,14 @@ unsafe fn encode_sequences_combined_bmi2(
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    encode_sequences_combined_impl::<true>(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+    encode_sequences_combined_impl::<true, false>(
+        nb_seq, seqs, writer, ll_table, ml_table, of_table,
+    );
 }
 
-/// Combined-push sequence writer for blocks whose widest add payload plus
-/// the three tables' accuracy logs stays within the 56-bit accumulator
-/// budget. One stack arena holds the hot table parts at fixed offsets, and
-/// each sequence's transition and add bits leave in one store-or-shift step.
-#[inline(always)]
-fn encode_sequences_combined_impl<const BMI2: bool>(
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "bmi2")]
+unsafe fn encode_sequences_combined_wide_bmi2(
     nb_seq: usize,
     seqs: &[crate::encoding::SeqWord],
     writer: &mut BitWriter<&mut Vec<u8>>,
@@ -1574,29 +1615,132 @@ fn encode_sequences_combined_impl<const BMI2: bool>(
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
-    const TT_ENTRIES: usize = 256;
-    const ST_STRIDE: usize = 512;
-    // The state-table area follows the three transition arrays.
-    const ST_BASE_U16: usize = TT_ENTRIES * 3 * 4;
-    const ARENA_U64: usize = (ST_BASE_U16 + ST_STRIDE * 3) / 4;
+    encode_sequences_combined_impl::<true, true>(
+        nb_seq, seqs, writer, ll_table, ml_table, of_table,
+    );
+}
+
+/// Stack arena for the combined sequence writer: only the 64-code
+/// transition span is ever indexed (the wire code spaces cap at LL 35, ML
+/// 52 and OF 31), so each channel's transition array stays 64 slots wide;
+/// the state tables sit behind them at a fixed stride.
+#[repr(C)]
+struct SequenceArena {
+    tt_of: [u64; SEQ_CODE_SPACE],
+    tt_ml: [u64; SEQ_CODE_SPACE],
+    tt_ll: [u64; SEQ_CODE_SPACE],
+    ptr_of: [*const u16; SEQ_CODE_SPACE],
+    ptr_ml: [*const u16; SEQ_CODE_SPACE],
+    ptr_ll: [*const u16; SEQ_CODE_SPACE],
+    st_of: [u16; SEQ_ST_STRIDE],
+    st_ml: [u16; SEQ_ST_STRIDE],
+    st_ll: [u16; SEQ_ST_STRIDE],
+}
+
+/// State-table stride of one channel in [`SequenceArena`]; the sequence
+/// tables cap at accuracy log 9 (512 states).
+const SEQ_ST_STRIDE: usize = 512;
+
+/// Byte offsets of the `SeqWord` fields the combined writer reads, pinned
+/// so the loop's code-byte loads stay layout-exact.
+const SEQ_ADD_OFF: usize = core::mem::offset_of!(crate::encoding::SeqWord, add);
+const SEQ_CODES_OFF: usize = core::mem::offset_of!(crate::encoding::SeqWord, codes);
+const SEQ_ADD_NB_OFF: usize = core::mem::offset_of!(crate::encoding::SeqWord, add_nb);
+#[cfg(target_endian = "little")]
+const SEQ_LL_CODE_BYTE: usize = 0;
+#[cfg(target_endian = "big")]
+const SEQ_LL_CODE_BYTE: usize = 3;
+#[cfg(target_endian = "little")]
+const SEQ_ML_CODE_BYTE: usize = 1;
+#[cfg(target_endian = "big")]
+const SEQ_ML_CODE_BYTE: usize = 2;
+#[cfg(target_endian = "little")]
+const SEQ_OF_CODE_BYTE: usize = 2;
+#[cfg(target_endian = "big")]
+const SEQ_OF_CODE_BYTE: usize = 1;
+const _: () = {
+    assert!(size_of::<crate::encoding::SeqWord>() == 16);
+    assert!(SEQ_ADD_OFF == 0 && SEQ_CODES_OFF == 8 && SEQ_ADD_NB_OFF == 12);
+};
+
+/// Low 32 bits (`deltaNbBits`) of a transition-table entry. The narrow load
+/// is little-endian only; big-endian reads the full entry.
+#[inline(always)]
+unsafe fn tt_delta_nb(tt: *const u64, code: usize) -> u32 {
+    #[cfg(target_endian = "little")]
+    // SAFETY: the caller indexes the copied 64-entry transition span.
+    unsafe {
+        tt.cast::<u8>().add(code * 8).cast::<u32>().read_unaligned()
+    }
+    #[cfg(target_endian = "big")]
+    // SAFETY: the caller indexes the copied 64-entry transition span.
+    unsafe {
+        *tt.add(code) as u32
+    }
+}
+
+/// Combined-push sequence writer for blocks whose widest add payload plus
+/// the three tables' accuracy logs stays within the 56-bit accumulator
+/// budget. One stack arena holds each table's 64-code transition span, a
+/// per-code pointer to that symbol's state-table row and the state-table
+/// prefix, so the loop's state chain goes straight from the shifted state
+/// into the row load instead of adding the delta-find-state offset first.
+#[inline(always)]
+fn encode_sequences_combined_impl<const BMI2: bool, const WIDE: bool>(
+    nb_seq: usize,
+    seqs: &[crate::encoding::SeqWord],
+    writer: &mut BitWriter<&mut Vec<u8>>,
+    ll_table: &FSETable,
+    ml_table: &FSETable,
+    of_table: &FSETable,
+) {
     let ll = ll_table.tab_parts();
     let ml = ml_table.tab_parts();
     let of = of_table.tab_parts();
-    assert!(ll.st.len() <= ST_STRIDE && ml.st.len() <= ST_STRIDE && of.st.len() <= ST_STRIDE);
-    let mut arena = core::mem::MaybeUninit::<[u64; ARENA_U64]>::uninit();
-    let table_base = arena.as_mut_ptr().cast::<u64>();
-    // SAFETY: `arena` holds ARENA_U64 u64 slots; the three transition arrays
-    // and each table's live state-table prefix are copied into it, and every
-    // indexed load below stays inside those copied spans.
-    unsafe {
-        core::ptr::copy_nonoverlapping(of.tt.as_ptr(), table_base, TT_ENTRIES);
-        core::ptr::copy_nonoverlapping(ml.tt.as_ptr(), table_base.add(TT_ENTRIES), TT_ENTRIES);
-        core::ptr::copy_nonoverlapping(ll.tt.as_ptr(), table_base.add(2 * TT_ENTRIES), TT_ENTRIES);
-        let st_base = table_base.cast::<u16>().add(ST_BASE_U16);
-        core::ptr::copy_nonoverlapping(of.st.as_ptr(), st_base, of.st.len());
-        core::ptr::copy_nonoverlapping(ml.st.as_ptr(), st_base.add(ST_STRIDE), ml.st.len());
-        core::ptr::copy_nonoverlapping(ll.st.as_ptr(), st_base.add(2 * ST_STRIDE), ll.st.len());
-    }
+    assert!(
+        ll.st.len() <= SEQ_ST_STRIDE
+            && ml.st.len() <= SEQ_ST_STRIDE
+            && of.st.len() <= SEQ_ST_STRIDE
+    );
+    let mut arena = core::mem::MaybeUninit::<SequenceArena>::uninit();
+    let ar = arena.as_mut_ptr();
+    // SAFETY: `ar` points at the uninitialized arena; every field written
+    // below is fully initialized before the loop reads it. The transition
+    // prefix covers every wire code (LL <= 35, ML <= 52, OF <= 31 < 64).
+    let (tt_of, tt_ml, tt_ll, ptr_of, ptr_ml, ptr_ll) = unsafe {
+        let tt_of = core::ptr::addr_of_mut!((*ar).tt_of).cast::<u64>();
+        let tt_ml = core::ptr::addr_of_mut!((*ar).tt_ml).cast::<u64>();
+        let tt_ll = core::ptr::addr_of_mut!((*ar).tt_ll).cast::<u64>();
+        core::ptr::copy_nonoverlapping(of.tt.as_ptr(), tt_of, SEQ_CODE_SPACE);
+        core::ptr::copy_nonoverlapping(ml.tt.as_ptr(), tt_ml, SEQ_CODE_SPACE);
+        core::ptr::copy_nonoverlapping(ll.tt.as_ptr(), tt_ll, SEQ_CODE_SPACE);
+        let st_of = core::ptr::addr_of_mut!((*ar).st_of).cast::<u16>();
+        let st_ml = core::ptr::addr_of_mut!((*ar).st_ml).cast::<u16>();
+        let st_ll = core::ptr::addr_of_mut!((*ar).st_ll).cast::<u16>();
+        core::ptr::copy_nonoverlapping(of.st.as_ptr(), st_of, of.st.len());
+        core::ptr::copy_nonoverlapping(ml.st.as_ptr(), st_ml, ml.st.len());
+        core::ptr::copy_nonoverlapping(ll.st.as_ptr(), st_ll, ll.st.len());
+        let ptr_of = core::ptr::addr_of_mut!((*ar).ptr_of).cast::<*const u16>();
+        let ptr_ml = core::ptr::addr_of_mut!((*ar).ptr_ml).cast::<*const u16>();
+        let ptr_ll = core::ptr::addr_of_mut!((*ar).ptr_ll).cast::<*const u16>();
+        let mut c = 0usize;
+        while c < SEQ_CODE_SPACE {
+            let t_of = *tt_of.add(c);
+            let t_ml = *tt_ml.add(c);
+            let t_ll = *tt_ll.add(c);
+            ptr_of
+                .add(c)
+                .write(st_of.wrapping_offset((t_of >> 32) as i32 as isize));
+            ptr_ml
+                .add(c)
+                .write(st_ml.wrapping_offset((t_ml >> 32) as i32 as isize));
+            ptr_ll
+                .add(c)
+                .write(st_ll.wrapping_offset((t_ll >> 32) as i32 as isize));
+            c += 1;
+        }
+        (tt_of, tt_ml, tt_ll, ptr_of, ptr_ml, ptr_ll)
+    };
 
     let li = nb_seq - 1;
     let packed = seqs[li].codes;
@@ -1622,9 +1766,22 @@ fn encode_sequences_combined_impl<const BMI2: bool>(
         let mut cur = unsafe { base.add(pos) };
         // SAFETY: the guard bounds every add width with the table accuracy
         // logs, so every push below stays within `hot_push_raw`'s 56 bits.
+        // The wide variant's initial add rides `push_add` because its width
+        // can pass 56 bits on its own.
         unsafe {
             let w = &*sp.add(li);
-            hot_push_raw(&mut cur, &mut acc, &mut bits, w.add, w.add_nb as usize);
+            if WIDE {
+                push_add(
+                    &mut cur,
+                    &mut acc,
+                    &mut bits,
+                    w.add,
+                    w.add_nb as usize,
+                    w.codes,
+                );
+            } else {
+                hot_push_raw(&mut cur, &mut acc, &mut bits, w.add, w.add_nb as usize);
+            }
         }
 
         if nb_seq > 1 {
@@ -1632,62 +1789,62 @@ fn encode_sequences_combined_impl<const BMI2: bool>(
             let mut p = unsafe { sp.add(li) };
             loop {
                 // SAFETY: the loop runs from the last sequence down to the
-                // first; p stays inside seqs.
-                let (add, add_nb, t_of, t_ml, t_ll) = unsafe {
+                // first; p stays inside seqs. `tt_*` and `st_*` cover every
+                // wire code and state row of the copied table prefixes.
+                unsafe {
                     p = p.sub(1);
-                    let w = p.read();
-                    let packed = w.codes;
-                    (
-                        w.add,
-                        w.add_nb as usize,
-                        *table_base.add((packed >> 16) as u8 as usize),
-                        *table_base.add(TT_ENTRIES + (packed >> 8) as u8 as usize),
-                        *table_base.add(2 * TT_ENTRIES + packed as u8 as usize),
-                    )
-                };
-                debug_assert!(of_state < 2 * of_table.table_size as u32);
-                debug_assert!(ml_state < 2 * ml_table.table_size as u32);
-                debug_assert!(ll_state < 2 * ll_table.table_size as u32);
+                    let bytes = p.cast::<u8>();
+                    let add = *p.cast::<u64>();
+                    let add_nb = *bytes.add(SEQ_ADD_NB_OFF) as usize;
+                    let ll_code = *bytes.add(SEQ_CODES_OFF + SEQ_LL_CODE_BYTE) as usize;
+                    let ml_code = *bytes.add(SEQ_CODES_OFF + SEQ_ML_CODE_BYTE) as usize;
+                    let of_code = *bytes.add(SEQ_CODES_OFF + SEQ_OF_CODE_BYTE) as usize;
+                    debug_assert!(of_state < 2 * of_table.table_size as u32);
+                    debug_assert!(ml_state < 2 * ml_table.table_size as u32);
+                    debug_assert!(ll_state < 2 * ll_table.table_size as u32);
 
-                let of_nb = of_state.wrapping_add(t_of as u32) >> 16;
-                let ml_nb = ml_state.wrapping_add(t_ml as u32) >> 16;
-                let ll_nb = ll_state.wrapping_add(t_ll as u32) >> 16;
-                let of_diff = low_bits::<BMI2>(of_state, of_nb);
-                let ml_diff = low_bits::<BMI2>(ml_state, ml_nb);
-                let ll_diff = low_bits::<BMI2>(ll_state, ll_nb);
-                // SAFETY: the tt entries hold deltaFindState in their high
-                // half; the index lands in the code's own state-table row.
-                unsafe {
-                    of_state = *table_base.cast::<u16>().add(
-                        ST_BASE_U16
-                            + (of_state >> of_nb).wrapping_add((t_of >> 32) as u32) as usize,
-                    ) as u32;
-                    ml_state = *table_base.cast::<u16>().add(
-                        ST_BASE_U16
-                            + ST_STRIDE
-                            + (ml_state >> ml_nb).wrapping_add((t_ml >> 32) as u32) as usize,
-                    ) as u32;
-                    ll_state = *table_base.cast::<u16>().add(
-                        ST_BASE_U16
-                            + 2 * ST_STRIDE
-                            + (ll_state >> ll_nb).wrapping_add((t_ll >> 32) as u32) as usize,
-                    ) as u32;
-                }
+                    // OF transition.
+                    let of_dnb = tt_delta_nb(tt_of, of_code);
+                    let of_nb = of_state.wrapping_add(of_dnb) >> 16;
+                    let of_diff = low_bits::<BMI2>(of_state, of_nb);
+                    let row_of = *ptr_of.add(of_code);
+                    of_state = *row_of.wrapping_add((of_state >> of_nb) as usize) as u32;
+                    let mut trans = of_diff as u64;
+                    let mut trans_nb = of_nb;
 
-                let trans = of_diff as u64
-                    | (ml_diff as u64) << of_nb
-                    | (ll_diff as u64) << (of_nb + ml_nb);
-                let trans_nb = (of_nb + ml_nb + ll_nb) as usize;
-                // SAFETY: the upfront reserve covers the stores, and the
-                // guard keeps trans_nb + add_nb within the 56-bit payload.
-                unsafe {
-                    hot_push_raw(
-                        &mut cur,
-                        &mut acc,
-                        &mut bits,
-                        trans | (add << trans_nb),
-                        trans_nb + add_nb,
-                    );
+                    // ML transition.
+                    let ml_dnb = tt_delta_nb(tt_ml, ml_code);
+                    let ml_nb = ml_state.wrapping_add(ml_dnb) >> 16;
+                    let ml_diff = low_bits::<BMI2>(ml_state, ml_nb);
+                    let row_ml = *ptr_ml.add(ml_code);
+                    ml_state = *row_ml.wrapping_add((ml_state >> ml_nb) as usize) as u32;
+                    trans |= (ml_diff as u64) << trans_nb;
+                    trans_nb += ml_nb;
+
+                    // LL transition.
+                    let ll_dnb = tt_delta_nb(tt_ll, ll_code);
+                    let ll_nb = ll_state.wrapping_add(ll_dnb) >> 16;
+                    let ll_diff = low_bits::<BMI2>(ll_state, ll_nb);
+                    let row_ll = *ptr_ll.add(ll_code);
+                    ll_state = *row_ll.wrapping_add((ll_state >> ll_nb) as usize) as u32;
+                    trans |= (ll_diff as u64) << trans_nb;
+                    trans_nb += ll_nb;
+
+                    let trans_nb = trans_nb as usize;
+                    if !WIDE || trans_nb + add_nb <= 56 {
+                        hot_push_raw(
+                            &mut cur,
+                            &mut acc,
+                            &mut bits,
+                            trans | (add << trans_nb),
+                            trans_nb + add_nb,
+                        );
+                    } else {
+                        let packed =
+                            ll_code as u32 | (ml_code as u32) << 8 | (of_code as u32) << 16;
+                        hot_push_raw(&mut cur, &mut acc, &mut bits, trans, trans_nb);
+                        push_add(&mut cur, &mut acc, &mut bits, add, add_nb, packed);
+                    }
                 }
                 if p == sp {
                     break;
@@ -2573,6 +2730,8 @@ fn compress_literals(
         Some(table) if encodable => Some(table.estimate_compressed_size(&counts[..=max_symbol])),
         _ => None,
     };
+    // `floor_bound` is read by the debug assertions below only.
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
     let (reuse_proven, floor_bound) = match old_cost {
         Some(old_cost) => literal_reuse_decision(old_cost, new_cost, n, literals.len(), huff),
         None => (false, 0),
@@ -2589,15 +2748,7 @@ fn compress_literals(
         let desc_len = huff.desc.len();
         #[cfg(debug_assertions)]
         {
-            let weights_len = n - 1;
-            let desc_min = if weights_len < 4 {
-                1 + weights_len.div_ceil(2)
-            } else if weights_len <= 128 {
-                3
-            } else {
-                1
-            };
-            debug_assert!(desc_len >= desc_min);
+            debug_assert!(desc_len >= literal_desc_min(n));
             debug_assert!(floor_bound == 0 || desc_len >= floor_bound);
         }
         (desc_len, true)
@@ -2897,8 +3048,10 @@ mod tests {
     use super::*;
     use crate::{
         blocks::sequence_section::SequencesHeader,
-        encoding::seq_codes::pack_seq,
-        fse::fse_encoder::{default_ll_table, default_ml_table, default_of_table},
+        encoding::seq_codes::{LL_META, ML_META, pack_seq},
+        fse::fse_encoder::{
+            build_table_from_probabilities, default_ll_table, default_ml_table, default_of_table,
+        },
     };
 
     fn counts_from(symbols: &[u8]) -> [u32; SEQ_CODE_SPACE] {
@@ -3027,6 +3180,342 @@ mod tests {
         }
     }
 
+    /// The combined writer's wide path must match the stock writer for add
+    /// payloads past `hot_push_raw`'s 56-bit capacity, both at the initial
+    /// last-sequence push and at the loop's per-sequence split, across entry
+    /// alignments and sequence counts around the arena threshold.
+    #[test]
+    fn combined_sequence_writer_wide_add_matches_stock() {
+        let tables = (default_ll_table(), default_ml_table(), default_of_table());
+        let (ll_table, ml_table, of_table) = (&tables.0, &tables.1, &tables.2);
+        let table_bits =
+            ll_table.acc_log() as usize + ml_table.acc_log() as usize + of_table.acc_log() as usize;
+        let narrow = pack_seq(10, 8, 1234);
+        let other = pack_seq(1, 5, 77);
+        for &(of_bits, want_add_nb) in &[(26u32, 57u8), (27, 58)] {
+            let wide = pack_seq(65536, 32771, (1 << of_bits) + 1);
+            assert_eq!(wide.add_nb, want_add_nb);
+            for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100, 600] {
+                for &wide_at in &[0usize, len / 2, len - 1] {
+                    let mut seqs: alloc::vec::Vec<_> = (0..len)
+                        .map(|i| {
+                            if i % 3 == 0 {
+                                narrow
+                            } else {
+                                other
+                            }
+                        })
+                        .collect();
+                    seqs[wide_at] = wide;
+                    let max_add = block_max_add_nb(&seqs);
+                    assert_eq!(max_add, want_add_nb);
+                    assert!(!combined_eligible(len, max_add, table_bits));
+                    for entry in [(0u64, 0usize), (0b101_0101, 7), (1, 63)] {
+                        let mut got = alloc::vec::Vec::new();
+                        {
+                            let mut writer = BitWriter::from(&mut got);
+                            writer.write_bits(entry.0, entry.1);
+                            encode_sequences_guarded(
+                                seqs.len(),
+                                &seqs,
+                                &mut writer,
+                                ll_table,
+                                ml_table,
+                                of_table,
+                                max_add,
+                            );
+                            writer.flush();
+                        }
+                        let mut want = alloc::vec::Vec::new();
+                        {
+                            let mut writer = BitWriter::from(&mut want);
+                            writer.write_bits(entry.0, entry.1);
+                            encode_sequences(
+                                seqs.len(),
+                                &seqs,
+                                &mut writer,
+                                ll_table,
+                                ml_table,
+                                of_table,
+                            );
+                            writer.flush();
+                        }
+                        assert_eq!(
+                            got, want,
+                            "add_nb {want_add_nb} len {len} wide_at {wide_at} entry {entry:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_guarded_matches_stock(
+        seqs: &[crate::encoding::SeqWord],
+        ll_table: &FSETable,
+        ml_table: &FSETable,
+        of_table: &FSETable,
+        entry: (u64, usize),
+        context: &str,
+    ) {
+        let max_add = block_max_add_nb(seqs);
+        let mut got = alloc::vec::Vec::new();
+        {
+            let mut writer = BitWriter::from(&mut got);
+            writer.write_bits(entry.0, entry.1);
+            encode_sequences_guarded(
+                seqs.len(),
+                seqs,
+                &mut writer,
+                ll_table,
+                ml_table,
+                of_table,
+                max_add,
+            );
+            writer.flush();
+        }
+        let mut want = alloc::vec::Vec::new();
+        {
+            let mut writer = BitWriter::from(&mut want);
+            writer.write_bits(entry.0, entry.1);
+            encode_sequences(seqs.len(), seqs, &mut writer, ll_table, ml_table, of_table);
+            writer.flush();
+        }
+        assert_eq!(got, want, "{context}");
+    }
+
+    fn next_word(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn sequence_table(
+        codes: core::ops::RangeInclusive<u8>,
+        acc_log: u8,
+        sparse: bool,
+        state: &mut u64,
+    ) -> (FSETable, alloc::vec::Vec<u8>) {
+        let table_size = 1usize << acc_log;
+        let first = *codes.start() as usize;
+        let last = *codes.end() as usize;
+        let mut live: alloc::vec::Vec<u8> = (first..=last).map(|c| c as u8).collect();
+        if sparse {
+            live.retain(|&c| c & 1 == 1);
+        }
+        for k in (1..live.len()).rev() {
+            live.swap(k, next_word(state) as usize % (k + 1));
+        }
+        live.truncate(live.len().min(table_size));
+        live.sort_unstable();
+        let mut probs = alloc::vec![0i32; live.last().copied().unwrap() as usize + 1];
+        for &c in &live {
+            probs[c as usize] = 1;
+        }
+        let mut extra = table_size - live.len();
+        while extra > 0 {
+            let s = live[next_word(state) as usize % live.len()] as usize;
+            probs[s] += 1;
+            extra -= 1;
+        }
+        if sparse {
+            for (i, &c) in live.iter().enumerate() {
+                if i % 2 == 0 && probs[c as usize] == 1 {
+                    probs[c as usize] = -1;
+                }
+            }
+        }
+        (build_table_from_probabilities(&probs, acc_log), live)
+    }
+
+    fn random_sequence(
+        rng: &mut u64,
+        ll_live: &[u8],
+        ml_live: &[u8],
+        of_live: &[u8],
+    ) -> crate::encoding::SeqWord {
+        let pick = |live: &[u8], rng: &mut u64| live[next_word(rng) as usize % live.len()];
+        let ll_code = pick(ll_live, rng);
+        let ml_code = pick(ml_live, rng);
+        let of_code = pick(of_live, rng);
+        let (ll_base, ll_bits) = LL_META[ll_code as usize];
+        let (ml_base, ml_bits) = ML_META[ml_code as usize];
+        let ll = ll_base + (next_word(rng) as u32 & ((1u32 << ll_bits) - 1));
+        let ml = ml_base + (next_word(rng) as u32 & ((1u32 << ml_bits) - 1));
+        let of_low = if of_code == 0 {
+            0
+        } else {
+            next_word(rng) as u32 & ((1u32 << of_code) - 1)
+        };
+        pack_seq(ll, ml, (1u32 << of_code) + of_low)
+    }
+
+    /// Random normalized tables across every accuracy log must match the
+    /// stock writer through the branchless and wide combined paths, for
+    /// lengths around the arena threshold and two entry alignments.
+    #[test]
+    fn combined_sequence_writer_random_tables_match_stock() {
+        let mut rng = 0x6a09_e667_f3bc_c908u64;
+        let wide_word = pack_seq(65536, 32771, (1 << 27) + 1);
+        assert_eq!(wide_word.add_nb, 58);
+        let mut saw_branchless = false;
+        let mut saw_wide = false;
+        for round in 0..20usize {
+            let branchless_round = round % 2 == 0;
+            let (ll_range, ml_range, of_range) = if branchless_round {
+                (0..=15, 0..=31, 0..=10)
+            } else {
+                (0..=35, 0..=52, 0..=27)
+            };
+            let sparse = (round / 2) % 2 == 1;
+            let base = if branchless_round {
+                5
+            } else {
+                6
+            };
+            let span = if branchless_round {
+                5
+            } else {
+                4
+            };
+            let ll_log = base + ((round / 2) % span) as u8;
+            let ml_log = base + (((round / 2) + 1) % span) as u8;
+            let of_log = base + (((round / 2) + 2) % span) as u8;
+            let (ll_table, ll_live) = sequence_table(ll_range, ll_log, sparse, &mut rng);
+            let (ml_table, ml_live) = sequence_table(ml_range, ml_log, sparse, &mut rng);
+            let (of_table, of_live) = sequence_table(of_range, of_log, sparse, &mut rng);
+            let mut pool: alloc::vec::Vec<_> = (0..100)
+                .map(|_| random_sequence(&mut rng, &ll_live, &ml_live, &of_live))
+                .collect();
+            if !branchless_round {
+                pool[0] = wide_word;
+            }
+            let table_bits = ll_table.acc_log() as usize
+                + ml_table.acc_log() as usize
+                + of_table.acc_log() as usize;
+            for &len in &[
+                COMBINED_MIN_SEQ - 1,
+                COMBINED_MIN_SEQ,
+                COMBINED_MIN_SEQ + 1,
+                100,
+            ] {
+                let seqs = &pool[..len];
+                let max_add = block_max_add_nb(seqs);
+                if len >= COMBINED_MIN_SEQ {
+                    if combined_eligible(len, max_add, table_bits) {
+                        saw_branchless = true;
+                    } else {
+                        saw_wide = true;
+                    }
+                }
+                for entry in [(0u64, 0usize), (0b101_0101, 7)] {
+                    assert_guarded_matches_stock(
+                        seqs,
+                        &ll_table,
+                        &ml_table,
+                        &of_table,
+                        entry,
+                        &alloc::format!(
+                            "round {round} len {len} entry {entry:?} logs \
+                             {ll_log}/{ml_log}/{of_log}"
+                        ),
+                    );
+                }
+            }
+        }
+        assert!(saw_branchless && saw_wide);
+    }
+
+    /// One-state RLE and flat tables exercise the arena's short state-table
+    /// prefix and pointer rows, including the 58-bit wide add split.
+    #[test]
+    fn combined_sequence_writer_short_state_tables_match_stock() {
+        let mut rng = 0xbb67_ae85_84ca_a73bu64;
+        let mut scratch = FseBuildScratch::default();
+        let narrow = pack_seq(7, 7, 9);
+        assert_eq!(narrow.codes, u32::from_le_bytes([7, 4, 3, 0]));
+        let rle_narrow = (
+            rle_table(7, &mut scratch),
+            rle_table(4, &mut scratch),
+            rle_table(3, &mut scratch),
+        );
+        let seqs: alloc::vec::Vec<_> = (0..100)
+            .map(|i| pack_seq(7, 7, 8 + (i & 7) as u32))
+            .collect();
+        for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
+            for entry in [(0u64, 0usize), (0b101_0101, 7)] {
+                assert_guarded_matches_stock(
+                    &seqs[..len],
+                    &rle_narrow.0,
+                    &rle_narrow.1,
+                    &rle_narrow.2,
+                    entry,
+                    &alloc::format!("rle narrow len {len} entry {entry:?}"),
+                );
+            }
+        }
+        let rle_wide = (
+            rle_table(35, &mut scratch),
+            rle_table(51, &mut scratch),
+            rle_table(27, &mut scratch),
+        );
+        let wide = pack_seq(65536, 32771, (1 << 27) + 1);
+        assert_eq!(wide.add_nb, 58);
+        assert_eq!(wide.codes, u32::from_le_bytes([35, 51, 27, 0]));
+        let wide_seqs: alloc::vec::Vec<_> = (0..100)
+            .map(|i| pack_seq(65536, 32771, (1 << 27) + 1 + (i & 7) as u32))
+            .collect();
+        for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
+            for entry in [(0u64, 0usize), (0b101_0101, 7)] {
+                assert_guarded_matches_stock(
+                    &wide_seqs[..len],
+                    &rle_wide.0,
+                    &rle_wide.1,
+                    &rle_wide.2,
+                    entry,
+                    &alloc::format!("rle wide len {len} entry {entry:?}"),
+                );
+            }
+        }
+        let mut ll_counts = [0u32; SEQ_CODE_SPACE];
+        ll_counts[0] = 5;
+        ll_counts[17] = 3;
+        ll_counts[35] = 2;
+        let mut ml_counts = [0u32; SEQ_CODE_SPACE];
+        ml_counts[0] = 2;
+        ml_counts[30] = 3;
+        ml_counts[52] = 4;
+        let mut of_counts = [0u32; SEQ_CODE_SPACE];
+        of_counts[0] = 4;
+        of_counts[10] = 2;
+        of_counts[27] = 1;
+        let flat = (
+            flat_table(&ll_counts, 35, &mut scratch),
+            flat_table(&ml_counts, 52, &mut scratch),
+            flat_table(&of_counts, 27, &mut scratch),
+        );
+        assert_eq!(flat.0.acc_log(), 5);
+        let ll_live = [0u8, 17, 35];
+        let ml_live = [0u8, 30, 52];
+        let of_live = [0u8, 10, 27];
+        let flat_seqs: alloc::vec::Vec<_> = (0..100)
+            .map(|_| random_sequence(&mut rng, &ll_live, &ml_live, &of_live))
+            .collect();
+        for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
+            for entry in [(0u64, 0usize), (0b101_0101, 7)] {
+                assert_guarded_matches_stock(
+                    &flat_seqs[..len],
+                    &flat.0,
+                    &flat.1,
+                    &flat.2,
+                    entry,
+                    &alloc::format!("flat len {len} entry {entry:?}"),
+                );
+            }
+        }
+    }
+
     /// `block_max_add_nb` must agree with the scalar field walk over every
     /// vector chunk boundary.
     #[test]
@@ -3048,8 +3537,8 @@ mod tests {
     }
 
     /// The combined writer gate keeps blocks below its sequence threshold on
-    /// the stock loop and admits wide blocks only while the merged payload
-    /// fits `hot_push_raw`'s 56-bit capacity.
+    /// the stock loop and splits the branchless and wide variants at
+    /// `hot_push_raw`'s 56-bit capacity.
     #[test]
     fn combined_writer_gate_bounds() {
         assert!(!combined_eligible(COMBINED_MIN_SEQ - 1, 0, 0));
@@ -3060,9 +3549,10 @@ mod tests {
     }
 
     /// The guarded combined writer must match the stock writer bit for bit
-    /// across entry alignments, including the widest combined payload
-    /// (39 add bits plus the predefined tables' 17 accuracy-log bits) and
-    /// the first width where the guard falls back to the stock loop.
+    /// across entry alignments and sequence counts straddling the arena
+    /// threshold, including the widest branchless payload (39 add bits plus
+    /// the predefined tables' 17 accuracy-log bits) and the first width where
+    /// the wide variant's per-sequence split takes over.
     #[test]
     fn combined_sequence_writer_matches_stock() {
         let tables = (default_ll_table(), default_ml_table(), default_of_table());
@@ -3074,46 +3564,56 @@ mod tests {
         let narrow = pack_seq(10, 8, 1234);
         let other = pack_seq(1, 5, 77);
         for &(wide, want_combined) in &[(at_limit, true), (over_limit, false)] {
-            let seqs: alloc::vec::Vec<_> = (0..600)
+            let all: alloc::vec::Vec<_> = (0..600)
                 .map(|i| match i % 3 {
                     0 => wide,
                     1 => narrow,
                     _ => other,
                 })
                 .collect();
-            let max_add = block_max_add_nb(&seqs);
-            assert_eq!(max_add, wide.add_nb);
-            let table_bits = ll_table.acc_log() as usize
-                + ml_table.acc_log() as usize
-                + of_table.acc_log() as usize;
-            assert_eq!(
-                combined_eligible(seqs.len(), max_add, table_bits),
-                want_combined
-            );
-            for entry in [(0u64, 0usize), (0b101_0101, 7)] {
-                let mut got = alloc::vec::Vec::new();
-                {
-                    let mut writer = BitWriter::from(&mut got);
-                    writer.write_bits(entry.0, entry.1);
-                    encode_sequences_guarded(
-                        seqs.len(),
-                        &seqs,
-                        &mut writer,
-                        ll_table,
-                        ml_table,
-                        of_table,
-                        max_add,
-                    );
-                    writer.flush();
+            for &len in &[1usize, COMBINED_MIN_SEQ - 1, COMBINED_MIN_SEQ, 100, 600] {
+                let seqs = &all[..len];
+                let max_add = block_max_add_nb(seqs);
+                assert_eq!(max_add, wide.add_nb);
+                let table_bits = ll_table.acc_log() as usize
+                    + ml_table.acc_log() as usize
+                    + of_table.acc_log() as usize;
+                assert_eq!(
+                    combined_eligible(seqs.len(), max_add, table_bits),
+                    want_combined && len >= COMBINED_MIN_SEQ
+                );
+                for entry in [(0u64, 0usize), (0b101_0101, 7)] {
+                    let mut got = alloc::vec::Vec::new();
+                    {
+                        let mut writer = BitWriter::from(&mut got);
+                        writer.write_bits(entry.0, entry.1);
+                        encode_sequences_guarded(
+                            seqs.len(),
+                            seqs,
+                            &mut writer,
+                            ll_table,
+                            ml_table,
+                            of_table,
+                            max_add,
+                        );
+                        writer.flush();
+                    }
+                    let mut want = alloc::vec::Vec::new();
+                    {
+                        let mut writer = BitWriter::from(&mut want);
+                        writer.write_bits(entry.0, entry.1);
+                        encode_sequences(
+                            seqs.len(),
+                            seqs,
+                            &mut writer,
+                            ll_table,
+                            ml_table,
+                            of_table,
+                        );
+                        writer.flush();
+                    }
+                    assert_eq!(got, want, "wide {} len {len} entry {entry:?}", wide.add_nb);
                 }
-                let mut want = alloc::vec::Vec::new();
-                {
-                    let mut writer = BitWriter::from(&mut want);
-                    writer.write_bits(entry.0, entry.1);
-                    encode_sequences(seqs.len(), &seqs, &mut writer, ll_table, ml_table, of_table);
-                    writer.flush();
-                }
-                assert_eq!(got, want, "wide {} entry {entry:?}", wide.add_nb);
             }
         }
     }
@@ -3316,6 +3816,94 @@ mod tests {
                 huff.desc.len(),
                 literal_desc_min(n)
             );
+        }
+    }
+
+    /// [`literal_reuse_decision`] may only report reuse when the stock
+    /// comparison (previous cost against fresh cost plus the serialized
+    /// description, or the description's own size bar) keeps the previous
+    /// table too, and the floor it reports never exceeds the serialization.
+    /// Swept over alphabet sizes across the cheap-bound, weight-stream and
+    /// wide-alphabet ranges, with cost gaps on every decision boundary.
+    #[test]
+    fn literal_reuse_proof_matches_the_stock_decision() {
+        let mut fse = FseBuildScratch::default();
+        let mut huff = huff0_encoder::HuffScratch::default();
+        for n in [
+            2usize, 3, 4, 5, 8, 16, 32, 63, 64, 65, 96, 100, 128, 129, 130, 200, 256,
+        ] {
+            for skew in 0..4u64 {
+                let counts: Vec<usize> = (0..n)
+                    .map(|i| match skew {
+                        0 => 1,
+                        1 => 1usize << (n - 1 - i).min(16),
+                        2 => {
+                            if i % 7 == 0 {
+                                4096
+                            } else {
+                                1
+                            }
+                        },
+                        _ => {
+                            let mut x = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                            x ^= x >> 29;
+                            (x % 97 + 1) as usize
+                        },
+                    })
+                    .collect();
+                let total: usize = counts.iter().sum();
+                let (built_n, new_cost, encodable) = huff0_encoder::build_lengths_weights_into(
+                    &counts,
+                    total,
+                    n - 1,
+                    None,
+                    &mut huff,
+                );
+                assert!(encodable, "skew buckets always carry a table at n={n}");
+                assert_eq!(built_n, n);
+                huff0_encoder::write_weights_desc_scratch(built_n, &mut fse, &mut huff);
+                let desc_len = huff.desc.len();
+                let raw_len = 1 + (built_n - 1).div_ceil(2);
+                let gaps = [
+                    0usize,
+                    1,
+                    2,
+                    3,
+                    raw_len.saturating_sub(1),
+                    raw_len,
+                    raw_len + 1,
+                    desc_len.saturating_sub(1),
+                    desc_len,
+                    desc_len + 1,
+                    desc_len + 12,
+                ];
+                for &lit_len in &[1usize, 16, 32, 64, 128, 1024, 4096] {
+                    for &gap in &gaps {
+                        for old_cost in [
+                            new_cost.saturating_sub(1),
+                            new_cost + gap,
+                            new_cost.saturating_add(desc_len + gap),
+                        ] {
+                            let (reuse, floor) = literal_reuse_decision(
+                                old_cost, new_cost, built_n, lit_len, &mut huff,
+                            );
+                            let stock_reuses =
+                                old_cost <= desc_len + new_cost || desc_len + 12 >= lit_len;
+                            assert!(
+                                floor <= desc_len,
+                                "floor {floor} above description {desc_len} at n={built_n} \
+                                 skew={skew}"
+                            );
+                            assert!(
+                                !reuse || stock_reuses,
+                                "reuse proven while stock builds a fresh table: n={built_n} \
+                                 skew={skew} gap={gap} lit_len={lit_len} old_cost={old_cost} \
+                                 new_cost={new_cost} desc_len={desc_len} floor={floor}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

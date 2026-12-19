@@ -224,12 +224,14 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     /// loop consumes (see [`write_packed_codes_dual`]). `uniform_nb` is the
     /// common code length when the table is flat (zero otherwise); four-bit
     /// uniform codes take a dedicated bulk path that packs two symbols per
-    /// output byte.
+    /// output byte. `max_nb` bounds the table's longest code and selects the
+    /// dual loop's container round.
     pub fn write_packed_codes_rev(
         &mut self,
         packed: &[u16; 256],
         aligned: &[u64; 256],
         uniform_nb: u8,
+        max_nb: u8,
         data: &[u8],
     ) {
         let mut data = data;
@@ -241,15 +243,28 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         // `inline(always)` so this wrapper carries its own feature-compiled
         // copy (a plain delegation compiles nothing — the wrapper degenerates
         // to a tail jump and the shrx never materializes); the detection
-        // cache amortizes the dispatch over a literals stream.
-        #[cfg(all(target_arch = "x86_64", feature = "std"))]
-        {
-            if std::is_x86_feature_detected!("bmi2") {
-                // SAFETY: bmi2 was just detected at runtime.
-                return unsafe { self.write_packed_codes_dual_bmi2(aligned, data) };
-            }
+        // cache amortizes the dispatch over a literals stream. The container
+        // round follows the table's longest code: a round holds
+        // `(64 - 7) / max_nb` symbols so a longer code buys fewer flushes.
+        macro_rules! dispatch {
+            ($round:literal) => {{
+                #[cfg(all(target_arch = "x86_64", feature = "std"))]
+                if std::is_x86_feature_detected!("bmi2") {
+                    // SAFETY: bmi2 was just detected at runtime.
+                    return unsafe { self.write_packed_codes_dual_bmi2::<$round>(aligned, data) };
+                }
+                return self.write_packed_codes_dual_impl::<$round>(aligned, data);
+            }};
         }
-        self.write_packed_codes_dual_impl(aligned, data);
+        match max_nb {
+            0..=5 => dispatch!(11),
+            6 => dispatch!(9),
+            7 => dispatch!(8),
+            8 => dispatch!(7),
+            9 => dispatch!(6),
+            10..=11 => dispatch!(5),
+            _ => unreachable!("Huffman code length above MAX_CODE_LENGTH"),
+        }
     }
 
     /// Left-aligned dual-accumulator variable-length code writer (libzstd
@@ -271,26 +286,33 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
     /// giving two independent shift/OR chains instead of one serial
     /// dependency per symbol.
     ///
-    /// Safety of the round structure: codes are at most 11 bits
-    /// (`MAX_CODE_LENGTH`), a round is five symbols per container and a
-    /// flush leaves at most seven pending bits, so the fourth fast add ends
-    /// at 7 + 4*11 = 51 bits (dirty bits stay below bit 4, pending above
-    /// bit 13) and the clean fifth at 62 <= 64; the merged container holds
-    /// at most 7 + 55 bits and both operands are clean below their pending
-    /// windows (their last add was cleaned and `>>=` drops older dirt).
-    /// The counter's exact low bits are only ever used as (b & 0xff) for
-    /// the flush test/advance, (b & 0x3f) for the container shift (the
-    /// round bound keeps the true value <= 62 < 64) and (b & 7) for the
-    /// carried remainder.
+    /// Safety of the round structure: `ROUND` is selected so
+    /// `ROUND * max_nb <= 56` for the table's longest code, so a container
+    /// ends with at most `7 + ROUND * max_nb <= 63` pending bits. Each round
+    /// ends with a cleaned add and `7 + (ROUND - 1) * max_nb <= 60`, so any
+    /// dirty low nibble from an earlier add stays below the pending window.
+    /// The merged container holds at most `7 + ROUND * max_nb` bits and both
+    /// operands are clean below their pending windows (their last add was
+    /// cleaned and `>>=` drops older dirt). The counter's exact low bits are
+    /// only ever used as (b & 0xff) for the byte advance, (b & 0x3f) for the
+    /// container shift (the round bound keeps the true value <= 63 < 64) and
+    /// (b & 7) for the carried remainder.
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     #[target_feature(enable = "bmi2")]
-    unsafe fn write_packed_codes_dual_bmi2(&mut self, aligned: &[u64; 256], data: &[u8]) {
-        self.write_packed_codes_dual_impl(aligned, data);
+    unsafe fn write_packed_codes_dual_bmi2<const ROUND: usize>(
+        &mut self,
+        aligned: &[u64; 256],
+        data: &[u8],
+    ) {
+        self.write_packed_codes_dual_impl::<ROUND>(aligned, data);
     }
 
     #[inline(always)]
-    fn write_packed_codes_dual_impl(&mut self, aligned: &[u64; 256], data: &[u8]) {
-        const ROUND: usize = 5;
+    fn write_packed_codes_dual_impl<const ROUND: usize>(
+        &mut self,
+        aligned: &[u64; 256],
+        data: &[u8],
+    ) {
         const MAX_NB: u32 = 11;
         let n = data.len();
         let mut hot = self.hot();
@@ -308,29 +330,30 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         // a fortiori its low six bits) stays exact through garbage-high
         // adds — one `add` per symbol replaces the nb extract + add pair.
         let mut b0 = entry_bits as u64;
-        // One reserve covers every flush store below (n symbols of <= 11
-        // bits plus one store overshoot).
+        // One reserve covers the entry remainder (up to 63 bits), every
+        // symbol's <= 11 bits and one 8-byte store overshoot.
         hot.reserve(pos, n * MAX_NB as usize / 8 + 16);
         let ptr = hot.base();
         // Flush the pending window (top b0 bits of the container) into the
         // output at pos. The container is left untouched: the leftover bits
         // keep their top-aligned positions for the next round.
         macro_rules! flush {
-            () => {
-                if b0 & 0xff >= 8 {
-                    // SAFETY: the reserve above covers the store; bytes past
-                    // the semantic end are overwritten by later stores or
-                    // snapped off by the final set_len.
-                    unsafe {
-                        let bc = (b0 & 0x3f) as u32;
-                        ptr.add(pos)
-                            .cast::<u64>()
-                            .write_unaligned((c0 >> (64 - bc)).to_le());
-                    }
-                    pos += (b0 & 0xff) as usize >> 3;
-                    b0 &= 7;
+            () => {{
+                // SAFETY: the reserve above covers the store; bytes past
+                // the semantic end are overwritten by later stores or
+                // snapped off by the final set_len. With fewer than eight
+                // pending bits the byte advance is zero and the store at
+                // `pos` is dead (overwritten before the length advances).
+                unsafe {
+                    let bc = (b0 & 0x3f) as u32;
+                    let sh = 64u32.wrapping_sub(bc) & 63;
+                    ptr.add(pos)
+                        .cast::<u64>()
+                        .write_unaligned((c0 >> sh).to_le());
                 }
-            };
+                pos += ((b0 & 0xff) as usize) >> 3;
+                b0 &= 7;
+            }};
         }
         // Add the code for data[i]; the last add of a round ORs a cleaned
         // element (low nibble masked off) so no dirt survives below the
@@ -357,19 +380,17 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
         flush!();
         let head = n % (ROUND * 2);
         while i >= head + ROUND * 2 {
-            add!(c0, b0, i - 1, false);
-            add!(c0, b0, i - 2, false);
-            add!(c0, b0, i - 3, false);
-            add!(c0, b0, i - 4, false);
-            add!(c0, b0, i - 5, true);
+            for k in 0..ROUND - 1 {
+                add!(c0, b0, i - 1 - k, false);
+            }
+            add!(c0, b0, i - ROUND, true);
             flush!();
             let mut c1 = 0u64;
             let mut b1 = 0u64;
-            add!(c1, b1, i - 6, false);
-            add!(c1, b1, i - 7, false);
-            add!(c1, b1, i - 8, false);
-            add!(c1, b1, i - 9, false);
-            add!(c1, b1, i - 10, true);
+            for k in 0..ROUND - 1 {
+                add!(c1, b1, i - 1 - ROUND - k, false);
+            }
+            add!(c1, b1, i - ROUND * 2, true);
             // Merge container 1 into container 0: its pending bits are
             // top-aligned, so one shift + OR appends them below container
             // 0's window.
@@ -379,8 +400,8 @@ impl<V: AsMut<Vec<u8>>> BitWriter<V> {
             flush!();
             i -= ROUND * 2;
         }
-        // Head tail (at most nine symbols, the stream's last-encoded ones)
-        // in rounds of at most five.
+        // Head tail (fewer than two rounds, the stream's last-encoded ones)
+        // in groups of at most ROUND.
         while i > 0 {
             let group = ROUND.min(i);
             for k in 0..group {
@@ -762,6 +783,64 @@ mod tests {
 
     use super::BitWriter;
 
+    fn build_aligned(packed: &[u16; 256]) -> [u64; 256] {
+        let mut aligned = [0u64; 256];
+        for (a, &p) in aligned.iter_mut().zip(packed.iter()) {
+            let nb = (p & 15) as u32;
+            *a = if nb == 0 {
+                0
+            } else {
+                ((p as u64 >> 4) << (64 - nb)) | nb as u64
+            };
+        }
+        aligned
+    }
+
+    fn reference_packed_stream(
+        packed: &[u16; 256],
+        data: &[u8],
+        entry: (u64, usize),
+    ) -> vec::Vec<u8> {
+        let mut reference = BitWriter::new();
+        reference.write_bits(entry.0, entry.1);
+        for symbol in data.iter().rev() {
+            let t = packed[*symbol as usize];
+            reference.write_bits((t >> 4) as u64, (t & 15) as usize);
+        }
+        let fill = reference.misaligned();
+        reference.write_bits(
+            1u32,
+            if fill == 0 {
+                8
+            } else {
+                fill
+            },
+        );
+        reference.dump()
+    }
+
+    fn batched_packed_stream(
+        packed: &[u16; 256],
+        aligned: &[u64; 256],
+        max_nb: u8,
+        data: &[u8],
+        entry: (u64, usize),
+    ) -> vec::Vec<u8> {
+        let mut batched = BitWriter::new();
+        batched.write_bits(entry.0, entry.1);
+        batched.write_packed_codes_rev(packed, aligned, 0, max_nb, data);
+        let fill = batched.misaligned();
+        batched.write_bits(
+            1u32,
+            if fill == 0 {
+                8
+            } else {
+                fill
+            },
+        );
+        batched.dump()
+    }
+
     /// The AVX2 uniform-4 pack against the scalar group loop over
     /// randomized data and slot sets (both are also exercised end-to-end
     /// by the tier-forced dump differential gate).
@@ -1135,7 +1214,8 @@ mod tests {
                     } else {
                         reference.write_bits(1u32, fill);
                     }
-                    batched.write_packed_codes_rev(&packed, aligned, uniform_nb, &data);
+                    let max_nb = packed.iter().map(|p| (p & 15) as u8).max().unwrap();
+                    batched.write_packed_codes_rev(&packed, aligned, uniform_nb, max_nb, &data);
                     let fill = batched.misaligned();
                     if fill == 0 {
                         batched.write_bits(1u32, 8);
@@ -1151,5 +1231,250 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every container round class must reproduce the reference bit stream
+    /// across entry alignments and stream lengths.
+    #[test]
+    fn packed_codes_rev_round_classes_match_write_bits() {
+        let mut state = 0x9e37_79b9u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for max_nb in 1..=11u8 {
+            let mut packed = [0u16; 256];
+            for p in &mut packed {
+                let nb = 1 + (next() as usize % max_nb as usize);
+                let code = next() as usize & ((1 << nb) - 1);
+                *p = ((code << 4) | nb) as u16;
+            }
+            let mut aligned = [0u64; 256];
+            for (a, &p) in aligned.iter_mut().zip(packed.iter()) {
+                let nb = (p & 15) as u32;
+                *a = ((p as u64 >> 4) << (64 - nb)) | nb as u64;
+            }
+            for size in [0usize, 1, 5, 16, 37, 100, 1025] {
+                let data: vec::Vec<u8> = (0..size).map(|_| (next() % 256) as u8).collect();
+                for entry_bits in [0usize, 3, 8, 17, 48] {
+                    let mut reference = BitWriter::new();
+                    let mut batched = BitWriter::new();
+                    if entry_bits > 0 {
+                        let entry = next() & ((1u64 << entry_bits) - 1);
+                        reference.write_bits(entry, entry_bits);
+                        batched.write_bits(entry, entry_bits);
+                    }
+                    for symbol in data.iter().rev() {
+                        let t = packed[*symbol as usize];
+                        reference.write_bits((t >> 4) as u64, (t & 15) as usize);
+                    }
+                    let fill = reference.misaligned();
+                    if fill == 0 {
+                        reference.write_bits(1u32, 8);
+                    } else {
+                        reference.write_bits(1u32, fill);
+                    }
+                    batched.write_packed_codes_rev(&packed, &aligned, 0, max_nb, &data);
+                    let fill = batched.misaligned();
+                    if fill == 0 {
+                        batched.write_bits(1u32, 8);
+                    } else {
+                        batched.write_bits(1u32, fill);
+                    }
+                    assert_eq!(
+                        reference.dump(),
+                        batched.dump(),
+                        "stream mismatch at max_nb {max_nb} size {size} entry_bits {entry_bits}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Every ROUND class must reproduce the one-code-per-symbol reference
+    /// for all entry bit alignments, lengths through two rounds and the
+    /// worst-case all-long and mixed-length code tables.
+    #[test]
+    fn packed_codes_rev_round_boundaries_match_write_bits() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for max_nb in 0..=11u8 {
+            let round = match max_nb {
+                0..=5 => 11,
+                6 => 9,
+                7 => 8,
+                8 => 7,
+                9 => 6,
+                _ => 5,
+            };
+            let mut random_packed = [0u16; 256];
+            let mut max_packed = [0u16; 256];
+            let mut mixed_packed = [0u16; 256];
+            if max_nb > 0 {
+                for p in &mut random_packed {
+                    let nb = 1 + (next() as usize % max_nb as usize);
+                    let code = next() as usize & ((1 << nb) - 1);
+                    *p = ((code << 4) | nb) as u16;
+                }
+                let max_code = ((1u32 << max_nb) - 1) as u16;
+                for p in &mut max_packed {
+                    *p = (max_code << 4) | u16::from(max_nb);
+                }
+                for (sym, p) in mixed_packed.iter_mut().enumerate() {
+                    let nb = if sym % 2 == 0 {
+                        max_nb
+                    } else {
+                        1
+                    };
+                    let code = ((sym as u32 * 37) & ((1 << nb) - 1)) as u16;
+                    *p = (code << 4) | u16::from(nb);
+                }
+            }
+            let shapes = [random_packed, max_packed, mixed_packed];
+            let aligned_shapes = [
+                build_aligned(&shapes[0]),
+                build_aligned(&shapes[1]),
+                build_aligned(&shapes[2]),
+            ];
+            for (shape, packed) in shapes.iter().enumerate() {
+                let aligned = &aligned_shapes[shape];
+                let boundary: vec::Vec<u8> =
+                    (0..2 * round + 3).map(|_| (next() % 256) as u8).collect();
+                for entry_bits in 0..=63usize {
+                    let entry_val = if entry_bits == 0 {
+                        0
+                    } else {
+                        next() & ((1u64 << entry_bits) - 1)
+                    };
+                    let entry = (entry_val, entry_bits);
+                    assert_eq!(
+                        batched_packed_stream(packed, aligned, max_nb, &boundary, entry),
+                        reference_packed_stream(packed, &boundary, entry),
+                        "max_nb {max_nb} shape {shape} len {} entry_bits {entry_bits}",
+                        boundary.len()
+                    );
+                }
+                let mut lengths: vec::Vec<usize> = (0..=2 * round + 3).collect();
+                lengths.extend([
+                    4 * round - 1,
+                    4 * round,
+                    4 * round + 1,
+                    20 * round - 1,
+                    20 * round,
+                    20 * round + 1,
+                    1025,
+                    4097,
+                ]);
+                for &size in &lengths {
+                    let data: vec::Vec<u8> = (0..size).map(|_| (next() % 256) as u8).collect();
+                    for &entry_bits in &[0usize, 1, 3, 7, 8, 15, 31, 48, 62, 63] {
+                        let entry_val = if entry_bits == 0 {
+                            0
+                        } else {
+                            next() & ((1u64 << entry_bits) - 1)
+                        };
+                        let entry = (entry_val, entry_bits);
+                        assert_eq!(
+                            batched_packed_stream(packed, aligned, max_nb, &data, entry),
+                            reference_packed_stream(packed, &data, entry),
+                            "max_nb {max_nb} shape {shape} size {size} entry_bits {entry_bits}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The batched writer must leave the writer's pending bits and output
+    /// length exact for later `write_bits` appends and `reset_to` trims.
+    #[test]
+    fn packed_codes_rev_leaves_state_for_append_and_reset() {
+        let mut state = 0x1319_8a2e_0370_7344u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut packed = [0u16; 256];
+        for p in &mut packed {
+            let nb = 1 + (next() as usize % 11);
+            let code = next() as usize & ((1 << nb) - 1);
+            *p = ((code << 4) | nb) as u16;
+        }
+        let aligned = build_aligned(&packed);
+        let max_nb = packed.iter().map(|p| (p & 15) as u8).max().unwrap();
+        let data: vec::Vec<u8> = (0..157).map(|_| (next() % 256) as u8).collect();
+        let prefix = vec![0xaau8, 0xbb, 0xcc, 0xdd, 0xee];
+
+        let mut got = BitWriter::from(prefix.clone());
+        got.write_bits(0b1011u32, 4);
+        got.write_packed_codes_rev(&packed, &aligned, 0, max_nb, &data);
+        got.write_bits(0x2du32, 8);
+        let fill = got.misaligned();
+        got.write_bits(
+            1u32,
+            if fill == 0 {
+                8
+            } else {
+                fill
+            },
+        );
+        let got_bytes = got.dump();
+
+        let mut want = BitWriter::from(prefix.clone());
+        want.write_bits(0b1011u32, 4);
+        for symbol in data.iter().rev() {
+            let t = packed[*symbol as usize];
+            want.write_bits((t >> 4) as u64, (t & 15) as usize);
+        }
+        want.write_bits(0x2du32, 8);
+        let fill = want.misaligned();
+        want.write_bits(
+            1u32,
+            if fill == 0 {
+                8
+            } else {
+                fill
+            },
+        );
+        assert_eq!(got_bytes, want.dump());
+
+        let mut trimmed = BitWriter::from(prefix.clone());
+        trimmed.write_bits(0x5u32, 3);
+        trimmed.write_packed_codes_rev(&packed, &aligned, 0, max_nb, &data);
+        let fill = trimmed.misaligned();
+        if fill > 0 {
+            trimmed.write_bits(0u32, fill);
+        }
+        trimmed.flush();
+        let byte_end = trimmed.index();
+        trimmed.write_bits(0xffffu32, 16);
+        trimmed.reset_to(byte_end);
+        trimmed.write_bits(0x1234u32, 16);
+        let trimmed_bytes = trimmed.dump();
+
+        let mut want = BitWriter::from(prefix);
+        want.write_bits(0x5u32, 3);
+        for symbol in data.iter().rev() {
+            let t = packed[*symbol as usize];
+            want.write_bits((t >> 4) as u64, (t & 15) as usize);
+        }
+        let fill = want.misaligned();
+        if fill > 0 {
+            want.write_bits(0u32, fill);
+        }
+        want.flush();
+        assert_eq!(want.index(), byte_end);
+        let mut want_bytes = want.dump();
+        want_bytes.extend_from_slice(&[0x34, 0x12]);
+        assert_eq!(trimmed_bytes, want_bytes);
     }
 }

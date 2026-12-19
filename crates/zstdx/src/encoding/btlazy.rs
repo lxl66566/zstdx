@@ -970,91 +970,97 @@ mod tests {
         decode_packed(last.codes, last.add).1
     }
 
-    /// The small-src swap profile must match the runtime profile bit for bit:
-    /// the profile only folds the swap row's clamp geometry into constants.
+    /// Every small-src swap profile must match the runtime profile bit for
+    /// bit: the profiles only fold the swap row's clamp geometry classes
+    /// (1 KiB through 64 KiB sources, table log one above the ring log) into
+    /// constants.
     #[test]
     fn swap_profile_matches_runtime_path() {
-        const TABLE_LOG: u32 = 17;
-        const SWAP_BT_LOG: u32 = 16;
-        let mut win = alloc::vec![0u8; 16 * 1024];
-        let mut x = 0x0123_4567_89ab_cdefu64;
-        for b in &mut win {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = b'a' + ((x >> 33) % 69) as u8;
-        }
-        // Seed repeated spans so the tree, rep probes and lazy path fire.
-        for offset in [2000usize, 5000, 9000] {
-            let (src, dst) = win.split_at_mut(offset);
-            dst[..1024].copy_from_slice(&src[..1024]);
-        }
-        let profile = OptKnobs {
-            search_log: 5,
-            sufficient_len: 32,
-            min_match: 4,
-            mls: 5,
-            insert_log: 5,
-            bt_log: SWAP_BT_LOG,
-            hash3_log: 0,
-            ultra: false,
-            pays_gate: false,
-        };
-        // `knobs.mls` only selects the profile; the block scan hashes at
-        // `tree_mls`, so a different value forces the runtime path over the
-        // same geometry without moving any scan behavior.
-        let runtime = OptKnobs { mls: 6, ..profile };
-        let run = |knobs: &OptKnobs, long_compare: bool, full_reps: bool| {
-            let mut table = alloc::vec![0u32; 1 << TABLE_LOG];
-            let mut bt = alloc::vec![0u32; 2 << SWAP_BT_LOG];
-            let mut next_update = 0u64;
-            let mut scratch = LazyScratch::new();
-            let lit_lens = [4u8; 256];
-            let mut rep = [1u32, 4, 8];
-            let mut rep_pending = 0u8;
-            let mut literals = Vec::new();
-            let mut seqs = Vec::new();
-            run_block_lazy(
-                knobs,
-                4,
-                LazyStep::Dense,
-                long_compare,
-                full_reps,
-                &win,
-                0,
-                0,
-                win.len() as u64,
-                1u64 << SWAP_BT_LOG,
-                &[],
-                &mut table,
-                &mut bt,
-                &mut next_update,
-                &mut scratch,
-                &lit_lens,
-                &mut rep,
-                &mut rep_pending,
-                &mut literals,
-                &mut seqs,
-            );
-            (
-                next_update,
-                literals,
-                seqs.iter()
-                    .map(|s| (s.codes, s.add, s.add_nb))
-                    .collect::<Vec<_>>(),
-            )
-        };
-        for (long_compare, full_reps) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
-            let a = run(&profile, long_compare, full_reps);
-            let b = run(&runtime, long_compare, full_reps);
-            assert!(!a.2.is_empty(), "fixture emits sequences");
-            assert_eq!(
-                a, b,
-                "swap profile diverged from the runtime path (long={long_compare} \
-                 reps={full_reps})"
-            );
+        for bt_log in 10..=16u32 {
+            let table_log = bt_log + 1;
+            let len = 1usize << bt_log;
+            let mut win = alloc::vec![0u8; len];
+            let mut x = 0x0123_4567_89ab_cdefu64 ^ u64::from(bt_log);
+            for b in &mut win {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = b'a' + ((x >> 33) % 69) as u8;
+            }
+            // Seed repeated spans so the tree, rep probes and lazy path fire.
+            let take = (len / 8).max(16);
+            for offset in [len / 2, len * 3 / 4] {
+                let (src, dst) = win.split_at_mut(offset);
+                let n = take.min(offset).min(dst.len());
+                dst[..n].copy_from_slice(&src[..n]);
+            }
+            let profile = OptKnobs {
+                search_log: 5,
+                sufficient_len: 32,
+                min_match: 4,
+                mls: 5,
+                insert_log: 5,
+                bt_log,
+                hash3_log: 0,
+                ultra: false,
+                pays_gate: false,
+            };
+            // `knobs.mls` only selects the profile; the block scan hashes at
+            // `tree_mls`, so a different value forces the runtime path over
+            // the same geometry without moving any scan behavior.
+            let runtime = OptKnobs { mls: 6, ..profile };
+            let run = |knobs: &OptKnobs, long_compare: bool, full_reps: bool| {
+                let mut table = alloc::vec![0u32; 1 << table_log];
+                let mut bt = alloc::vec![0u32; 2 << bt_log];
+                let mut next_update = 0u64;
+                let mut scratch = LazyScratch::new();
+                let lit_lens = [4u8; 256];
+                let mut rep = [1u32, 4, 8];
+                let mut rep_pending = 0u8;
+                let mut literals = Vec::new();
+                let mut seqs = Vec::new();
+                run_block_lazy(
+                    knobs,
+                    4,
+                    LazyStep::Dense,
+                    long_compare,
+                    full_reps,
+                    &win,
+                    0,
+                    0,
+                    win.len() as u64,
+                    1u64 << bt_log,
+                    &[],
+                    &mut table,
+                    &mut bt,
+                    &mut next_update,
+                    &mut scratch,
+                    &lit_lens,
+                    &mut rep,
+                    &mut rep_pending,
+                    &mut literals,
+                    &mut seqs,
+                );
+                (
+                    next_update,
+                    literals,
+                    seqs.iter()
+                        .map(|s| (s.codes, s.add, s.add_nb))
+                        .collect::<Vec<_>>(),
+                )
+            };
+            for (long_compare, full_reps) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let a = run(&profile, long_compare, full_reps);
+                let b = run(&runtime, long_compare, full_reps);
+                assert!(!a.2.is_empty(), "fixture emits sequences (bt_log {bt_log})");
+                assert_eq!(
+                    a, b,
+                    "swap profile diverged from the runtime path (bt_log {bt_log} \
+                     long={long_compare} reps={full_reps})"
+                );
+            }
         }
     }
 

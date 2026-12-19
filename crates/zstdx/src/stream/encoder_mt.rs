@@ -1077,13 +1077,14 @@ const PUMP_STEP_MAX: usize = 1024 * 1024;
 // windows of the same magnitude.
 const BUF_CAP_MAX: usize = 256 * 1024 * 1024;
 
-/// The physical accumulate-buffer ceiling for a hinted deep-row open stream
-/// whose declared length fits one pass here. The Growing grid's job cap
-/// stays [`BUF_CAP_MAX`]-derived, so only buffer placement moves.
+/// The physical accumulate-buffer ceiling for an open stream that fits one
+/// pass here. The Growing grid's job cap stays [`BUF_CAP_MAX`]-derived, so
+/// only buffer placement moves.
 const HINTED_BUF_MAX: usize = 512 * 1024 * 1024;
 
-/// Deep-row open streams whose hint names a 256-512 MiB solid block: one
-/// physical buffer covers the stream instead of wrapping at [`BUF_CAP_MAX`].
+/// An open stream whose overlap is at least 32 MiB and whose hint names a
+/// 256-512 MiB solid block: one physical buffer covers the stream instead
+/// of wrapping at [`BUF_CAP_MAX`].
 fn hinted_single_pass_cap(overlap: usize, hint: Option<u64>) -> Option<usize> {
     let hint = hint?;
     (overlap >= 32 * 1024 * 1024 && hint > BUF_CAP_MAX as u64 && hint <= HINTED_BUF_MAX as u64)
@@ -6904,7 +6905,7 @@ mod tests {
     }
 
     /// The hinted single-pass cap keys on a deep row's 32+ MiB overlap and a
-    /// declared length inside the physical ceiling's one-pass range.
+    /// declared length strictly past [`BUF_CAP_MAX`] up to [`HINTED_BUF_MAX`].
     #[test]
     fn hinted_single_pass_cap_gates_deep_open_streams() {
         let mib = 1024 * 1024u64;
@@ -6913,7 +6914,28 @@ mod tests {
             hinted_single_pass_cap(deep, Some(400 * mib)),
             Some(HINTED_BUF_MAX)
         );
+        // Exact gate boundaries: the 32 MiB overlap edge and both hint ends.
+        assert_eq!(
+            hinted_single_pass_cap(32 * 1024 * 1024, Some(400 * mib)),
+            Some(HINTED_BUF_MAX)
+        );
+        assert_eq!(
+            hinted_single_pass_cap(32 * 1024 * 1024 - 1, Some(400 * mib)),
+            None
+        );
         assert_eq!(hinted_single_pass_cap(deep, Some(BUF_CAP_MAX as u64)), None);
+        assert_eq!(
+            hinted_single_pass_cap(deep, Some(BUF_CAP_MAX as u64 + 1)),
+            Some(HINTED_BUF_MAX)
+        );
+        assert_eq!(
+            hinted_single_pass_cap(deep, Some(HINTED_BUF_MAX as u64)),
+            Some(HINTED_BUF_MAX)
+        );
+        assert_eq!(
+            hinted_single_pass_cap(deep, Some(HINTED_BUF_MAX as u64 + 1)),
+            None
+        );
         assert_eq!(hinted_single_pass_cap(deep, Some(600 * mib)), None);
         assert_eq!(
             hinted_single_pass_cap(2 * 1024 * 1024, Some(400 * mib)),
@@ -6926,6 +6948,18 @@ mod tests {
         let core = MtEncoderCore::new(&hinted);
         assert_eq!(core.buf_max(), HINTED_BUF_MAX);
         assert!(core.spare.is_none());
+        // Shallow rows keep the stock open cap at the same hint.
+        let shallow = EncoderOptions::new(Level::Fast)
+            .workers(4)
+            .with_input_shape(InputShape::default().with_len(400 * mib));
+        let shallow_core = MtEncoderCore::new(&shallow);
+        assert_eq!(shallow_core.buf_max(), BUF_CAP_MAX);
+        // A pledge past the open cap keeps the fixed-grid ceiling instead.
+        let pledged = EncoderOptions::new(Level::Balanced)
+            .workers(4)
+            .pledged_size(Some(BUF_CAP_MAX as u64 + 8 * mib));
+        let pledged_core = MtEncoderCore::new(&pledged);
+        assert_eq!(pledged_core.buf_max(), PLEDGED_BUF_MAX);
     }
 
     /// The unpledged schedule keeps a burst's jobs equal while a pledged one

@@ -1888,3 +1888,76 @@ fn dict_attach_stream_open_and_pledged_pooled_sequence() {
         assert_dict_roundtrip(&expected, base_payload, "base pledged stream");
     }
 }
+
+/// The R158 dictionary small-call surfaces on the pooled slice state: the
+/// attached fast H15 and dfast (17,16)/(18,18) constant-log bodies, the
+/// Huffman description-floor reuse decision over a 96-weight stream, and the
+/// attach-gate edges, interleaved with non-attached rows. Every frame must
+/// equal its fresh single-tree reference byte for byte and decode through
+/// the dictionary.
+#[cfg(feature = "std")]
+#[test]
+fn dict_small_call_attach_and_floor_pooled_sequence() {
+    extern crate std;
+    use alloc::vec::Vec;
+    let Some(f) = seed_cache_fixtures() else {
+        return;
+    };
+    let parsed = crate::EncoderDictionary::parse(&f.formatted).unwrap();
+    // 50 literals whose largest symbol is 96: the wire weight stream holds
+    // 96 weights (inside the floor's 64..=128 band) and the literal length
+    // sits in the `raw_desc_len + 12` arm that invokes the description floor.
+    let mut narrow = Vec::with_capacity(50);
+    for i in 0..50u32 {
+        narrow.push(((i * 37) % 90) as u8);
+    }
+    narrow[49] = 96;
+    // `payload <= 8 KiB` for fast attach, `<= 32 KiB` for dfast attach, and
+    // just past 16 KiB at level 4 to keep the dfast row instead of the
+    // small-dict chain swap; the 20 KiB payload keeps span at 130 KiB so the
+    // dfast row resolves (18,18).
+    let fast_text = f.payloads[0][..4096].to_vec();
+    let dfast_text = f.payloads[1][..8192].to_vec();
+    let wide_dfast = f.payloads[1][..20 * 1024].to_vec();
+    let level = crate::Level::from_zstd;
+    let cells: [(crate::Level, &[u8], &str); 6] = [
+        (level(1), &narrow, "fast H15 narrow"),
+        (level(1), &fast_text, "fast H15 text"),
+        (level(3), &narrow, "dfast 17/16 narrow"),
+        (level(3), &dfast_text, "dfast 17/16 text"),
+        (level(4), &wide_dfast, "dfast 18/18 wide"),
+        (level(1), &fast_text, "fast H15 repeat"),
+    ];
+    let compress = |level: crate::Level, payload: &[u8]| -> Vec<u8> {
+        crate::bulk::compress_with(
+            payload,
+            &crate::EncoderOptions::new(level)
+                .checksum(false)
+                .parsed_dictionary(&parsed),
+        )
+        .unwrap()
+    };
+    for (lvl, payload, what) in cells {
+        let want = seed_cache_fresh_frame(&parsed, lvl, payload);
+        assert_eq!(compress(lvl, payload), want, "{what}: pooled frame");
+        assert_eq!(compress(lvl, payload), want, "{what}: repeat frame");
+        // Burn the shared state with non-attached rows and a raw dictionary
+        // frame, then the attached frame must restore the same bytes.
+        let _ = crate::bulk::compress_with(
+            &f.payloads[1],
+            &crate::EncoderOptions::new(level(13))
+                .checksum(false)
+                .parsed_dictionary(&parsed),
+        )
+        .unwrap();
+        let _ = crate::bulk::compress(payload, level(19));
+        assert_eq!(compress(lvl, payload), want, "{what}: post-burn frame");
+        let back = crate::bulk::decompress_with(
+            &want,
+            0,
+            &crate::DecoderOptions::new().dictionary(&f.formatted),
+        )
+        .unwrap();
+        assert_eq!(&back[..], payload, "{what}: roundtrip differs");
+    }
+}

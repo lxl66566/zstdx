@@ -42,6 +42,7 @@ fuzz_target!(|data: &[u8]| {
     cross_window_seed(data);
     structured_seed(data);
     ramp_seed(data);
+    small_payload_seed(data);
 
     let (level_byte, opt_byte, k, rest) = match data {
         [l, o, k, rest @ ..] => (*l, *o, *k, rest),
@@ -514,6 +515,109 @@ fn structured_seed(data: &[u8]) {
     };
     let opt_byte = (byte(1) & 3) | (nibble << 2);
     structured_roundtrip(level_byte, opt_byte, &prog);
+}
+
+/// A two-block payload whose second block carries 32 literals (largest
+/// symbol 96) ahead of one long copy of the first block: the second block
+/// sees block one's Huffman table and its literal count sits in the
+/// description-floor arm (R158).
+fn block_reuse_payload() -> Vec<u8> {
+    const BLOCK: usize = 128 * 1024;
+    let mut s = 0x0123_4567_89ab_cdefu64;
+    let mut first = Vec::with_capacity(BLOCK);
+    for _ in 0..BLOCK {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        first.push(((s >> 33) as usize % 97) as u8);
+    }
+    let mut payload = Vec::with_capacity(2 * BLOCK);
+    payload.extend_from_slice(&first);
+    let lit_start = payload.len();
+    let mut l = 0x9e37_79b9u64;
+    for i in 0..32 {
+        l ^= l << 13;
+        l ^= l >> 7;
+        l ^= l << 17;
+        payload.push(((l >> 40) as usize % 89) as u8);
+        if i == 31 {
+            payload[lit_start + i] = 96;
+        }
+    }
+    payload.extend_from_slice(&first[..BLOCK - 32]);
+    payload
+}
+
+/// Committed R158 small-payload seed: one cell per gated input over the
+/// sampled-alphabet screen thresholds (24/48/96/128), the BtLazy swap row
+/// clamp sizes (1 KiB through 64 KiB) and the description-floor two-block
+/// payload, on the same `[level, opts, ...]` option surface the main walk
+/// uses. Runs after the ramp seed so the cell also reads the warmed pool.
+fn small_payload_seed(data: &[u8]) {
+    let byte = |i: usize| data.get(i).copied().unwrap_or(0x5a);
+    // A quarter of inputs: the cells ride on top of the committed
+    // constructors, and a campaign process still cycles thousands through
+    // the warmed pool. `byte(10)` keeps the gate independent of the ramp's
+    // `byte(6)` so small cells also run on non-ramp inputs.
+    if byte(10) & 3 != 0 {
+        return;
+    }
+    const SIZES: [usize; 7] = [1024, 2048, 4096, 8192, 16 * 1024, 32 * 1024, 64 * 1024];
+    const ALPHABETS: [usize; 10] = [16, 23, 24, 39, 47, 48, 70, 96, 128, 256];
+    const ROWS: [u8; 8] = [1, 3, 5, 9, 10, 13, 15, 19];
+    let level = Level::from_zstd(i32::from(ROWS[byte(2) as usize % ROWS.len()]) % 23);
+    let opt_byte = byte(3);
+    let payload = if byte(7) & 3 == 3 {
+        block_reuse_payload()
+    } else {
+        let len = SIZES[byte(0) as usize % SIZES.len()];
+        let alphabet = ALPHABETS[byte(1) as usize % ALPHABETS.len()];
+        let seed = u64::from(byte(4)) | (u64::from(byte(5)) << 8) | 0x9e37_79b9_7f4a_7c15;
+        let mut rng = Rng(seed);
+        let mut p = Vec::with_capacity(len);
+        for _ in 0..len {
+            p.push(((rng.next() >> 33) as usize % alphabet) as u8);
+        }
+        let take = (len / 8).max(16).min(len / 2);
+        if take > 0 {
+            let mid = len / 2 - take / 2;
+            p.copy_within(0..take, mid);
+            p.copy_within(mid..mid + take, len - take);
+        }
+        p
+    };
+    let mut opts = zstdx::EncoderOptions::new(level).checksum(opt_byte & 1 == 1);
+    if opt_byte & 2 != 0 {
+        opts = opts.pledged_size(Some(payload.len() as u64));
+    }
+    let window = (opt_byte >> 2) & 0x0f;
+    if window != 0 {
+        opts = opts
+            .with_input_shape(zstdx::InputShape::default().with_window_log(u32::from(window) + 9));
+    }
+    let ldm = match (opt_byte >> 6) & 3 {
+        1 => zstdx::LdmMode::Enable,
+        2 => zstdx::LdmMode::Disable,
+        _ => zstdx::LdmMode::Auto,
+    };
+    opts = opts.long_distance_matching(ldm);
+    let comp = zstdx::bulk::compress_with(&payload, &opts).unwrap();
+    let mut back = Vec::with_capacity(payload.len() + 16);
+    FrameDecoder::new()
+        .decode_all_to_vec(&comp, &mut back)
+        .unwrap();
+    assert_eq!(
+        &back[..],
+        &payload[..],
+        "zstdx decode of small-payload output differs"
+    );
+    let mut zback = Vec::new();
+    zstd::stream::copy_decode(comp.as_slice(), &mut zback).unwrap();
+    assert_eq!(
+        &zback[..],
+        &payload[..],
+        "zstd decode of small-payload output differs"
+    );
 }
 
 /// The ramp D lattice for the committed ramp frames: 512 KiB and 1 MiB

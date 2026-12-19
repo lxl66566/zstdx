@@ -75,6 +75,7 @@ fn fc_frame<'a>(
 }
 
 fuzz_target!(|data: &[u8]| {
+    dict_small_call_seed(data);
     dict_window_echo_seed(data);
 
     // Parameter head; short inputs default everything.
@@ -293,9 +294,7 @@ fuzz_target!(|data: &[u8]| {
                 let pledged1 = encode_stream(true);
                 let span = dict.len() + payload.len();
                 let attach_band = match level {
-                    Level::Fastest => {
-                        payload.len() <= 8 * 1024 && span <= 16 * 1024 * 1024
-                    },
+                    Level::Fastest => payload.len() <= 8 * 1024 && span <= 16 * 1024 * 1024,
                     Level::Fast => span <= 256 * 1024 && payload.len() <= 32 * 1024,
                     _ => false,
                 };
@@ -321,6 +320,93 @@ fuzz_target!(|data: &[u8]| {
         },
     }
 });
+
+/// Committed R158 dictionary small-call seed: one cell per input over the
+/// attached fast and dfast row geometries (H15 fast, dfast (17,16) and
+/// (18,18)), the attach-gate payload edges and a non-attached control,
+/// with a 97-symbol literal payload that drives the description-floor
+/// reuse arm. Every cell checks raw/parsed repeat identity and the
+/// dictionary roundtrip on the shared pooled state.
+fn dict_small_call_seed(data: &[u8]) {
+    let byte = |i: usize| data.get(i).copied().unwrap_or(0x5a);
+    // One cell per input is cheap; a quarter-gated slice keeps the target's
+    // per-input cost bounded while a campaign still covers every cell.
+    if byte(12) & 3 != 0 {
+        return;
+    }
+    const CELLS: [(i32, usize, usize); 10] = [
+        (1, 8 * 1024, 50),
+        (1, 64 * 1024, 4096),
+        (1, 32 * 1024, 8 * 1024 + 1),
+        (3, 64 * 1024, 50),
+        (3, 64 * 1024, 8192),
+        (4, 120 * 1024, 20 * 1024),
+        (4, 120 * 1024, 32 * 1024 + 1),
+        (9, 16 * 1024, 4096),
+        (1, 8 * 1024, 2 * 128 * 1024),
+        (3, 64 * 1024, 2 * 128 * 1024),
+    ];
+    let (level_raw, dict_len, plen) = CELLS[byte(13) as usize % CELLS.len()];
+    let mut dict: Vec<u8> = (0..dict_len)
+        .map(|i| data.get(i % data.len().max(1)).copied().unwrap_or(0xa5))
+        .collect();
+    // Raw dictionary: keep the formatted-dictionary magic clear.
+    dict[..4].fill(0x5a);
+    let payload: Vec<u8> = if plen == 2 * 128 * 1024 {
+        // Two full blocks: block one builds a Huffman table over a
+        // 97-symbol alphabet, block two carries 32 literals (largest
+        // symbol 96) ahead of one long copy, entering the description-floor
+        // reuse arm on a raw dictionary frame.
+        const BLOCK: usize = 128 * 1024;
+        let mut s = 0x0123_4567_89ab_cdefu64;
+        let mut first = Vec::with_capacity(BLOCK);
+        for _ in 0..BLOCK {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            first.push(((s >> 33) as usize % 97) as u8);
+        }
+        let mut p = Vec::with_capacity(plen);
+        p.extend_from_slice(&first);
+        let lit_start = p.len();
+        let mut l = 0x9e37_79b9u64;
+        for i in 0..32 {
+            l ^= l << 13;
+            l ^= l >> 7;
+            l ^= l << 17;
+            p.push(((l >> 40) as usize % 89) as u8);
+            if i == 31 {
+                p[lit_start + i] = 96;
+            }
+        }
+        p.extend_from_slice(&first[..BLOCK - 32]);
+        p
+    } else if plen == 50 {
+        let mut p = Vec::with_capacity(plen);
+        let seed = byte(14);
+        for i in 0..plen {
+            p.push(((i as u8).wrapping_mul(37).wrapping_add(seed) % 90) as u8);
+        }
+        p[plen - 1] = 96;
+        p
+    } else {
+        fill(region(&dict, byte(15) as usize), plen)
+    };
+    let level = Level::from_zstd(level_raw);
+    let parsed = EncoderDictionary::parse(&dict).unwrap();
+    let opts_raw = EncoderOptions::new(level).checksum(false).dictionary(&dict);
+    let r1 = bulk::compress_with(&payload, &opts_raw).unwrap();
+    let r2 = bulk::compress_with(&payload, &opts_raw).unwrap();
+    assert_eq!(r1, r2, "small-call raw repeat diverged");
+    let opts_par = EncoderOptions::new(level)
+        .checksum(false)
+        .parsed_dictionary(&parsed);
+    let p1 = bulk::compress_with(&payload, &opts_par).unwrap();
+    let p2 = bulk::compress_with(&payload, &opts_par).unwrap();
+    assert_eq!(p1, p2, "small-call cached repeat diverged");
+    assert_eq!(r1, p1, "small-call raw and parsed frames differ");
+    decode_with_dict(&p1, &dict, &payload, "small-call dict frame");
+}
 
 /// Deterministic xorshift64 source, seeded from the fuzz bytes.
 struct Rng(u64);

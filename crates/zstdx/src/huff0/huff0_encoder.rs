@@ -110,7 +110,13 @@ impl<V: AsMut<Vec<u8>>> HuffmanEncoder<'_, '_, V> {
         // The batched writer performs the same bit accumulation as one
         // write_bits call per symbol (data reversed, since the format reads
         // the stream back to front), so the output is bit-identical.
-        writer.write_packed_codes_rev(&table.packed, &table.aligned, table.uniform_nb, data);
+        writer.write_packed_codes_rev(
+            &table.packed,
+            &table.aligned,
+            table.uniform_nb,
+            table.max_nb_bits,
+            data,
+        );
 
         let bits_to_fill = writer.misaligned();
         if bits_to_fill == 0 {
@@ -445,6 +451,9 @@ pub struct HuffmanTable {
     /// let the stream encoder pack two symbols per byte without the
     /// variable-length accumulation chain.
     uniform_nb: u8,
+    /// Upper bound on the table's longest code length (its table log),
+    /// selecting the stream writer's container round geometry.
+    max_nb_bits: u8,
 }
 
 impl HuffmanTable {
@@ -603,15 +612,16 @@ fn build_from_weights_slice(
     let mut bucket_start = [0u16; MAX_CODE_LENGTH + 1];
     let mut total = 0u16;
     // Uniform-code detection rides along: every live symbol shares one
-    // code length exactly when only one weight bucket is non-empty.
-    let mut uniform_w = 0u8;
+    // code length exactly when only one weight bucket is non-empty. The
+    // first non-empty bucket is also the minimum live weight.
+    let mut min_weight = 0u8;
     let mut uniform = true;
     for weight in 1..=MAX_CODE_LENGTH {
         bucket_start[weight] = total;
         let count = bucket_counts[weight];
         if count != 0 {
-            if uniform_w == 0 {
-                uniform_w = weight as u8;
+            if min_weight == 0 {
+                min_weight = weight as u8;
             } else {
                 uniform = false;
             }
@@ -642,6 +652,7 @@ fn build_from_weights_slice(
         packed,
         aligned,
         uniform_nb: 0,
+        max_nb_bits: 0,
     };
 
     // Determine the number of bits needed for codes with the lowest weight
@@ -650,6 +661,12 @@ fn build_from_weights_slice(
         .sum::<usize>();
     assert!(weight_sum.is_power_of_two(), "This is an internal error");
     let max_num_bits = highest_bit_set(weight_sum) - 1; // this is a log_2 of a clean power of two
+    let max_code_bits = max_num_bits + 1 - usize::from(min_weight);
+    assert!(
+        min_weight != 0 && max_code_bits <= MAX_CODE_LENGTH,
+        "Huffman code length {max_code_bits} exceeds {MAX_CODE_LENGTH}"
+    );
+    table.max_nb_bits = max_code_bits as u8;
 
     // Starting at the symbols with the lowest weight we update the placeholders in the table
     let mut current_code = 0;
@@ -663,19 +680,22 @@ fn build_from_weights_slice(
         // The code shifts by the difference of the weights to allow for enough unique values
         current_code >>= weight - current_weight;
         // Encoding a symbol of this weight will take less bits than the previous weight
-        let current_num_bits = max_num_bits - weight + 1;
+        let current_num_bits = max_num_bits + 1 - weight;
         // Run the next update when the weight changes again
         current_weight = weight;
         for &symbol in &sorted[start..end] {
             debug_assert!(current_num_bits <= 11 && current_code <= 0xfff);
             table.packed[symbol as usize] = ((current_code << 4) | current_num_bits) as u16;
-            table.aligned[symbol as usize] =
-                ((current_code as u64) << (64 - current_num_bits)) | current_num_bits as u64;
+            table.aligned[symbol as usize] = if current_num_bits == 0 {
+                0
+            } else {
+                ((current_code as u64) << (64 - current_num_bits)) | current_num_bits as u64
+            };
             current_code += 1;
         }
     }
     if uniform && total as usize >= 2 {
-        table.uniform_nb = (max_num_bits - uniform_w as usize + 1) as u8;
+        table.uniform_nb = max_code_bits as u8;
     }
 
     table
@@ -1437,6 +1457,86 @@ fn from_data() {
     assert_eq!(table.uniform_nb, table2.uniform_nb);
 }
 
+/// Every build path must set `max_nb_bits` at or above the longest code and
+/// the writer must handle a single-symbol zero-bit table without a shift or
+/// dispatch fault.
+#[test]
+fn max_nb_bits_bounds_every_build_path() {
+    use alloc::vec;
+
+    let mut shapes: Vec<Vec<usize>> = Vec::new();
+    shapes.push(vec![1, 1]);
+    shapes.push(vec![5, 3]);
+    shapes.push(vec![8, 4, 2, 1]);
+    shapes.push(vec![200, 0, 165, 0, 164, 1, 1, 0, 300]);
+    shapes.push(
+        (0..256)
+            .map(|i| {
+                if i % 11 == 0 {
+                    1
+                } else {
+                    i + 1
+                }
+            })
+            .collect(),
+    );
+    for n in 2..=32usize {
+        shapes.push(vec![3; n]);
+    }
+    let mut shared = HuffScratch::default();
+    for counts in &shapes {
+        let fresh = HuffmanTable::build_from_counts(counts);
+        let reused = HuffmanTable::build_from_counts_into(counts, &mut shared);
+        assert_eq!(fresh.packed, reused.packed);
+        assert_eq!(fresh.max_nb_bits, reused.max_nb_bits);
+        let lengths = fresh.code_lengths();
+        let max_len = lengths.iter().copied().max().unwrap();
+        assert_eq!(fresh.max_nb_bits, max_len, "counts {counts:?}");
+        assert_eq!(fresh.clone().max_nb_bits, fresh.max_nb_bits);
+        let dict = HuffmanTable::build_from_code_lengths(&lengths);
+        assert_eq!(dict.max_nb_bits, max_len, "dict lengths from {counts:?}");
+        let dict_max = dict.code_lengths().iter().copied().max().unwrap();
+        assert_eq!(dict_max, max_len);
+        if counts.len().is_power_of_two()
+            && counts.len() >= 2
+            && counts.iter().all(|&c| c == counts[0])
+        {
+            assert_eq!(fresh.uniform_nb, max_len);
+        }
+        fresh.recycle_aligned(&mut shared);
+        let rebuilt = HuffmanTable::build_from_counts_into(counts, &mut shared);
+        assert_eq!(rebuilt.max_nb_bits, max_len);
+    }
+    for table in [
+        HuffmanTable::build_from_weights(&[1]),
+        HuffmanTable::build_from_code_lengths(&[1]),
+    ] {
+        assert_eq!(table.max_nb_bits, 0);
+        assert_eq!(table.code_bits(0), 0);
+        let mut out = Vec::new();
+        {
+            let mut writer = BitWriter::from(&mut out);
+            {
+                let mut encoder = HuffmanEncoder::new(&table, &mut writer);
+                encoder.encode_stream_only(&[0u8; 64]);
+            }
+            writer.flush();
+        }
+        assert_eq!(out, vec![1u8]);
+    }
+    // Shifted uniform weights still describe the actual 8-bit code length.
+    let shifted = HuffmanTable::build_from_weights(&[11usize; 256]);
+    assert_eq!(shifted.max_nb_bits, 8);
+    assert_eq!(shifted.uniform_nb, 8);
+    assert_eq!(shifted.code_lengths().iter().copied().max().unwrap(), 8);
+}
+
+#[test]
+#[should_panic(expected = "Huffman code length 12 exceeds 11")]
+fn overlong_huffman_weights_rejected() {
+    HuffmanTable::build_from_weights(&[11, 11, 11, 11, 11, 11, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 2]);
+}
+
 #[cfg(test)]
 mod optimal_literal_log_tests {
     use super::optimal_literal_log;
@@ -1566,6 +1666,26 @@ mod desc_length_floor_tests {
         }
     }
 
+    fn check_floor_with(
+        weights: &[u8],
+        fse: &mut fse_encoder::FseBuildScratch,
+        desc: &mut Vec<u8>,
+        desc_fse: &mut Vec<u8>,
+        floor_desc_fse: &mut Vec<u8>,
+    ) {
+        assert!((4..=128).contains(&weights.len()));
+        let last_two = [weights[weights.len() - 2], weights[weights.len() - 1]];
+        let floor = desc_len_floor_from_weights(weights, last_two, floor_desc_fse);
+        write_weights_desc_from(weights, fse, desc, desc_fse);
+        assert!(
+            floor <= desc.len(),
+            "floor {floor} exceeds serialized {} for m={} weights={weights:?}",
+            desc.len(),
+            weights.len()
+        );
+        assert!(floor >= 1);
+    }
+
     #[test]
     fn floor_keeps_raw_fallback_exact() {
         // All-equal and all-distinct streams skip the FSE form: the floor is
@@ -1588,5 +1708,151 @@ mod desc_length_floor_tests {
             desc_len_floor_from_weights(&distinct, last_two, &mut floor_desc_fse),
             desc.len()
         );
+    }
+
+    /// Every weight vector over a small value range, including the streams
+    /// the FSE gate sends to the raw form and the high-weight alphabets:
+    /// the floor stays under the serialized description on all of them.
+    #[test]
+    fn floor_bounds_exhaustive_weight_vectors() {
+        let mut fse = fse_encoder::FseBuildScratch::default();
+        let mut desc = Vec::new();
+        let mut desc_fse = Vec::new();
+        let mut floor_fse = Vec::new();
+        // (length, alphabet size, alphabet base)
+        let cases = [
+            (4usize, 4u32, 0u32),
+            (5, 4, 0),
+            (6, 4, 0),
+            (7, 3, 0),
+            (8, 3, 0),
+            (9, 2, 0),
+            (10, 2, 0),
+            (4, 4, 8),
+            (5, 4, 8),
+        ];
+        for (m, alphabet, base) in cases {
+            let mut weights = vec![0u8; m];
+            for code in 0..alphabet.pow(m as u32) {
+                let mut rest = code;
+                for w in &mut weights {
+                    *w = (base + rest % alphabet) as u8;
+                    rest /= alphabet;
+                }
+                check_floor_with(&weights, &mut fse, &mut desc, &mut desc_fse, &mut floor_fse);
+            }
+        }
+    }
+
+    /// Random weight streams over every legal length from 4 to 128 weights:
+    /// flat, skewed and bimodal alphabets plus both extremes in the last two
+    /// slots the stream spends on the start states.
+    #[test]
+    fn floor_bounds_random_weight_streams() {
+        let mut fse = fse_encoder::FseBuildScratch::default();
+        let mut desc = Vec::new();
+        let mut desc_fse = Vec::new();
+        let mut floor_fse = Vec::new();
+        let mut state = 0x0123_4567_89ab_cdefu64;
+        let mut next = |modulus: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % modulus
+        };
+        for m in 4..=128usize {
+            for round in 0..6 {
+                let span = next(MAX_CODE_LENGTH as u64 + 1) + 1;
+                let mut weights = Vec::with_capacity(m);
+                for i in 0..m {
+                    let w = match round {
+                        1 => {
+                            if next(10) == 0 {
+                                next(MAX_CODE_LENGTH as u64 + 1)
+                            } else {
+                                0
+                            }
+                        },
+                        2 => {
+                            if i < 2 {
+                                MAX_CODE_LENGTH as u64 - next(2)
+                            } else {
+                                next(2)
+                            }
+                        },
+                        _ => next(span),
+                    };
+                    weights.push(w as u8);
+                }
+                check_floor_with(&weights, &mut fse, &mut desc, &mut desc_fse, &mut floor_fse);
+            }
+        }
+    }
+
+    /// One tANS step's emitted width is never below the bound the floor
+    /// charges, checked over every reachable biased state of tables built
+    /// from normalized weight streams at several table logs.
+    #[test]
+    fn min_nb_bits_bounds_every_real_transition() {
+        let mut fse = fse_encoder::FseBuildScratch::default();
+        let mut state = 0x7f4a_7c15_9e37_79b9u64;
+        let mut next = |modulus: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % modulus
+        };
+        for m in [4usize, 5, 8, 16, 31, 64, 97, 128, 128, 100, 77, 52] {
+            let span = next(MAX_CODE_LENGTH as u64) + 2;
+            let mut weights = Vec::with_capacity(m);
+            for _ in 0..m {
+                weights.push(next(span) as u8);
+            }
+            let mut counts = [0u32; MAX_CODE_LENGTH + 1];
+            for &w in &weights {
+                counts[w as usize] += 1;
+            }
+            let mut max_w = 0usize;
+            let mut max_count = 0u32;
+            for (w, &c) in counts.iter().enumerate() {
+                if c != 0 {
+                    max_w = w;
+                }
+                if c > max_count {
+                    max_count = c;
+                }
+            }
+            // The serializer's raw-form pre-checks own these streams.
+            if max_count == m as u32 || max_count <= 1 {
+                continue;
+            }
+            let table_log = fse_encoder::optimal_table_log(6, m, max_w);
+            let mut norm = [0i32; MAX_CODE_LENGTH + 1];
+            if !fse_encoder::normalize_count(&mut norm, table_log, &counts, m, max_w, false) {
+                continue;
+            }
+            let table = fse_encoder::build_table_from_probabilities_into(
+                &norm[..=max_w],
+                table_log,
+                &mut fse,
+            );
+            let acc_log = u32::from(table_log);
+            let table_size = 1usize << table_log;
+            for (w, &c) in counts[..=max_w].iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                let bound = min_nb_bits(norm[w], acc_log);
+                for biased in table_size..2 * table_size {
+                    let (nb, ..) = table.step(w as u8, biased as u32);
+                    assert!(
+                        u64::from(nb) >= bound,
+                        "symbol {w} prob {} emitted {nb} bits below bound {bound} at state \
+                         {biased} (m={m} table_log={table_log})",
+                        norm[w]
+                    );
+                }
+            }
+        }
     }
 }
