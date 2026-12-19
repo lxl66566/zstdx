@@ -7,7 +7,10 @@ use alloc::vec::Vec;
 
 use crate::{
     bit_io::BitReaderReversed,
-    decoding::errors::HuffmanTableError,
+    decoding::{
+        errors::HuffmanTableError,
+        scratch::{cache_poison_assert, cache_poison_fill},
+    },
     fse::{FSEDecoder, FSETable},
 };
 
@@ -72,6 +75,22 @@ impl<'t> HuffmanDecoder<'t> {
         self.state |= new_bits;
         (entry >> 8) as u8
     }
+}
+
+/// Snapshot of a built Huffman decode table for the description-keyed cache
+/// in `decoding::scratch`; carries every field the decode paths and the lazy
+/// X1 materialization read.
+#[derive(Default)]
+pub(crate) struct CachedHuffman {
+    packed: Vec<u16>,
+    weights: Vec<u8>,
+    max_num_bits: u8,
+    bits: Vec<u8>,
+    bit_ranks: Vec<u32>,
+    x2: Vec<u32>,
+    flat_len: u8,
+    flat_syms: Vec<u8>,
+    flat_pairs: Vec<u16>,
 }
 
 /// A Huffman decoding table contains a list of Huffman prefix codes and their associated values
@@ -168,6 +187,70 @@ impl HuffmanTable {
         self.flat_syms.extend_from_slice(&other.flat_syms);
         self.flat_pairs.extend_from_slice(&other.flat_pairs);
         self.fse_table.reinit_from(&other.fse_table);
+    }
+
+    /// Copy the built table state into `out` for the description-keyed
+    /// cache, arming the payload's debug poison walls.
+    pub(crate) fn snapshot_cached(&self, out: &mut CachedHuffman, ctx: &str) {
+        cache_poison_assert(&out.packed, ctx);
+        out.packed.clear();
+        out.packed.extend_from_slice(&self.packed);
+        cache_poison_fill(&mut out.packed);
+        cache_poison_assert(&out.weights, ctx);
+        out.weights.clear();
+        out.weights.extend_from_slice(&self.weights);
+        cache_poison_fill(&mut out.weights);
+        out.max_num_bits = self.max_num_bits;
+        cache_poison_assert(&out.bits, ctx);
+        out.bits.clear();
+        out.bits.extend_from_slice(&self.bits);
+        cache_poison_fill(&mut out.bits);
+        cache_poison_assert(&out.bit_ranks, ctx);
+        out.bit_ranks.clear();
+        out.bit_ranks.extend_from_slice(&self.bit_ranks);
+        cache_poison_fill(&mut out.bit_ranks);
+        cache_poison_assert(&out.x2, ctx);
+        out.x2.clear();
+        out.x2.extend_from_slice(&self.x2);
+        cache_poison_fill(&mut out.x2);
+        out.flat_len = self.flat_len;
+        cache_poison_assert(&out.flat_syms, ctx);
+        out.flat_syms.clear();
+        out.flat_syms.extend_from_slice(&self.flat_syms);
+        cache_poison_fill(&mut out.flat_syms);
+        cache_poison_assert(&out.flat_pairs, ctx);
+        out.flat_pairs.clear();
+        out.flat_pairs.extend_from_slice(&self.flat_pairs);
+        cache_poison_fill(&mut out.flat_pairs);
+    }
+
+    /// Restore a table snapshot produced by [`Self::snapshot_cached`]. The
+    /// weights-FSE scratch table stays as it was; `read_weights` rebuilds it
+    /// before any read.
+    pub(crate) fn restore_cached(&mut self, src: &CachedHuffman, ctx: &str) {
+        cache_poison_assert(&src.packed, ctx);
+        self.packed.clear();
+        self.packed.extend_from_slice(&src.packed);
+        cache_poison_assert(&src.weights, ctx);
+        self.weights.clear();
+        self.weights.extend_from_slice(&src.weights);
+        self.max_num_bits = src.max_num_bits;
+        cache_poison_assert(&src.bits, ctx);
+        self.bits.clear();
+        self.bits.extend_from_slice(&src.bits);
+        cache_poison_assert(&src.bit_ranks, ctx);
+        self.bit_ranks.clear();
+        self.bit_ranks.extend_from_slice(&src.bit_ranks);
+        cache_poison_assert(&src.x2, ctx);
+        self.x2.clear();
+        self.x2.extend_from_slice(&src.x2);
+        self.flat_len = src.flat_len;
+        cache_poison_assert(&src.flat_syms, ctx);
+        self.flat_syms.clear();
+        self.flat_syms.extend_from_slice(&src.flat_syms);
+        cache_poison_assert(&src.flat_pairs, ctx);
+        self.flat_pairs.clear();
+        self.flat_pairs.extend_from_slice(&src.flat_pairs);
     }
 
     /// Completely empty the table of all data.
@@ -459,6 +542,7 @@ impl HuffmanTable {
             return Err(err::InvalidWeightOneCount { got: rank_one });
         }
 
+        let mut bit_ranks = [0u32; 13];
         for symbol in 0..self.weights.len() {
             let bits = if self.weights[symbol] > 0 {
                 max_bits + 1 - self.weights[symbol]
@@ -466,16 +550,17 @@ impl HuffmanTable {
                 0
             };
             self.bits[symbol] = bits;
+            bit_ranks[bits as usize] += 1;
         }
 
-        self.bits[self.weights.len()] = max_bits + 1 - last_weight;
+        let last_bits = max_bits + 1 - last_weight;
+        self.bits[self.weights.len()] = last_bits;
+        bit_ranks[last_bits as usize] += 1;
         self.max_num_bits = max_bits;
 
+        let rank_len = (max_bits + 1) as usize;
         self.bit_ranks.clear();
-        self.bit_ranks.resize((max_bits + 1) as usize, 0);
-        for num_bits in &self.bits {
-            self.bit_ranks[(*num_bits) as usize] += 1;
-        }
+        self.bit_ranks.extend_from_slice(&bit_ranks[..rank_len]);
         self.build_flat_tables();
         Ok(())
     }
@@ -850,12 +935,33 @@ impl HuffmanTable {
                     // no room for a second symbol: single-symbol entries
                     let span = 1usize << (TARGET_LOG - nb_bits);
                     let single_head = ((nb_bits as u32) << 16) | (1 << 24);
-                    let mut start = rank_val0[w] as usize;
-                    for s in begin..end {
-                        let entry = (sorted_all[s] as u32) | single_head;
-                        fill_x2_span(dt.add(start), span, entry);
-                        start += span;
+                    let start = rank_val0[w] as usize;
+                    let mut p = dt.add(start);
+                    let symbols = &sorted_all[begin..end];
+                    match span {
+                        1 => {
+                            for &sym in symbols {
+                                p.write_unaligned((sym as u32) | single_head);
+                                p = p.add(1);
+                            }
+                        },
+                        2 => {
+                            let mut q = p.cast::<u64>();
+                            for &sym in symbols {
+                                let entry = (sym as u32) | single_head;
+                                let pair = (u64::from(entry) << 32) | u64::from(entry);
+                                q.write_unaligned(pair);
+                                q = q.add(1);
+                            }
+                        },
+                        _ => {
+                            for &sym in symbols {
+                                fill_x2_span(p, span, (sym as u32) | single_head);
+                                p = p.add(span);
+                            }
+                        },
                     }
+                    // one class's runs cover exactly this class's `length`
                     #[cfg(debug_assertions)]
                     {
                         written += span * (end - begin);
@@ -1071,19 +1177,63 @@ unsafe fn fill_x2_pair_span2(p: *mut u32, first: u32, head: u32, seconds: &[u8])
     }
 }
 
-/// Span widths other than two keep the runtime width.
+/// Span widths other than two keep the class-pair dispatch: the width's
+/// store sequence is chosen once per (first, second) class pair instead of
+/// once per second symbol.
 ///
 /// # Safety
 /// The caller must guarantee `[p, p + span * seconds.len())` stays inside the
 /// table.
 #[inline(always)]
+#[allow(clippy::cast_ptr_alignment)]
 unsafe fn fill_x2_pair_span_dyn(p: *mut u32, span: usize, first: u32, head: u32, seconds: &[u8]) {
-    let mut q = p;
-    for &second in seconds {
-        // SAFETY: the caller's bound covers this symbol's `span` slots.
-        unsafe { fill_x2_span(q, span, first | ((second as u32) << 8) | head) };
-        // SAFETY: one span stays inside the caller's region.
-        unsafe { q = q.add(span) };
+    match span {
+        1 => {
+            let mut q = p;
+            for &second in seconds {
+                // SAFETY: the caller's bound covers this symbol's slot.
+                unsafe { q.write_unaligned(first | ((second as u32) << 8) | head) };
+                // SAFETY: one slot advances inside the caller's region.
+                unsafe { q = q.add(1) };
+            }
+        },
+        4 => {
+            let mut q = p.cast::<u64>();
+            for &second in seconds {
+                let entry = first | ((second as u32) << 8) | head;
+                let pair = (u64::from(entry) << 32) | u64::from(entry);
+                // SAFETY: the caller's bound covers this symbol's four slots.
+                unsafe {
+                    q.write_unaligned(pair);
+                    q.add(1).write_unaligned(pair);
+                    q = q.add(2);
+                }
+            }
+        },
+        8 => {
+            let mut q = p.cast::<u64>();
+            for &second in seconds {
+                let entry = first | ((second as u32) << 8) | head;
+                let pair = (u64::from(entry) << 32) | u64::from(entry);
+                // SAFETY: the caller's bound covers this symbol's eight slots.
+                unsafe {
+                    q.write_unaligned(pair);
+                    q.add(1).write_unaligned(pair);
+                    q.add(2).write_unaligned(pair);
+                    q.add(3).write_unaligned(pair);
+                    q = q.add(4);
+                }
+            }
+        },
+        _ => {
+            let mut q = p;
+            for &second in seconds {
+                // SAFETY: the caller's bound covers this symbol's `span` slots.
+                unsafe { fill_x2_span(q, span, first | ((second as u32) << 8) | head) };
+                // SAFETY: one span stays inside the caller's region.
+                unsafe { q = q.add(span) };
+            }
+        },
     }
 }
 

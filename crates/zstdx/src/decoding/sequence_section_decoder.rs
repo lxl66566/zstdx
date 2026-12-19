@@ -3,7 +3,8 @@ use core::convert::TryInto;
 
 use super::{
     super::blocks::sequence_section::{ModeType, Sequence, SequencesHeader},
-    scratch::FSEScratch,
+    errors::FSETableError,
+    scratch::{FSEScratch, SeqTableCache},
 };
 use crate::{
     blocks::sequence_section::{
@@ -135,6 +136,7 @@ pub(crate) const SEQ_TABLE_SLOTS: usize = OF_SLOT + (1 << OF_MAX_LOG);
 /// `[base: u32][nb_bits: u8][add_bits: u8][next_state: u16]` (high to low).
 /// The staging decoder extracts fields with shifts; the flat executor loads
 /// them individually through [`EntryRef`].
+#[cfg(test)]
 const fn pack_entry(base: u32, add_bits: u8, next_state: u16, nb_bits: u8) -> u64 {
     ((base as u64) << 32) | ((nb_bits as u64) << 24) | ((add_bits as u64) << 16) | next_state as u64
 }
@@ -226,6 +228,43 @@ const fn staged_symbol(symbol: u8) -> u64 {
     (symbol as u64) << 32
 }
 
+/// The `base` and `add-bits` half of a packed entry, before the build fills
+/// the `nb_bits` and next-state fields from the occurrence ranking.
+const fn pack_code(base: u32, add: u8) -> u64 {
+    ((base as u64) << 32) | ((add as u64) << 16)
+}
+
+/// The per-log occurrence table below holds the `(base_line, num_bits)` pair
+/// every reachable running FSE state maps to, in the entry's own bit layout.
+/// The table covers the serializable sequence logs; wider logs fall back to
+/// the arithmetic form.
+const OCCURRENCE_LOG_MIN: u8 = 5;
+const OCCURRENCE_LOG_MAX: u8 = 9;
+const OCCURRENCE_LOGS: usize = OCCURRENCE_LOG_MAX as usize - OCCURRENCE_LOG_MIN as usize + 1;
+/// Running states stay in `[1, 2 * table_size)`, so one row holds every state
+/// of the largest covered log.
+const OCCURRENCE_STRIDE: usize = 1 << (OCCURRENCE_LOG_MAX + 1);
+
+const fn build_occurrence_table() -> [u32; OCCURRENCE_STRIDE * OCCURRENCE_LOGS] {
+    let mut entries = [0u32; OCCURRENCE_STRIDE * OCCURRENCE_LOGS];
+    let mut log = OCCURRENCE_LOG_MIN;
+    while log <= OCCURRENCE_LOG_MAX {
+        let row = (log - OCCURRENCE_LOG_MIN) as usize * OCCURRENCE_STRIDE;
+        let table_size = 1u32 << log;
+        let mut state = 1u32;
+        while state < 2 * table_size {
+            let nb_bits = log + 1 - (u32::BITS - state.leading_zeros()) as u8;
+            let base_line = (state << nb_bits) - table_size;
+            entries[row + state as usize] = ((nb_bits as u32) << 24) | base_line;
+            state += 1;
+        }
+        log += 1;
+    }
+    entries
+}
+
+static OCCURRENCE_TABLE: [u32; OCCURRENCE_STRIDE * OCCURRENCE_LOGS] = build_occurrence_table();
+
 /// Build one packed sequence decoding table straight into its slot in the
 /// reference's two passes (`ZSTD_buildFSETable`): the first spreads each
 /// state's symbol into the slot's staging field along the table's own position
@@ -238,7 +277,7 @@ const fn staged_symbol(symbol: u8) -> u64 {
 ///
 /// Slot entries beyond the table's real size stay stale — states provably never
 /// reach them (every transition stays below 1 << accuracy_log).
-fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
+fn build_packed_table(table: &FSETable, codes: &[u64], out: &mut [u64]) {
     let table_size = 1usize << table.accuracy_log;
     let slots = &mut out[..table_size];
 
@@ -263,20 +302,36 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
         }
     }
     let mut position = 0;
-    for (symbol, &prob) in table.symbol_probabilities.iter().enumerate() {
-        if prob <= 0 {
-            continue;
-        }
-        state[symbol] = prob as u16;
-        // for each probability point the symbol gets on slot
-        for _ in 0..prob {
-            // SAFETY: `position` comes off the masked `next_position` walk.
-            unsafe { dst.add(position).write(staged_symbol(symbol as u8)) };
-
-            position = next_position(position, table_size);
-            while position >= negative_idx {
+    if negative_idx == table_size {
+        // No one-state symbols: the walk never meets a taken top slot, so the
+        // spread needs no skip loop at all.
+        for (symbol, &prob) in table.symbol_probabilities.iter().enumerate() {
+            if prob <= 0 {
+                continue;
+            }
+            state[symbol] = prob as u16;
+            for _ in 0..prob {
+                // SAFETY: `position` comes off the masked `next_position` walk.
+                unsafe { dst.add(position).write(staged_symbol(symbol as u8)) };
                 position = next_position(position, table_size);
-                // everything above negative_idx is already taken
+            }
+        }
+    } else {
+        for (symbol, &prob) in table.symbol_probabilities.iter().enumerate() {
+            if prob <= 0 {
+                continue;
+            }
+            state[symbol] = prob as u16;
+            // for each probability point the symbol gets on slot
+            for _ in 0..prob {
+                // SAFETY: `position` comes off the masked `next_position` walk.
+                unsafe { dst.add(position).write(staged_symbol(symbol as u8)) };
+
+                position = next_position(position, table_size);
+                while position >= negative_idx {
+                    position = next_position(position, table_size);
+                    // everything above negative_idx is already taken
+                }
             }
         }
     }
@@ -288,17 +343,36 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
     // per-symbol constants sit between the two passes. The counter is 256
     // wide so the byte-wide symbol indexes it unchecked; only live symbols
     // are read, which pass one initialized.
-    for slot in slots.iter_mut() {
-        let symbol = (entry_base(*slot) & 0xff) as usize;
-        let running = state[symbol];
-        state[symbol] = running + 1;
-        debug_assert!(symbol < codes.len());
-        // SAFETY: the staged byte is a symbol index from the distribution,
-        // whose length the description reader caps at this stream's code count
-        // (`max_symbol + 1`).
-        let (base, add) = unsafe { *codes.get_unchecked(symbol) };
-        let (base_line, nb_bits) = occurrence_from_state(running as u32, table.accuracy_log);
-        *slot = pack_entry(base, add, base_line as u16, nb_bits);
+    if (OCCURRENCE_LOG_MIN..=OCCURRENCE_LOG_MAX).contains(&table.accuracy_log) {
+        let row = (table.accuracy_log - OCCURRENCE_LOG_MIN) as usize * OCCURRENCE_STRIDE;
+        let occ = &OCCURRENCE_TABLE[row..row + OCCURRENCE_STRIDE];
+        for slot in slots.iter_mut() {
+            let symbol = (entry_base(*slot) & 0xff) as usize;
+            let running = state[symbol];
+            state[symbol] = running + 1;
+            debug_assert!(symbol < codes.len());
+            debug_assert!((running as usize) < OCCURRENCE_STRIDE);
+            // SAFETY: the staged byte is a symbol index from the distribution,
+            // whose length the description reader caps at this stream's code
+            // count (`max_symbol + 1`); the running state stays inside its
+            // log's occurrence row.
+            let code = unsafe { *codes.get_unchecked(symbol) };
+            let occ_entry = unsafe { *occ.get_unchecked(running as usize) } as u64;
+            *slot = code | occ_entry;
+        }
+    } else {
+        for slot in slots.iter_mut() {
+            let symbol = (entry_base(*slot) & 0xff) as usize;
+            let running = state[symbol];
+            state[symbol] = running + 1;
+            debug_assert!(symbol < codes.len());
+            // SAFETY: the staged byte is a symbol index from the distribution,
+            // whose length the description reader caps at this stream's code
+            // count (`max_symbol + 1`).
+            let code = unsafe { *codes.get_unchecked(symbol) };
+            let (base_line, nb_bits) = occurrence_from_state(running as u32, table.accuracy_log);
+            *slot = code | ((nb_bits as u64) << 24) | base_line as u64;
+        }
     }
 
     // Factory proof over the packed entries: the decode loop computes its
@@ -318,8 +392,19 @@ fn build_packed_table(table: &FSETable, codes: &[(u32, u8)], out: &mut [u64]) {
     }
 }
 
+/// Pack one symbol's `(base, add-bits)` pair into an entry's upper fields.
+const fn pack_codes<const N: usize>(codes: &[(u32, u8); N]) -> [u64; N] {
+    let mut packed = [0u64; N];
+    let mut i = 0;
+    while i < N {
+        packed[i] = pack_code(codes[i].0, codes[i].1);
+        i += 1;
+    }
+    packed
+}
+
 /// (base value, additional bits) per literal length code.
-const LL_CODES: [(u32, u8); 36] = [
+const LL_CODES_RAW: [(u32, u8); 36] = [
     (0, 0),
     (1, 0),
     (2, 0),
@@ -357,9 +442,10 @@ const LL_CODES: [(u32, u8); 36] = [
     (32768, 15),
     (65536, 16),
 ];
+const LL_CODES: [u64; 36] = pack_codes(&LL_CODES_RAW);
 
 /// (base value, additional bits) per match length code.
-const ML_CODES: [(u32, u8); 53] = [
+const ML_CODES_RAW: [(u32, u8); 53] = [
     (3, 0),
     (4, 0),
     (5, 0),
@@ -414,6 +500,7 @@ const ML_CODES: [(u32, u8); 53] = [
     (32771, 15),
     (65539, 16),
 ];
+const ML_CODES: [u64; 53] = pack_codes(&ML_CODES_RAW);
 
 /// (base value, additional bits) per offset code; the base is 1 << code.
 const fn of_codes() -> [(u32, u8); 32] {
@@ -425,7 +512,8 @@ const fn of_codes() -> [(u32, u8); 32] {
     }
     t
 }
-const OF_CODES: [(u32, u8); 32] = of_codes();
+const OF_CODES_RAW: [(u32, u8); 32] = of_codes();
+const OF_CODES: [u64; 32] = pack_codes(&OF_CODES_RAW);
 
 /// Whether a stream's table was ever established: an RLE code, or a read
 /// distribution (every read path sets accuracy log >= 5; a virgin table has
@@ -457,11 +545,17 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
         }
         match scratch.ll_rle {
             Some(c) => pack_rle_entry(LL_CODES[c as usize], &mut scratch.seq_packed[LL_SLOT]),
-            None => build_packed_table(
-                &scratch.literal_lengths,
-                &LL_CODES,
-                &mut scratch.seq_packed[LL_SLOT..ML_SLOT],
-            ),
+            None => {
+                build_packed_table(
+                    &scratch.literal_lengths,
+                    &LL_CODES,
+                    &mut scratch.seq_packed[LL_SLOT..ML_SLOT],
+                );
+                scratch.ll_cache.promote(
+                    &scratch.literal_lengths,
+                    &scratch.seq_packed[LL_SLOT..ML_SLOT],
+                );
+            },
         }
         scratch.ll_seq_valid = true;
     }
@@ -471,11 +565,17 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
         }
         match scratch.ml_rle {
             Some(c) => pack_rle_entry(ML_CODES[c as usize], &mut scratch.seq_packed[ML_SLOT]),
-            None => build_packed_table(
-                &scratch.match_lengths,
-                &ML_CODES,
-                &mut scratch.seq_packed[ML_SLOT..OF_SLOT],
-            ),
+            None => {
+                build_packed_table(
+                    &scratch.match_lengths,
+                    &ML_CODES,
+                    &mut scratch.seq_packed[ML_SLOT..OF_SLOT],
+                );
+                scratch.ml_cache.promote(
+                    &scratch.match_lengths,
+                    &scratch.seq_packed[ML_SLOT..OF_SLOT],
+                );
+            },
         }
         scratch.ml_seq_valid = true;
     }
@@ -485,11 +585,16 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
         }
         match scratch.of_rle {
             Some(c) => pack_rle_entry(OF_CODES[c as usize], &mut scratch.seq_packed[OF_SLOT]),
-            None => build_packed_table(
-                &scratch.offsets,
-                &OF_CODES,
-                &mut scratch.seq_packed[OF_SLOT..],
-            ),
+            None => {
+                build_packed_table(
+                    &scratch.offsets,
+                    &OF_CODES,
+                    &mut scratch.seq_packed[OF_SLOT..],
+                );
+                scratch
+                    .of_cache
+                    .promote(&scratch.offsets, &scratch.seq_packed[OF_SLOT..]);
+            },
         }
         scratch.of_seq_valid = true;
     }
@@ -497,8 +602,8 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
 }
 
 /// Write the self-transitioning entry an RLE stream decodes through.
-fn pack_rle_entry((base, add): (u32, u8), slot: &mut u64) {
-    *slot = pack_entry(base, add, 0, 0);
+fn pack_rle_entry(code: u64, slot: &mut u64) {
+    *slot = code;
 }
 
 /// One-sequence-at-a-time FSE sequence decoder. `new` consumes the table
@@ -890,6 +995,24 @@ pub const ML_MAX_LOG: u8 = 9;
 /// "The maximum accuracy log for the offset table is 8."
 pub const OF_MAX_LOG: u8 = 8;
 
+/// Parse or restore one explicit FSE sequence table description. Returns
+/// the description bytes consumed and whether the packed slot was restored
+/// from the cache (true) or still needs `pack_tables` to build it (false).
+fn read_seq_description(
+    cache: &mut SeqTableCache,
+    table: &mut FSETable,
+    packed_slot: &mut [u64],
+    max_log: u8,
+    source: &[u8],
+) -> Result<(u32, bool), FSETableError> {
+    if let Some(hit) = cache.lookup(source) {
+        return Ok((cache.restore(hit, table, packed_slot), true));
+    }
+    let bytes = table.read_description(source, max_log)?;
+    cache.record(source, bytes);
+    Ok((bytes as u32, false))
+}
+
 /// Apply one block's sequence-section modes to the scratch tables without
 /// touching its bitstream. Besides the decode entry points this serves the
 /// MT pre-scan, which replays the last explicit description of each FSE
@@ -905,18 +1028,31 @@ pub(crate) fn maybe_update_fse_tables(
 
     let mut bytes_read = 0;
 
+    scratch.ll_cache.clear_pending();
     match modes.ll_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch
-                .literal_lengths
-                .read_description(source, LL_MAX_LOG)?;
-            bytes_read += bytes;
+            let (bytes, cached) = {
+                let FSEScratch {
+                    literal_lengths,
+                    seq_packed,
+                    ll_cache,
+                    ..
+                } = &mut *scratch;
+                read_seq_description(
+                    ll_cache,
+                    literal_lengths,
+                    &mut seq_packed[LL_SLOT..ML_SLOT],
+                    LL_MAX_LOG,
+                    source,
+                )?
+            };
+            bytes_read += bytes as usize;
 
             vprintln!("Updating ll table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ll_rle = None;
             scratch.ll_predefined = false;
-            scratch.ll_seq_valid = false;
+            scratch.ll_seq_valid = cached;
             scratch.ll_ready = true;
         },
         ModeType::RLE => {
@@ -958,15 +1094,30 @@ pub(crate) fn maybe_update_fse_tables(
 
     let of_source = &source[bytes_read..];
 
+    scratch.of_cache.clear_pending();
     match modes.of_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch.offsets.read_description(of_source, OF_MAX_LOG)?;
+            let (bytes, cached) = {
+                let FSEScratch {
+                    offsets,
+                    seq_packed,
+                    of_cache,
+                    ..
+                } = &mut *scratch;
+                read_seq_description(
+                    of_cache,
+                    offsets,
+                    &mut seq_packed[OF_SLOT..],
+                    OF_MAX_LOG,
+                    of_source,
+                )?
+            };
             vprintln!("Updating of table");
             vprintln!("Used bytes: {}", bytes);
-            bytes_read += bytes;
+            bytes_read += bytes as usize;
             scratch.of_rle = None;
             scratch.of_predefined = false;
-            scratch.of_seq_valid = false;
+            scratch.of_seq_valid = cached;
             scratch.of_ready = true;
         },
         ModeType::RLE => {
@@ -1004,17 +1155,30 @@ pub(crate) fn maybe_update_fse_tables(
 
     let ml_source = &source[bytes_read..];
 
+    scratch.ml_cache.clear_pending();
     match modes.ml_mode() {
         ModeType::FSECompressed => {
-            let bytes = scratch
-                .match_lengths
-                .read_description(ml_source, ML_MAX_LOG)?;
-            bytes_read += bytes;
+            let (bytes, cached) = {
+                let FSEScratch {
+                    match_lengths,
+                    seq_packed,
+                    ml_cache,
+                    ..
+                } = &mut *scratch;
+                read_seq_description(
+                    ml_cache,
+                    match_lengths,
+                    &mut seq_packed[ML_SLOT..OF_SLOT],
+                    ML_MAX_LOG,
+                    ml_source,
+                )?
+            };
+            bytes_read += bytes as usize;
             vprintln!("Updating ml table");
             vprintln!("Used bytes: {}", bytes);
             scratch.ml_rle = None;
             scratch.ml_predefined = false;
-            scratch.ml_seq_valid = false;
+            scratch.ml_seq_valid = cached;
             scratch.ml_ready = true;
         },
         ModeType::RLE => {
@@ -1098,13 +1262,13 @@ fn test_ll_default() {
 /// The two-stage build the packed slots replaced, kept as the test reference:
 /// the `Entry` walk followed by a per-entry pack pass.
 #[cfg(test)]
-fn entry_walk_packed(table: &FSETable, codes: &[(u32, u8)]) -> Vec<u64> {
+fn entry_walk_packed(table: &FSETable, codes: &[u64]) -> Vec<u64> {
     table
         .decode
         .iter()
         .map(|e| {
-            let (base, add) = codes[e.symbol as usize];
-            pack_entry(base, add, e.base_line as u16, e.num_bits)
+            let code = codes[e.symbol as usize];
+            code | ((e.num_bits as u64) << 24) | e.base_line as u64
         })
         .collect()
 }
@@ -1112,10 +1276,10 @@ fn entry_walk_packed(table: &FSETable, codes: &[(u32, u8)]) -> Vec<u64> {
 /// Synthetic `(base value, additional bits)` pairs wide enough for any symbol a
 /// 255-symbol table holds; the pack fold is code-table independent.
 #[cfg(test)]
-fn synthetic_codes() -> [(u32, u8); 256] {
-    let mut codes = [(0u32, 0u8); 256];
+fn synthetic_codes() -> [u64; 256] {
+    let mut codes = [0u64; 256];
     for (symbol, code) in codes.iter_mut().enumerate() {
-        *code = ((symbol * 7 + 1) as u32, (symbol % 17) as u8);
+        *code = pack_code((symbol * 7 + 1) as u32, (symbol % 17) as u8);
     }
     codes
 }
@@ -1127,7 +1291,7 @@ fn synthetic_codes() -> [(u32, u8); 256] {
 /// description (the FSE path). `codes` sizes the alphabet, so `probs` must not
 /// outrun it.
 #[cfg(test)]
-fn check_packed_distribution(acc_log: u8, probs: &[i32], codes: &[(u32, u8)], what: &str) {
+fn check_packed_distribution(acc_log: u8, probs: &[i32], codes: &[u64], what: &str) {
     use crate::{bit_io::BitWriter, fse::fse_encoder::write_ncount};
 
     let table_size = 1usize << acc_log;

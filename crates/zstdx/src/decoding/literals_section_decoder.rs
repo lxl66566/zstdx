@@ -119,7 +119,14 @@ pub(crate) fn prepare_section_table(
             // this section will decode through: the X2 path skips the X1
             // materialization (`build_decoder_selected`)
             let use_x2 = select_x2_table(regenerated_size, source.len());
-            let bytes_read = scratch.table.build_decoder_selected(source, use_x2)?;
+            let HuffmanScratch { table, cache } = scratch;
+            if let Some(hit) = cache.lookup(source, use_x2) {
+                let bytes_read = cache.restore(hit, table);
+                vprintln!("Restored huffman table using {bytes_read} bytes");
+                return Ok(bytes_read);
+            }
+            let bytes_read = table.build_decoder_selected(source, use_x2)?;
+            cache.record_and_promote(source, bytes_read as usize, use_x2, table);
 
             vprintln!("Built huffman table using {bytes_read} bytes");
             Ok(bytes_read)

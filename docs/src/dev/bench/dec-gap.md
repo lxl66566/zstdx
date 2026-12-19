@@ -1056,3 +1056,35 @@ A second locked session (eight alternating invocations, four a side, `--budget-m
 The gates are byte-identical: `tierdiff --emit-hashes` over every `bench/corpus` and `bench/big` frame diffs empty against the base binary, `tierdiff` 32 files and 96 cells ALL OK, `mtcheck` on both directories ALL OK, `parity --cases 2000 --mt 2,4` reads 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), `corrupt --rounds 128` on five frames reports no panic, and default (655 lib tests plus integrations and doctests), paranoid (655 lib), release (650 lib) and no-default-features (345 lib) suites pass; no-default, Windows and Darwin `cargo check` builds pass. The binaries and logs stay under `/root/programs/fork/zstdx-targets/r154-d/` (`zstdx-bench-base`, `zstdx-bench-mirror4`, `zstdx-bench-final`, `ab3-*.log`, `abc4-*.log`, `abf-*.log`, `perf-ab-final.log`, gate logs); an eight-invocation confirmation on the final binary reads stream +3.46 to +11.86 percent and bulk -0.53 to +0.64 percent.
 
 R154 lane I re-priced the excluded large-window class and kept the cap. Raising the four-copy ring to 8 MiB windows read `json.zst19.stream` +5.78 and `text.zst19.stream` +1.18 percent against `skewed.zst19.stream` -4.72; a lazily repeated monotonic mapping read `skewed.zst19.stream` -5.27 percent because a 32 MiB frame touched 8192 unique virtual pages and added compulsory L2 TLB walks; `MADV_HUGEPAGE` advice on the Vec buffer cut L2 TLB misses 43 percent in `prof dec` but moved the interleaved cells by +0.94, +0.15 and -0.14 percent, so the TLB term does not convert to the wall. The corpus box's shmem THP setting is `never` and `MADV_COLLAPSE` on a populated 2 MiB-aligned memfd period costs 2.8 ms per 10 MiB, above the cell's TLB price. Reopening needs fault-time hugepage backing for the aliased mapping or a layout whose virtual reach stays within the L2 TLB; the measurements and refusal are in [negative](../negative/decoding.md#the-large-window-mirror-ring-and-hugepage-backed-output-r154-lane-i).
+
+### The R154 description-keyed table cache and table-build diet
+
+Recorded 2026-12-17 (R154 lane O). The lane L record's reopening named a description-keyed decode-table cache across frames, priced with exact-byte keys, cold-decode regression and pooled-state lifetime. The cache is two-stage. `FSEScratch` and `HuffmanScratch` each keep one cache per table kind (LL, ML, OF and Huffman). The first sight of a description copies its exact bytes into a bounded open-addressed seen set while the table builds as before. A repeated key promotes the built table into an open-addressed cache of 1024 slots capped at 384 live entries per kind, storing the full packed sequence slot region with its distribution and accuracy log, or the Huffman snapshot with the cost model's X1/X2 selection. A lookup hashes a 64-byte source prefix to pick the probe start, compares the exact stored description bytes, and restores the cached table without parsing or filling. The cache lives in the decoder scratch and the pooled MT segment scratch, survives frame resets, and is bounded. A frame with more distinct descriptions per kind than the 384-entry cap is marked oversized for the frame and stays uncached, so `dll100`'s 1.3K sections per stream never promote a partial set. Cache keys and payload vectors are armed with the debug poison wall through `stream::encoder_core::vec_poison` on store and checked on restore.
+
+Callgrind Ir on `textreal.zst3` bulk prices the cache alone. The base decode reads 470,490,118 instructions, a cold cache decode 470,992,477 (+0.107 percent), the promotion decode 472,393,342 (+0.69 percent over the base steady decode 469,171,684), and a steady hit decode 444,669,539 (-5.22 percent). Two fresh-decoder `jsonreal.zst1` stream decodes read 437,880,773 against the base 436,789,685 (+0.25 percent), since each `StreamingDecoder` constructs a fresh scratch. The cache hit gain therefore lands on reused decoders and pooled workers.
+
+The cache was combined with the lane L diet, which replaces `build_packed_table`'s second-pass occurrence arithmetic with a static per-log occurrence table and pre-packed code pairs, fuses the Huffman `bit_ranks` census into the bits fill and hoists the X2 span dispatch out of the symbol loops. The locked position-balanced `dec-st` A/B ran eight alternating invocations, four pairs, at `--budget-ms 200 --parallel 1` against base 25baa6ca, medians in MiB/s:
+
+<!-- prettier-ignore -->
+| cell | base | candidate | delta |
+|---|---:|---:|---:|
+| dll100.zst3.bulk | 1775.5 | 1800.0 | +1.49% |
+| dll100.zst3.stream | 1771.5 | 1780.5 | +0.56% |
+| jsonreal.zst1.bulk | 2992.5 | 3290.0 | +9.78% |
+| jsonreal.zst1.stream | 3008.0 | 3062.5 | +1.78% |
+| jsonreal.zst3.bulk | 3001.0 | 3245.5 | +7.70% |
+| jsonreal.zst3.stream | 3119.0 | 3173.0 | +1.70% |
+| jsonreal.zst9.bulk | 3007.0 | 3142.5 | +4.93% |
+| jsonreal.zst9.stream | 3443.0 | 3493.0 | +1.52% |
+| textreal.zst1.bulk | 1826.0 | 1928.5 | +5.50% |
+| textreal.zst1.stream | 1800.0 | 1833.0 | +1.83% |
+| textreal.zst3.bulk | 1570.5 | 1618.0 | +3.10% |
+| textreal.zst3.stream | 1663.5 | 1685.0 | +1.39% |
+| textreal.zst9.bulk | 1708.5 | 1781.0 | +4.37% |
+| textreal.zst9.stream | 1691.5 | 1706.0 | +0.86% |
+
+The cache-only build before the diet moved the three `jsonreal` bulks +10.00/+8.10/+6.21 percent and the three `textreal` bulks +5.64/+2.38/+4.51 percent, with the streaming cells at -0.03 to -0.93 percent except `dll100.zst3.stream` at +0.34, and `dll100.zst3.bulk` at -0.99 percent from the cold path and code layout. Combining the diet lifts the streaming cells and `dll100` to the deltas above.
+
+The four-invocation control session over `json`, `text`, `skewed`, `random` and `zeros` at levels 1, 3 and 9 stayed inside -1.1 to +5.6 percent. The `json`, `text` and `skewed` bulks gained 0.7 to 5.6 percent from the shared table-build work, `random` and `zeros` stayed inside -0.7 to +1.3 percent, and the only negative cell past 1 percent was `skewed.zst3.stream` at -1.05 percent on that shape's recorded drift band.
+
+The gates are byte-identical and green: `tierdiff` over 32 files and 96 cells reads ALL OK, `mtcheck` over `bench/corpus` and `bench/big` reads ALL OK, `parity --cases 2000 --mt 2,4` reads 0 hard divergences with 37 oneshot-asymmetry and 16 block-cap cases, `corrupt --rounds 128` on `jsonreal.zst3`, `textreal.zst3`, `skewed.zst3`, `json.zst3` and `dll100.zst3` reports no panic, the default (662 lib tests plus integration and doctests), release (657 lib) and no-default-features (351 lib) suites pass, and the paranoid lib suite passes 661 tests with the `encoding::ldm::tests::the_fill_registration_spans_the_scan` scheduling flake passing alone under `-- --test-threads=1`. The patch, binaries and logs stay under `/root/programs/fork/zstdx-targets/r154-o/`: `r154-o-table-cache-and-diet.patch`, `zstdx-bench-base`, `zstdx-bench-final`, `ab5/`, `ab6/`, `ab-ctrl/` and `gate-*.log`.
