@@ -3471,7 +3471,7 @@ fn open_balanced_armed_frame_leaves_no_residue_on_the_pooled_core() {
 }
 
 /// The far-alive unpledged stream's strip floor (the chain row's
-/// `chain_strip_floor` in the match generator): a hinted l9 stream keeps
+/// `strip_fill_floor` in the match generator): a hinted l9 stream keeps
 /// its whole-window job strips while the strip's chain grid fill covers
 /// only the reach tail, so the beyond-reach grid positions the fill skips
 /// must stay unobservable through the worker-state pool — the second

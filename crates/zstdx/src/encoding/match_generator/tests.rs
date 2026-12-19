@@ -2335,6 +2335,104 @@ fn balanced_row_substitutes_wide_heads() {
     assert!(matches!(driver.params.strategy, super::Strategy::Chain(_)));
 }
 
+/// The row strip fill skips grid positions older than the row reach:
+/// the full strip fill and the reach-tailed fill must admit the same
+/// candidates and lengths at a job's scan positions. The fixture's strip
+/// is longer than the 16 MiB reach, so the fill's floor is nonzero and
+/// the full fill carries entries the floored fill omits.
+#[cfg(feature = "std")]
+#[test]
+fn row_strip_floor_preserves_reachable_candidates() {
+    use super::{
+        ChainHashWidth, HASH_READ, RampGate, WinPos,
+        parse_row::{RowHandle, row_hash_at, row_search},
+    };
+
+    let (_, _, wide_head) = balanced_store_heads();
+    let level = crate::Level::from_zstd(9);
+    let strip_len = 18usize << 20;
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut data = Vec::with_capacity(strip_len);
+    while data.len() < strip_len {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        data.extend_from_slice(&state.to_le_bytes());
+    }
+    data.truncate(strip_len);
+    // The body copies span the whole strip: the early copies sit past the
+    // job's 16 MiB reach and the late ones inside it.
+    let mut body = Vec::new();
+    for off in [0usize, 1 << 20, 3 << 20, 8 << 20, 15 << 20, 17 << 20] {
+        body.extend_from_slice(&data[off..off + 512]);
+    }
+    let mut win = data.clone();
+    win.extend_from_slice(&body);
+
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.reset(level);
+        d.consider_balanced_store(&wide_head, level);
+        assert!(matches!(d.params.strategy, super::Strategy::Row(_)));
+        d
+    };
+    let last = data.len() - HASH_READ;
+    let mut full = fresh();
+    super::clear_table(full.tables.heads_mut());
+    full.row_heads.fill(0);
+    full.row_grid_fill_at(&data, 0, 0, last);
+
+    let mut floored = fresh();
+    let floor = floored.strip_fill_floor(last);
+    assert!(floor > 0, "fixture strip must exceed the row reach");
+    super::clear_table(floored.tables.heads_mut());
+    floored.row_heads.fill(0);
+    floored.row_grid_fill_at(&data, 0, floor, last);
+
+    let full_handle = RowHandle::at(
+        full.tables.buf_mut().as_mut_ptr(),
+        full.row_heads.as_mut_ptr(),
+        full.row_heads.len(),
+    );
+    let floored_handle = RowHandle::at(
+        floored.tables.buf_mut().as_mut_ptr(),
+        floored.row_heads.as_mut_ptr(),
+        floored.row_heads.len(),
+    );
+    let block_end = win.len() as u64;
+    for seg in 0..6 {
+        for local in [0usize, 1, 7, 64, 200, 400] {
+            let pos_abs = strip_len + seg * 512 + local;
+            let hash = row_hash_at(&win, pos_abs, 21, 4, ChainHashWidth::Five);
+            let pos = WinPos::new(0, pos_abs as u64);
+            let want = row_search::<4, false, true>(
+                &win,
+                full_handle,
+                pos,
+                hash,
+                block_end,
+                8,
+                1 << 24,
+                RampGate::OFF,
+            );
+            let got = row_search::<4, false, true>(
+                &win,
+                floored_handle,
+                pos,
+                hash,
+                block_end,
+                8,
+                1 << 24,
+                RampGate::OFF,
+            );
+            assert_eq!(
+                want, got,
+                "search diverged at body segment {seg} local {local}"
+            );
+        }
+    }
+}
+
 /// A pooled driver's row-to-chain table transition must rebuild, not keep:
 /// the row buffer's tag-packed entries share the chain heads' u32 shape,
 /// and kept as heads they steer the walk through byte-verified garbage

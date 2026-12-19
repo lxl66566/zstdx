@@ -4828,3 +4828,37 @@ Recorded 2026-12-17 (R154). Base `fac6c1e9`. The R153 row profiles moved the fiv
 The band's remaining wall is therefore the two prose cells, at 2.3 and 4.3 percent behind the reference in this session. The R150 chain-row substitution was re-measured on this base with the R129 throwaway `apply_level` arm latch, adding `dll100.l6` to the four shapes R150 measured. `chain(H19, C21, W21, 8, lazy 1)` loses 8.4 to 39.9 percent of wall on all five cells and sits 10.1 to 33.7 percent under the shipped ladder's chord, so the wider row lead closes the class axis on the fifth shape as well. Four structural alternatives were built and refused: the covered fill's write-intent and one-ahead read prefetch forms, the `row(H20)` const-profile geometry, the `L5`-`L9` dictionary-flag fold, and a seedless-phase ablation that halves the row body at identical bytes. No encoder code lands; the refusal records and artifacts are in [negative/matchers.md](../negative/matchers.md#r154-lane-e-the-level-6-chain-arm-and-structural-alternatives-refused).
 
 
+## The Best tier's DUBT sample-line census (R154 lane K)
+
+Recorded 2026-12-17 (R154). Base `5fe1f254`. This census priced the Best tier's R154 lane K forms, all refused in [negative matchers](../negative/matchers.md#r154-lane-k-the-best-tiers-sliding-profile-and-prefetch-forms-refused). A debug-info release build (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`) was profiled with `perf record -F 4000 -e cycles:u` and `-e branch-misses:u` over `prof enc 13 1 bench/corpus/textreal.raw` (8,718 cycle samples; 146.1M branch misses in the second capture).
+
+**Symbol shares.** Two instantiations carry the cell: `<DubtFinder<5, true, true, 22, 22, 4, true, true>>::find_best_inner` 63.59 percent of cycle samples and `<DubtFinder<5, true, false, 22, 22, 4, true, true>>::find_best_inner` 26.18 percent, the Dense profile in the `RepProbes::Full` and `Rep0` forms (the driver's rep verdict switches most blocks to `Rep0`). The two `block_lazy_profile::<22, 22, 4, true, ...>` drivers carry 6.47 and 2.85 percent, `encode_sequences_bmi2` 0.39, and every remaining symbol under 0.1. The branch-miss capture splits the same way: 63.56, 26.54, 6.71 and 2.85 percent. `perf stat` reads the cell at 11,338.0M instructions and 11,032.0M cycles (IPC 1.03) with 141.2M `ls_dmnd_fills_from_sys.all` demand fills; the 32 MiB cell is latency-bound at IPC 1.05.
+
+**Sample lines inside the `Full` Dense profile**, as shares of that symbol's samples. The lines are the dependent loads and the branch inputs that wait on them, with skid attributed to the next instruction:
+
+<!-- prettier-ignore -->
+| site | share | detail |
+|---|---:|---|
+| unsorted-chain slot read and `UNSORTED` test | 9.84 | first dependent ring line behind the hash-head load |
+| batch-sort loop candidate window word | 9.56 | `win[cidx]` of each sort step, un-hinted |
+| batch-sort loop node pair read | 5.99 + 3.51 | second figure is the second child hint behind the pair |
+| sorted-descent candidate window word | 7.29 | `win[cidx]` of each descent step, un-hinted |
+| hash-head table read | 4.59 | the function's entry line |
+| sorted-descent node pair read | 4.20 + 1.55 | pair load and the hint behind it |
+| sort prologue (`w0`/`w8` pair) and exit null stores | 1.70 + 1.48 + 1.28 | per sorted node |
+
+**Inside the profile driver**, the fill owns the largest term: `*slot = *table.add(h)` reads 24.1, 12.8 and 8.0 percent of the driver's samples at its odd peel and the two pair positions, the store waiting on the random 16 MiB head-table load; the pair loop body is 24 instructions per two positions.
+
+**The measured forms.** Instructions, cycles and L1 demand fills are one pass per cell and binary; walls are position-balanced interleaved pairs. The sliding profile's control row is the zero-base cell that the patch leaves on the same profile code, included because the added monomorphizations rolled its driver.
+
+<!-- prettier-ignore -->
+| form, patch under `zstdx-targets/r154-k/` | cell | instructions | cycles | L1 demand fills | wall |
+|---|---|---:|---:|---:|---|
+| nonzero-base profiles, `r154k-slide-profiles.patch` | `dll100.l13` | 16,265.6M -> 16,009.0M (-1.58%) | same pass | 270.2M -> 263.8M | -1.80% mean over 4 pairs; -0.75% position median over 8 |
+| same, zero-base control | `textreal.l13` | 11,338.0M -> 11,210.7M (-1.12%) | noisy session | not quoted | +1.62% mean over 4 pairs; +1.20% position median over 8 |
+| insertion-path prefetches, `r154k-insert-path-pf.patch` | `textreal.l13` | 11,338.0M -> 11,533.8M (+1.73%) | 11,031.8M -> 11,153.0M | 141.18M -> 107.13M (-24.1%) | +0.83% mean over 4 pairs |
+| head ring-line hint only, `r154k-head-ring-pf.patch` | `textreal.l13` | 11,338.0M -> 11,369.9M (+0.28%) | 11,031.8M -> 11,120.7M | 141.18M -> 135.84M (-3.8%) | +0.62% mean over 4 pairs |
+| sort child window-line hints, `r154k-sort-win-pf.patch` | `textreal.l13` | 11,338.0M -> 12,638.9M (+11.47%) | 11,031.8M -> 11,033.8M | 141.18M -> 111.17M (-21.3%) | +1.44% mean over 4 pairs |
+| field hoisting, `r154k-fieldhoist.patch` | `dll100.l13` | 16,265.6M -> 16,279.8M (+0.09%) | same pass | noisy session | not measured |
+
+MT cells under the sliding profiles, `matrix --mode enc-mt --mt-grid --level 13 --mt-workers 8 --budget-ms 150`, two alternating invocations per side: `dll100.best.mt8` x0.488/0.484 to x0.480/0.477, `textreal.best.mt8` x0.688/0.676 to x0.669/0.690. The forms' wall spread on the shared host was 4 to 8 percent per pair in the loaded sessions, which is why the refusal rests on the deterministic instruction counts and the quiet-window sessions beside them.

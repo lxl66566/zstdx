@@ -1,12 +1,13 @@
 ---
 id: jsonreal-stream-wrap-instantiation
 description: "The jsonreal streaming band: the wrap instantiation's 4 percent instruction excess, every wrap form refused and the band measured"
-status: open
+status: done
 priority: 2
 type: task
 tags: [perf, decode, lever]
 created_at: 2026-12-13T14:43:37.608289528Z
-updated_at: 2026-12-17T03:58:15.259981878Z
+updated_at: 2026-12-17T05:47:19.951444539Z
+done_at: 2026-12-17T05:47:19.951444539Z
 ---
 The R142 re-measurement reproduces jsonreal's real-axis deficit in the streaming path alone: bulk straddles parity, all six stream cells trail with no round reversing, `perf stat` reads 6.1 to 6.6 percent more instructions on stream at 0.997 to 1.006 on bulk, and the callgrind split puts the excess in the fused executor's multi-generation instantiation (123.04M against its own bulk loop's 115.32M at zst1, 128.83 against 121.13 at zst3, 112.76 against 106.77 at zst9) while the reference's streaming instantiation is flat against its bulk.
 
@@ -71,3 +72,9 @@ The 2026-12-17 R154 lane built the structural combination the wrap records left 
 The instruction and branch streams move: `prof dec` per decode reads 190.998M against 185.750M instructions (-2.75 percent) and 21.488M against 19.930M branch instructions (-7.25 percent) on jsonreal.zst3, with 1.51 to 3.54 percent instructions and 6.56 to 7.56 percent branches cut across jsonreal.zst1/3/9, textreal.zst3 and dll100.zst3. The `prof dec-bulk` control on jsonreal.zst3 reads 880,046,836 against 880,061,511 instructions over five decodes (+0.002 percent). Two locked position-balanced `dec-st` sessions, six rounds a side on jsonreal and four on the mixed real cells, read every stream cell in -1.65 to +0.76 percent and every bulk control in -0.28 to +0.80 percent, so the cut stays inside the placement band and no cell clears 2 percent. `perf record -F 8000 -e cycles:u` drops `copy_wrapped_match` from 5.9 percent of samples to below 1 percent while total cycles stay in band, so the removed call's cycles overlap the remaining memory copy.
 
 Gates: `tierdiff` 32 files and 96 cells ALL OK, `mtcheck` corpus and big ALL OK, `parity --cases 2000 --mt 2,4` 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), default and paranoid `zstdx` suites pass. No code lands; patch, binaries and logs stay at `/root/programs/fork/zstdx-targets/r154-c/`. Tables: `docs/src/dev/bench/dec-gap.md` '### The R154 wrapped fast path and outlined instantiation'; refusal in `docs/src/dev/negative/decoding.md` '### The wrapped fast path and outlined instantiation at the streaming wall (R154)'. Reopening needs a streaming output model that removes the wrapped branch and copy from the hot loop, such as a contiguous window layout with the previous generation physically below the active generation and no wrap copy.
+
+## R154 lane D outcome: the mirrored ring window closes the band
+
+The 2026-12-17 R154 lane D built the structural model the lane C reopening named. On Linux `decoding/mirror_ring.rs` maps the streaming flat output window's physical pages four times back to back; logical output positions advance monotonically across the ring boundary and `FlatOut::exec_base` passes the generation-pair reach floor, so streaming runs the never-wrapped executor instantiation with plain `dst - offset` sources and no wrapped branch or `copy_wrapped_match` call. `Vec` keeps the two-generation layout for periods over 6 MiB (two virtual copies of the 8 MiB-window `skewed.zst19.stream` cell exceeded the L2 TLB reach and read -5.5 percent), never-wrapping frames, non-Linux targets and mapping failures; a bounded per-thread exact-period pool avoids refaulting pages and the mappings reserve in a dedicated high virtual range.
+
+`prof dec` per decode reads 190.919M to 176.427M instructions (-7.6 percent) and 21.473M to 20.659M branches (-3.8 percent) on jsonreal.zst3 stream, with `prof dec-bulk` unchanged at 0.0002 percent. The locked position-balanced `dec-st` A/B (twelve alternating invocations, 300 ms cells) reads jsonreal.zst1/3/9 stream +3.93, +7.25 and +8.59 percent, textreal.zst1/3/9 stream +4.05, +9.40 and +12.26 percent and dll100.zst3.stream +3.99 percent, with every bulk control inside -0.29 to +0.03 percent. Byte-identical streaming hashes over the corpus and big frames, tierdiff, mtcheck, parity (0 hard divergences), corrupt smoke and the default, paranoid, release and no-default-features suites pass. Tables: docs/src/dev/bench/dec-gap.md 'The R154 mirrored ring output window'; model: docs/src/dev/perf/decoding.md Executor. Binaries and logs under /root/programs/fork/zstdx-targets/r154-d/.

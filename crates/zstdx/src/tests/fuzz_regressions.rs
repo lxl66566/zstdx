@@ -397,18 +397,20 @@ fn test_window_probe_frames() {
 
 /// The R73 campaign's first artifact class, pinned: a w10 frame whose
 /// ring wraps after 2490 RLE bytes, ending in a sequence whose offset
-/// (2497) stays inside the whole history but resolves through the
-/// wrapped ring into the post-wrap prefix — the two zstdx paths decode
-/// it to DIFFERENT bytes (R72's generation model; the pre-R73 decode
-/// fuzz target asserted `streamed == flat` and crashed here). Under
-/// libzstd 1.5.7 both paths matched their reference counterparts byte
-/// for byte. libzstd 1.6.0 (zstd-sys 2.2.0) still accepts the frame
-/// one-shot — `ZSTD_decompressFrame` keeps whole-history offsets — and
-/// that byte agreement stays pinned, while its streaming decoder now
-/// rejects the frame: `ZSTD_checkContinuity` clamps the wrapped-out
-/// generation to the declared window once `decodedSize >= windowSize`,
-/// and 2497 exceeds the w10 window. zstdx keeps the 1.5.7 model and
-/// still streams the frame, so the streaming-side reference agreement is
+/// (2497) stays inside the whole history but past the declared window.
+/// The two-generation `Vec` layout (non-Linux and mapping fallback)
+/// resolves it through the wrapped ring into the post-wrap prefix, which
+/// differs from the one-shot whole-history bytes; the Linux mirrored ring
+/// keeps the previous generation distinct from the active one, so the
+/// same source resolves from intact history and the two paths agree when
+/// the mapping succeeds.
+/// libzstd 1.6.0 (zstd-sys 2.2.0) still accepts the frame one-shot -
+/// `ZSTD_decompressFrame` keeps whole-history offsets - and that byte
+/// agreement stays pinned, while its streaming decoder rejects the frame:
+/// `ZSTD_checkContinuity` clamps the wrapped-out generation to the
+/// declared window once `decodedSize >= windowSize`, and 2497 exceeds
+/// the w10 window. zstdx keeps the 1.5.7 acceptance boundary and still
+/// streams the frame, so the streaming-side reference agreement is
 /// replaced by pinning the 1.6.0 rejection.
 #[test]
 fn test_wrapped_ring_alias_frame() {
@@ -455,9 +457,23 @@ fn test_wrapped_ring_alias_frame() {
     flat.truncate(n);
 
     assert_eq!(streamed.len(), flat.len(), "both paths decode 2505 bytes");
+    // w10: cap 3136, block 1024, so the ring period request is 3168 -> 4096.
+    #[cfg(target_os = "linux")]
+    if crate::decoding::flat_buffer::ring_mapping_available(3168) {
+        assert_eq!(
+            streamed, flat,
+            "the contiguous ring layout resolves the out-of-window source from intact history"
+        );
+    } else {
+        assert_ne!(
+            streamed, flat,
+            "the Vec fallback keeps the wrapped-ring alias asymmetry"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
     assert_ne!(
         streamed, flat,
-        "the wrapped-ring alias class must stay asymmetric (generation model)"
+        "the two-generation Vec layout keeps the wrapped-ring alias asymmetry"
     );
 
     let mut zstream = Vec::new();

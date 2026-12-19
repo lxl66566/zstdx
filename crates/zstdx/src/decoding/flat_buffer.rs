@@ -3,7 +3,7 @@
 //! handed out from it; handed-out bytes stay physically in place as match
 //! history. A generation wraps when it is fully handed out and cannot fit
 //! one more block (`end + blockMax > cap`, the cap being libzstd's
-//! `ZSTD_decodingBufferSize_internal`); writing restarts at the buffer
+//! `ZSTD_decodingBufferSize_internal`); writing restarts at the generation
 //! start, the virtual origin advances, and the wrapped-away previous
 //! generation keeps serving as the match window until the next wrap
 //! overwrites it — exactly libzstd's ring, where
@@ -23,20 +23,24 @@
 //! The wrap threshold ignores the prefill (libzstd's ring never holds the
 //! dict), so generation lengths match the C byte for byte.
 //!
-//! One-shot decoding (strategy `All` with nothing handed out mid-frame)
-//! never satisfies the wrap precondition and grows instead, keeping the
-//! whole frame as history like `ZSTD_decompress`.
-//!
-//! Wrap safety: after a wrap the active generation writes `[0, cursor)`
-//! (overwriting the dict prefill, then the previous generation from the
-//! bottom), and `ensure_block_space` guarantees `blockMax + WILDCOPY_SLACK`
-//! bytes of target room, so no write leaves the allocation. Reads below
-//! the cursor are either the previous generation's still-intact top
-//! `[cursor, genEnd)` — always above the write cursor, per the reach rule
-//! the executor enforces — or rejected as corruption.
+//! On Linux the wrapping output lives in a periodically mapped ring
+//! (`mirror_ring`): the physical pages are mapped four times back to back,
+//! so logical output positions advance monotonically across the ring
+//! boundary and every match source at `cursor - offset` stays one plain
+//! pointer subtraction. This removes the wrapped-generation branch and
+//! fold from the streaming executor, which then runs the same never-wrapped
+//! instantiation as bulk decode. The generation bookkeeping above is kept
+//! on logical offsets, so the acceptance rule still matches libzstd's
+//! generation pair exactly. One-shot decoding (strategy `All` with nothing
+//! handed out mid-frame) disables wrapping and grows the plain `Vec`;
+//! never-wrapping frames, windows over the ring period cap, non-Linux
+//! targets and mapping failures keep the `Vec` storage with the historical
+//! two-generation physical layout.
 
 use alloc::vec::Vec;
 
+#[cfg(target_os = "linux")]
+use super::mirror_ring::{self, MirrorRing};
 use crate::common::{max_block_output, streaming_buffer_cap};
 
 /// Wildcopy overshoot the block target must absorb beyond a full block
@@ -80,12 +84,22 @@ impl FlatView {
     }
 }
 
+enum Storage {
+    /// Linux mirrored ring: logical positions are addressed through the
+    /// periodic mapping; `origin` and `end` stay logical generation
+    /// offsets.
+    #[cfg(target_os = "linux")]
+    Ring(MirrorRing),
+    /// Portable linear buffer with the historical two-generation physical
+    /// layout. Used for never-wrapping frames and as the mapping fallback.
+    Vec(Vec<u8>),
+}
+
 pub(crate) struct FlatOut {
-    buf: Vec<u8>,
+    storage: Storage,
     /// Virtual origin of the active generation (== total bytes produced at
-    /// the last wrap, dict prefill included). `origin + end - dict_total`
-    /// is the frame's produced count; virtual addresses must stay globally
-    /// monotonic because sequence offsets are global distances.
+    /// the last wrap, dict prefill included). Virtual addresses stay
+    /// globally monotonic because sequence offsets are global distances.
     origin: usize,
     /// Virtual origin of the previous generation, i.e. of the history that
     /// still serves as the match window after a wrap.
@@ -94,12 +108,13 @@ pub(crate) struct FlatOut {
     /// first wrap, 0 afterwards).
     prev_phys_base: usize,
     /// Run length of that previous generation (`origin - prev_origin`,
-    /// the dict prefill excluded); its bytes sit at
-    /// `[prev_phys_base, prev_phys_base + seg_a_end)`.
+    /// the dict prefill excluded).
     seg_a_end: usize,
-    /// Flush cursor: `buf[start..end]` is decoded but not yet handed out.
+    /// Flush cursor: `[start, end)` within the active generation is
+    /// decoded but not yet handed out.
     start: usize,
-    /// Decode cursor.
+    /// Decode cursor, in the active generation's offsets (the first
+    /// generation includes the dict prefill).
     end: usize,
     /// Streaming buffer cap (libzstd's outBuff size) and the frame's block
     /// maximum.
@@ -109,18 +124,19 @@ pub(crate) struct FlatOut {
     /// Frame_Content_Size (`outBuffSize < frameContentSize` guard); such a
     /// frame decodes as one generation with the whole output as history.
     wrap_enabled: bool,
-    /// Raw dict content prefilled at `buf[0..dict_prefill]`; part of the
-    /// first generation's window. Cleared at the first wrap (libzstd's
-    /// ring discards the dict extDict there); `dict_total` keeps the
-    /// produced-count accounting for the whole frame.
+    /// Raw dict content prefilled at logical `[0, dict_prefill)`; part of
+    /// the first generation's window. Cleared at the first wrap (libzstd's
+    /// ring discards the dict extDict there).
     dict_prefill: usize,
-    dict_total: usize,
+    /// Total frame output produced so far (dict prefill excluded), tracked
+    /// directly because migrating a ring to `Vec` rebases the cursors.
+    produced: usize,
 }
 
 impl FlatOut {
     pub fn new() -> Self {
         FlatOut {
-            buf: Vec::new(),
+            storage: Storage::Vec(Vec::new()),
             origin: 0,
             prev_origin: 0,
             prev_phys_base: 0,
@@ -131,7 +147,7 @@ impl FlatOut {
             block_max: 0,
             wrap_enabled: true,
             dict_prefill: 0,
-            dict_total: 0,
+            produced: 0,
         }
     }
 
@@ -142,28 +158,65 @@ impl FlatOut {
     /// Reset for a frame whose history starts with `dict`'s raw content
     /// (libzstd's `ZSTD_refDictContent`; empty for dictionary-free frames).
     pub fn reset_with_dict(&mut self, window: usize, fcs: Option<u64>, dict: &[u8]) {
+        self.recycle_storage();
         self.set_generation_chain(0, 0, 0, 0);
         self.cap = streaming_buffer_cap(window, fcs);
         self.block_max = max_block_output(window);
         self.wrap_enabled = fcs.is_none_or(|f| f > self.cap as u64);
-        self.dict_total = dict.len();
         self.dict_prefill = dict.len();
         self.start = dict.len();
         self.end = dict.len();
-        if self.buf.len() < dict.len() {
-            self.buf.resize(dict.len(), 0);
+        self.produced = 0;
+
+        #[cfg(target_os = "linux")]
+        if self.wrap_enabled {
+            let min_period = self
+                .cap
+                .max(self.block_max)
+                .saturating_add(dict.len())
+                .saturating_add(WILDCOPY_SLACK);
+            if let Some(mut ring) = MirrorRing::acquire(min_period) {
+                if !dict.is_empty() {
+                    ring.slice_mut(0, dict.len()).copy_from_slice(dict);
+                }
+                self.storage = Storage::Ring(ring);
+                #[cfg(debug_assertions)]
+                self.assert_invariants();
+                return;
+            }
         }
-        self.buf[..dict.len()].copy_from_slice(dict);
+
+        match &mut self.storage {
+            Storage::Vec(buf) => {
+                if buf.len() < dict.len() {
+                    buf.resize(dict.len(), 0);
+                }
+                buf[..dict.len()].copy_from_slice(dict);
+            },
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => unreachable!("recycle_storage leaves Vec storage"),
+        }
         #[cfg(debug_assertions)]
         self.assert_invariants();
+    }
+
+    /// Return the ring mapping (if any) to the reuse slot and leave the
+    /// storage as the empty `Vec` placeholder.
+    fn recycle_storage(&mut self) {
+        #[cfg(target_os = "linux")]
+        if matches!(self.storage, Storage::Ring(_))
+            && let Storage::Ring(ring) =
+                core::mem::replace(&mut self.storage, Storage::Vec(Vec::new()))
+        {
+            let _ = mirror_ring::pool_ring(ring);
+        }
     }
 
     /// The generation chain's single write point: the active generation's
     /// virtual origin together with the retained previous generation
     /// (`prev_origin`, `prev_phys_base`, run length). The chain identity
-    /// `origin == prev_origin + seg_a_end` is what `copy_wrapped_match`'s
-    /// fast path folds into one pointer add, so it is checked at every
-    /// transition instead of living in comments.
+    /// `origin == prev_origin + seg_a_end` is checked at every transition
+    /// instead of living in comments.
     #[inline]
     fn set_generation_chain(
         &mut self,
@@ -185,8 +238,8 @@ impl FlatOut {
 
     /// Debug check of the cursor and generation invariants, run at the
     /// mutation entries (per block or per flush, never per byte): the
-    /// chain identity, ordered cursors inside the buffer, the prefill
-    /// never handed out, and a non-negative produced count.
+    /// chain identity, ordered cursors inside the buffer, and the prefill
+    /// never handed out.
     #[cfg(debug_assertions)]
     fn assert_invariants(&self) {
         debug_assert_eq!(
@@ -194,45 +247,89 @@ impl FlatOut {
             self.prev_origin.wrapping_add(self.seg_a_end),
             "generation chain identity"
         );
-        debug_assert!(self.start <= self.end && self.end <= self.buf.len());
+        debug_assert!(self.start <= self.end);
         debug_assert!(self.start >= self.dict_prefill || self.start == 0);
-        debug_assert!(self.origin + self.end >= self.dict_total);
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => {
+                debug_assert!(self.end <= self.cap + self.dict_prefill);
+                debug_assert!(ring.period() > self.cap);
+            },
+            Storage::Vec(buf) => {
+                debug_assert!(self.end <= buf.len());
+            },
+        }
     }
 
     /// Snapshot of the virtual window mapping for the sequence executor.
     pub fn view(&self) -> FlatView {
         #[cfg(debug_assertions)]
         self.assert_invariants();
-        FlatView {
-            origin: self.origin,
-            prev_origin: self.prev_origin,
-            prev_phys_base: self.prev_phys_base,
-            seg_a_end: self.seg_a_end,
-            out_len: self.buf.len(),
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => FlatView {
+                // Logical origin zero selects the never-wrapped executor
+                // instantiation; the raw ring addresses already make every
+                // in-window source a linear subtraction. `prev_origin` is
+                // kept for the seq_dump absolute-position offset.
+                origin: 0,
+                prev_origin: self.prev_origin,
+                prev_phys_base: 0,
+                seg_a_end: 0,
+                out_len: ring.period(),
+            },
+            Storage::Vec(buf) => FlatView {
+                origin: self.origin,
+                prev_origin: self.prev_origin,
+                prev_phys_base: self.prev_phys_base,
+                seg_a_end: self.seg_a_end,
+                out_len: buf.len(),
+            },
         }
     }
 
-    /// Total bytes produced in the frame so far (size of the virtual space
-    /// above the dict prefill).
+    /// Virtual base the executor subtracts from its output pointer to get
+    /// the reach floor: the generation-pair reach is this base plus the
+    /// block offset. Ring storage uses `seg_a_end + end` (previous
+    /// generation length plus active offset); the two-generation `Vec`
+    /// storage uses `origin + end`, the absolute virtual block start the
+    /// wrapped instantiation expects.
+    pub fn exec_base(&self) -> usize {
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => (self.origin.wrapping_sub(self.prev_origin)).wrapping_add(self.end),
+            Storage::Vec(_) => self.origin.wrapping_add(self.end),
+        }
+    }
+
+    /// Total bytes produced in the frame so far.
     pub fn produced(&self) -> usize {
-        self.origin + self.end - self.dict_total
+        self.produced
     }
 
     /// Make room for one more block (checked entry; the room logic is
     /// [`Self::ensure_block_space_inner`]). On a `true` return the block
-    /// target `buf[end..]` holds at least `block_max + WILDCOPY_SLACK`
-    /// bytes beyond the cursor — the HEADROOM chain's producer promise,
-    /// asserted here so a regression fails at the boundary instead of
-    /// surfacing as an executor overread.
+    /// target holds at least `block_max + WILDCOPY_SLACK` bytes beyond the
+    /// cursor — the HEADROOM chain's producer promise, asserted here so a
+    /// regression fails at the boundary instead of surfacing as an
+    /// executor overread.
     #[inline]
     pub fn ensure_block_space(&mut self, force: bool) -> bool {
         let ok = self.ensure_block_space_inner(force);
         #[cfg(debug_assertions)]
         if ok {
-            debug_assert!(
-                self.buf.len() >= self.end + self.block_max + WILDCOPY_SLACK,
-                "true return must guarantee the block target plus wildcopy slack"
-            );
+            match &self.storage {
+                #[cfg(target_os = "linux")]
+                Storage::Ring(_) => {
+                    debug_assert!(self.end + self.block_max <= self.cap + self.dict_prefill);
+                },
+                Storage::Vec(buf) => {
+                    debug_assert!(
+                        buf.len() >= self.end + self.block_max + WILDCOPY_SLACK,
+                        "true return must guarantee the block target plus wildcopy slack"
+                    );
+                },
+            }
             self.assert_invariants();
         }
         ok
@@ -242,73 +339,113 @@ impl FlatOut {
     /// first hand out the pending bytes (`start < end`); in that case no
     /// header should have been consumed from the source yet.
     ///
-    /// On success the block target `buf[end..]` holds at least
-    /// `block_max + WILDCOPY_SLACK` bytes beyond the cursor, letting the
-    /// sequence executor drop its per-sequence bounds checks (the HEADROOM
-    /// instantiation of `execute_decoded_flat`).
-    ///
-    /// The wrap fires at libzstd's exact threshold — a fully handed-out
-    /// generation plus one block max over the cap — independent of the
-    /// buffer's actual size, so acceptance matches the reference even when
-    /// the buffer was force-grown earlier.
-    ///
-    /// With `force`, the buffer grows past the steady-state size instead of
-    /// wrapping or returning false — used by the All strategy, which
-    /// promises to decode every block before the caller reads (and by
-    /// never-wrap pledged frames whose output overruns the pledge; the
-    /// frame-tail content-size check rejects those).
+    /// The wrap fires at libzstd's exact threshold: a fully handed-out
+    /// generation plus one block max over the cap. With `force`, used by
+    /// the All strategy (which decodes every block before the caller
+    /// reads), the buffer grows past the steady-state size instead of
+    /// wrapping; a ring-backed buffer first migrates to linear storage.
     fn ensure_block_space_inner(&mut self, force: bool) -> bool {
         #[cfg(debug_assertions)]
         self.assert_invariants();
-        // The dict prefill does not count against the cap (libzstd's ring
-        // never holds the dict), so generation lengths match the C.
+        #[cfg(target_os = "linux")]
+        {
+            if force && matches!(self.storage, Storage::Ring(_)) {
+                self.switch_to_vec();
+            }
+            if matches!(self.storage, Storage::Ring(_)) {
+                if self.start == self.end
+                    && self.wrap_enabled
+                    && self.end + self.block_max > self.cap + self.dict_prefill
+                {
+                    self.wrap_generation();
+                    return true;
+                }
+                // The mirrored ring always has a block of target room. A
+                // pending generation still pauses at the wrap threshold so
+                // the caller drains before the next generation starts.
+                return self.end + self.block_max <= self.cap + self.dict_prefill;
+            }
+        }
+
+        // Vector storage (never-wrapping frames, All strategy growth, and
+        // the non-Linux fallback): the original two-generation layout.
         if self.start == self.end
             && self.wrap_enabled
             && self.end + self.block_max > self.cap + self.dict_prefill
         {
-            // Wrap: everything decoded so far was handed out and the
-            // generation cannot fit one more block. Virtual origins chain
-            // so addresses stay monotonic; the executor rejects sources
-            // below the new `prev_origin`, so the new generation only ever
-            // reads its own bytes, the previous generation's intact top,
-            // and the guaranteed target room. The retained window is the
-            // previous generation — starting at its virtual top edge for
-            // the dict-prefilled first generation, whose lower `dict_prefill`
-            // bytes (the dict) leave the window here exactly when libzstd's
-            // ring discards the dict extDict at the first wrap.
-            // The start cursor began at the prefill and only grows, so the
-            // run length below cannot underflow.
-            debug_assert!(self.end >= self.dict_prefill);
-            let origin = self.origin + self.end;
-            self.set_generation_chain(
-                origin,
-                self.origin + self.dict_prefill,
-                self.dict_prefill,
-                self.end - self.dict_prefill,
-            );
-            self.dict_prefill = 0;
-            self.start = 0;
-            self.end = 0;
+            self.wrap_generation();
         }
-        if self.end + self.block_max + WILDCOPY_SLACK <= self.buf.len() {
+        let buf_len = match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => unreachable!("ring handled above"),
+            Storage::Vec(buf) => buf.len(),
+        };
+        if self.end + self.block_max + WILDCOPY_SLACK <= buf_len {
             return true;
         }
-        let cap = self.buf.len();
         let needed = self.cap + WILDCOPY_SLACK + self.dict_prefill;
-        if cap < needed || force || self.start == self.end {
-            // Grow towards the steady-state size (beyond it when forced, or
-            // when a wrap cannot fire — a pending-free cursor must always
-            // make progress); the cursor semantics are index-based, so a
-            // realloc is transparent. Re-check afterwards: with a large
-            // decode cursor the grown size may still be short, in which case
-            // the caller must flush first and wrap later.
-            let target = (2 * cap)
+        if buf_len < needed || force || self.start == self.end {
+            let target = (2 * buf_len)
                 .max(needed)
                 .max(self.dict_prefill + self.block_max + WILDCOPY_SLACK);
-            self.buf.resize(target, 0);
-            return self.end + self.block_max + WILDCOPY_SLACK <= self.buf.len();
+            let buf = match &mut self.storage {
+                #[cfg(target_os = "linux")]
+                Storage::Ring(_) => unreachable!("ring handled above"),
+                Storage::Vec(buf) => buf,
+            };
+            buf.resize(target, 0);
+            return self.end + self.block_max + WILDCOPY_SLACK <= buf.len();
         }
         false
+    }
+
+    /// Start the next generation at the cap threshold. The previous
+    /// generation's intact bytes remain the match window; the executor
+    /// rejects sources below the new `prev_origin` and libzstd drops the
+    /// dict extDict here.
+    fn wrap_generation(&mut self) {
+        debug_assert!(self.end >= self.dict_prefill);
+        let origin = self.origin + self.end;
+        self.set_generation_chain(
+            origin,
+            self.origin + self.dict_prefill,
+            self.dict_prefill,
+            self.end - self.dict_prefill,
+        );
+        self.dict_prefill = 0;
+        self.start = 0;
+        self.end = 0;
+    }
+
+    /// Migrate a ring-backed buffer to linear `Vec` storage at a block
+    /// boundary. Used when the All strategy asks for unbounded growth.
+    /// Copies the retained history (`min(reach, period)` bytes ending at
+    /// the write cursor) and rebases the cursors so the executor's
+    /// never-wrapped path addresses it directly.
+    #[cfg(target_os = "linux")]
+    fn switch_to_vec(&mut self) {
+        let (pending, keep, data) = {
+            let Storage::Ring(ring) = &self.storage else {
+                return;
+            };
+            let reach = (self.origin.wrapping_sub(self.prev_origin)).wrapping_add(self.end);
+            let abs_end = self.origin.wrapping_add(self.end);
+            let pending = self.end - self.start;
+            let keep = reach.min(ring.period());
+            let abs_start = abs_end.wrapping_sub(keep);
+            let mut data = alloc::vec![0u8; keep];
+            ring.copy_span(abs_start, &mut data);
+            (pending, keep, data)
+        };
+        let old = core::mem::replace(&mut self.storage, Storage::Vec(data));
+        if let Storage::Ring(ring) = old {
+            let _ = mirror_ring::pool_ring(ring);
+        }
+        self.start = keep - pending;
+        self.end = keep;
+        self.set_generation_chain(0, 0, 0, 0);
+        self.dict_prefill = 0;
+        self.wrap_enabled = false;
     }
 
     /// How many bytes can currently be handed out (all pending bytes; they
@@ -320,15 +457,32 @@ impl FlatOut {
     /// Copy pending bytes out. Returns the number of bytes written.
     pub fn flush_to(&mut self, target: &mut [u8]) -> usize {
         let amount = target.len().min(self.end - self.start);
-        target[..amount].copy_from_slice(&self.buf[self.start..self.start + amount]);
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => {
+                ring.copy_span(self.origin + self.start, &mut target[..amount]);
+            },
+            Storage::Vec(buf) => {
+                target[..amount].copy_from_slice(&buf[self.start..self.start + amount]);
+            },
+        }
         self.start += amount;
         amount
     }
 
     /// Take all pending bytes into a fresh Vec, advancing the flush cursor.
     pub fn take_pending(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.end - self.start);
-        out.extend_from_slice(&self.buf[self.start..self.end]);
+        let pending = self.end - self.start;
+        let mut out = Vec::with_capacity(pending);
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => {
+                out.extend_from_slice(ring.slice(self.origin + self.start, pending));
+            },
+            Storage::Vec(buf) => {
+                out.extend_from_slice(&buf[self.start..self.end]);
+            },
+        }
         self.start = self.end;
         out
     }
@@ -340,7 +494,16 @@ impl FlatOut {
     ) -> Result<usize, crate::io::Error> {
         let mut written = 0usize;
         while written < self.end - self.start {
-            match sink.write(&self.buf[self.start + written..self.end]) {
+            let start = self.start + written;
+            let res = match &self.storage {
+                #[cfg(target_os = "linux")]
+                Storage::Ring(ring) => {
+                    let remaining = self.end - start;
+                    sink.write(ring.slice(self.origin + start, remaining))
+                },
+                Storage::Vec(buf) => sink.write(&buf[start..self.end]),
+            };
+            match res {
                 Ok(0) => break,
                 Ok(n) => written += n,
                 Err(e) => {
@@ -355,34 +518,61 @@ impl FlatOut {
 
     /// The slice a block may write into, starting at the decode cursor.
     pub fn block_target(&mut self) -> &mut [u8] {
-        &mut self.buf[self.end..]
+        let end = self.end;
+        match &mut self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => {
+                let logical = self.origin + end;
+                let target_len = self.block_max + WILDCOPY_SLACK;
+                ring.slice_mut(logical, target_len)
+            },
+            Storage::Vec(buf) => &mut buf[end..],
+        }
     }
 
     /// Advance the decode cursor after a block wrote `n` bytes. The block
-    /// never straddles a wrap (wraps only fire in
+    /// never straddles a logical wrap (wraps only fire in
     /// [`Self::ensure_block_space_inner`] on a fully handed-out buffer, and
     /// blocks decode into `block_target` within one generation), so `end`
     /// stays a same-generation cursor.
     pub fn advance(&mut self, n: usize) {
-        debug_assert!(self.end + n <= self.buf.len());
         self.end += n;
+        self.produced += n;
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => {
+                debug_assert!(self.end <= self.cap + self.dict_prefill);
+            },
+            Storage::Vec(buf) => {
+                debug_assert!(self.end <= buf.len());
+            },
+        }
     }
 
-    /// The decode cursor (absolute offset into the buffer).
+    /// The decode cursor position used for checksum spans: absolute logical
+    /// position on the ring (monotonic across generations), active
+    /// generation offset on the two-generation `Vec` layout.
     pub fn end_abs(&self) -> usize {
-        self.end
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => self.origin + self.end,
+            Storage::Vec(_) => self.end,
+        }
     }
 
     /// Absolute slice for checksumming freshly decoded bytes. Both offsets
-    /// must lie in the same physical generation (blocks never straddle a
-    /// wrap).
+    /// must lie in the same generation (blocks never straddle a wrap).
     #[cfg(feature = "hash")]
     pub fn abs_slice(&self, a: usize, b: usize) -> &[u8] {
-        // Wraps fire in `ensure_block_space_inner` before a block's range
-        // is captured, so a legal caller's range always sits inside the
-        // decoded cursor of the current physical generation.
-        debug_assert!(a <= b && b <= self.end, "range leaves the decoded cursor");
-        &self.buf[a..b]
+        debug_assert!(a <= b, "reversed checksum span");
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => ring.slice(a, b - a),
+            Storage::Vec(buf) => {
+                debug_assert!(b <= self.end, "range leaves the decoded cursor");
+                &buf[a..b]
+            },
+        }
     }
 
     #[cfg(test)]
@@ -402,8 +592,41 @@ impl FlatOut {
 
     #[cfg(test)]
     pub fn buf_len_for_test(&self) -> usize {
-        self.buf.len()
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(ring) => ring.period(),
+            Storage::Vec(buf) => buf.len(),
+        }
     }
+
+    #[cfg(test)]
+    pub fn is_ring_for_test(&self) -> bool {
+        match &self.storage {
+            #[cfg(target_os = "linux")]
+            Storage::Ring(_) => true,
+            Storage::Vec(_) => false,
+        }
+    }
+}
+
+impl Drop for FlatOut {
+    fn drop(&mut self) {
+        self.recycle_storage();
+    }
+}
+
+/// Whether the Linux ring mapping for `min_period` can be acquired on this
+/// thread; test-only path selector for the alias frame's storage pin.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn ring_mapping_available(min_period: usize) -> bool {
+    MirrorRing::acquire(min_period).is_some()
+}
+
+/// Drop this thread's retained ring mappings (test memory-gate release).
+#[cfg(all(test, feature = "std"))]
+pub(crate) fn release_window_pool_for_tests() {
+    #[cfg(target_os = "linux")]
+    mirror_ring::release_pool_for_tests();
 }
 
 #[cfg(test)]
@@ -490,21 +713,16 @@ mod tests {
             f.advance(1000);
         }
         assert!(
-            f.buf_len_for_test() > cap + 16,
-            "buffer should be oversized beyond the steady-state size"
+            !f.is_ring_for_test() && f.buf_len_for_test() > cap + 16,
+            "force growth leaves the ring for an oversized linear buffer"
         );
         assert_eq!(f.origin_for_test(), 0);
-        // Hand everything out; the next block request must wrap at the cap
-        // threshold (4000 + 1024 > 3136) even though the oversized buffer
-        // could still fit blocks until 4000 + 1024 + 16 <= 6304.
+        // Hand everything out; the linear buffer keeps the whole history
+        // instead of wrapping (the ring's logical generations are gone).
         let mut sink = [0u8; 8192];
         while f.flush_to(&mut sink) != 0 {}
         assert!(f.ensure_block_space(false));
-        assert_eq!(
-            f.origin_for_test(),
-            4000,
-            "wrap must fire at the cap threshold"
-        );
+        assert_eq!(f.origin_for_test(), 0);
     }
 
     #[test]
@@ -599,6 +817,84 @@ mod tests {
             assert_eq!(f.produced(), total);
         }
         panic!("a wrap should have happened");
+    }
+
+    /// Force growth on a ring-backed buffer migrates to linear storage
+    /// without losing pending or already-flushed output, and the migrated
+    /// cursors keep producing the same byte stream.
+    #[test]
+    fn force_migration_preserves_the_stream() {
+        let window = 1024;
+        let mut f = FlatOut::new();
+        f.reset(window, None);
+        let mut pattern: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut flushed: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut sink = [0u8; 4096];
+        let mut flush_all = |f: &mut FlatOut, flushed: &mut alloc::vec::Vec<u8>| {
+            loop {
+                let n = f.flush_to(&mut sink);
+                if n == 0 {
+                    break;
+                }
+                flushed.extend_from_slice(&sink[..n]);
+            }
+        };
+        for step in 0..40 {
+            if step % 3 == 0 {
+                flush_all(&mut f, &mut flushed);
+            }
+            let force = step == 20;
+            if !f.ensure_block_space(force) {
+                flush_all(&mut f, &mut flushed);
+                assert!(f.ensure_block_space(force));
+            }
+            let fill = 600;
+            let value = (f.produced() % 251) as u8;
+            f.block_target()[..fill].fill(value);
+            pattern.resize(f.produced() + fill, value);
+            f.advance(fill);
+        }
+        flush_all(&mut f, &mut flushed);
+        assert_eq!(flushed, pattern);
+        assert_eq!(flushed.len(), f.produced());
+    }
+
+    /// A non-ring `Vec` buffer keeps its grown allocation across a frame
+    /// reset instead of dropping it.
+    #[test]
+    fn vec_storage_keeps_its_buffer_across_resets() {
+        let window = 1024;
+        let fcs = Some(3000u64);
+        let mut f = FlatOut::new();
+        f.reset(window, fcs);
+        assert!(!f.is_ring_for_test());
+        assert!(f.ensure_block_space(false));
+        let fill = 1000;
+        f.block_target()[..fill].fill(7);
+        f.advance(fill);
+        let mut sink = [0u8; 4096];
+        while f.flush_to(&mut sink) != 0 {}
+        let grown = f.buf_len_for_test();
+        assert!(grown >= f.cap_for_test());
+        f.reset(window, fcs);
+        assert_eq!(
+            f.buf_len_for_test(),
+            grown,
+            "Vec storage reuses its grown buffer across resets"
+        );
+        assert_eq!(f.produced(), 0);
+    }
+
+    /// An 8 MiB-window frame's period exceeds the ring ceiling and keeps
+    /// the two-generation `Vec` storage.
+    #[test]
+    fn large_window_uses_vec_storage() {
+        let window = 8 << 20;
+        let mut f = FlatOut::new();
+        f.reset(window, None);
+        assert_eq!(f.cap_for_test(), streaming_buffer_cap(window, None));
+        assert!(!f.is_ring_for_test());
+        assert_eq!(f.buf_len_for_test(), 0);
     }
 
     #[test]

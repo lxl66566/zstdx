@@ -75,6 +75,7 @@
 - [R150 audit: decode-side poison coverage](dev/review/r150-audit.md)
 - [R152 audit: dfast selectAddr admission and compare-step census](dev/review/r152-audit.md)
 - [R152 audit lane 18: reach-band shared row strip prefix snapshots](dev/review/r152-audit2.md)
+- [R154 audit: the merged landings and the round regression gates](dev/review/r154-audit.md)
 
 ## Falsified Directions
 

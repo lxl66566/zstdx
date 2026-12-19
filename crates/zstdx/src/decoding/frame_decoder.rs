@@ -683,14 +683,14 @@ impl FrameDecoder {
                 BlockType::Compressed => {
                     let mut written = 0usize;
                     let view = state.flat.view();
-                    let block_start = state.flat.end_abs();
+                    let exec_base = state.flat.exec_base();
                     decoding::block_decoder::BlockDecoder::decompress_block_flat(
                         &block_header,
                         &mut state.decoder_scratch,
                         source,
                         state.flat.block_target(),
                         &mut written,
-                        view.origin + block_start,
+                        exec_base,
                         view,
                         true,
                     )
@@ -1047,14 +1047,14 @@ impl FrameDecoder {
                             BlockType::Compressed => {
                                 let mut written = 0usize;
                                 let view = state.flat.view();
-                                let block_start = state.flat.end_abs();
+                                let exec_base = state.flat.exec_base();
                                 decoding::block_decoder::BlockDecoder::decompress_block_flat_slice(
                                     &block_header,
                                     &mut state.decoder_scratch,
                                     &mut mt_source,
                                     state.flat.block_target(),
                                     &mut written,
-                                    view.origin + block_start,
+                                    exec_base,
                                     view,
                                     true,
                                 )

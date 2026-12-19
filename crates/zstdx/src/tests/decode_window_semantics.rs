@@ -20,7 +20,10 @@
 //! whole history accept in one-shot mode (the whole output is history,
 //! `ZSTD_decompress`) and reject in buffered streaming once the ring
 //! wraps. Each path is asserted against the probe table, never
-//! against the other.
+//! against the other. The acceptance boundary is generation-based on
+//! every storage; the Linux mirrored ring keeps the previous generation
+//! distinct from the active one, so sources inside the still-legal range
+//! read intact history instead of the wrapped-ring overwrite.
 #![cfg(test)]
 
 use alloc::{string::String, vec, vec::Vec};

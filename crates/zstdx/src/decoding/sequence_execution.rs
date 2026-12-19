@@ -469,7 +469,13 @@ fn execute_decoded_flat_inner<const NOWRAP: bool, const HEADROOM: bool>(
         lit = i_lit_end;
         #[cfg(feature = "seq_dump")]
         super::seq_dump::record_exec(
-            (virt_base + (o_lit_end - out_base as usize)) as u64,
+            (virt_base
+                + if NOWRAP {
+                    view.prev_origin
+                } else {
+                    0
+                }
+                + (o_lit_end - out_base as usize)) as u64,
             ml as u32,
             offset as u64,
             if offset > o_lit_end.wrapping_sub(prefix_start) {

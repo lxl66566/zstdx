@@ -1642,3 +1642,30 @@ The json.balanced control sits inside the box's A/A spread: an eight-pair base/b
 The clone span is the removed adopter copy and the build span falls from the spare reuse and the lookahead prefetch. Job zero's cold 4 MiB parse remains the text wall, 36.1 to 38.7 ms solo with the adopters parked against 41 to 43 ms contended; jsonreal's wall is the 25 ms build plus the last adopter's own 20 to 24 ms parse.
 
 **Suites.** `cargo test -p zstdx` (649 lib tests plus integration and doctests), `cargo test --release -p zstdx` (644), `cargo test --no-default-features -p zstdx` (341) and `cargo test --profile paranoid -p zstdx` (649) are green; `cargo fmt` is clean. The first paranoid pass hit the pre-existing scheduler flake `encoding::ldm::tests::the_fill_registration_spans_the_scan` (its own comment records that descheduled sampling can miss a sub-millisecond fill); the test passes alone and the full suite reran green. Code: `RowStripTables`, `SharedStripEntry`, `publish_row_strip_snapshot`, `row_strip_snapshot`, `adopt_row_strip_shared` and the inline `row_strip_spare_tests::row_strip_snapshot_adopts_owned_tables_and_reuses_spares` in `crates/zstdx/src/encoding/match_generator/mod.rs`, `HeadTables::reuse_from` in `match_generator/tables.rs`, `row_fill_grid` in `match_generator/parse_row.rs`, and the publication loop in `mt.rs`.
+
+
+## The balanced row's per-job strip-fill floor on open streams (R154 lane G)
+
+Recorded 2026-12-17 (R154 lane G). The open balanced-row stream runs `JobGrid::Growing` with the level's whole window as its job strip (`stream_overlap_for`, 64 MiB at row 9), while the row twin resolves its search reach at `BALANCED_ROW_REACH` 16 MiB. The row grid fill indexed the whole 64 MiB strip at `PREFILL_STRIDE` 3, and `row_search_cap` rejects every candidate below the scan position minus the reach. `MatchGeneratorDriver::strip_fill_floor` now bounds both the chain and row strip fills to the reach tail. `flush_own_strip` and the Row arm of `fill_window_grid` start there, while the shared row-strip builder keeps the whole-prefix insert stream its incremental exactness contract pins.
+
+The row table keeps its newest entries per bucket in insert order under the cycling head, so dropping entries older than the fill floor leaves the live entries and their age order unchanged. The skipped positions sit below every scan position's reach by the `HASH_READ` margin. The dead slots the whole-strip fill leaves never pass the reach test and body inserts overwrite them first. The fixture pin `row_strip_floor_preserves_reachable_candidates` compares full and floored fills on an 18 MiB strip across dead and live body copies.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode against `zstdx-bench-base`, using the matrix cell shapes (`prof enc-stream-read` and its write-feed twin `prof enc-stream`) on the pinned `bench/big/dll100.raw` and `bench/big/dll400.raw`:
+
+| cell | pairs | base MiB/s | cand MiB/s | pair median | pair range |
+|---|---:|---:|---:|---:|---|
+| dll100 l9 stream-read w8 | 8 | 291.5 | 334.0 | 1.1412 (+14.1%) | 1.0939..1.2043 |
+| dll100 l9 stream-read w16 | 8 | 258.5 | 326.0 | 1.2752 (+27.5%) | 1.2205..1.2907 |
+| dll100 l9 stream-read w4 | 4 | 284.0 | 296.0 | 1.0442 (+4.4%) | 0.9899..1.0603 |
+| dll100 l9 stream-write w8 | 6 | 292.5 | 324.0 | 1.1243 (+12.4%) | 1.0627..1.2036 |
+| dll100 l9 stream-write w16 | 6 | 249.0 | 311.5 | 1.2512 (+25.1%) | 1.2262..1.2963 |
+| dll400 l9 stream-read w8 | 4 | 377.0 | 428.0 | 1.0957 (+9.6%) | 1.0302..1.1463 |
+| dll400 l9 stream-read w16 | 4 | 262.5 | 352.0 | 1.3410 (+34.1%) | 1.3037..1.3715 |
+
+The rebuilt final binary's four-pair rerun on dll100 l9 reads w8 290.5 to 336.5 MiB/s (+17.0% all-pair median) and w16 242.0 to 319.5 (+30.4%). Controls on the rebuilt binary: dll100 level 1 +0.7%, level 3 -0.7% and level 13 -0.7% all-pair median, with one level-13 base sample at 93 MiB/s against 76 to 87 in its own arm. Those rows never execute the Row strip fill.
+
+**Byte gates.** The 98-frame `dump --all-levels` ladder diffs empty against the base binary. The level-9 stream grid `dump --stream --levels 9 --workers 4` and `--workers 8` (28 frames each, w4 rechecked on the final binary) diffs empty; it covers every changed open Row-storage cell plus the ST and pledged controls. `emitframe --stream` matches byte for byte on dll100 l9 at w4/w8/w16 and dll400 l9 at w8/w16. The full 392-frame stream ladder was attempted and terminated at 323/392 after a 1500 s timeout on the base pass under co-tenant load, so the targeted level-9 grid stands as its gate.
+
+**Suites.** The full debug workspace suite passed before the pin landed. On the final tree the `zstdx` lib suites read 653 debug, 648 release, 343 no-default-features and 653 paranoid, all green; `cargo fmt --all -- --check` is clean. Code: `strip_fill_floor`, `row_grid_fill_at`, `flush_own_strip` and the Row arm of `fill_window_grid` in `crates/zstdx/src/encoding/match_generator/mod.rs`, with `row_strip_floor_preserves_reachable_candidates` in `crates/zstdx/src/encoding/match_generator/tests.rs`. Patch and binaries: `/root/programs/fork/zstdx-targets/r154-g/r154g-row-strip-floor.patch` and `zstdx-bench-{base,rowfloor,rowfloor-final}`.
+
+The cut removes the row grid fill term from the open balanced-row stream's per-job prefill. The LDM ingest and the caller-side publish remain item 33's open terms, and item 42's ST-versus-MT size residue is unchanged.

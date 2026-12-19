@@ -86,5 +86,6 @@ fn release_pinned_pools() {
     {
         crate::stream::encoder_mt::release_retained_buf_for_tests();
         crate::encoding::frame_compressor::clear_state_pool_for_tests();
+        crate::decoding::flat_buffer::release_window_pool_for_tests();
     }
 }

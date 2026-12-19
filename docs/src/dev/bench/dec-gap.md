@@ -1014,3 +1014,45 @@ The second session is eight alternating invocations, four a side, at `--shape js
 | textreal.zst9.stream | 1510.5 | 1522.0 | +0.76% | 0.881 | 0.871 |
 
 Every stream cell stays in -1.65 to +0.76 percent and every bulk control in -0.28 to +0.80 percent, inside the placement band the identical-code bulk control measures. The instruction and branch cuts convert on neither jsonreal nor the literal-heavy axes. The gates are byte-identical: `tierdiff` 32 files and 96 cells ALL OK, `mtcheck` on `bench/corpus` and `bench/big` ALL OK, `parity --cases 2000 --mt 2,4` 0 hard divergences with 37 oneshot-asymmetry and 16 block-cap cases, and the debug and paranoid test suites pass. The patch and both binaries stay at `/root/programs/fork/zstdx-targets/r154-c/` (`r154-c-wrapped-fastpath-outline.patch`, `zstdx-bench-base`, `zstdx-bench-cand`, `ab-*.log`, `jr2-*.log`), and the refusal is in [negative](../negative/decoding.md#the-wrapped-fast-path-and-outlined-instantiation-at-the-streaming-wall-r154).
+
+### The R154 mirrored ring output window
+
+Recorded 2026-12-17 (R154 lane D). The form is the structural reopening the R142, R143, R145 and R154 lane C records named: remove the wrapped-generation branch and copy from the streaming hot loop by changing the output window's address geometry. On Linux the streaming flat buffer is a periodically mapped ring (`decoding/mirror_ring.rs`): one `memfd` range of `period` bytes is mapped four times back to back, the logical output position advances monotonically across the physical ring boundary, and every match source at `cursor - offset` is a plain pointer subtraction. `FlatOut::exec_base` passes the generation-pair reach floor (`old generation length + active offset`) as `virt_base`, so the acceptance check and wrap threshold stay libzstd's generation model while `FlatView::origin == 0` selects the same never-wrapped executor instantiation bulk decode runs. The streaming executor no longer executes a wrapped branch, a `copy_wrapped_match` call or the multi-generation live set; the bulk instantiation's machine code is unchanged.
+
+`period` is `page_align(cap + dict_prefill + WILDCOPY_SLACK)` and must exceed the output cap so an in-window source is intact when read. Mappings at or under 6 MiB serve the ring; the 8 MiB-window frames keep the two-generation `Vec` layout because two virtual copies of an 8 MiB window exceed the core's L2 TLB reach and the literal-heavy `skewed.zst19.stream` cell read -5.5 percent in the matrix A/B. Never-wrapping frames (a declared FCS covered by the cap), non-Linux targets, mapping failures and `BlockDecodingStrategy::All` growth also use `Vec`; migrating a ring to `Vec` on force growth copies the retained history and preserves the output stream. A bounded per-thread pool (four entries, 32 MiB of periods) reuses exact-period mappings, so repeated `StreamingDecoder` constructions do not refault the pages, and the mappings reserve in a dedicated high virtual range so a retained ring does not move later anonymous mappings. Within one period the previous generation stays physically distinct from the active one, so out-of-window corrupt sources resolve from intact history instead of the Vec layout's wrapped-ring overwrite; accepted offsets past one period only arise on corrupt frames and land on aliased newer bytes. The pinned alias frame now matches the one-shot bytes on the ring path, the acceptance boundary is unchanged, and the parity and window-semantics pins hold.
+
+`perf stat -e instructions:u,branch-instructions:u` on `prof dec` at ten iterations plus its calibration decode, per decode:
+
+<!-- prettier-ignore -->
+| frame | Ir base | Ir ring | x | Bc base | Bc ring | x |
+|---|---:|---:|---:|---:|---:|---:|
+| jsonreal.zst3 stream | 190.919M | 176.427M | 0.924 | 21.473M | 20.659M | 0.962 |
+| textreal.zst3 stream | 511.533M | 464.835M | 0.909 | 61.809M | 60.330M | 0.976 |
+| dll100.zst3 stream | 1141.898M | 1069.734M | 0.937 | 121.854M | 120.289M | 0.987 |
+| jsonreal.zst3 bulk | 159.912M | 159.912M | 1.000 | 18.619M | 18.620M | 1.000 |
+
+The locked position-balanced `dec-st` A/B, twelve alternating invocations (six a side), `flock -x`, `--parallel 1`, `--budget-ms 300`, MiB/s of raw with the same invocation's reference `x`:
+
+<!-- prettier-ignore -->
+| cell | base | ring | delta | base x | ring x |
+|---|---:|---:|---:|---:|---:|
+| dll100.zst3.bulk | 1778.0 | 1773.0 | -0.28% | 0.938 | 0.942 |
+| dll100.zst3.stream | 1692.5 | 1760.0 | +3.99% | 0.962 | 0.925 |
+| jsonreal.zst1.bulk | 3005.0 | 3000.0 | -0.17% | 0.988 | 0.992 |
+| jsonreal.zst1.stream | 2889.0 | 3002.5 | +3.93% | 1.011 | 0.970 |
+| jsonreal.zst3.bulk | 3021.5 | 3019.5 | -0.07% | 0.966 | 0.970 |
+| jsonreal.zst3.stream | 2911.0 | 3122.0 | +7.25% | 0.986 | 0.920 |
+| jsonreal.zst9.bulk | 3026.5 | 3019.0 | -0.25% | 0.964 | 0.969 |
+| jsonreal.zst9.stream | 3179.5 | 3452.5 | +8.59% | 0.994 | 0.913 |
+| textreal.zst1.bulk | 1829.0 | 1827.5 | -0.08% | 0.937 | 0.938 |
+| textreal.zst1.stream | 1739.5 | 1810.0 | +4.05% | 0.946 | 0.909 |
+| textreal.zst3.bulk | 1591.0 | 1591.5 | +0.03% | 0.859 | 0.861 |
+| textreal.zst3.stream | 1522.0 | 1665.0 | +9.40% | 0.865 | 0.790 |
+| textreal.zst9.bulk | 1711.5 | 1706.5 | -0.29% | 0.851 | 0.854 |
+| textreal.zst9.stream | 1512.5 | 1698.0 | +12.26% | 0.879 | 0.780 |
+
+A second locked session (eight alternating invocations, four a side, `--budget-ms 150`) covered the core shapes and the deep rows. Stream cells gained +3.9 to +15.3 percent on json zst1/3/9, +3.9 to +10.6 on text zst1/3/9, +4.0 on skewed.zst3, +19.7 on skewed.zst9, +3.9 to +12.4 on the real cells and +1.0 on zeros.zst3; skewed.zst1 read -0.7, random.zst3 -1.5, skewed.zst19 and the 8 MiB-window json/text zst19 cells sat at 0.0 (Vec layout). Bulk controls stayed inside -1.6 to +1.5 percent, with skewed.zst9 and zeros carrying their recorded noise, and the identical-code `prof dec-bulk` control differs by 0.0002 percent instructions.
+
+The gates are byte-identical: `tierdiff --emit-hashes` over every `bench/corpus` and `bench/big` frame diffs empty against the base binary, `tierdiff` 32 files and 96 cells ALL OK, `mtcheck` on both directories ALL OK, `parity --cases 2000 --mt 2,4` reads 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), `corrupt --rounds 128` on five frames reports no panic, and default (655 lib tests plus integrations and doctests), paranoid (655 lib), release (650 lib) and no-default-features (345 lib) suites pass; no-default, Windows and Darwin `cargo check` builds pass. The binaries and logs stay under `/root/programs/fork/zstdx-targets/r154-d/` (`zstdx-bench-base`, `zstdx-bench-mirror4`, `zstdx-bench-final`, `ab3-*.log`, `abc4-*.log`, `abf-*.log`, `perf-ab-final.log`, gate logs); an eight-invocation confirmation on the final binary reads stream +3.46 to +11.86 percent and bulk -0.53 to +0.64 percent.
+
+R154 lane I re-priced the excluded large-window class and kept the cap. Raising the four-copy ring to 8 MiB windows read `json.zst19.stream` +5.78 and `text.zst19.stream` +1.18 percent against `skewed.zst19.stream` -4.72; a lazily repeated monotonic mapping read `skewed.zst19.stream` -5.27 percent because a 32 MiB frame touched 8192 unique virtual pages and added compulsory L2 TLB walks; `MADV_HUGEPAGE` advice on the Vec buffer cut L2 TLB misses 43 percent in `prof dec` but moved the interleaved cells by +0.94, +0.15 and -0.14 percent, so the TLB term does not convert to the wall. The corpus box's shmem THP setting is `never` and `MADV_COLLAPSE` on a populated 2 MiB-aligned memfd period costs 2.8 ms per 10 MiB, above the cell's TLB price. Reopening needs fault-time hugepage backing for the aliased mapping or a layout whose virtual reach stays within the L2 TLB; the measurements and refusal are in [negative](../negative/decoding.md#the-large-window-mirror-ring-and-hugepage-backed-output-r154-lane-i).

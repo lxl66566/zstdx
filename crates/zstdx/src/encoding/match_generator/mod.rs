@@ -2819,10 +2819,10 @@ impl MatchGeneratorDriver {
     /// Arm the table half and the seed scan of the prefill
     /// [`Self::prefill_job_strip`] runs for the job's first table-touching
     /// block instead (see [`DeferredStrip`]). The chain rows keep the eager
-    /// fill: their grid is reach-tailed ([`Self::chain_strip_floor`]) and
-    /// their per-job epoch advance rides it. The row family's grid and seed
-    /// scan span the whole strip, and an incompressibility-gated job reads
-    /// neither.
+    /// fill: their grid is reach-tailed ([`Self::strip_fill_floor`]) and
+    /// their per-job epoch advance rides it. The row family's grid is
+    /// reach-tailed too, its seed scan spans the whole strip, and an
+    /// incompressibility-gated job reads none of them.
     #[cfg(feature = "std")]
     fn defer_job_strip_prefill(&mut self, data: &[u8], base: u64) {
         self.deferred_strip = match self.params.strategy {
@@ -2872,8 +2872,9 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// The stock per-job table half: clear, row grid fill and seed scan. Also
-    /// the shared adoption's abort fallback while the frame unwinds.
+    /// The stock per-job table half: clear, row grid fill from the reach
+    /// tail and seed scan. Also the shared adoption's abort fallback while
+    /// the frame unwinds.
     #[cfg(feature = "std")]
     fn flush_own_strip(&mut self, data_ptr: *const u8, len: usize, base: u64) {
         #[cfg(feature = "job_trace")]
@@ -2886,7 +2887,7 @@ impl MatchGeneratorDriver {
         let data = unsafe { core::slice::from_raw_parts(data_ptr, len) };
         if data.len() >= HASH_READ {
             let last = data.len() - HASH_READ;
-            self.row_grid_fill(data, base, 0, last);
+            self.row_grid_fill_at(data, base, self.strip_fill_floor(last), last);
             self.acquire_seed(data, last);
         }
     }
@@ -3309,7 +3310,7 @@ impl MatchGeneratorDriver {
     /// `prefill_window`'s Chain arm — the same loop, entry point split so
     /// a continuation resumes at the aligned stride position the
     /// from-scratch pass would next take). The fill's extent is capped at
-    /// the reach tail below its own end (see [`Self::chain_strip_floor`]):
+    /// the reach tail below its own end (see [`Self::strip_fill_floor`]):
     /// a continuation whose resume point already sits inside the tail
     /// fills only the tail remainder.
     #[cfg(feature = "std")]
@@ -3323,7 +3324,7 @@ impl MatchGeneratorDriver {
             .saturating_sub(HASH_READ)
             .div_ceil(PREFILL_STRIDE)
             * PREFILL_STRIDE;
-        idx = idx.max(self.chain_strip_floor(last));
+        idx = idx.max(self.strip_fill_floor(last));
         let origin = self.head_origin;
         while idx < last {
             // The grid keeps the stock 5-byte head hash (hash_at_log's
@@ -3352,6 +3353,19 @@ impl MatchGeneratorDriver {
     /// aligned cut exact: the inserts continue the snapshot's slot cycling.
     #[cfg(feature = "std")]
     fn row_grid_fill(&mut self, data: &[u8], base: u64, from: u64, last: usize) {
+        // The from-scratch loop runs idx = 0, 3, 6, ... while idx < last;
+        // a prefix fill to `from` exited at the first aligned idx >=
+        // from - HASH_READ, which is exactly where this resumes.
+        let idx = (from as usize)
+            .saturating_sub(HASH_READ)
+            .div_ceil(PREFILL_STRIDE)
+            * PREFILL_STRIDE;
+        self.row_grid_fill_at(data, base, idx, last);
+    }
+
+    /// [`Self::row_grid_fill`] from an explicit stride-aligned index.
+    #[cfg(feature = "std")]
+    fn row_grid_fill_at(&mut self, data: &[u8], base: u64, idx: usize, last: usize) {
         let hash_log = self.params.hash_log;
         let width = ChainHashWidth::of(self.dict_row);
         let tables = RowHandle::at(
@@ -3362,13 +3376,6 @@ impl MatchGeneratorDriver {
         let Strategy::Row(row_log) = self.params.strategy else {
             unreachable!();
         };
-        // The from-scratch loop runs idx = 0, 3, 6, ... while idx < last;
-        // a prefix fill to `from` exited at the first aligned idx >=
-        // from - HASH_READ, which is exactly where this resumes.
-        let idx = (from as usize)
-            .saturating_sub(HASH_READ)
-            .div_ceil(PREFILL_STRIDE)
-            * PREFILL_STRIDE;
         match row_log {
             4 => row_fill_grid::<4>(
                 tables,
@@ -3416,24 +3423,25 @@ impl MatchGeneratorDriver {
         }
     }
 
-    /// The stride-aligned start index below which a chain-row strip fill
-    /// skips grid positions: the walk admits a candidate only within
-    /// `chain_reach` of the scan position (`chain_search`'s `reach`, the
-    /// same bound the far-dead strip cap rests on), and heads are
-    /// newest-wins, so positions further below the fill's end than the
-    /// reach are unobservable — a head there breaks the walk at its first
-    /// distance check exactly like the stale or empty slot the tail fill
-    /// leaves behind, and a tail entry's link into the skipped region
-    /// resolves against one more dead candidate before the same break
-    /// (stale slots die absolutely: `dist >= pos + 2` past the origin
-    /// advance). The observable table state — heads and within-reach
-    /// chains over the tail — is bit-identical to the full-strip fill's,
-    /// so the parse bytes cannot move. `last` is the fill's insert bound
-    /// (the job start's HASH_READ margin, or a builder segment's freeze),
-    /// keeping the cap local to each fill: a segment or adopter
-    /// continuation shorter than the reach fills whole, and any job's
-    /// within-reach span is always covered by its own fill's tail.
-    fn chain_strip_floor(&self, last: usize) -> usize {
+    /// The stride-aligned start index below which a strip fill skips
+    /// grid positions: both the chain walk and the row search admit a
+    /// candidate only within `chain_reach` of the scan position (the
+    /// far-dead strip cap uses the same bound), so positions further
+    /// below the fill's end than the reach are unobservable. The chain
+    /// head table is newest-wins, so a head below the floor dies at the
+    /// walk's first distance check and a tail link into the skipped
+    /// region resolves against one more dead candidate before the same
+    /// break. The row keeps the newest entries per bucket in insert
+    /// order, so the skipped older entries only leave unused capacity
+    /// slots that the search's reach test rejects and body inserts
+    /// overwrite first. The observable table state is identical to the
+    /// full-strip fill's, so the parse bytes cannot move. `last` is the
+    /// fill's insert bound (the job start's HASH_READ margin, or a
+    /// builder segment's freeze), keeping the cap local to each fill: a
+    /// segment or adopter continuation shorter than the reach fills
+    /// whole, and any job's within-reach span is covered by its own
+    /// fill's tail.
+    fn strip_fill_floor(&self, last: usize) -> usize {
         let reach = self.params.chain_reach.unwrap_or(self.params.window);
         last.saturating_sub(reach).div_ceil(PREFILL_STRIDE) * PREFILL_STRIDE
     }
@@ -3975,13 +3983,13 @@ impl MatchGeneratorDriver {
                     heads.put(h0, pack_head(newest, origin));
                 } else {
                     // Strip grids start at the reach tail
-                    // (`chain_strip_floor`): the whole-window streaming
+                    // (`strip_fill_floor`): the whole-window streaming
                     // strip's beyond-reach positions are unobservable, so
                     // the fill skips them. Dictionary grids keep every
                     // position (dense links, stride 1) — a small payload's
                     // parse rides the chain walk through the content.
                     let mut idx = if grid == FillGrid::Strip {
-                        self.chain_strip_floor(last)
+                        self.strip_fill_floor(last)
                     } else {
                         0
                     };
@@ -4043,20 +4051,28 @@ impl MatchGeneratorDriver {
                     1
                 };
                 if !deferred {
+                    // Shared-strip snapshots keep the whole-prefix insert
+                    // stream their incremental exactness contract pins;
+                    // job strip fills start at the reach tail.
+                    let from = if grid == FillGrid::Strip && fill != StripFill::Snapshot {
+                        self.strip_fill_floor(last)
+                    } else {
+                        0
+                    };
                     match row_log {
                         4 => {
                             row_fill_grid::<4>(
-                                tables, data, hash_log, width, 0, last, stride, base,
+                                tables, data, hash_log, width, from, last, stride, base,
                             );
                         },
                         5 => {
                             row_fill_grid::<5>(
-                                tables, data, hash_log, width, 0, last, stride, base,
+                                tables, data, hash_log, width, from, last, stride, base,
                             );
                         },
                         _ => {
                             row_fill_grid::<6>(
-                                tables, data, hash_log, width, 0, last, stride, base,
+                                tables, data, hash_log, width, from, last, stride, base,
                             );
                         },
                     }

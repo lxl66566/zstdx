@@ -28,6 +28,8 @@ pub(crate) mod frame_source;
 #[cfg(feature = "std")]
 pub(crate) mod lane_budget;
 pub(crate) mod literals_section_decoder;
+#[cfg(target_os = "linux")]
+mod mirror_ring;
 #[cfg(feature = "std")]
 pub(crate) mod mt;
 #[cfg(feature = "std")]
