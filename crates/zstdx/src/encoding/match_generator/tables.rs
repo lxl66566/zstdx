@@ -342,6 +342,7 @@ pub(super) struct ReadTableHandle {
 impl ReadTableHandle {
     /// Handle over `1 << log` read-only slots. The slice must cover the whole
     /// table; the caller keeps it alive for the handle's use.
+    #[cfg(feature = "std")]
     #[inline(always)]
     pub(super) fn of_slice(slice: &[u32], log: u32) -> Self {
         debug_assert_eq!(slice.len(), 1usize << log);
@@ -375,11 +376,13 @@ impl ReadTableHandle {
 /// `data[..second]` is the head (fast; dfast long) table, `data[second..]`
 /// the dfast short table; a fast table keeps `second == data.len()`. Entries
 /// are the seeding's own unbiased `pack_pos` values.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(super) struct DictMatchTables {
     data: Vec<u32>,
     second: usize,
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 impl DictMatchTables {
     pub(super) fn new(data: Vec<u32>, second: usize) -> Self {
         debug_assert!(second <= data.len());

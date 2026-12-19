@@ -765,3 +765,196 @@ fn block_lazy_segments<
     }
     ldm_won
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoding::seq_codes::decode_packed;
+
+    const HASH_LOG: usize = 18;
+    const BT_LOG: u32 = 14;
+    const MAX_WINDOW: u64 = 1 << BT_LOG;
+
+    fn knobs() -> OptKnobs {
+        OptKnobs {
+            search_log: 4,
+            sufficient_len: 32,
+            min_match: 4,
+            mls: 5,
+            bt_log: BT_LOG,
+            insert_log: 4,
+            hash3_log: 0,
+            ultra: false,
+            pays_gate: false,
+        }
+    }
+
+    fn fill_bytes(out: &mut [u8], seed: u64) {
+        let mut x = seed;
+        for b in out {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 33) as u8;
+        }
+    }
+
+    struct BlockResult {
+        next_update: u64,
+        seqs: Vec<SeqWord>,
+        literals: Vec<u8>,
+    }
+
+    fn run_block(win: &[u8], rep: [u32; 3]) -> BlockResult {
+        let mut table = alloc::vec![0u32; 1 << HASH_LOG];
+        let mut bt = alloc::vec![0u32; 2 << BT_LOG];
+        let mut next_update = 0u64;
+        let mut scratch = LazyScratch::new();
+        let lit_lens = [4u8; 256];
+        let mut rep = rep;
+        let mut rep_pending = 0u8;
+        let mut literals = Vec::new();
+        let mut seqs = Vec::new();
+        run_block_lazy(
+            &knobs(),
+            5,
+            LazyStep::Dense,
+            false,
+            false,
+            win,
+            0,
+            0,
+            win.len() as u64,
+            MAX_WINDOW,
+            &[],
+            &mut table,
+            &mut bt,
+            &mut next_update,
+            &mut scratch,
+            &lit_lens,
+            &mut rep,
+            &mut rep_pending,
+            &mut literals,
+            &mut seqs,
+        );
+        BlockResult {
+            next_update,
+            seqs,
+            literals,
+        }
+    }
+
+    fn last_match_len(seqs: &[SeqWord]) -> u32 {
+        let last = seqs.last().expect("the fixture must emit a sequence");
+        decode_packed(last.codes, last.add).1
+    }
+
+    /// The long-emitted-match fill skip applies at produced length strictly
+    /// greater than `LONG_MATCH_FILL_SKIP`: 1024 keeps the stock fill cursor,
+    /// 1025 advances it to the last eight bytes of the match.
+    #[test]
+    fn long_match_fill_skip_threshold_edges() {
+        let source = {
+            let mut s = alloc::vec![0u8; LONG_MATCH_FILL_SKIP + 2];
+            fill_bytes(&mut s, 0x1234_5678_9abc_def0);
+            s
+        };
+        for match_len in [LONG_MATCH_FILL_SKIP, LONG_MATCH_FILL_SKIP + 1] {
+            let start = 4096usize;
+            let mut win = alloc::vec![0u8; start + match_len + 64];
+            fill_bytes(&mut win, 0x0fed_cba9_8765_4321);
+            win[..match_len].copy_from_slice(&source[..match_len]);
+            win[start..start + match_len].copy_from_slice(&source[..match_len]);
+            // Cap the match at the intended length: the byte after it differs
+            // from the source's own continuation.
+            win[start + match_len] = source[match_len] ^ 0xff;
+            let block_end = start + match_len;
+            let res = run_block(&win[..block_end], [1 << 20; 3]);
+            assert_eq!(
+                last_match_len(&res.seqs),
+                match_len as u32,
+                "fixture emits the intended match length"
+            );
+            let end = block_end as u64;
+            if match_len == LONG_MATCH_FILL_SKIP {
+                assert!(
+                    res.next_update < end - 8,
+                    "1024-byte matches keep the stock fill cursor (got {})",
+                    res.next_update
+                );
+            } else {
+                assert_eq!(
+                    res.next_update,
+                    end - 8,
+                    "1025-byte matches advance next_update to end - 8"
+                );
+            }
+            assert!(res.literals.len() >= start, "the literal prefix is staged");
+        }
+    }
+
+    /// The immediate offset-2 rep chain applies the same strict threshold:
+    /// a 1025-byte chained repcode advances `next_update` to end - 8 while
+    /// a 1024-byte one leaves it where the searches left it.
+    #[test]
+    fn long_rep_chain_match_fill_skip_threshold_edges() {
+        const FIRST: usize = LONG_MATCH_FILL_SKIP;
+        const POS1: usize = 4096;
+        const DCHAIN: usize = 2560;
+        let pos2 = POS1 + FIRST;
+        let cstart = pos2 - DCHAIN;
+        assert!(cstart + LONG_MATCH_FILL_SKIP + 1 <= POS1);
+        for chain_len in [LONG_MATCH_FILL_SKIP, LONG_MATCH_FILL_SKIP + 1] {
+            let total_end = pos2 + chain_len;
+            let mut win = alloc::vec![0u8; total_end];
+            fill_bytes(&mut win, 0x2468_ace0_1357_9bdf);
+            let first_src: Vec<u8> = win[..FIRST].to_vec();
+            // The chained block starts with a byte that caps the first
+            // distance-4096 match at FIRST bytes.
+            let mut chained = alloc::vec![0u8; chain_len];
+            fill_bytes(&mut chained, 0x9e37_79b9_7f4a_7c15);
+            if chained[0] == win[FIRST] {
+                chained[0] ^= 0xff;
+            }
+            win[cstart..cstart + chain_len].copy_from_slice(&chained);
+            // The first copy of `first_src` sits at POS1, then its byte at
+            // pos2 diverges (the chained block's first byte), capping the
+            // tree candidate at FIRST.
+            win[POS1..POS1 + FIRST].copy_from_slice(&first_src);
+            win[pos2..pos2 + chain_len].copy_from_slice(&chained);
+            // The initial rep0 must not already match at POS1 (otherwise the
+            // first emission would be a repcode and the rep rotation that
+            // arms rep[1] would not happen).
+            assert_ne!(
+                &win[POS1 - DCHAIN..POS1 - DCHAIN + 4],
+                &first_src[..4],
+                "rep0 must not shadow the tree candidate"
+            );
+            let res = run_block(&win, [DCHAIN as u32; 3]);
+            assert_eq!(
+                res.seqs.len(),
+                2,
+                "the fixture emits the tree match followed by the rep chain match"
+            );
+            assert_eq!(
+                last_match_len(&res.seqs),
+                chain_len as u32,
+                "chain match length"
+            );
+            let end = total_end as u64;
+            if chain_len == LONG_MATCH_FILL_SKIP {
+                assert!(
+                    res.next_update < end - 8,
+                    "1024-byte chained repcodes keep the stock cursor (got {})",
+                    res.next_update
+                );
+            } else {
+                assert_eq!(
+                    res.next_update,
+                    end - 8,
+                    "1025-byte chained repcodes advance next_update to end - 8"
+                );
+            }
+        }
+    }
+}

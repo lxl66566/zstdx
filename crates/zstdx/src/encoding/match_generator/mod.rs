@@ -665,6 +665,7 @@ pub(super) const FAST_EPOCH_SPAN: u64 = 1 << 31;
 /// 2^32; bounding the span leaves room for the bias history and keeps the
 /// copy-elision to the small-payload cells whose per-call table copy
 /// dominates. Frames past the bound keep the seed-image table copy.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(super) const ATTACH_SPAN_MAX: u64 = 16 * 1024 * 1024;
 
 /// Largest dictionary-frame payload that takes the attached representation,
@@ -676,7 +677,9 @@ pub(super) const ATTACH_SPAN_MAX: u64 = 16 * 1024 * 1024;
 /// (json -5%, text flat) and regresses +2-4% at 16 KiB; dfast saves -62% at
 /// 4 KiB, -50% at 8 KiB json (-41% text), -29% at 16 KiB json (-16% text)
 /// and -11% at 32 KiB json, and regresses ~+7% on text at 64 KiB.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(super) const ATTACH_PAYLOAD_MAX_FAST: u64 = 8 * 1024;
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(super) const ATTACH_PAYLOAD_MAX_DFAST: u64 = 32 * 1024;
 
 /// Captured strip-fill state of a [`MatchGeneratorDriver`] (the streaming
@@ -4778,6 +4781,7 @@ impl MatchGeneratorDriver {
     /// The attached read-only dictionary match tables, when the current
     /// frame runs the fast/dfast dual-state search. `None` in every other
     /// row and on the non-attached build.
+    #[cfg_attr(not(feature = "std"), allow(clippy::unused_self))]
     #[inline]
     fn dict_attach_tables(&self) -> Option<&DictMatchTables> {
         #[cfg(feature = "std")]
@@ -5867,6 +5871,7 @@ impl MatchGeneratorDriver {
 
     /// [`Self::start_matching_codes`]'s body, split so the poison wall
     /// check above runs on every return path.
+    #[allow(clippy::too_many_lines)]
     fn start_matching_codes_inner(&mut self, literals: &mut Vec<u8>, seqs: &mut Vec<SeqWord>) {
         // The first table-touching block runs a job strip's deferred table
         // half (see [`DeferredStrip`]), ahead of the catch-up fill and of

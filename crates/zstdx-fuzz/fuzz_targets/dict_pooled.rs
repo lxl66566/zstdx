@@ -85,7 +85,7 @@ fuzz_target!(|data: &[u8]| {
         % LADDER.len()];
     let mut mask = data.get(1).copied().unwrap_or(0);
     if mask == 0 {
-        mask = 0b111;
+        mask = 0b1111;
     }
     let shape = data.get(2).copied().unwrap_or(0);
     let plen = u16_at(data, 3) % (64 * 1024);
@@ -269,6 +269,54 @@ fuzz_target!(|data: &[u8]| {
                 if let Some(f4) = &f4 {
                     decode_with_dict(f4, &dict2, &payload, "low-level second-dict frame");
                 }
+            }
+
+            // (d) the stream write core on the same pooled thread: a pledged
+            // frame takes the fast/dfast attached-table restore (and must
+            // equal the bulk frame on the attach band), while an unpledged
+            // frame keeps the copied image; repeats must stay byte-identical
+            // and every frame roundtrip through the dictionary.
+            if mask & 0b1000 != 0 {
+                use std::io::Write as _;
+                let encode_stream = |pledge: bool| -> Vec<u8> {
+                    let mut opts = EncoderOptions::new(level).parsed_dictionary(&parsed);
+                    if pledge {
+                        opts = opts.pledged_size(Some(payload.len() as u64));
+                    }
+                    let mut sink = Vec::new();
+                    let mut enc =
+                        zstdx::stream::write::Encoder::with_options(&mut sink, opts).unwrap();
+                    enc.write_all(&payload).unwrap();
+                    enc.finish().unwrap();
+                    sink
+                };
+                let pledged1 = encode_stream(true);
+                let span = dict.len() + payload.len();
+                let attach_band = match level {
+                    Level::Fastest => {
+                        payload.len() <= 8 * 1024 && span <= 16 * 1024 * 1024
+                    },
+                    Level::Fast => span <= 256 * 1024 && payload.len() <= 32 * 1024,
+                    _ => false,
+                };
+                if attach_band {
+                    assert_eq!(pledged1, p1, "pledged stream dict frame differs from bulk");
+                }
+                decode_with_dict(&pledged1, &dict, &payload, "pledged stream dict frame");
+                let pledged2 = encode_stream(true);
+                assert_eq!(pledged2, pledged1, "pooled stream dict restore diverged");
+                let open1 = encode_stream(false);
+                decode_with_dict(&open1, &dict, &payload, "open stream dict frame");
+                let open2 = encode_stream(false);
+                assert_eq!(open2, open1, "open stream dict frame repeat diverged");
+                // Pledged again after the open frame: the open restore
+                // detached the attached tables, so the re-attach clears and
+                // restores the same bytes.
+                assert_eq!(
+                    encode_stream(true),
+                    pledged1,
+                    "post-open re-attach diverged"
+                );
             }
         },
     }

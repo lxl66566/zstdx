@@ -4099,4 +4099,112 @@ fn dict_attach_gate_shapes() {
     for level in [5i32, 9, 13, 19] {
         assert!(!key(level, Some(24 * 1024)), "L{level} keeps its row path");
     }
+    // The payload gates are exact edges, per row family, and the span
+    // bound caps the fast row too (its gate does not key on the dict row).
+    let gate = |level: i32, payload: u64, dict_len: u64| {
+        dict_seed_key(
+            crate::Level::from_zstd(level),
+            crate::InputShape {
+                len: Some(dict_len + payload),
+                window_log: None,
+            },
+            crate::LdmMode::Auto,
+            dict_len,
+        )
+        .attach_ok
+    };
+    let dict_len = 16 * 1024u64;
+    assert!(gate(1, 8 * 1024, dict_len));
+    assert!(!gate(1, 8 * 1024 + 1, dict_len));
+    assert!(gate(3, 32 * 1024, dict_len));
+    assert!(!gate(3, 32 * 1024 + 1, dict_len));
+    assert!(gate(1, 4096, ATTACH_SPAN_MAX - 4096));
+    assert!(!gate(1, 4096, ATTACH_SPAN_MAX - 4095));
+}
+
+/// The shared row-strip gate's adopter protocol: a waiter blocks until a
+/// snapshot lands or falls back when the gate aborts / the poison slot is
+/// set, and an all-gated adopter releases the caller's build without ever
+/// demanding tables.
+#[cfg(feature = "std")]
+#[test]
+fn shared_row_strip_gate_abort_poison_and_no_demand_paths() {
+    use alloc::{boxed::Box, sync::Arc};
+
+    use crate::common::monitor::Monitor;
+
+    let fresh_share = || {
+        Arc::new(Monitor::new(super::SharedStripPublish {
+            published: Vec::new(),
+            demanded: false,
+            aborted: false,
+            finished: 0,
+            adopters: 1,
+        }))
+    };
+
+    // Abort while an adopter waits for its boundary snapshot.
+    let share = fresh_share();
+    let thread_share = Arc::clone(&share);
+    let waiter = std::thread::spawn(move || {
+        let poison: super::PoisonSlot = std::sync::Mutex::new(None);
+        let gate = super::SharedRowStripGate {
+            share: &thread_share,
+            poison: &poison,
+        };
+        gate.demand(4096).is_none()
+    });
+    loop {
+        let g = share.lock();
+        if g.demanded {
+            break;
+        }
+        drop(g);
+        std::thread::yield_now();
+    }
+    {
+        let mut g = share.lock();
+        g.aborted = true;
+    }
+    share.notify_all();
+    assert!(
+        waiter.join().unwrap(),
+        "an aborted demand returns None so the adopter runs the stock fill"
+    );
+    assert!(
+        !super::await_shared_strip_demand(&share, &std::sync::Mutex::new(None),),
+        "the caller-side build must stand down on an aborted gate"
+    );
+
+    // A populated poison slot makes a fresh demand fall back immediately.
+    let share = fresh_share();
+    let payload: Box<dyn core::any::Any + Send> = Box::new(7u8);
+    let poison: super::PoisonSlot = std::sync::Mutex::new(Some(payload));
+    let gate = super::SharedRowStripGate {
+        share: &share,
+        poison: &poison,
+    };
+    assert!(gate.demand(1024).is_none());
+    assert!(
+        !super::await_shared_strip_demand(&share, &poison),
+        "the caller-side build must re-check the poison after an adopter fallback"
+    );
+
+    // An all-gated adopter finishes without demanding: the caller's build
+    // returns false and no snapshot was consumed.
+    let share = fresh_share();
+    let poison: super::PoisonSlot = std::sync::Mutex::new(None);
+    let gate = super::SharedRowStripGate {
+        share: &share,
+        poison: &poison,
+    };
+    gate.finish_without_demand();
+    {
+        let g = share.lock();
+        assert_eq!(g.finished, 1);
+        assert!(!g.aborted);
+        assert!(!g.demanded);
+        assert!(g.published.is_empty());
+    }
+    assert!(!super::await_shared_strip_demand(&share, &poison));
 }

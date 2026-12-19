@@ -29,6 +29,7 @@
 - [R115 probe record: LDM insert staging](dev/bench/probe-r115.md)
 - [Shape taxonomy validation for the encode-side ramp](dev/bench/shapes.md)
 - [R139 encode targets](dev/bench/r139-targets.md)
+- [R155 post-round census](dev/bench/r155-census.md)
 
 ## Upstream Comparison
 
@@ -76,6 +77,7 @@
 - [R152 audit: dfast selectAddr admission and compare-step census](dev/review/r152-audit.md)
 - [R152 audit lane 18: reach-band shared row strip prefix snapshots](dev/review/r152-audit2.md)
 - [R154 audit: the merged landings and the round regression gates](dev/review/r154-audit.md)
+- [R155 audit: the merged landings and the round integration gates](dev/review/r155-audit.md)
 
 ## Falsified Directions
 

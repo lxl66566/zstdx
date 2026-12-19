@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt, size]
 created_at: 2026-12-12T16:45:33.955079013Z
-updated_at: 2026-12-17T17:01:03.561081917Z
+updated_at: 2026-12-17T18:29:46.266972882Z
 ---
 Current state: R140 landed the dense MT strip and the job-head price seed, which closed 75 to 98 percent of the opt and ultra rows' stream-MT schedule term (docs/src/dev/perf/mt-stream.md, 'The opt rows strip density and job-head price seed'). What remains on the opt row is 44,059 B on jsonreal.opt w8 and 43,394 on textreal.opt w8 against the single-threaded frame, plus 20,998 and 22,138 at w4. The per-band decomposition against the frame-continuous parse puts the mass in each job's first 4 MiB band and it survives both a dense fill and a seeded head, so it is neither table density nor the price basin; the row terms (jsonreal +0.22 percent, textreal +0.73) are separate.
 
@@ -14,3 +14,6 @@ R152 priced and refused the reach head fill (`r152-opthead-headfill-refused.patc
 
 Next slice: reopening needs a reach-candidate source cheaper than the per-job 1M-write head sweep plus the added far-candidate compare on every bucket the 4 MiB ring tail does not hit, and it must keep `textreal.opt` w8 inside the 2 percent wall bar while moving its bytes. The coarser-stride and partial-reach byte points in the saved mode sweep are not yet priced on wall.
 R155 lane G (2026-12-17): the open opt rows' sparse-wide tiled class now pins the grid at two tree-fill strips per job (`Fixed(opt_pinned_job_size)`), closing the sub-strip job-head duplication on `text.opt` l16-19: w8 l17 +5.0%, w16 l17 +15.3%, w8 l16 +16.3% and l18 +28.6%, bytes denser by 29 to 1,397 B. The row-level real-payload residue (jsonreal.opt 44,059 B, textreal.opt 43,394 B w8) is unchanged: those heads do not take the sparse-wide tiled key (farther/real axes keep their byte gaps and the R152 reach head fill stays refused).
+
+R155 lane L post-merge census (2026-12-18): `matrix --mode enc-stream --mt-workers 8 --budget-ms 200` reads `textreal.opt.stream-mt8` 9,453,783 B against ST 9,410,392 B (MT-minus-ST +43,391 B, matching the recorded 43,394 B job-head residue) and zstd 9,342,973 B (+1.186%) at x0.392 n=2; `text.opt.stream-mt8` 575,968 B against ST 575,768 B (+200 B) and zstd 571,904 (+0.711%) at x1.111 n=3 (repeat x1.179 [1.05..1.25]). Bulk-st textreal.opt reads +0.734% at x0.789 and text.opt +0.682% at x0.680. G's sparse-wide pin left the real-payload row head residue unchanged. Record: docs/src/dev/bench/r155-census.md.
+A later quiet-session matrix run reads `text.opt.stream-mt8` x1.034 [0.973..1.073] and a same-session alternating `prof enc-stream-read` A/B against base `e1cb1c68` reads base/merged 1.117 for `text.opt.w8` (range 1.091..1.138), 1.228 for `text.ultra.w8` and 1.005 for the `json.opt.w8` control, so G's pin improved the prose cells and their wall sits at parity within the session spread. `jsonreal.opt.stream-mt8` reads 2,802,742 B (+1.823% vs zstd, 2,752,562 B) at x0.309 with a 44,056 B MT-minus-ST job-head residue (ST 2,758,686 B, +0.195% vs zstd).

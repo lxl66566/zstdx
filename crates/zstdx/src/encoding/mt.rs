@@ -4988,4 +4988,92 @@ mod tests {
             plain.len()
         );
     }
+
+    /// The open serial LDM feed publishes only whole 128 KiB lattice chunks
+    /// until the finish fixes `frame_end`, and its wrapped-buffer slicing
+    /// (a nonzero `buf_base`, keeping the feed window resident behind
+    /// `published`) generates the exact sequence set of the frame-continuous
+    /// reference over the same bytes.
+    #[test]
+    fn serial_ldm_feed_open_frame_end_and_wrapped_slicing() {
+        let window: u64 = 1 << 20;
+        let reach: u64 = 64 << 10;
+        let unit = lcg(256 * 1024);
+        let total = 3 * 1024 * 1024 + 40_000;
+        let mut data = Vec::with_capacity(total);
+        while data.len() < total {
+            let take = unit.len().min(total - data.len());
+            data.extend_from_slice(&unit[..take]);
+        }
+        // Frame-continuous reference: the whole prefix per chunk, no wrap.
+        let mut state = crate::encoding::ldm::LdmState::new(window.ilog2(), window);
+        let mut reference = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let end = (pos + MAX_BLOCK_SIZE as usize).min(data.len());
+            let mut chunk = Vec::new();
+            state.generate(&mut chunk, &data[..end], 0, pos as u64, end as u64);
+            reference.extend_from_slice(&chunk);
+            pos = end;
+        }
+        assert!(
+            !reference.is_empty(),
+            "the repeated-unit fixture must generate far candidates"
+        );
+
+        // Off-lattice writes (100 KiB) with the core's wrap compaction:
+        // retain the window behind the published extent and advance
+        // `buf_base`, so every chunk's `win` is a subslice at `buf_base`.
+        let mut feed = super::SerialLdmFeed::new_open(window, reach);
+        let mut buf_base = 0u64;
+        let step = 100 * 1024usize;
+        let mut fed = 0usize;
+        while fed < data.len() {
+            let upto = (fed + step).min(data.len());
+            feed.advance(&data[buf_base as usize..upto], buf_base, upto as u64);
+            fed = upto;
+            let retain = feed.retain_lo();
+            if retain > buf_base {
+                buf_base = retain;
+            }
+            assert!(
+                buf_base <= feed.published,
+                "the retained prefix can never sit past the published extent"
+            );
+        }
+        let aligned = (data.len() as u64 / MAX_BLOCK_SIZE as u64) * MAX_BLOCK_SIZE as u64;
+        assert_eq!(
+            feed.published, aligned,
+            "an open feed parks at the last whole lattice chunk, not a partial one"
+        );
+        assert_eq!(feed.frame_end(), None);
+        assert_eq!(feed.frame_end, None);
+
+        feed.set_frame_end(data.len() as u64);
+        feed.set_frame_end(data.len() as u64 + 1);
+        assert_eq!(feed.frame_end(), Some(data.len() as u64));
+        feed.advance(&data[buf_base as usize..], buf_base, data.len() as u64);
+        assert_eq!(feed.published, data.len() as u64);
+        assert_eq!(
+            feed.seqs, reference,
+            "wrapped open feed diverges from frame-continuous generation"
+        );
+
+        // The adopted job span slices by split position, filters the
+        // beyond-reach class and rebases into the frozen view coordinates.
+        let start = 1_500_000u64;
+        let end = 1_700_000u64;
+        let view_base = start - 128 * 1024;
+        let span = feed.span_for(start, end, view_base);
+        let expected: Vec<_> = reference
+            .iter()
+            .filter(|s| s.split >= start && s.split < end && s.offset.get() as u64 > reach)
+            .map(|s| crate::encoding::ldm::LdmSeq {
+                split: s.split - view_base,
+                offset: s.offset,
+                len: s.len,
+            })
+            .collect();
+        assert_eq!(span, expected, "open feed job span slicing");
+    }
 }

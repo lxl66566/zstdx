@@ -1645,4 +1645,178 @@ fn dict_attach_stream_pledged_byte_identity() {
             );
         }
     }
+    // Repeat one attached-band shape through the pooled stream core: the
+    // second frame restores the attached image and advances its payload tag,
+    // and a plain interlude materializes the attached tables before the
+    // next dict frame re-attaches with a clear.
+    let payload = &f.payloads[2];
+    for level in [crate::Level::from_zstd(1), crate::Level::from_zstd(3)] {
+        let expected = crate::encoding::compress_slice_with_dictionary(
+            payload,
+            level,
+            false,
+            crate::InputShape {
+                len: Some(payload.len() as u64),
+                window_log: None,
+            },
+            &shared,
+            Some(payload.len() as u64),
+        );
+        let encode = || {
+            let mut sink = Vec::new();
+            let mut enc = crate::stream::write::Encoder::with_options(
+                &mut sink,
+                crate::EncoderOptions::new(level)
+                    .checksum(false)
+                    .parsed_dictionary(&parsed)
+                    .pledged_size(Some(payload.len() as u64)),
+            )
+            .unwrap();
+            crate::io::Write::write_all(&mut enc, payload).unwrap();
+            enc.finish().unwrap();
+            sink
+        };
+        assert_eq!(encode(), expected, "pooled restore L{}", level.as_i32());
+        assert_eq!(
+            encode(),
+            expected,
+            "repeated pooled restore L{}",
+            level.as_i32()
+        );
+        let mut sink = Vec::new();
+        let mut enc = crate::stream::write::Encoder::with_options(
+            &mut sink,
+            crate::EncoderOptions::new(level),
+        )
+        .unwrap();
+        crate::io::Write::write_all(&mut enc, b"plain interlude payload").unwrap();
+        enc.finish().unwrap();
+        assert_eq!(
+            encode(),
+            expected,
+            "post-plain re-attach L{}",
+            level.as_i32()
+        );
+    }
+}
+
+/// The attached-table representation on the pooled ST stream core across a
+/// mixed in-process sequence: pledged attach restores, an unpledged (open)
+/// dictionary frame that must detach the attach and restore the copied
+/// image, a second open frame on the detached state, re-attached pledged
+/// frames, and a payload length change inside the same attach projection
+/// class. Every frame must match its fresh single-tree reference byte for
+/// byte and decode through the dictionary.
+#[cfg(feature = "std")]
+#[test]
+fn dict_attach_stream_open_and_pledged_pooled_sequence() {
+    extern crate std;
+    use alloc::vec::Vec;
+    let Some(f) = seed_cache_fixtures() else {
+        return;
+    };
+    let parsed = crate::EncoderDictionary::parse(&f.formatted).unwrap();
+    let encode_stream = |level: crate::Level, payload: &[u8], pledge: bool| -> Vec<u8> {
+        let mut opts = crate::EncoderOptions::new(level)
+            .checksum(false)
+            .parsed_dictionary(&parsed);
+        if pledge {
+            opts = opts.pledged_size(Some(payload.len() as u64));
+        }
+        let mut sink = Vec::new();
+        let mut enc = crate::stream::write::Encoder::with_options(&mut sink, opts).unwrap();
+        crate::io::Write::write_all(&mut enc, payload).unwrap();
+        enc.finish().unwrap();
+        sink
+    };
+    let pledged_reference = |level: crate::Level, payload: &[u8]| -> Vec<u8> {
+        crate::encoding::compress_slice_with_dictionary(
+            payload,
+            level,
+            false,
+            crate::InputShape {
+                len: Some(payload.len() as u64),
+                window_log: None,
+            },
+            &parsed.shared(),
+            Some(payload.len() as u64),
+        )
+    };
+    let assert_dict_roundtrip = |frame: &[u8], payload: &[u8], what: &str| {
+        let back = crate::bulk::decompress_with(
+            frame,
+            0,
+            &crate::DecoderOptions::new().dictionary(&f.formatted),
+        )
+        .unwrap_or_else(|e| panic!("{what} does not decode: {e}"));
+        assert_eq!(&back[..], payload, "{what} roundtrip differs");
+    };
+
+    let base_payload = &f.payloads[2];
+    let alt_payload = &f.payloads[0][..f.payloads[0].len() - 37];
+    for level in [crate::Level::from_zstd(1), crate::Level::from_zstd(3)] {
+        let expected = pledged_reference(level, base_payload);
+        // Capture + attached restore on the pooled stream core.
+        assert_eq!(
+            encode_stream(level, base_payload, true),
+            expected,
+            "capture pledged L{}",
+            level.as_i32()
+        );
+        assert_eq!(
+            encode_stream(level, base_payload, true),
+            expected,
+            "attached restores L{}",
+            level.as_i32()
+        );
+        // Open stream on the attached state: the open key is unpledged, so
+        // the restore detaches and restores the copied image. A cold-pool
+        // thread is the fresh-state reference.
+        let open_pooled = encode_stream(level, base_payload, false);
+        let open_fresh = {
+            let parsed = parsed.clone();
+            let payload = base_payload.clone();
+            std::thread::spawn(move || -> Vec<u8> {
+                let opts = crate::EncoderOptions::new(level)
+                    .checksum(false)
+                    .parsed_dictionary(&parsed);
+                let mut sink = Vec::new();
+                let mut enc = crate::stream::write::Encoder::with_options(&mut sink, opts).unwrap();
+                crate::io::Write::write_all(&mut enc, &payload).unwrap();
+                enc.finish().unwrap();
+                sink
+            })
+            .join()
+            .unwrap()
+        };
+        assert_eq!(
+            open_pooled,
+            open_fresh,
+            "open stream after attach L{}",
+            level.as_i32()
+        );
+        assert_dict_roundtrip(&open_pooled, base_payload, "open stream");
+        // Second open frame rides the detached pooled state.
+        assert_eq!(
+            encode_stream(level, base_payload, false),
+            open_fresh,
+            "repeated open stream L{}",
+            level.as_i32()
+        );
+        // Re-attach after the open interlude and a different payload
+        // length inside the same attach key.
+        assert_eq!(
+            encode_stream(level, alt_payload, true),
+            pledged_reference(level, alt_payload),
+            "alt pledged attach L{}",
+            level.as_i32()
+        );
+        assert_eq!(
+            encode_stream(level, base_payload, true),
+            expected,
+            "post-alt re-attach L{}",
+            level.as_i32()
+        );
+        assert_dict_roundtrip(&expected, base_payload, "base pledged stream");
+    }
 }

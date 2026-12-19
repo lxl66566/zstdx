@@ -68,7 +68,7 @@ This audit changes only `crates/zstdx/src/decoding/flat_buffer.rs` and `crates/z
 
 ## Commits
 
-- `80f65063` fix(decoding): harden the mirrored ring and Vec window fallback<<<<<<< ours
+- `80f65063` fix(decoding): harden the mirrored ring and Vec window fallback
 
 ## R154 lane R: lane M's resident row tables and shared strip build
 
@@ -104,9 +104,6 @@ No new unsafe block is added. The new items are std-gated where they touch `thre
 | `emitframe --level balanced` jsonreal/textreal w4/w8/w16/w8 repeat | sha256 `0259c989...` and `5431b8f2...` stable |
 
 **Residual notes.** The serial 7.34M grid inserts and six snapshot copies plus the last move remain the build's wall residue, as recorded in the landing. The full release lib suite was cut by the command timeout during this audit; the paranoid profile covers the same release codegen with every debug wall enabled, and the targeted release filters above pass.
-||||||| original
-
-=======
 
 ## Lane S: dictionary restore diet integration audit
 
@@ -144,4 +141,3 @@ Residuals: the merged stream dump did not complete its last 35 frames because of
 ## Lane S commit
 
 - `test(dict): pin seed-image token writer coverage`
->>>>>>> theirs

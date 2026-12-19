@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt, stream, wall]
 created_at: 2026-12-11T16:44:04.651228847Z
-updated_at: 2026-12-17T17:01:03.554534008Z
+updated_at: 2026-12-17T18:22:38.680296792Z
 ---
 State: target. The DLL payloads lose their lead on the streaming MT schedule while the same rows stay ahead single-threaded:
 
@@ -43,3 +43,5 @@ R155 lane D (2026-12-17): the open best-row scheduler residue is closed. Open bt
 Fastest-row dll stream cell gained without a schedule change: `windowed_ldm_adopted` skips the per-job O(window) seed scan on the armed open capture (the shared LDM prefix walk already indexes the far class). Locked A/B: dll100 fastest stream-mt8 +5.35% (1326 to 1401 MiB/s, range 1.048..1.058; matrix x medians 1.478 to 1.418), w4 +4.02%, dll400 w8 +7.55%, dll32 w8 +2.13%, dll100 l3 w8 +4.07%; bytes +0.0016% dll100, +0.00065% dll400, +0.0072% dll32; corpus bulk/stream dump ladders diff empty. The remaining fastest-row capture residue is the gate replay (~1.15 ms/job; skipping it breaks far-only fixtures) plus the R141/R151 lattice reopen. Record in docs/src/dev/perf/mt-stream.md.
 
 R155 lane G (2026-12-17): the open opt/ultra stream cells moved on both axes. Content-keyed open grid pin on the sparse-wide tiled class: `text.ultra` w8 +19.4% median, w16 +53.5%, w4 +4.0%; `text.opt` w8 +5.0%, w16 +15.3%, w4 +0.1%; `text.l16` w8 +16.3%, `text.l18` w8 +28.6%, bytes denser. Open dense-binary serial LDM feed: `dll32.opt` w8 +10.7% at -15.50% bytes, `dll32.ultra` w8 +4.3%/-15.60% and w4 +7.8%/-3.66%; `dll100.opt` w8 +5.0% at -13.46%, w4 +4.5%; `dll100.ultra` w8 flat at -13.73% bytes, w4 +2.0% at -13.68%. The R138 open-frame byte gap on dll is closed on these cells (open dll100 ultra 19,296,191 -> 16,646,292 B). Remaining dll ultra w8 wall is the body compare volume (`r146-dll100-best-body-wall`) and the open feed's near-band gap (`r155-g-open-opt-feed-near-guard`). Record: docs/src/dev/perf/mt-stream.md `## The open opt rows' pinned tiled grid and dense-binary feed (R155 lane G)`.
+
+R155 lane L post-merge census (2026-12-18): base `e1cb1c68`, merged `f58e66fd`, `matrix --mode enc-stream --mt-workers 8 --parallel 1 --budget-ms 200` reads `dll32.fastest.stream-mt8` x1.478 [1.309..2.536] n=6 (1190 vs 1577 MiB/s; 5,434,162 B, -67.38%), `dll100.fastest.stream-mt8` x1.347 [1.190..2.479] n=3 (1378 vs 1640; 24,083,853 B, -49.76%) and `dll100.best.stream-mt8` x1.093 [1.074..1.112] n=2 (75 vs 82; 19,579,126 B, -16.78%). The rest of the dll stream-mt8 grid is ahead: dll32.best 0.844, dll32.opt 0.469, dll32.ultra 0.714, dll100.opt 0.631, dll100.ultra 0.891; bulk-st dll cells read 0.526-0.907 (dll100.best 0.907). Remaining: the fastest gate replay and capture lattice, and the dll100 best body compare volume. Record: docs/src/dev/bench/r155-census.md.

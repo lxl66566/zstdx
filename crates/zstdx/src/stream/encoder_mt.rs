@@ -1061,6 +1061,17 @@ fn initial_reserve(workers: u32, initial_job: usize, extra: usize) -> usize {
     reserve.min(BUF_CAP_MAX as u64) as usize
 }
 
+/// The first growing epoch's end for an overlap/burst schedule, a pure
+/// function of the shape (see `growing_job_cap`/`growing_epoch`). The open
+/// grid pins stage their head sample before any post fires only when this
+/// reaches `far_screen::SCREEN_SPAN`.
+fn growing_first_epoch_end(overlap: usize, burst_jobs: usize) -> u64 {
+    let burst = burst_jobs.max(2);
+    let cap = (BUF_CAP_MAX.saturating_sub(overlap) / burst).max(MIN_JOB_SIZE);
+    let size = MIN_JOB_SIZE.max(overlap).min(cap) as u64;
+    burst as u64 * size
+}
+
 // Take the pooled accumulate buffer, or a fresh one, with room for `want`
 // bytes (a larger pooled buffer is kept as-is — its spare capacity only
 // helps the growth reserve). Among the buffers with room, the warmest wins
@@ -2125,6 +2136,7 @@ impl MtEncoderCore {
         let domain = self.frame_bt_domain();
         let strip = MatchGeneratorDriver::stream_overlap_domain_for(self.level, self.shape, domain)
             as usize;
+        let first_epoch_end = growing_first_epoch_end(self.grid_overlap, self.burst_jobs);
         self.overlap = strip;
         self.grid_overlap = strip;
         let head = &self.input()[..self.input_len().min(far_screen::SCREEN_SPAN)];
@@ -2156,7 +2168,8 @@ impl MtEncoderCore {
                 if domain == BtDomain::Dense
                     && far_screen::far_twin_density(head)
                     && deep_ldm_band(self.level, self.shape, self.choice, head, self.ldm_mode)
-                        .is_none() =>
+                        .is_none()
+                    && first_epoch_end >= far_screen::SCREEN_SPAN as u64 =>
             {
                 self.grid = JobGrid::Fixed(btlazy_job_size(strip));
             },
@@ -2364,6 +2377,18 @@ impl MtEncoderCore {
         let dict_capture_pending = dict.is_some()
             && matches!(grid, JobGrid::Fixed(_))
             && ldm_mode != crate::LdmMode::Disable;
+        // The open opt grid pin needs the 4 MiB head sample before any post
+        // can fire. A shape whose growing grid's first epoch ends below that
+        // span posts jobs before the sample exists, so the pin must never
+        // arm there: whether a job lands first is a buffer-capacity
+        // function, and resolving on the larger pooled buffer would pin a
+        // grid the small buffer never sees.
+        let opt_grid_pending = options.pledged_size.is_none()
+            && matches!(options.level.as_i32(), 16..=19)
+            && dict.is_none()
+            && matches!(&grid, JobGrid::Growing)
+            && growing_first_epoch_end(overlap, options.workers as usize)
+                >= far_screen::SCREEN_SPAN as u64;
         // No appends ever land in the accumulate buffer under the owned
         // feed, so no pooled reserve is taken: the source is the buffer.
         let (buf, init_len) = if owned.is_none() {
@@ -2417,9 +2442,7 @@ impl MtEncoderCore {
             bt_domain: None,
             bt_body_wait: false,
             opt_fill: None,
-            opt_grid_pending: options.pledged_size.is_none()
-                && matches!(options.level.as_i32(), 16..=19)
-                && dict.is_none(),
+            opt_grid_pending,
             bal_store: FrameBalStore::Pending,
             dict,
             header_dict_id,
@@ -4484,7 +4507,15 @@ impl MtEncoderCore {
                 }
                 true
             },
-            JobGrid::Growing => self.pos >= self.growing_epoch_end(self.job_start),
+            // The open feed publishes whole block-lattice chunks like the
+            // fixed grid's, and a growing epoch's last job end can sit off
+            // that lattice (the worker-count-keyed cap is not a block
+            // multiple): hold the job until the covering chunk is buffered
+            // or its span loses the splits near the boundary.
+            JobGrid::Growing => {
+                self.pos >= self.growing_epoch_end(self.job_start)
+                    && (self.feed.is_none() || self.pos >= self.feed_cover(end))
+            },
             // The capture lattice's boundaries are absolute like the fixed
             // grid's (and no pledge exists to hold a final job back), so
             // each job posts the moment its bytes complete.
@@ -4740,12 +4771,14 @@ impl MtEncoderCore {
             if build.builder.is_none() || build.next >= build.starts.len() {
                 return;
             }
-            let g = build.gate.share.lock();
+            let mut g = build.gate.share.lock();
             if g.aborted || g.demanded || g.finished >= g.adopters {
                 return;
             }
             if self.shared.poisoned.load(Ordering::Acquire) {
-                build.gate.abort();
+                g.aborted = true;
+                drop(g);
+                build.gate.share.notify_all();
                 return;
             }
             let (g, _) = build.gate.share.wait_timeout(g, Duration::from_millis(1));
@@ -6295,6 +6328,36 @@ mod tests {
         out
     }
 
+    /// The opt grid pin stages the 4 MiB head sample before any post: a
+    /// forced small-window shape whose first growing epoch posts below that
+    /// span must keep the pin disarmed, independent of how much pooled
+    /// buffer capacity the stream starts with.
+    #[test]
+    fn open_opt_grid_pin_requires_an_epoch_past_the_head_sample() {
+        let small_window = InputShape {
+            len: None,
+            window_log: Some(10),
+        };
+        let core = MtEncoderCore::new(
+            &EncoderOptions::new(Level::Opt)
+                .workers(2)
+                .with_input_shape(small_window),
+        );
+        assert!(
+            matches!(core.grid, JobGrid::Growing),
+            "the open opt stream starts on the growing grid"
+        );
+        assert!(
+            !core.opt_grid_pending,
+            "a first epoch below the 4 MiB sample must not arm the grid pin"
+        );
+        let stock = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(2));
+        assert!(
+            stock.opt_grid_pending,
+            "the stock-window open opt frame still stages for the pin"
+        );
+    }
+
     #[test]
     fn open_opt_grid_pins_the_sparse_wide_tiled_head() {
         let mib = 1024 * 1024usize;
@@ -6348,6 +6411,48 @@ mod tests {
         head
     }
 
+    /// The open opt feed on the growing grid gates a job on the feed's
+    /// covering block chunk exactly like the fixed grid: a worker-count
+    /// cap whose last job end sits off the 128 KiB lattice holds that job
+    /// until the chunk covering its end is buffered.
+    #[test]
+    fn open_feed_growing_grid_gates_on_the_covering_block_chunk() {
+        let mib = 1024 * 1024u64;
+        let workers = 5u32;
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(workers));
+        assert!(matches!(core.grid, JobGrid::Growing));
+        core.feed = Some(SerialLdmFeed::new_open(1 << 26, 64 << 10));
+        let mut o = 0u64;
+        loop {
+            let (lo, size) = core.growing_epoch(o);
+            let end = lo + u64::from(workers) * size;
+            if end % u64::from(MAX_BLOCK_SIZE) != 0 {
+                core.job_start = end - size;
+                let cover = core.feed_cover(end);
+                assert!(
+                    cover > end && cover - end < u64::from(MAX_BLOCK_SIZE),
+                    "an off-lattice epoch end has a strictly later chunk boundary"
+                );
+                core.pos = end;
+                assert!(
+                    !core.post_due(end),
+                    "the epoch's last job must wait for its covering feed chunk"
+                );
+                core.pos = cover;
+                assert!(
+                    core.post_due(end),
+                    "the job posts once the covering chunk is buffered"
+                );
+                break;
+            }
+            o = end;
+            assert!(
+                o < 2 * 1024 * mib,
+                "worker count {workers} must reach an off-lattice epoch cap"
+            );
+        }
+    }
+
     #[test]
     fn open_opt_feed_arms_at_the_grid_strip_span() {
         let mib = 1024 * 1024usize;
@@ -6357,14 +6462,38 @@ mod tests {
         while data.len() < 9 * mib {
             data.extend_from_slice(&head);
         }
-        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(4));
-        core.write(&data[..8 * mib]).unwrap();
-        assert!(matches!(core.opt_feed, OptFeed::Pending));
-        core.write(&data[8 * mib..9 * mib]).unwrap();
-        assert!(matches!(core.opt_feed, OptFeed::Engaged));
-        assert_eq!(core.feed.as_ref().map(SerialLdmFeed::window), Some(1 << 26));
-        assert_eq!(core.overlap, 1 << 26);
-        assert_eq!(core.grid_overlap, 8 * mib);
+        // The staging span and the resulting feed geometry are worker-count
+        // and write-cadence independent: explode the writes for one worker
+        // count and hand the others the whole 9 MiB at once.
+        for workers in [2u32, 4, 8] {
+            let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Opt).workers(workers));
+            if workers == 4 {
+                core.write(&data[..8 * mib]).unwrap();
+                assert!(matches!(core.opt_feed, OptFeed::Pending));
+                assert!(
+                    core.feed.is_none(),
+                    "a write below the staging span must keep the stock schedule"
+                );
+                core.write(&data[8 * mib..9 * mib]).unwrap();
+            } else {
+                core.write(&data[..9 * mib]).unwrap();
+            }
+            assert!(
+                matches!(core.opt_feed, OptFeed::Engaged),
+                "the open dense-long head must arm the feed at {workers} workers"
+            );
+            assert_eq!(core.feed.as_ref().map(SerialLdmFeed::window), Some(1 << 26));
+            assert_eq!(core.overlap, 1 << 26);
+            assert_eq!(
+                core.grid_overlap,
+                8 * mib,
+                "the widening keeps the Growing grid's own strip at {workers} workers"
+            );
+            assert!(
+                matches!(core.grid, JobGrid::Growing),
+                "the dense-long class keeps the growing grid"
+            );
+        }
     }
 
     /// The feed's stream-side arming bars at the core level: a multi-job
@@ -6556,6 +6685,49 @@ mod tests {
         assert!(
             matches!(core.grid, JobGrid::Fixed(size) if size == 4 * core.overlap),
             "the open grid must take the four-strip pin"
+        );
+    }
+
+    /// The open btlazy grid pin stages the same 4 MiB head sample: a
+    /// forced small-window shape whose first growing epoch ends below that
+    /// span keeps the growing grid, independent of pooled buffer capacity
+    /// and write cadence.
+    #[test]
+    fn open_btlazy_grid_pin_requires_an_epoch_past_the_head_sample() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mib = 1024 * 1024usize;
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut rand = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let block: Vec<u8> = (0..4096).map(|_| (rand() % 70) as u8).collect();
+        let data: Vec<u8> = block.iter().copied().cycle().take(4 * mib).collect();
+        let mut core = MtEncoderCore::new(
+            &EncoderOptions::new(Level::Best)
+                .workers(2)
+                .with_input_shape(InputShape {
+                    len: None,
+                    window_log: Some(19),
+                }),
+        );
+        core.buf.extend_from_slice(&data);
+        core.pos = data.len() as u64;
+        core.resolve_bt_domain();
+        assert!(
+            matches!(core.bt_domain, Some(BtDomain::Dense)),
+            "the fixture head must resolve the dense twin class"
+        );
+        assert!(
+            matches!(core.grid, JobGrid::Growing),
+            "a first epoch below the 4 MiB sample must not pin the grid"
+        );
+        assert_eq!(
+            growing_first_epoch_end(512 * 1024, 2),
+            2 * mib as u64,
+            "the small-window first epoch sits below the sample"
         );
     }
 
@@ -6820,6 +6992,98 @@ mod tests {
         core.write(&data).unwrap();
         core.finish().unwrap();
         assert_eq!(undelivered(&core), reference);
+    }
+
+    /// A frame poison observed while the finish drain waits for the shared
+    /// row-strip build's first demand must abort the gate under its own
+    /// guard and wake searching adopters, not deadlock on a second lock of
+    /// the gate monitor.
+    #[test]
+    fn shared_row_demand_wait_aborts_on_poison() {
+        let gate = Arc::new(StreamRowGate {
+            share: Monitor::new(SharedStripPublish {
+                published: Vec::new(),
+                demanded: false,
+                aborted: false,
+                finished: 0,
+                adopters: 1,
+            }),
+            poison: Mutex::new(None),
+        });
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(1));
+        core.shared_row = Some(StreamRowBuild {
+            gate: gate.clone(),
+            starts: vec![1024],
+            next: 0,
+            filled: 0,
+            builder: Some(take_pooled_state()),
+        });
+        core.shared.inner.lock().unwrap().poison = Some(alloc::boxed::Box::new(43u32));
+        core.shared.poisoned.store(true, Ordering::Release);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            core.wait_shared_row_demand();
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the poison must abort the shared-row wait, not deadlock the gate lock");
+        assert!(
+            gate.share.lock().aborted,
+            "the abort wakes waiting adopters"
+        );
+    }
+
+    /// The finish drain's segment advance observes a frame poison or an
+    /// all-gated adopter set and retires the builder with the gate aborted,
+    /// so no adopter can wait on a snapshot the drain will never publish.
+    #[test]
+    fn shared_row_advance_retires_on_poison_and_all_gated() {
+        let make_gate = |adopters: usize| {
+            Arc::new(StreamRowGate {
+                share: Monitor::new(SharedStripPublish {
+                    published: Vec::new(),
+                    demanded: false,
+                    aborted: false,
+                    finished: 0,
+                    adopters,
+                }),
+                poison: Mutex::new(None),
+            })
+        };
+        // Poison before the segment advance: retire and abort immediately.
+        let gate = make_gate(1);
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(1));
+        core.shared_row = Some(StreamRowBuild {
+            gate: gate.clone(),
+            starts: vec![1024],
+            next: 0,
+            filled: 0,
+            builder: Some(take_pooled_state()),
+        });
+        core.shared.inner.lock().unwrap().poison = Some(alloc::boxed::Box::new(43u32));
+        core.shared.poisoned.store(true, Ordering::Release);
+        assert!(!core.advance_shared_row(), "the poisoned build must retire");
+        assert!(core.shared_row.is_none());
+        assert!(gate.share.lock().aborted);
+
+        // Every adopter ended without touching a table: retire the build
+        // and abort the gate so no snapshot is demanded.
+        let gate = make_gate(1);
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(1));
+        core.shared_row = Some(StreamRowBuild {
+            gate: gate.clone(),
+            starts: vec![1024],
+            next: 0,
+            filled: 0,
+            builder: Some(take_pooled_state()),
+        });
+        gate.share.lock().finished = 1;
+        assert!(
+            !core.advance_shared_row(),
+            "the all-gated set must retire the build"
+        );
+        assert!(core.shared_row.is_none());
+        assert!(gate.share.lock().aborted);
     }
 
     /// The finish tail's shared prefix fill stands down (see
