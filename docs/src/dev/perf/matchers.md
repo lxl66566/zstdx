@@ -5209,3 +5209,37 @@ Refused forms on the way to this landing: the outlined helper at L6 (+2.39% cycl
 Reproduction. Base binary `zstdx-bench-base` and landed binary `zstdx-bench-final` sit under `/root/programs/fork/zstdx-targets/r156-z/`, with `ab_final.py`, `ab-final-z/`, `perf-l6-final-z.txt`, `perf-final-z.txt`, `ratio-{base,cand}.txt`, `dump-bulk-*`, `dump-stream-*`, `test-*.log`, `clippy.log` and `check-nodefault.log`. Counters ran `taskset -c 20 perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u <bin> prof enc 6 1 bench/corpus/textreal.raw` under the exclusive lock over three position-balanced pairs. Wall ran `ab_final.py` with `taskset -c 20 <bin> prof enc <level> <iters> bench/corpus/<shape>.raw` over six position-balanced pairs per cell, each invocation taking a `flock -x -w 60 /tmp/myflock.lock` window with `timeout` inside.
 
 **Post-landing level-6 matrix census.** `matrix --mode enc-st --parallel 1 --shape json,text,skewed,jsonreal,textreal --file bench/big/dll32.raw --file bench/big/dll100.raw --full-ladder --level 6 --budget-ms 200` on the merged tree reads every level-6 cell at parity or ahead of libzstd-6: `json.l6` x0.933 [0.922..0.937] n=3 at 5,033,697 against 5,829,475 B, `text.l6` x0.957 [0.956..0.959] at 7,458,974 against 7,433,598 B, `skewed.l6` x0.040 [0.038..0.041] at 16,782,178 against 18,045,761 B, `jsonreal.l6` x0.934 [0.933..0.937] at 3,348,276 against 3,393,824 B, `textreal.l6` x0.991 [0.990..0.994] at 11,001,814 against 10,952,448 B, `dll32.l6` x0.953 [0.945..0.954] at 6,354,106 against 6,226,921 B and `dll100.l6` x0.954 [0.954..0.955] at 28,324,150 against 27,788,011 B. The R146 level-6 row-band deficit is closed. Raw log `/root/programs/fork/zstdx-targets/r156-z/level6-matrix.log`.
+
+## The opt rows' distance-domain tree walks and fill budget 20 (R156 lane AD)
+
+Recorded 2026-12-18 (R156 lane AD). Base `836a76b7`. This lane resolved the R156 lane F reopen on the level-17 opt row: `jsonreal.opt` bulk-ST stood at 2,811,332 B against zstd-17 2,751,723 B and `textreal.opt` at 9,414,625 B against 9,341,776 B at the base.
+
+**Landed form.** The level-16/17 opt tree walks (`insert_bt1_opt` and the opt branch of `get_all_matches` in `crates/zstdx/src/encoding/opt.rs`) run in stored-entry distance space. A candidate carries its distance `d = pack(pos) - entry`. The window pointer is `cur - d`, the ring slot is the stored entry masked to the ring, and the shared-prefix carry, candidate order, `OPT_NUM` length cap, ring-floor stop and insertion return skip match the stock walks. The opt tree keys its ring by the stored entry's low bits. Within an origin epoch that key is the absolute position's ring key shifted by a constant, so collision classes match and entries from an earlier origin stay invalid. Both walks keep the carried prefix, use a pointer compare returning the order bit directly, and reload the selected child after hinting both children's ring lines and window lines (`prefetch_child_nodes_entry` and `prefetch_child_windows` through `idx_q = idx - pack(pos)`). `OPT17_FILL_BUDGET = 20` applies to the level-17 opt profile only. Level 16 keeps budget 16 because budget 20 moved the level-16 `json` frame by +87,986 B in the dump probe. At budget 16 the walks stay byte-identical: the level-16 bulk dump diffs empty and `opt_distance_tree_matches_runtime` pins the tree, shifted ring, cursor and match list against the runtime profile. New tests: `compare_from_opt_matches_reference` and `opt_distance_tree_matches_runtime`.
+
+**Instructions (`perf stat -e instructions:u`, one `prof enc 17 1` pass per cell).**
+
+| cell | base Ir | final Ir | delta |
+|---|---:|---:|---:|
+| `jsonreal.l17` | 13,854,104,359 | 13,440,143,878 | -2.99% |
+| `textreal.l17` | 38,484,508,791 | 37,285,265,658 | -3.12% |
+| `json.l17` | 41,092,431,058 | 42,166,515,313 | +2.61% |
+
+The `json` instruction rise is the budget-20 parse feedback. The child window-line hints keep its locked wall inside the 2 percent bar.
+
+**Locked position-balanced wall (`prof enc 17 1`, six pairs per side, candidate over base).**
+
+| cell | base median s | final median s | ratio median | mean | range |
+|---|---:|---:|---:|---:|---|
+| `jsonreal.l17` | 1.1010 | 1.0770 | 0.9809 | 0.9836 | 0.9598..1.0136 |
+| `textreal.l17` | 4.5170 | 4.4305 | 0.9765 | 0.9776 | 0.9686..0.9862 |
+| `json.l17` | 3.4925 | 3.5115 | 1.0066 | 1.0114 | 0.9815..1.0615 |
+
+Four-pair controls read median ratios `jsonreal.l13` 0.9932, `jsonreal.l19` 0.9978, `textreal.l13` 1.0010, `textreal.l19` 1.0032, `json.l13` 0.9943 and `json.l19` 1.0047, all inside 1.1 percent of base.
+
+**Byte ledger (dump frames).** Bulk l17 moves four frames, all denser: `json` 4,487,005 to 4,480,311 B (-6,694), `jsonreal` 2,811,332 to 2,809,228 B (-2,104), `text` 577,684 to 575,346 B (-2,338) and `textreal` 9,414,625 to 9,370,748 B (-43,877). Stream l17 moves sixteen frames: the `st` and `st-pledged` frames carry the same four deltas, and the `mt4` and `mt4-pledged` frames move `json` 4,482,334 to 4,479,955 B (-2,379), `jsonreal` 2,797,214 to 2,796,758 B (-456), `text` 577,767 to 575,429 B (-2,338) and `textreal` 9,432,641 to 9,423,761 B (-8,880). `skewed`, `random` and `zeros` stay identical at l17, and every other level is identical in both ladders.
+
+**Ratio sweep (168 cells, `--parallel 4 --mt-workers 4`).** Sixteen cells move, the four shapes' `opt` cells across `bulk-st`, `bulk-mt`, `stream-st` and `stream-mt`, with the dump frame deltas. The 168-cell geo-mean moves +3.27% to +3.29%, and the worst cell `jsonreal.opt.bulk-st` moves -2.12% to -2.05% against zstd-17. The MT-minus-ST residue grows on `textreal.opt` from 18,021 to 53,018 B (`bulk-mt` minus `bulk-st`) and on `jsonreal.opt` from -14,113 to -12,465 B. Record the MT job-head residue change in `opt-row-job-head-residue`.
+
+**Gates.** Bulk `dump --all-levels` (98 frames, per level, parallel 4): levels 1,3,9,10,11,12,13,16,18,19,20,21,22 diff empty, level 17 moves the four frames above. Stream `dump --stream --all-levels --workers 4` (392 frames, per level, parallel 6): levels 1,3,9,10,11,12,13,16,18,19,20,21,22 diff empty, level 17 moves the sixteen frames above. All 20 moved frames decode byte-exact through the zstd 1.5.7 CLI. `mtcheck --workers 2,8` reads ALL OK on `bench/corpus` and `bench/big`. Suites: debug 707 lib + 2 + 14 + 25 doctests, release 702 lib + 2 + 14 + 25, no-default-features 363 lib + 2 + 23, paranoid 707 lib + 2 + 14 + 25, all green. `cargo fmt --all -- --check` is clean and `cargo clippy --workspace --all-targets` exits 0 with no `opt.rs` warnings.
+
+Reproduction. Artifacts under `/root/programs/fork/zstdx-targets/r156-ad/`: base binary `zstdx-bench-base`, candidate `zstdx-bench-K20` (`.text` byte-identical to `zstdx-bench-final3`), driver `ab.py`, wall logs `ab-Kfinal-*-p6.log` and `ab-Kctl-*-p4.log`, counter logs `perfstat-base-*.log`, `perfstat-K-*.log` and `perfstat-final3-*.log`, dump trees `dumps/{b,c,sb,sc}*` with `dump-moved-ledger.txt`, ratio logs `ratio-base-full.log`, `ratio-K20-full.log` and `ratio-moved-ledger.txt`, CLI log `cli-roundtrip.log`, `mtcheck-*.log`, suite logs `test-*.log` and clippy logs `clippy5.log`.

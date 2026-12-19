@@ -1,12 +1,12 @@
 ---
 id: opt-st-row-term
-description: The opt rows' ST real-payload byte terms (jsonreal lane K loss, textreal fill depth) stay open after the R156 lane F refusal
+description: The opt rows' ST real-payload terms (jsonreal lane K loss, textreal fill depth) stay open after the R156 lane AD budget-20 landing
 status: open
 priority: 2
 type: task
 tags: [perf, encode, opt, size]
-created_at: 2026-12-18T16:40:00.000000000Z
-updated_at: 2026-12-18T16:40:00.000000000Z
+created_at: 2026-12-18T16:40:00Z
+updated_at: 2026-12-18T18:39:10.528338819Z
 ---
 Current state: the opt rows' ST frames remain at `jsonreal.opt` l17 bulk-ST 2,811,332 B (+2.13 percent against zstd-17's 2,751,723 B, dominated by the R155 lane K emitted-match fill skip; no-skip 2,758,687 B) and `textreal.opt` l17 bulk-ST 9,414,625 B (+0.78 percent against zstd-17's 9,341,776 B, the fill descent depth) at base `60c363e3`.
 
@@ -15,3 +15,8 @@ R156 lane F priced fill budget 18/20/24/32: textreal 9,388,085 / 9,370,748 / 9,3
 Lane K interior recovery is also wall-priced: head-local sparse anchors are about 25x more byte-efficient per anchor than the whole-interior stride (head W=256/S=4 reads 2,780,820 B against stock 2,811,332) but recover near candidates that make the DP emit more short near matches, raising `jsonreal.l17` fill walks from 7.51M to 9.01M at head W=64/S=4 and 10.74M at head W=32. Record: docs/src/dev/negative/matchers.md, 'R156 lane F: the opt rows' ST fill depth, selective descent budgets and interior recovery refused'.
 
 Next slice: reopen with a byte-identical insert descent form that cuts per-step instructions or fill steps without the jsonreal compare-length regression, enough to fund budget 20 or deeper inside the 2 percent wall bar on both real ST cells and json; or an interior candidate source that recovers the lane K positions without changing the emitted parse's fill volume. Any landing still needs the bulk 98-frame and stream 392-frame dump gates, opt ratio sweep, mtcheck, standard suites and locked position-balanced A/B on jsonreal.opt and textreal.opt ST plus controls.
+
+
+R156 lane AD (2026-12-18), base `836a76b7`: the reopen landed the distance-domain opt tree walks (level-16/17 insert and search, pointer compare with direct order, stored-entry ring key, child ring and window line hints) and `OPT17_FILL_BUDGET = 20` on the level-17 opt profile. Level 16 stays at budget 16 because budget 20 moved the level-16 `json` frame by +87,986 B. Six-pair position-balanced walls: `jsonreal.l17` ratio 0.9809 (mean 0.9836, range 0.9598..1.0136), `textreal.l17` 0.9765 (mean 0.9776, range 0.9686..0.9862), `json.l17` control 1.0066 (mean 1.0114); four-pair l13/l19 controls 0.993 to 1.005. Instructions move `jsonreal.l17` -2.99%, `textreal.l17` -3.12% and `json.l17` +2.61%. Bulk-ST l17 frames: `jsonreal` 2,811,332 -> 2,809,228 B, `textreal` 9,414,625 -> 9,370,748 B, `json` 4,487,005 -> 4,480,311 B, `text` 577,684 -> 575,346 B; all l17 stream cells move denser with the same ST deltas, MT cells smaller. The 98-frame bulk and 392-frame stream dumps move only l17 (4 and 16 frames); ratio 168-cell sweep moves 16 opt cells, geo-mean +3.27% -> +3.29%; mtcheck corpus/big ALL OK; debug/release/no-default/paranoid suites green; new tests `compare_from_opt_matches_reference` and `opt_distance_tree_matches_runtime`. Record in docs/src/dev/perf/matchers.md, 'The opt rows' distance-domain tree walks and fill budget 20 (R156 lane AD)'.
+
+Remaining state: `jsonreal.opt` l17 bulk-ST still sits +2.09 percent over zstd-17 (2,809,228 against 2,751,723 B, dominated by the R155-K emitted-match fill skip), `textreal.opt` sits +0.31 percent over zstd-17 (9,370,748 against 9,341,776 B), and budget 20 is the densest point inside the 2 percent wall bar. Next slice: an interior candidate source that recovers the lane K positions without changing the emitted parse's fill volume, or a byte-identical tree form that cuts enough wall to fund budget 24 or deeper inside the bar.

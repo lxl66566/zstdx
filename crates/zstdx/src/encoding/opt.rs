@@ -60,6 +60,11 @@ const SEED_SPAN: u64 = crate::common::MAX_BLOCK_SIZE as u64;
 /// candidates; the threshold is priced in `docs/src/dev/perf/matchers.md`.
 const LONG_MATCH_EMIT_SKIP: usize = 64;
 
+/// Fill-side tree compares per inserted position on the opt tier row
+/// (level 17): the search keeps the full 32, the fill spends 20 to fund
+/// the deeper threading of parser-skipped positions.
+const OPT17_FILL_BUDGET: usize = 20;
+
 /// Density floor for the far-window admission, the widened adoption's
 /// span below the strip's own fill bound (see [`Finder::strip_base`]): a
 /// far twin region runs multi-KiB, so one admitted position per stride
@@ -1005,13 +1010,27 @@ fn count_run_aligned(
     cap: usize,
 ) -> (usize, u64) {
     debug_assert!(cap >= 8);
+    // SAFETY: the callers keep `idx`, `cand` and `cap` inside `win`.
+    unsafe { count_run_aligned_ptr(win.as_ptr().add(idx), win.as_ptr().add(cand), start, cap) }
+}
+
+/// [`count_run_aligned`] over the two compare bases directly.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn count_run_aligned_ptr(
+    wi: *const u8,
+    wj: *const u8,
+    start: usize,
+    cap: usize,
+) -> (usize, u64) {
+    debug_assert!(cap >= 8);
     let lim8 = cap - 8;
     let mut len = start;
     let diff: u64;
     // SAFETY: baseline x86-64 instructions only. Reads exactly
-    // win[idx+len..idx+len+8] and win[cand+len..cand+len+8] while len <=
-    // cap-8 (the caller keeps cap at or before the window end; cand <=
-    // idx bounds the other read); writes no memory and touches no stack.
+    // wi[len..len+8] and wj[len..len+8] while len <= cap-8 (the caller
+    // keeps cap at or before the window end and wj <= wi); writes no
+    // memory and touches no stack.
     unsafe {
         core::arch::asm!(
             // Entry stub: entering at +32 from copy 1 (its head or, if
@@ -1056,8 +1075,8 @@ fn count_run_aligned(
             "4:", // length-limited exit
             "xorq {a}, {a}",
             "5:",
-            wi = in(reg) win.as_ptr().add(idx),
-            wj = in(reg) win.as_ptr().add(cand),
+            wi = in(reg) wi,
+            wj = in(reg) wj,
             lim = in(reg) lim8,
             len = inout(reg) len,
             // early (not late) outs: the template reads {wj} after
@@ -1199,10 +1218,10 @@ fn count_from_scalar(win: &[u8], idx: usize, cand: usize, start: usize, limit: u
     len
 }
 
-/// L1 prefetch hint (no-op off x86_64). The pointer is only handed to
-/// the prefetch instruction, never dereferenced.
+/// L1 prefetch hint on a byte address (no-op off x86_64). The pointer is
+/// only handed to the prefetch instruction, never dereferenced.
 #[inline(always)]
-pub(crate) fn prefetch_l1(p: *const u32) {
+fn prefetch_l1_byte(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: prefetch is a hint, legal on any addressable pointer.
@@ -1212,6 +1231,12 @@ pub(crate) fn prefetch_l1(p: *const u32) {
     {
         let _ = p;
     }
+}
+
+/// L1 prefetch hint on a `u32` slot (no-op off x86_64).
+#[inline(always)]
+pub(crate) fn prefetch_l1(p: *const u32) {
+    prefetch_l1_byte(p.cast());
 }
 
 /// Ring slot the entry `entry` resolves to at scan position `pos` (stored
@@ -1239,6 +1264,141 @@ fn prefetch_child_nodes(
     unsafe {
         prefetch_l1(bt.add(ring_slot_of(q, pos, low_entry, bt_mask)));
         prefetch_l1(bt.add(ring_slot_of(q, pos, high_entry, bt_mask)));
+    }
+}
+
+/// Pointer form of [`count_run`] for the opt tree walks.
+#[inline(always)]
+unsafe fn count_run_ptr(wi: *const u8, wj: *const u8, start: usize, cap: usize) -> (usize, u64) {
+    if cap < 8 {
+        return (start, 0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the caller keeps both bases and `cap` inside the window.
+        unsafe { count_run_aligned_ptr(wi, wj, start, cap) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut len = start;
+        // SAFETY: as the slice form; the caller bounds both pointer ranges.
+        unsafe {
+            while len + 8 <= cap {
+                let a = wi.add(len).cast::<u64>().read_unaligned();
+                let b = wj.add(len).cast::<u64>().read_unaligned();
+                len += 8;
+                if a != b {
+                    return (len, a ^ b);
+                }
+            }
+        }
+        (len, 0)
+    }
+}
+
+/// Pointer form of [`count_from`] for the opt tree walks.
+#[inline(always)]
+unsafe fn count_from_ptr(cur: *const u8, cand: *const u8, start: usize, room: usize) -> usize {
+    let mut start = start;
+    // SAFETY: the caller bounds both pointer ranges by the walk's room.
+    unsafe {
+        if start + 8 <= room {
+            let a = cur.add(start).cast::<u64>().read_unaligned();
+            let b = cand.add(start).cast::<u64>().read_unaligned();
+            let d = a ^ b;
+            if d != 0 {
+                return start + first_diff_byte(d);
+            }
+            start += 8;
+        }
+        let (mut len, diff) = count_run_ptr(cur, cand, start, room);
+        if diff != 0 {
+            return len - 8 + first_diff_byte(diff);
+        }
+        while len < room && *cur.add(len) == *cand.add(len) {
+            len += 1;
+        }
+        len
+    }
+}
+
+/// Pointer form of [`compare_from`] for the opt tree walks: returns the
+/// exact length and the candidate order directly, resolving the fallback
+/// order byte at the computed length. A length that reaches the limit
+/// returns `false`; the caller stops there before reading the order.
+#[inline(always)]
+unsafe fn compare_from_opt(
+    cur: *const u8,
+    cand: *const u8,
+    start: usize,
+    room: usize,
+) -> (usize, bool) {
+    debug_assert!(start < room);
+    // SAFETY: `cur`/`cand` point into the window and `room` bounds the
+    // reads from `cur`, with `cand < cur` bounding the candidate side.
+    unsafe {
+        if start + 16 <= room {
+            let own0 = cur.add(start).cast::<u64>().read_unaligned();
+            let cand0 = cand.add(start).cast::<u64>().read_unaligned();
+            let d0 = own0 ^ cand0;
+            if d0 != 0 {
+                return (start + first_diff_byte(d0), ord_word(cand0, own0));
+            }
+            let own1 = cur.add(start + 8).cast::<u64>().read_unaligned();
+            let cand1 = cand.add(start + 8).cast::<u64>().read_unaligned();
+            let d1 = own1 ^ cand1;
+            if d1 != 0 {
+                return (start + 8 + first_diff_byte(d1), ord_word(cand1, own1));
+            }
+            let full = count_from_ptr(cur, cand, start + 16, room);
+            let below = full < room && *cand.add(full) < *cur.add(full);
+            return (full, below);
+        }
+        if start + 8 <= room {
+            let own0 = cur.add(start).cast::<u64>().read_unaligned();
+            let cand0 = cand.add(start).cast::<u64>().read_unaligned();
+            let d0 = own0 ^ cand0;
+            if d0 != 0 {
+                return (start + first_diff_byte(d0), ord_word(cand0, own0));
+            }
+            let full = count_from_ptr(cur, cand, start + 8, room);
+            let below = full < room && *cand.add(full) < *cur.add(full);
+            return (full, below);
+        }
+        let full = count_from_ptr(cur, cand, start, room);
+        let below = full < room && *cand.add(full) < *cur.add(full);
+        (full, below)
+    }
+}
+
+/// Ring slot named by a stored entry. The opt tree keys its ring by the
+/// stored form's low bits: within an origin epoch this is the absolute
+/// position's ring key shifted by a constant, so collision classes are the
+/// same and stale entries from an earlier origin stay invalid.
+#[inline(always)]
+fn ring_slot_of_entry(entry: u32, bt_mask: usize) -> usize {
+    2 * (entry as usize & bt_mask)
+}
+
+/// Hint both children's candidate window lines from the pair read at the
+/// top of a step. `idx_q` is `(idx as u32) - pack(pos)` hoisted per walk,
+/// so a child entry's window index is one wrapping add.
+#[inline(always)]
+fn prefetch_child_windows(win: *const u8, idx_q: u32, low_entry: u32, high_entry: u32) {
+    let low = idx_q.wrapping_add(low_entry) as usize;
+    let high = idx_q.wrapping_add(high_entry) as usize;
+    prefetch_l1_byte(win.wrapping_add(low));
+    prefetch_l1_byte(win.wrapping_add(high));
+}
+
+/// Hint both children's ring nodes from the pair read at the top of a
+/// tree step.
+#[inline(always)]
+fn prefetch_child_nodes_entry(bt: *mut u32, bt_mask: usize, low_entry: u32, high_entry: u32) {
+    // SAFETY: both slot indices are masked below the ring length.
+    unsafe {
+        prefetch_l1(bt.add(ring_slot_of_entry(low_entry, bt_mask)));
+        prefetch_l1(bt.add(ring_slot_of_entry(high_entry, bt_mask)));
     }
 }
 
@@ -1604,6 +1764,133 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
         }
     }
 
+    /// Insert position `idx` into the tree in stored-entry distance space
+    /// for the opt rows. The candidate keeps only its distance, so the loop
+    /// carries no absolute candidate, window base or floor; the tree writes,
+    /// candidate order, caps and return skip match the stock descent.
+    #[inline(always)]
+    fn insert_bt1_opt(&mut self, idx: usize) -> usize {
+        let pos = self.win_base + idx as u64;
+        let floor = self.cand_floor(pos);
+        let max_d = (pos - floor) as u32;
+        let h = self.hash_main(idx);
+        self.prefetch_head_ahead(idx);
+        let q = self.pack(pos).0;
+        let head = self.table[h];
+        let mut cand = if head == 0 {
+            None
+        } else {
+            let d = q.wrapping_sub(head);
+            (d.wrapping_sub(1) < max_d).then_some(d)
+        };
+        let mut common_smaller = 0usize;
+        let mut common_larger = 0usize;
+        let mut best_len = 8usize;
+        let mut match_end_rel = 9i32;
+        let mut nb = if PROFILE == profile::OPT17 {
+            OPT17_FILL_BUDGET
+        } else {
+            self.p_insert_compares()
+        };
+        let bt_mask = self.p_bt_mask();
+        let ring_positions = self.p_ring_positions();
+        let ring_low = pos.min(ring_positions);
+        let count_limit = self.block_end_idx.min(idx + OPT_NUM);
+        let room = count_limit - idx;
+        let own_low = q as usize & bt_mask;
+        self.table[h] = PackedPos(q).slot();
+        let mut smaller_open = true;
+        let mut larger_open = true;
+        // SAFETY: as the stock descent's block (see `get_all_matches`);
+        // the ring slots are masked and the ordering reads stay in bounds.
+        unsafe {
+            let bt = self.bt.as_mut_ptr();
+            let cur = self.win.as_ptr().add(idx);
+            let win_len = self.win.len();
+            debug_assert!(2 * own_low + 1 < self.bt.len());
+            let own = bt.add(2 * own_low);
+            let mut smaller: *mut u32 = own;
+            let mut larger: *mut u32 = own.add(1);
+            while let Some(dd) = cand {
+                if nb == 0 {
+                    break;
+                }
+                nb -= 1;
+                let d = dd as usize;
+                let cand_ptr = cur.sub(d);
+                let start = common_smaller.min(common_larger);
+                let entry = q.wrapping_sub(dd);
+                let ca_low = entry as usize & bt_mask;
+                debug_assert!(2 * ca_low + 1 < self.bt.len());
+                let node = bt.add(2 * ca_low);
+                let (low_entry, high_entry) = (*node, *node.add(1));
+                prefetch_child_nodes_entry(bt, bt_mask, low_entry, high_entry);
+                let (ml, below) = compare_from_opt(cur, cand_ptr, start, room);
+                #[cfg(feature = "job_trace")]
+                super::job_trace::add_cmp(ml);
+                if ml > best_len {
+                    best_len = ml;
+                    let rel = ml as i32 - dd as i32;
+                    if rel > match_end_rel {
+                        match_end_rel = rel;
+                    }
+                }
+                if ml >= room {
+                    break;
+                }
+                debug_assert!(idx - d + ml < win_len && idx + ml < win_len);
+                if below {
+                    *smaller = entry;
+                    common_smaller = ml;
+                    if dd as u64 >= ring_low {
+                        smaller_open = false;
+                        break;
+                    }
+                    smaller = node.add(1);
+                    let e = *node.add(1);
+                    cand = if e == 0 {
+                        None
+                    } else {
+                        let d2 = q.wrapping_sub(e);
+                        (d2.wrapping_sub(1) < max_d).then_some(d2)
+                    };
+                } else {
+                    *larger = entry;
+                    common_larger = ml;
+                    if dd as u64 >= ring_low {
+                        larger_open = false;
+                        break;
+                    }
+                    larger = node;
+                    let e = *node;
+                    cand = if e == 0 {
+                        None
+                    } else {
+                        let d2 = q.wrapping_sub(e);
+                        (d2.wrapping_sub(1) < max_d).then_some(d2)
+                    };
+                }
+            }
+            if smaller_open {
+                *smaller = EMPTY.slot();
+            }
+            if larger_open {
+                *larger = EMPTY.slot();
+            }
+        }
+        let positions = if best_len > 384 {
+            (best_len - 384).min(192)
+        } else {
+            0
+        };
+        let match_skip = if match_end_rel > 9 {
+            (match_end_rel - 8) as usize
+        } else {
+            1
+        };
+        positions.max(match_skip)
+    }
+
     /// Insert position `idx` into the tree, threading its node among up to
     /// `nb_compares` candidates. Returns how many following positions the
     /// caller may skip (indexing the interior of long matches is redundant).
@@ -1612,6 +1899,9 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
     /// the kernel's switch point, every other fill keeps the stock scalar
     /// loop (both forms are pure window functions).
     fn insert_bt1<const LONG: bool>(&mut self, idx: usize) -> usize {
+        if PROFILE == profile::OPT16 || PROFILE == profile::OPT17 {
+            return self.insert_bt1_opt(idx);
+        }
         let pos = self.win_base + idx as u64;
         let floor = self.cand_floor(pos);
         let h = self.hash_main(idx);
@@ -1970,6 +2260,119 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
                     return mnum;
                 }
             }
+        }
+        // Opt rows walk in stored-entry distance space with child line hints.
+        if PROFILE == profile::OPT16 || PROFILE == profile::OPT17 {
+            let q = self.pack(pos).0;
+            let max_d = (pos - floor) as u32;
+            let mut cand = if head == 0 {
+                None
+            } else {
+                let d = q.wrapping_sub(head);
+                (d.wrapping_sub(1) < max_d).then_some(d)
+            };
+            let (mut common_smaller, mut common_larger) = (0usize, 0usize);
+            let mut match_end_rel = 9i32;
+            let mut nb = self.p_nb_compares();
+            let bt_mask = self.p_bt_mask();
+            let ring_low = pos.min(self.p_ring_positions());
+            let room = self.block_end_idx - idx;
+            let idx_q = (idx as u32).wrapping_sub(q);
+            let win_ptr = self.win.as_ptr();
+            let own_low = q as usize & bt_mask;
+            self.table[h] = PackedPos(q).slot();
+            let (mut smaller_open, mut larger_open) = (true, true);
+            // SAFETY: as the stock tree walk's block: ring slots masked,
+            // ordering reads under the break, matches capped by the
+            // increasing best_len ladder.
+            unsafe {
+                let bt = self.bt.as_mut_ptr();
+                let cur = win_ptr.add(idx);
+                let win_len = self.win.len();
+                let matches_p = matches.as_mut_ptr();
+                debug_assert!(2 * own_low + 1 < self.bt.len());
+                let own = bt.add(2 * own_low);
+                let mut smaller: *mut u32 = own;
+                let mut larger: *mut u32 = own.add(1);
+                while let Some(dd) = cand {
+                    if nb == 0 {
+                        break;
+                    }
+                    nb -= 1;
+                    let d = dd as usize;
+                    let cand_ptr = cur.sub(d);
+                    let start = common_smaller.min(common_larger);
+                    let entry = q.wrapping_sub(dd);
+                    let ca_low = entry as usize & bt_mask;
+                    debug_assert!(2 * ca_low + 1 < self.bt.len());
+                    let node = bt.add(2 * ca_low);
+                    let (low_entry, high_entry) = (*node, *node.add(1));
+                    prefetch_child_nodes_entry(bt, bt_mask, low_entry, high_entry);
+                    prefetch_child_windows(win_ptr, idx_q, low_entry, high_entry);
+                    let (ml, below) = compare_from_opt(cur, cand_ptr, start, room);
+                    #[cfg(feature = "job_trace")]
+                    super::job_trace::add_cmp(ml);
+                    if ml > best_len {
+                        best_len = ml;
+                        let rel = ml as i32 - dd as i32;
+                        if rel > match_end_rel {
+                            match_end_rel = rel;
+                        }
+                        debug_assert!(mnum < matches.len());
+                        *matches_p.add(mnum) = Match {
+                            off: dd + 3,
+                            len: ml as u32,
+                        };
+                        mnum += 1;
+                        if ml > OPT_NUM || ml >= room {
+                            break;
+                        }
+                    }
+                    if ml >= room {
+                        break;
+                    }
+                    debug_assert!(idx - d + ml < win_len && idx + ml < win_len);
+                    if below {
+                        *smaller = entry;
+                        common_smaller = ml;
+                        if dd as u64 >= ring_low {
+                            smaller_open = false;
+                            break;
+                        }
+                        smaller = node.add(1);
+                        let e = *node.add(1);
+                        cand = if e == 0 {
+                            None
+                        } else {
+                            let d2 = q.wrapping_sub(e);
+                            (d2.wrapping_sub(1) < max_d).then_some(d2)
+                        };
+                    } else {
+                        *larger = entry;
+                        common_larger = ml;
+                        if dd as u64 >= ring_low {
+                            larger_open = false;
+                            break;
+                        }
+                        larger = node;
+                        let e = *node;
+                        cand = if e == 0 {
+                            None
+                        } else {
+                            let d2 = q.wrapping_sub(e);
+                            (d2.wrapping_sub(1) < max_d).then_some(d2)
+                        };
+                    }
+                }
+                if smaller_open {
+                    *smaller = EMPTY.slot();
+                }
+                if larger_open {
+                    *larger = EMPTY.slot();
+                }
+            }
+            *self.next_update = self.win_base + idx as u64 + (match_end_rel - 8) as u64;
+            return mnum;
         }
 
         // Tree search. The stored form `q` is hoisted per call so each
@@ -3970,6 +4373,162 @@ mod tests {
     /// `compare_from` resolves the same length as the compare primitives and
     /// returns the exact child order whenever it resolves before the
     /// fallback. Bytes below `start` are equal by the descent invariant.
+    /// The pointer compare and count forms used by the opt tree walks
+    /// reproduce the slice reference's length and candidate order at every
+    /// room, carried prefix and mismatch position, including the full-room
+    /// equality case.
+    #[test]
+    fn compare_from_opt_matches_reference() {
+        let idx = 128;
+        let cand = 4;
+        for room in [8usize, 9, 16, 23, 64, 100] {
+            let limit = idx + room;
+            for start in [0usize, 1, 3, 7, 8, 13] {
+                if start >= room {
+                    continue;
+                }
+                for plant in start..=room {
+                    let mut win: Vec<u8> = (0..320).map(|i| (i * 37 % 251) as u8).collect();
+                    for i in 0..plant.min(room) {
+                        win[cand + i] = win[idx + i];
+                    }
+                    let want = count_from(&win, idx, cand, start, limit);
+                    // SAFETY: both pointers and `room` are inside `win`.
+                    let (ptr_ml, ptr_below) = unsafe {
+                        compare_from_opt(win.as_ptr().add(idx), win.as_ptr().add(cand), start, room)
+                    };
+                    assert_eq!(ptr_ml, want, "room {room} start {start} plant {plant}");
+                    if plant < room {
+                        assert_eq!(
+                            ptr_below,
+                            win[cand + want] < win[idx + want],
+                            "order room {room} start {start} plant {plant}"
+                        );
+                    } else {
+                        assert_eq!(ptr_ml, room);
+                        assert!(!ptr_below, "equal tail room {room} start {start}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The opt profile's distance-domain insert and search walks leave the
+    /// same tree, entry cursor, next-update and match list as the runtime
+    /// profile over the same window and budgets.
+    #[test]
+    fn opt_distance_tree_matches_runtime() {
+        use alloc::vec;
+        let win_len = 4096usize;
+        let win_base = 100_000u64;
+        let origin = 1234u64;
+        let mut win = Vec::with_capacity(win_len);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        while win.len() < win_len {
+            if win.len() % 97 < 60 && win.len() >= 80 {
+                let back = (win.len() % 47) + 4;
+                let b = win[win.len() - back];
+                win.push(b);
+            } else {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                win.push((state >> 33) as u8);
+            }
+        }
+        let run_runtime = || {
+            let mut table = vec![0u32; 1 << 22];
+            let mut bt = vec![0u32; 2 << 22];
+            let mut hash3 = [0u32; 0];
+            let mut next_update = 0u64;
+            let mut finder = Finder::<{ profile::RUNTIME }> {
+                win: &win,
+                win_base,
+                block_end_idx: win_len,
+                origin,
+                max_window: 1 << 26,
+                table: &mut table,
+                table_log: 22,
+                bt: &mut bt,
+                bt_mask: (1 << 22) - 1,
+                hash3: &mut hash3,
+                hash3_log: 0,
+                min_match: 4,
+                mls: 4,
+                nb_compares: 32,
+                insert_compares: OPT17_FILL_BUDGET,
+                sufficient_len: 64,
+                next_update: &mut next_update,
+                strip_base: 0,
+                strip_lo: 0,
+            };
+            finder.update_tree(3000);
+            finder.update_tree(3500);
+            let mut matches = vec![Match { off: 0, len: 0 }; OPT_SIZE];
+            let mut next_update3 = *finder.next_update;
+            let rep = [13, 2000, 3001];
+            let mnum =
+                finder.get_all_matches(&mut matches, 3500, &rep, 0, 4, &mut next_update3, false);
+            let mut out_matches = Vec::with_capacity(mnum);
+            for m in &matches[..mnum] {
+                out_matches.push((m.off, m.len));
+            }
+            (table, bt, next_update, out_matches)
+        };
+        let (r_table, r_bt, r_next, r_matches) = run_runtime();
+        let run_opt = || {
+            let mut table = vec![0u32; 1 << 22];
+            let mut bt = vec![0u32; 2 << 22];
+            let mut hash3 = [0u32; 0];
+            let mut next_update = 0u64;
+            let mut finder = Finder::<{ profile::OPT17 }> {
+                win: &win,
+                win_base,
+                block_end_idx: win_len,
+                origin,
+                max_window: 1 << 26,
+                table: &mut table,
+                table_log: 22,
+                bt: &mut bt,
+                bt_mask: (1 << 22) - 1,
+                hash3: &mut hash3,
+                hash3_log: 0,
+                min_match: 4,
+                mls: 4,
+                nb_compares: 32,
+                insert_compares: 1 << 4,
+                sufficient_len: 64,
+                next_update: &mut next_update,
+                strip_base: 0,
+                strip_lo: 0,
+            };
+            finder.update_tree(3000);
+            finder.update_tree(3500);
+            let mut matches = vec![Match { off: 0, len: 0 }; OPT_SIZE];
+            let mut next_update3 = *finder.next_update;
+            let rep = [13, 2000, 3001];
+            let mnum =
+                finder.get_all_matches(&mut matches, 3500, &rep, 0, 4, &mut next_update3, false);
+            let mut out_matches = Vec::with_capacity(mnum);
+            for m in &matches[..mnum] {
+                out_matches.push((m.off, m.len));
+            }
+            (table, bt, next_update, out_matches)
+        };
+        let (o_table, o_bt, o_next, o_matches) = run_opt();
+        assert!(r_table == o_table, "table differs");
+        let shift = (origin as u32).wrapping_add(POS_BIAS) as usize;
+        let mask = (1usize << 22) - 1;
+        for r in 0..(1usize << 22) {
+            let o = r.wrapping_add(shift) & mask;
+            assert_eq!(
+                &o_bt[2 * o..2 * o + 2],
+                &r_bt[2 * r..2 * r + 2],
+                "ring slot {r}"
+            );
+        }
+        assert_eq!(r_next, o_next);
+        assert_eq!(r_matches, o_matches);
+    }
+
     #[test]
     fn compare_from_matches_count_and_order() {
         let idx = 128;
