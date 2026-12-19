@@ -305,12 +305,14 @@ impl Admit {
 /// leaving every other path of this body source-identical.
 ///
 /// The remaining const parameters carry the compile-time profile rows: a
-/// non-zero `HASH_LOG`, `BT_LOG` or `SEARCH_LOG` folds the corresponding
-/// runtime field to a literal, and `STOCK` folds `min_match` to 4 and
-/// `sufficient_len` to 32. `ZERO_BASE` folds `win_base` to zero. The 0 /
-/// false values are the runtime sentinels; the dispatcher verifies every
-/// profile field against the block parameters, and a profiled row's search
-/// domain equals `1 << bt_log`.
+/// non-zero `HASH_LOG`, `BT_LOG`, `SEARCH_LOG` or `WINDOW_LOG` folds the
+/// corresponding runtime field to a literal, and `STOCK` folds
+/// `min_match` to 4 and `sufficient_len` to 32. `ZERO_BASE` folds
+/// `win_base` to zero. The 0 / false values are the runtime sentinels; the
+/// dispatcher verifies every profile field against the block parameters.
+/// A profiled row's search domain equals `1 << bt_log`, except the
+/// dictionary small-src row, whose frame window clamps to its span and can
+/// exceed the ring (`WINDOW_LOG`).
 pub(crate) struct DubtFinder<
     'a,
     'b,
@@ -322,6 +324,10 @@ pub(crate) struct DubtFinder<
     const SEARCH_LOG: u32 = 0,
     const STOCK: bool = false,
     const ZERO_BASE: bool = false,
+    // Search-domain log for the dictionary small-src row, whose frame
+    // window can exceed the ring (`window` clamps the span, not the ring).
+    // Zero derives the domain from `BT_LOG` like the stock profiles.
+    const WINDOW_LOG: u32 = 0,
 > {
     pub(crate) win: &'a [u8],
     pub(crate) win_base: u64,
@@ -346,7 +352,8 @@ impl<
     const SEARCH_LOG: u32,
     const STOCK: bool,
     const ZERO_BASE: bool,
-> DubtFinder<'_, '_, MLS, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, STOCK, ZERO_BASE>
+    const WINDOW_LOG: u32,
+> DubtFinder<'_, '_, MLS, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, STOCK, ZERO_BASE, WINDOW_LOG>
 {
     /// The window base, literal zero in the single-threaded zero-base
     /// profile.
@@ -385,7 +392,9 @@ impl<
     /// the reach to a literal.
     #[inline(always)]
     pub(crate) fn max_window(&self) -> u64 {
-        if BT_LOG == 0 {
+        if WINDOW_LOG != 0 {
+            1u64 << WINDOW_LOG
+        } else if BT_LOG == 0 {
             self.max_window
         } else {
             1u64 << BT_LOG

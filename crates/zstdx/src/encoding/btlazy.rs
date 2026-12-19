@@ -268,11 +268,72 @@ pub(crate) fn run_block_lazy(
             _ => {},
         }
     }
+    // The dictionary small-src swap row's compile-time profiles: the same
+    // geometry folding as the plain swap row, at the narrow dictionary's
+    // tree hash width 5, plus the frame-window-wider-than-ring case (a
+    // dictionary frame's window clamps to its span while the ring stays at
+    // the row's `bt_log`).
+    if win_base == 0
+        && tree_mls == 5
+        && knobs.mls == 5
+        && knobs.min_match == 4
+        && knobs.sufficient_len == 32
+        && !knobs.pays_gate
+        && bt.len() == 2usize << knobs.bt_log
+    {
+        macro_rules! run_dict {
+            ($h:literal, $b:literal, $s:literal, $w:literal, $l:literal, $r:literal) => {
+                block_lazy_dict_profile::<$h, $b, $s, $w, $l, $r>(
+                    step,
+                    win,
+                    block_start,
+                    block_end,
+                    max_window,
+                    ldm_seqs,
+                    table,
+                    bt,
+                    next_update,
+                    lit_lens,
+                    rep,
+                    rep_pending,
+                    literals,
+                    seqs,
+                )
+            };
+        }
+        macro_rules! go_dict {
+            ($h:literal, $b:literal, $s:literal, $w:literal) => {{
+                // Dictionary twins produce long compares, and both compare
+                // forms return the same lengths, so the profile takes the
+                // long form whatever the frame's verdict holds.
+                match full_reps {
+                    false => return run_dict!($h, $b, $s, $w, true, false),
+                    true => return run_dict!($h, $b, $s, $w, true, true),
+                }
+            }};
+        }
+        if max_window == 1u64 << knobs.bt_log {
+            match (table_log, knobs.bt_log, knobs.search_log) {
+                (11, 10, 5) => go_dict!(11, 10, 5, 10),
+                (12, 11, 5) => go_dict!(12, 11, 5, 11),
+                (13, 12, 5) => go_dict!(13, 12, 5, 12),
+                (14, 13, 5) => go_dict!(14, 13, 5, 13),
+                (15, 14, 5) => go_dict!(15, 14, 5, 14),
+                (16, 15, 5) => go_dict!(16, 15, 5, 15),
+                (17, 16, 5) => go_dict!(17, 16, 5, 16),
+                _ => {},
+            }
+        } else if max_window == 1u64 << 17
+            && (table_log, knobs.bt_log, knobs.search_log) == (17, 16, 5)
+        {
+            go_dict!(17, 16, 5, 17);
+        }
+    }
     // The stock Best rows' compile-time profiles: the row's hash log, ring,
     // search budget, knobs and zero window base are all const, so the fill's
     // hash shift and ring mask and the descent's reach, prune, store gate and
     // base arithmetic fold to literals. Non-zero bases (sliding windows and
-    // MT jobs), clamped windows, dictionary rows, the unprofiled swap
+    // MT jobs), clamped windows, the unprofiled swap and dictionary
     // geometries and the row-9 head keep the runtime profile below.
     let profile = if win_base == 0
         && tree_mls == 5
@@ -363,7 +424,7 @@ pub(crate) fn run_block_lazy(
                 min_match: knobs.min_match as usize,
                 sufficient_len: knobs.sufficient_len as usize,
             };
-            block_lazy_segments::<$m, $l, $r, 0, 0, 0, false, false>(
+            block_lazy_segments::<$m, $l, $r, 0, 0, 0, false, false, 0>(
                 knobs.pays_gate,
                 step,
                 &mut finder,
@@ -447,7 +508,7 @@ fn block_lazy_profile<
             min_match: 4,
             sufficient_len: 32,
         };
-    block_lazy_segments::<5, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true>(
+    block_lazy_segments::<5, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true, 0>(
         true,
         step,
         &mut finder,
@@ -509,7 +570,81 @@ fn block_lazy_swap_profile<
             min_match: 4,
             sufficient_len: 32,
         };
-    block_lazy_segments::<4, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true>(
+    block_lazy_segments::<4, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true, 0>(
+        false,
+        step,
+        &mut finder,
+        lit_lens,
+        ldm_seqs,
+        block_start,
+        block_end,
+        win,
+        win_base,
+        rep,
+        rep_pending,
+        literals,
+        seqs,
+    )
+}
+
+/// One dictionary small-src row profile instantiation (see
+/// [`run_block_lazy`]'s dictionary branch): tree hash width 5, the store
+/// gate off, the row's stock compare floor and sufficient length, and the
+/// frame's clamped window as the search domain.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn block_lazy_dict_profile<
+    const HASH_LOG: u32,
+    const BT_LOG: u32,
+    const SEARCH_LOG: u32,
+    const WINDOW_LOG: u32,
+    const LONG: bool,
+    const REPS: bool,
+>(
+    step: LazyStep,
+    win: &[u8],
+    block_start: u64,
+    block_end: u64,
+    max_window: u64,
+    ldm_seqs: &[LdmSeq],
+    table: &mut [u32],
+    bt: &mut [u32],
+    next_update: &mut u64,
+    lit_lens: &[u8; 256],
+    rep: &mut [u32; 3],
+    rep_pending: &mut u8,
+    literals: &mut Vec<u8>,
+    seqs: &mut Vec<SeqWord>,
+) -> bool {
+    let win_base = 0u64;
+    let block_end_idx = block_end as usize;
+    let mut finder: DubtFinder<
+        '_,
+        '_,
+        5,
+        LONG,
+        REPS,
+        HASH_LOG,
+        BT_LOG,
+        SEARCH_LOG,
+        true,
+        true,
+        WINDOW_LOG,
+    > = DubtFinder {
+        win,
+        win_base,
+        block_end_idx,
+        max_window,
+        table,
+        table_log: HASH_LOG,
+        bt,
+        bt_mask: (1usize << BT_LOG) - 1,
+        next_update,
+        nb_compares: 1usize << SEARCH_LOG,
+        min_match: 4,
+        sufficient_len: 32,
+    };
+    block_lazy_segments::<5, LONG, REPS, HASH_LOG, BT_LOG, SEARCH_LOG, true, true, WINDOW_LOG>(
         false,
         step,
         &mut finder,
@@ -538,6 +673,7 @@ fn block_lazy_segments<
     const SEARCH_LOG: u32,
     const STOCK: bool,
     const ZERO_BASE: bool,
+    const WINDOW_LOG: u32,
 >(
     pays_gate: bool,
     step: LazyStep,
@@ -552,6 +688,7 @@ fn block_lazy_segments<
         SEARCH_LOG,
         STOCK,
         ZERO_BASE,
+        WINDOW_LOG,
     >,
     lit_lens: &[u8; 256],
     ldm_seqs: &[LdmSeq],
@@ -1061,6 +1198,102 @@ mod tests {
                      long={long_compare} reps={full_reps})"
                 );
             }
+        }
+    }
+
+    /// The dictionary small-src profile folds the row's hash/ring/search
+    /// logs, the window-wider-than-ring search domain and the long compare
+    /// form without moving bytes against the runtime finder.
+    #[test]
+    fn dict_profile_matches_runtime_path() {
+        const TABLE_LOG: u32 = 17;
+        const BT_LOG: u32 = 16;
+        const WINDOW_LOG: u32 = 17;
+        let mut win = alloc::vec![0u8; 96 * 1024];
+        let mut x = 0x89ab_cdef_0123_4567u64;
+        for b in &mut win {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = b'a' + ((x >> 33) % 61) as u8;
+        }
+        // Repeated spans inside the ring and one beyond the ring reach, so
+        // the search domain's window log matters.
+        for (dst_off, src_off, len) in [
+            (2000usize, 0usize, 1024usize),
+            (9000, 2000, 1024),
+            (70_000, 100, 2048),
+            (80_000, 10_000, 2048),
+        ] {
+            let (head, tail) = win.split_at_mut(dst_off);
+            tail[..len].copy_from_slice(&head[src_off..src_off + len]);
+        }
+        let profile = OptKnobs {
+            search_log: 5,
+            sufficient_len: 32,
+            min_match: 4,
+            mls: 5,
+            insert_log: 5,
+            bt_log: BT_LOG,
+            hash3_log: 0,
+            ultra: false,
+            pays_gate: false,
+        };
+        // `knobs.mls` only selects the profile; the block scan hashes at
+        // `tree_mls`, so a different value forces the runtime finder over
+        // the same geometry without moving any scan behavior.
+        let runtime = OptKnobs { mls: 6, ..profile };
+        let run = |knobs: &OptKnobs, long_compare: bool, full_reps: bool| {
+            let mut table = alloc::vec![0u32; 1 << TABLE_LOG];
+            let mut bt = alloc::vec![0u32; 2 << BT_LOG];
+            let mut next_update = 0u64;
+            let mut scratch = LazyScratch::new();
+            let lit_lens = [4u8; 256];
+            let mut rep = [1u32, 4, 8];
+            let mut rep_pending = 0u8;
+            let mut literals = Vec::new();
+            let mut seqs = Vec::new();
+            run_block_lazy(
+                knobs,
+                5,
+                LazyStep::Dense,
+                long_compare,
+                full_reps,
+                &win,
+                0,
+                0,
+                win.len() as u64,
+                1u64 << WINDOW_LOG,
+                &[],
+                &mut table,
+                &mut bt,
+                &mut next_update,
+                &mut scratch,
+                &lit_lens,
+                &mut rep,
+                &mut rep_pending,
+                &mut literals,
+                &mut seqs,
+            );
+            (
+                next_update,
+                literals,
+                seqs.iter()
+                    .map(|s| (s.codes, s.add, s.add_nb))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (long_compare, full_reps) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let a = run(&profile, long_compare, full_reps);
+            let b = run(&runtime, long_compare, full_reps);
+            assert!(!a.2.is_empty(), "fixture emits sequences");
+            assert_eq!(
+                a, b,
+                "dict profile diverged from the runtime path (long={long_compare} \
+                 reps={full_reps})"
+            );
         }
     }
 

@@ -83,6 +83,7 @@
 - [R158 emit audit: the shared sequence and literal writers](dev/review/r158-emit-audit.md)
 - [R158 lane V audit: the shared entropy table-build fold](dev/review/r158-v-entropy-audit.md)
 - [R158 LDM split audit: the shared per-frame split cache](dev/review/r158-ldm-split-audit.md)
+- [R158 lane AD audit: the AVX2 length-4 uniform literal lane kernel](dev/review/r158-simd-flat-audit.md)
 
 ## Falsified Directions
 

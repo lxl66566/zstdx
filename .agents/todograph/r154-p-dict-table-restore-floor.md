@@ -1,12 +1,12 @@
 ---
 id: r154-p-dict-table-restore-floor
-description: Fast/dfast dictionary tables attach read-only; R156-R158 cut the small-call floor; chain/row/BtLazy/opt copies remain
+description: "Dictionary table restore: fast/dfast attached, opt seed tail cache landed; hash3 512 KiB, opt tree and chain/row copies remain"
 status: open
 priority: 3
 type: task
 tags: [perf, encode, dict]
 created_at: 2026-12-17T09:20:28.170216136Z
-updated_at: 2026-12-19T10:07:51.757961657Z
+updated_at: 2026-12-19T14:40:11.859084351Z
 ---
 The dictionary restore no longer copies the window content or the gate probe table, and the small-src BtLazy rows reuse a cached dictionary prefix fill. The search tables themselves are still copied per frame: level 3's Dfast head and short tables are 768 KiB and read 11.6 of the 22.4 microseconds of the 4 KiB dictionary call in `HeadTables::restore`, level 1's fast head table is 128 KiB, and the opt rows restore 0.5 to 1 MiB of filled tree tables.
 
@@ -40,3 +40,7 @@ R158 refused both R157 lane H WIP groups (shared entropy restore skips flat with
 ### R158 lane H
 
 The level 1 dictionary small-call floor took two changes. Attached fast dictionary frames dispatch a constant-log body at the H15 fast-row geometry (with the log threaded as a const parameter into the attached covered fill), and the Huffman description reuse bound now uses the `n - 1` wire weight count plus a weight-stream lower bound for 64 to 128 weights that charges the exact FSE table description and each stepped symbol's minimum transition width, skipping description serialization when reuse is proven. Pinned-core 16 position-balanced A/B, ten rounds, 110 KiB formatted dictionary fixture: json 1K L1 2504 to 2299 ns (-8.2%), json 4K L1 7155 to 6989 (-2.3%), text 1K L1 3604 to 3564 (-1.1%), text 4K L1 7366 to 7313 (-0.7%), level 3 cells within -0.6% to +0.6% (layout); all frame bytes identical. Plain controls sit within ±0.6% except plain 1K json L1 at +1.6% median (mean +1.7%, layout). The 64-to-128-weight floor does not cover level 3 json 4K (57 weights, floor 10 against an 11-byte description). The level 9 twin-field parse residue and the 13/15 swapped-row parse stay unchanged. Record: docs/src/dev/perf/encoding.md "Dictionary small-call fast logs and weight description floor (R158 lane H)"; artifacts under /root/programs/fork/zstdx-targets/r158-h/.
+
+### R158 lane R
+
+The opt seed image now fills the dictionary tail up to the longest repeating suffix instead of stopping at `len - OPT_NUM`, and the small-dict opt rows take distance-space compile-time profiles whose ring convention the seed fill shares. On the 110 KiB formatted dictionary fixture the pinned-core ten-round A/B reads json 1 KiB L13 317 to 79 us, json 4 KiB L13 631 to 353 us, text 1 KiB L13 258 to 44 us and text 4 KiB L13 510 to 235 us. Remaining copies: the 1 KiB level 13 call still spends 14-29% in the 704 KiB seed copy, whose 512 KiB hash3 table is the bulk; the 4 KiB call spends 6%. The cached DUBT fill copy stays at 19-30% of the level 9 cells. Record: docs/src/dev/perf/encoding.md "Dictionary small-call parse floor and seed tail cache (R158 lane R)"; artifacts /root/programs/fork/zstdx-targets/r158-r/.

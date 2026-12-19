@@ -481,6 +481,104 @@ fn decode_flat_lane<const L: u32, const K: usize>(
     debug_assert_eq!(o + 2 * left, lane_len);
 }
 
+/// Length-4 flat lane through AVX2: a 16-byte load is reversed, split into
+/// low and high nibbles, both nibbles look up their symbol through
+/// `pshufb`, and the two streams interleave into 32 output bytes. Lane
+/// geometry (head symbol, descending byte order, tail pairs) matches
+/// [`decode_flat_lane::<4, 8>`] byte for byte; the head and the sub-16-byte
+/// tail stay scalar.
+///
+/// # Safety
+///
+/// AVX2 must be available. `syms.len()` must be 16 and `stream.len()` must be
+/// the lane geometry `(out.len() * 4 >> 3) + 1`.
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_flat_lane4_avx2(stream: &[u8], out: &mut [u8], syms: &[u8]) {
+    use core::arch::x86_64::*;
+
+    let lane_len = out.len();
+    debug_assert_eq!(syms.len(), 16);
+    debug_assert_eq!(stream.len(), ((lane_len * 4) >> 3) + 1);
+    let head = lane_len & 1;
+    let mut ip = (lane_len - head) / 2;
+    let mut o = head;
+    let stream_ptr = stream.as_ptr();
+    let syms_ptr = syms.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    if head != 0 {
+        // SAFETY: an odd lane leaves its head code in the low nibble of byte
+        // `ip`, below the stop bit; `byte & 0x0f < 16 == syms.len()`.
+        unsafe {
+            let byte = *stream_ptr.add(ip);
+            *out_ptr = *syms_ptr.add((byte & 0x0f) as usize);
+        }
+    }
+    // SAFETY: `syms.len() == 16`, so the 16-byte table load stays inside it.
+    let table = unsafe { _mm_loadu_si128(syms_ptr.cast()) };
+    let table256 = _mm256_broadcastsi128_si256(table);
+    let rev16 = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    let rev32 = _mm256_broadcastsi128_si256(rev16);
+    let mask0f = _mm_set1_epi8(0x0f);
+    let mask0f256 = _mm256_set1_epi8(0x0f);
+    while ip >= 32 {
+        // SAFETY: `ip` never exceeds the lane's data bytes, so the 32-byte
+        // load at `ip - 32` stays inside `stream`. Each input byte carries
+        // two output symbols, so a 64-symbol store stays inside `out`: `o`
+        // starts at `head` and advances by 64 while `ip` drops by 32 pairs.
+        unsafe {
+            let v = _mm256_loadu_si256(stream_ptr.add(ip - 32).cast());
+            let vr = _mm256_shuffle_epi8(v, rev32);
+            let lo = _mm256_and_si256(vr, mask0f256);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(vr, 4), mask0f256);
+            let sym_lo = _mm256_shuffle_epi8(table256, lo);
+            let sym_hi = _mm256_shuffle_epi8(table256, hi);
+            let even = _mm256_unpacklo_epi8(sym_hi, sym_lo);
+            let odd = _mm256_unpackhi_epi8(sym_hi, sym_lo);
+            // The lower addressed input bytes sit in the upper 128-bit lane
+            // after the per-lane reversal, so the later outputs come from it.
+            let first = _mm256_permute2x128_si256(even, odd, 0x31);
+            let second = _mm256_permute2x128_si256(even, odd, 0x20);
+            _mm256_storeu_si256(out_ptr.add(o).cast(), first);
+            _mm256_storeu_si256(out_ptr.add(o + 32).cast(), second);
+        }
+        ip -= 32;
+        o += 64;
+    }
+    while ip >= 16 {
+        // SAFETY: same geometry as the 32-byte loop with 16 input bytes and
+        // 32 output symbols.
+        unsafe {
+            let v = _mm_loadu_si128(stream_ptr.add(ip - 16).cast());
+            let vr = _mm_shuffle_epi8(v, rev16);
+            let lo = _mm_and_si128(vr, mask0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(vr, 4), mask0f);
+            let sym_lo = _mm_shuffle_epi8(table, lo);
+            let sym_hi = _mm_shuffle_epi8(table, hi);
+            _mm_storeu_si128(out_ptr.add(o).cast(), _mm_unpacklo_epi8(sym_hi, sym_lo));
+            _mm_storeu_si128(
+                out_ptr.add(o + 16).cast(),
+                _mm_unpackhi_epi8(sym_hi, sym_lo),
+            );
+        }
+        ip -= 16;
+        o += 32;
+    }
+    while ip > 0 {
+        // SAFETY: `ip > 0` keeps the byte load inside the data bytes, the
+        // nibble values stay below `syms.len() == 16`, and one input byte
+        // writes its two output symbols before `o` reaches `lane_len`.
+        unsafe {
+            let byte = *stream_ptr.add(ip - 1);
+            *out_ptr.add(o) = *syms_ptr.add((byte >> 4) as usize);
+            *out_ptr.add(o + 1) = *syms_ptr.add((byte & 0x0f) as usize);
+        }
+        ip -= 1;
+        o += 2;
+    }
+    debug_assert_eq!(o, lane_len);
+}
+
 /// Fast path for either 4-stream interleaved decode when the Huffman code is
 /// uniform (`2L <= 11`). Returns `None` unless all four lanes carry the exact
 /// valid-frame geometry: `lane_len == (n * L) / 8 + 1` with the stop bit
@@ -518,6 +616,8 @@ fn try_decompress_4streams_flat(
     }
     let syms = table.flat_syms();
     let pairs = table.flat_pairs();
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    let simd4 = l == 4 && super::simd_tier::avx2();
     let mut seg_start = 0usize;
     for (s, &(b0, b1)) in stream_bounds.iter().enumerate() {
         let dst = &mut out[seg_start..seg_end[s]];
@@ -526,6 +626,15 @@ fn try_decompress_4streams_flat(
             1 => decode_flat_lane::<1, 32>(lane, dst, syms, pairs),
             2 => decode_flat_lane::<2, 16>(lane, dst, syms, pairs),
             3 => decode_flat_lane::<3, 8>(lane, dst, syms, pairs),
+            #[cfg(all(target_arch = "x86_64", feature = "std"))]
+            4 if simd4 && dst.len() >= 32 => {
+                // SAFETY: `avx2()` checked the runtime feature, the geometry
+                // gate above pinned `lane.len()` to `(n * 4 >> 3) + 1`, and
+                // `flat_syms` holds `1 << flat_len == 16` entries for a
+                // length-4 uniform table. Shorter lanes have no full 16-byte
+                // chunk and keep the scalar pair loop.
+                unsafe { decode_flat_lane4_avx2(lane, dst, syms) };
+            },
             4 => decode_flat_lane::<4, 8>(lane, dst, syms, pairs),
             _ => decode_flat_lane::<5, 4>(lane, dst, syms, pairs),
         }
@@ -1633,17 +1742,18 @@ mod tests {
         bytes
     }
 
-    /// Build a 4-stream uniform-code section whose lanes hold `lane_symbols`
-    /// symbols each, and decode it through `decode_literals`.
-    fn decode_uniform(l: u32, lane_symbols: usize) {
+    /// Build a 4-stream uniform-code section whose lanes hold
+    /// `lane_symbols[s]` symbols, returning the section body and the
+    /// expected literal bytes.
+    fn uniform_payload(l: u32, lane_symbols: [usize; 4]) -> (Vec<u8>, Vec<u8>) {
         let (table, present) = uniform_table(l);
         let present_count = present.len();
         let mut source = table;
         let mut lanes = Vec::new();
         let mut expected = Vec::new();
-        for s in 0..4usize {
+        for (s, &lane_len) in lane_symbols.iter().enumerate() {
             let mut codes = Vec::new();
-            for i in 0..lane_symbols {
+            for i in 0..lane_len {
                 let code = (i * (s + 1) + s) % present_count;
                 codes.push(code as u8);
                 expected.push(present[code]);
@@ -1656,6 +1766,13 @@ mod tests {
         for lane in &lanes {
             source.extend_from_slice(lane);
         }
+        (source, expected)
+    }
+
+    /// Build a 4-stream uniform-code section whose lanes hold `lane_symbols`
+    /// symbols each, and decode it through `decode_literals`.
+    fn decode_uniform(l: u32, lane_symbols: usize) {
+        let (source, expected) = uniform_payload(l, [lane_symbols; 4]);
         let section = LiteralsSection {
             regenerated_size: expected.len() as u32,
             compressed_size: Some(source.len() as u32),
@@ -1668,6 +1785,26 @@ mod tests {
         assert_eq!(out, expected, "l={l} lane_symbols={lane_symbols}");
     }
 
+    /// Wrap a four-stream literals payload in a one-block frame with no
+    /// sequences, so the zero-sequence direct path runs.
+    fn frame_with_literals_payload(payload: &[u8], regenerated: usize) -> Vec<u8> {
+        let compressed = payload.len();
+        assert!(regenerated < 1 << 10 && compressed < 1 << 10);
+        let mut body = Vec::new();
+        body.push(0x06 | (((regenerated & 0x0f) as u8) << 4));
+        body.push(((regenerated >> 4) & 0x3f) as u8 | (((compressed & 3) as u8) << 6));
+        body.push((compressed >> 2) as u8);
+        body.extend_from_slice(payload);
+        body.push(0x00); // nbSeq = 0
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&0xfd2f_b528u32.to_le_bytes());
+        frame.extend_from_slice(&[0x00, 0x00]); // no FCS, 1 KiB window
+        let hdr = (body.len() as u32) << 3 | (2 << 1) | 1; // last, Compressed
+        frame.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        frame.extend_from_slice(&body);
+        frame
+    }
+
     #[test]
     fn flat_uniform_code_decodes_every_stream_length() {
         for l in 1..=5u32 {
@@ -1675,6 +1812,228 @@ mod tests {
             decode_uniform(l, 72);
             // Non-aligned lane data bits: head symbols plus a sub-64-bit tail.
             decode_uniform(l, 75);
+        }
+    }
+
+    #[test]
+    fn flat_uniform_code_decodes_lane_length_range() {
+        for l in 1..=5u32 {
+            for lane_symbols in [
+                16usize, 17, 30, 31, 32, 33, 34, 46, 47, 48, 49, 50, 62, 63, 64, 65, 66, 67, 95,
+                96, 97, 127, 128, 129, 160, 161, 191, 192, 193, 255, 256, 257,
+            ] {
+                decode_uniform(l, lane_symbols);
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_small_frame_decodes_uniform_literals() {
+        // Skewed's alphabet is 16 uniform 4-bit codes. The four equal-width
+        // segments span odd lengths (head symbol and sub-16-byte tail) and
+        // both vector chunk boundaries.
+        let (payload, expected) = uniform_payload(4, [113, 113, 113, 112]);
+        let frame = frame_with_literals_payload(&payload, expected.len());
+        let mut out = alloc::vec![0u8; expected.len()];
+        let written = crate::decoding::FrameDecoder::new()
+            .decode_all(&frame, &mut out)
+            .unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn skewed_small_frame_mixes_short_and_vector_lanes() {
+        // Segment sizes are ceil(total / 4): the first three lanes clear the
+        // vector threshold and the last stays below it.
+        let (payload, expected) = uniform_payload(4, [32, 32, 32, 30]);
+        let frame = frame_with_literals_payload(&payload, expected.len());
+        let mut out = alloc::vec![0u8; expected.len()];
+        let written = crate::decoding::FrameDecoder::new()
+            .decode_all(&frame, &mut out)
+            .unwrap();
+        assert_eq!(written, expected.len());
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn small_skewed_uniform_frame_roundtrip() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut raw = Vec::with_capacity(4096);
+        while raw.len() < 4096 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw.push((state & 0x0f) as u8);
+            raw.push(((state >> 8) & 0x0f) as u8);
+            raw.push(((state >> 16) & 0x0f) as u8);
+            raw.push(((state >> 24) & 0x0f) as u8);
+        }
+        raw.truncate(4096);
+        let frame = crate::bulk::compress(&raw, crate::Level::Balanced);
+        let mut out = alloc::vec![0u8; raw.len()];
+        let written = crate::decoding::FrameDecoder::new()
+            .decode_all(&frame, &mut out)
+            .unwrap();
+        assert_eq!(written, raw.len());
+        assert_eq!(out, raw);
+        assert_eq!(crate::bulk::decompress(&frame, raw.len()).unwrap(), raw);
+    }
+
+    /// Two-symbol lookup table for a length-4 uniform code, mirroring
+    /// `build_flat_tables`.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn flat4_pairs(syms: &[u8]) -> Vec<u16> {
+        let mut pairs = alloc::vec![0u16; 256];
+        for (idx, dst) in pairs.iter_mut().enumerate() {
+            *dst = u16::from_le_bytes([syms[idx >> 4], syms[idx & 15]]);
+        }
+        pairs
+    }
+
+    /// Deterministic length-4 lane bytes for `symbols` symbols with the stop
+    /// bit set at `symbols * 4`.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn flat4_lane_bytes(symbols: usize) -> Vec<u8> {
+        let total_bits = symbols * 4;
+        let mut bytes = Vec::with_capacity((total_bits >> 3) + 1);
+        for i in 0..=(total_bits >> 3) {
+            let low = (i.wrapping_mul(73).wrapping_add(41) & 0x0f) as u8;
+            let high = ((i.wrapping_mul(37) & 0x0f) as u8) << 4;
+            bytes.push(low | high);
+        }
+        bytes[total_bits >> 3] |= 1 << (total_bits & 7);
+        bytes
+    }
+
+    /// Random length-4 lane bytes with the stop marker directly above the
+    /// `symbols * 4` data bits, including an odd lane's head nibble.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn flat4_random_lane(symbols: usize, next: &mut impl FnMut() -> u8) -> Vec<u8> {
+        let total_bits = symbols * 4;
+        let mut bytes = Vec::with_capacity((total_bits >> 3) + 1);
+        for _ in 0..=(total_bits >> 3) {
+            bytes.push(next());
+        }
+        let stop = total_bits >> 3;
+        let shift = total_bits & 7;
+        bytes[stop] &= ((1u16 << shift) - 1) as u8;
+        bytes[stop] |= 1 << shift;
+        bytes
+    }
+
+    /// Expected length-4 lane output: optional head symbol, then pairs in
+    /// descending input byte order with the high nibble first.
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    fn flat4_expected(lane: &[u8], symbols: usize, syms: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(symbols);
+        if symbols & 1 != 0 {
+            out.push(syms[(lane[(symbols - 1) / 2] & 0x0f) as usize]);
+        }
+        for i in (0..symbols / 2).rev() {
+            let byte = lane[i];
+            out.push(syms[(byte >> 4) as usize]);
+            out.push(syms[(byte & 0x0f) as usize]);
+        }
+        out
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[test]
+    fn flat_lane4_avx2_matches_scalar() {
+        use super::{decode_flat_lane, decode_flat_lane4_avx2};
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let syms: Vec<u8> = (0..16u8).map(|i| 0x80 | ((i * 7 + 3) & 0x0f)).collect();
+        let pairs = flat4_pairs(&syms);
+        let mut lengths: Vec<usize> = (1..=140).collect();
+        lengths.extend([
+            159, 160, 161, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047,
+            2048, 2049,
+        ]);
+        let alignments = [0usize, 1, 3, 7, 8, 15, 16, 17, 31, 32];
+        for &n in &lengths {
+            let lane_bytes = ((n * 4) >> 3) + 1;
+            let lane = flat4_lane_bytes(n);
+            assert_eq!(lane.len(), lane_bytes);
+            for &align in &alignments {
+                let mut stream_buf = alloc::vec![0xa5u8; lane_bytes + align];
+                stream_buf[align..].copy_from_slice(&lane);
+                let stream = &stream_buf[align..align + lane_bytes];
+                let mut scalar_buf = alloc::vec![0xccu8; n + align + 1];
+                let mut simd_buf = alloc::vec![0xccu8; n + align + 1];
+                let scalar = &mut scalar_buf[align..align + n];
+                let simd = &mut simd_buf[align..align + n];
+                decode_flat_lane::<4, 8>(stream, scalar, &syms, &pairs);
+                // SAFETY: AVX2 was detected above, `syms` has 16 entries and
+                // `stream` carries the length-4 lane geometry.
+                unsafe { decode_flat_lane4_avx2(stream, simd, &syms) };
+                assert_eq!(simd, scalar, "n={n} align={align}");
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    #[test]
+    fn flat_lane4_avx2_random_tables_match_scalar() {
+        use super::{decode_flat_lane, decode_flat_lane4_avx2};
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let lengths = [
+            1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 30, 31, 32, 33, 34, 46, 47, 48, 49, 50, 62, 63,
+            64, 65, 66, 78, 80, 81, 94, 95, 96, 97, 98, 126, 127, 128, 129, 130, 142, 143, 144,
+            145, 160, 161, 191, 192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025, 2047,
+            2048, 2049,
+        ];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        };
+        let mut tables: Vec<Vec<u8>> = (0..16u8)
+            .map(|shift| (0..16u8).map(|code| (code + shift) & 0x0f).collect())
+            .collect();
+        tables.push((0..16u8).rev().collect());
+        tables.push((0..16u8).map(|i| 0x80 | ((i * 7 + 3) & 0x0f)).collect());
+        tables.push(alloc::vec![0u8; 16]);
+        tables.push((0..16u8).map(|i| i.wrapping_mul(17)).collect());
+        for _ in 0..16 {
+            let mut table: Vec<u8> = (0..16u8).collect();
+            for i in (1..16).rev() {
+                table.swap(i, (next() as usize) % (i + 1));
+            }
+            tables.push(table);
+        }
+        for (ti, syms) in tables.iter().enumerate() {
+            let pairs = flat4_pairs(syms);
+            for &n in &lengths {
+                let lane_bytes = ((n * 4) >> 3) + 1;
+                let lane = flat4_random_lane(n, &mut next);
+                assert_eq!(lane.len(), lane_bytes);
+                let expected = flat4_expected(&lane, n, syms);
+                for align in 0..=32usize {
+                    let mut stream_buf = alloc::vec![0xa5u8; lane_bytes + align];
+                    stream_buf[align..].copy_from_slice(&lane);
+                    let stream = &stream_buf[align..align + lane_bytes];
+                    let out_align = (align * 7 + ti) % 33;
+                    let mut scalar_buf = alloc::vec![0xccu8; n + out_align + 32];
+                    let mut simd_buf = alloc::vec![0xccu8; n + out_align + 32];
+                    let scalar = &mut scalar_buf[out_align..out_align + n];
+                    let simd = &mut simd_buf[out_align..out_align + n];
+                    decode_flat_lane::<4, 8>(stream, scalar, syms, &pairs);
+                    // SAFETY: AVX2 was detected above, `syms` has 16 entries
+                    // and `stream` carries the length-4 lane geometry.
+                    unsafe { decode_flat_lane4_avx2(stream, simd, syms) };
+                    assert_eq!(scalar, expected.as_slice(), "n={n} align={align} ti={ti}");
+                    assert_eq!(simd, expected.as_slice(), "n={n} align={align} ti={ti}");
+                    assert!(simd_buf[..out_align].iter().all(|&b| b == 0xcc));
+                    assert!(simd_buf[out_align + n..].iter().all(|&b| b == 0xcc));
+                }
+            }
         }
     }
 

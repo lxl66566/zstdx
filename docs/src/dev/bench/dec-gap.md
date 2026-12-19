@@ -451,3 +451,33 @@ Locked position-balanced `dec-st` A/B, eight alternating pairs at 150 ms and `--
 Perf `l1-icache-load-misses:u` sampling on the base binary over 20 iterations puts 2.67 percent of miss samples on the cache helpers (`contains_or_insert` 1.48, `cache_hash` 1.19). Larger miss sources are `fill_decode_tables` 13.12, the executor 11.73, `xxh64::absorb` 11.02, `decompress_4streams_interleaved` 8.87, `read_weights` 7.96, `__memmove` 7.95, `build_decoding_table` 7.84, `read_probabilities` 5.36 and `build_packed_table` 4.44 percent. At about 12K single-event L1I misses per decode at L2-hit cost the helper share stays under 0.01 percent of cycles. The cache path is 1.85M instructions per decode after the cut, 0.17 percent of the frame, and the 0.8 to 1.1 percent residual has no cache-layout conversion path. Verdict: refused, no code lands.
 
 Gates on the second build stay byte-identical: `tierdiff` over 32 files and 96 cells ALL OK, `mtcheck` on corpus and big ALL OK, `parity --cases 2000 --mt 2,4` 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), corrupt 128 rounds on five frames clean, and debug, release, no-default and paranoid suites pass. Patch, binaries, perf data and logs live at `/root/programs/fork/zstdx-targets/r158-x/` (`r158-x-cache-helper-layout.patch`, `zstdx-bench-{base,cand2,cand3,cand4}`, `base-cells/`, `ab8-cand3/`, `ab8-cand4/`, `ab2-ctrl-cand4/`, `perfstat2-*`, `p4-*`, `perf-l1i-*.data`, `perf-*-dll19.data`, `cg-*.out`). Reopening needs a cache-path form removing at least 1 percent of `dll100.zst19.stream` cycles, which helper layout and lookup site volume cannot reach at these shares.
+
+### The R158 length-4 uniform literal lane kernel
+
+Recorded 2026-12-19 (R158 lane W). R158 lane U left the scalar flat lane at 68.9 percent of skewed.zst1.bulk and 46.7 percent of skewed.zst19.stream cycles. The length-4 uniform code (`flat_len == 4`, sixteen 4-bit symbols, the skewed corpus alphabet) now decodes through `decode_flat_lane4_avx2` on x86_64 with AVX2: a 16-byte lane load reverses its bytes, splits the high and low nibbles, looks up both symbols through `pshufb` against the 16-byte `flat_syms` table and interleaves them into 32 output bytes; a 32-byte loop handles two fragments per pass and the odd-length head symbol and sub-16-byte tail stay scalar. Input byte order is the scalar lane's descending order with the high nibble first, so the vector lane matches `decode_flat_lane::<4, 8>` byte for byte. AVX2 rides the decode BMI2 tier in `decoding/simd_tier.rs`: `avx2()` requires the `ZSTDX_DEC_SIMD_TIER` clamp and the CPU feature, so `scalar` keeps the scalar lane, `bmi2` and detection take AVX2 when present, and an AVX2-less CPU falls back. Lanes under 32 symbols and every other `flat_len` value keep the scalar pair loop; `ZSTDX_DEC_SIMD_TIER=bogus` still warns and falls back to detection.
+
+Perf stat per decode, base against candidate:
+
+| cell | instructions | cycles | branches |
+|---|---:|---:|---:|
+| skewed.zst1 bulk | 105.54M to 32.67M (-69.0%) | 29.62M to 19.39M (-34.5%) | 2.73M to 1.16M (-57.5%) |
+| skewed.zst1 stream | 118.91M to 38.76M (-67.4%) | 33.81M to 16.63M (-50.8%) | 3.27M to 1.54M (-52.9%) |
+| skewed.zst19 bulk | 121.58M to 49.06M (-59.6%) | 33.30M to 24.81M (-25.5%) | 5.33M to 3.75M (-29.6%) |
+| skewed.zst19 stream | 131.94M to 55.80M (-57.7%) | 38.51M to 23.56M (-38.8%) | 6.05M to 4.40M (-27.4%) |
+
+Locked position-balanced `dec-st` A/B against base `675a4a90` (eight alternating pairs, 300 ms, `--parallel 1`, medians MiB/s):
+
+| cell | base | landed | delta | paired ratio |
+|---|---:|---:|---:|---:|
+| skewed.zst1.bulk | 5965.5 | 8580.5 | +43.84% | 1.4388 |
+| skewed.zst1.stream | 5632.5 | 11452.0 | +103.32% | 2.0305 |
+| skewed.zst19.bulk | 4976.0 | 6418.5 | +28.99% | 1.2880 |
+| skewed.zst19.stream | 4673.0 | 7693.5 | +64.64% | 1.6463 |
+| skewed.zst3.bulk | 2071.0 | 2264.0 | +9.32% | 1.0932 |
+| skewed.zst3.stream | 2037.5 | 2351.5 | +15.41% | 1.1524 |
+| skewed.zst9.bulk | 1034.5 | 1047.5 | +1.26% | 1.0111 |
+| skewed.zst9.stream | 1019.5 | 1026.0 | +0.64% | 1.0064 |
+
+Control sessions (eight alternating pairs each, 120 ms): json, text, random and zeros 20 cells inside -0.87 to +0.81 percent; jsonreal, textreal and dll100 zst1/3/9/19 20 cells inside -1.39 to +1.51 percent, with a repeat real session inside -0.95 to +0.91 (the first-session jsonreal.zst9.bulk -1.39 read carries a 3132-3487 MiB/s base spread, and textreal.zst3.bulk +1.51 reverses to -0.18 in the repeat). Unit tests compare `decode_flat_lane4_avx2` against `decode_flat_lane::<4, 8>` over lengths 1 to 2049 and ten stream and output alignments, decode `flat_len` 1 through 5 at eighteen lane lengths, and run a small skewed-geometry frame through `FrameDecoder::decode_all`.
+
+Gates green on the final tree: tierdiff 32 files/96 cells ALL OK, mtcheck corpus and big ALL OK, parity 2000 cases MT 2,4 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), corrupt 128 rounds on skewed zst1/3/19 and jsonreal.zst3 no panic, default nextest 758 passed (1 skipped), doctests 25 passed, release nextest 753 passed (1 skipped), paranoid nextest 758 passed (1 skipped), no-default nextest 390 passed. Binaries and logs at `/root/programs/fork/zstdx-targets/r158-w/` (`zstdx-bench-{base,cand}`, `ab-skew-final2/`, `ab-ctrl-core/`, `ab-ctrl-real/`, `ab-ctrl-real2/`, `perfstat.log`, `final-*.log`, `clippy.log`).
