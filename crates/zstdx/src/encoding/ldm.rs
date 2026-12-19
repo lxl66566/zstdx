@@ -21,6 +21,8 @@
 //!   the consumer recomputes length live against its own anchor — the same bytes under a tighter
 //!   bound.
 
+#[cfg(feature = "std")]
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::cell::Cell;
@@ -777,6 +779,315 @@ pub(super) struct LdmState {
     stale: bool,
 }
 
+/// Frame-level cache of position-pure LDM splits for the stock per-job
+/// strip prefill. A split's gear trigger and its 64-byte fingerprint depend
+/// only on the window below it, so every job whose window covers those
+/// bytes scans the same splits; overlapping windows of one frame would
+/// re-scan and re-fingerprint them per job. Each cached chunk holds one
+/// 64 KiB slice of absolute frame split positions with the fingerprint
+/// computed while the scan bytes are hot, packed as
+/// `offset:16 | fp_low:16 | checksum:32`. A job still runs its own restart,
+/// deferred clear and ascending inserts over its own window, so its table,
+/// `rolling`, `fed` and `arm` match the uncached fill exactly.
+#[cfg(feature = "std")]
+pub(crate) struct LdmSplitCache {
+    chunks: Box<[SplitChunk]>,
+    ready: (std::sync::Mutex<()>, std::sync::Condvar),
+}
+
+#[cfg(feature = "std")]
+const SPLIT_EMPTY: u8 = 0;
+#[cfg(feature = "std")]
+const SPLIT_BUILDING: u8 = 1;
+#[cfg(feature = "std")]
+const SPLIT_READY: u8 = 2;
+
+/// One cached chunk's publication cell: `splits` is written only by the
+/// thread that wins the `SPLIT_EMPTY -> SPLIT_BUILDING` claim and only
+/// before the `SPLIT_READY` Release store; readers load `SPLIT_READY`
+/// with Acquire before touching it, and it is immutable afterwards.
+#[cfg(feature = "std")]
+struct SplitChunk {
+    state: core::sync::atomic::AtomicU8,
+    splits: core::cell::UnsafeCell<Option<Box<[u64]>>>,
+}
+
+// SAFETY: the publication protocol above is the only mutation; an aborted
+// claim resets the state to `SPLIT_EMPTY` without publishing.
+#[cfg(feature = "std")]
+unsafe impl Sync for LdmSplitCache {}
+
+#[cfg(feature = "std")]
+impl LdmSplitCache {
+    /// Absolute frame bytes covered by one cached split chunk. The 64 KiB
+    /// width keeps a split's in-chunk offset in 16 bits, so the packed
+    /// entry holds the fingerprint and checksum in one `u64`.
+    pub(crate) const CHUNK: usize = 1 << 16;
+    /// Frame extent cached before longer frames fall back to the stock
+    /// scan past the cap (512 MiB of frame, about 52 MiB of packed splits
+    /// at the gear split rate).
+    const MAX_CHUNKS: usize = 512 * 1024 * 1024 / Self::CHUNK;
+
+    /// Chunks allocated for a frame whose length hint names an extent; a
+    /// frame that streams past its hint fills past the cap by stock scan.
+    pub(crate) fn new(frame_len_hint: Option<u64>) -> Self {
+        let cap = frame_len_hint
+            .map_or(Self::MAX_CHUNKS, |len| {
+                usize::try_from(len.div_ceil(Self::CHUNK as u64))
+                    .unwrap_or(Self::MAX_CHUNKS)
+                    .min(Self::MAX_CHUNKS)
+            })
+            .max(1);
+        Self::with_chunks(cap)
+    }
+
+    fn with_chunks(cap: usize) -> Self {
+        let chunks = (0..cap)
+            .map(|_| SplitChunk {
+                state: core::sync::atomic::AtomicU8::new(SPLIT_EMPTY),
+                splits: core::cell::UnsafeCell::new(None),
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            chunks,
+            ready: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+        }
+    }
+
+    #[inline]
+    fn state(&self, index: usize) -> u8 {
+        self.chunks[index].state.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn try_claim(&self, index: usize) -> bool {
+        self.chunks[index]
+            .state
+            .compare_exchange(
+                SPLIT_EMPTY,
+                SPLIT_BUILDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn publish(&self, index: usize, splits: Box<[u64]>) {
+        // SAFETY: the caller won the Empty -> Building claim, so no reader
+        // observes the box until the Release store below.
+        unsafe { *self.chunks[index].splits.get() = Some(splits) };
+        self.chunks[index]
+            .state
+            .store(SPLIT_READY, Ordering::Release);
+        let _guard = self.ready.0.lock().unwrap();
+        self.ready.1.notify_all();
+    }
+
+    fn abort_claim(&self, index: usize) {
+        self.chunks[index]
+            .state
+            .store(SPLIT_EMPTY, Ordering::Release);
+        let _guard = self.ready.0.lock().unwrap();
+        self.ready.1.notify_all();
+    }
+
+    fn wait_ready(&self, index: usize) {
+        loop {
+            if self.state(index) != SPLIT_BUILDING {
+                return;
+            }
+            let mut guard = self.ready.0.lock().unwrap();
+            if self.state(index) != SPLIT_BUILDING {
+                return;
+            }
+            guard = self.ready.1.wait(guard).unwrap();
+            drop(guard);
+        }
+    }
+
+    #[inline]
+    fn splits(&self, index: usize) -> &[u64] {
+        debug_assert_eq!(self.state(index), SPLIT_READY);
+        // SAFETY: the Ready load (Acquire) pairs with the publisher's
+        // Release store; the box is never written again.
+        unsafe { (*self.chunks[index].splits.get()).as_deref().unwrap_or(&[]) }
+    }
+}
+
+/// A chunk build claim, reset to empty if the build unwinds before
+/// publishing (a stuck `SPLIT_BUILDING` would park every waiter).
+#[cfg(feature = "std")]
+struct SplitClaim<'a> {
+    cache: &'a LdmSplitCache,
+    index: usize,
+    cstart: u64,
+    committed: bool,
+}
+
+#[cfg(feature = "std")]
+impl Drop for SplitClaim<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.cache.abort_claim(self.index);
+        }
+    }
+}
+
+/// Build and publish a batch of claimed chunks; an unwinding build drops
+/// its claim, which resets the chunk to empty and wakes waiters.
+#[cfg(feature = "std")]
+fn build_claims(claims: &mut [SplitClaim<'_>], win: &[u8], abs_base: u64, stop_mask: u64) {
+    for claim in claims {
+        if !claim.committed {
+            let splits = build_split_chunk(win, abs_base, claim.cstart, stop_mask);
+            claim.cache.publish(claim.index, splits);
+            claim.committed = true;
+        }
+    }
+}
+
+/// Pack a split's in-chunk offset and fingerprint into one cache entry.
+/// `fp`'s low 16 bits cover every LDM bucket mask (`hash_log <= 20` gives
+/// at most 16 bucket bits); `hash_splits`' checksum is the high 32.
+#[cfg(feature = "std")]
+#[inline(always)]
+fn pack_split(offset: u16, fp: u64) -> u64 {
+    u64::from(offset) | ((fp & 0xffff) << 16) | ((fp >> 32) << 32)
+}
+
+/// Fingerprint dispatch over one split window.
+#[cfg(feature = "std")]
+#[inline]
+fn split_fp_any(win: &[u8], idx: usize) -> u64 {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    if avx512_fp_ok() {
+        // SAFETY: the caller bounds `idx + 64 <= win.len()`.
+        return unsafe { split_fp_avx512(win, idx) };
+    }
+    LdmState::split_fp(win, idx)
+}
+
+/// Test the fill's reachable `u64` header: the cached format packs the
+/// fingerprint's bucket bits into 16 bits.
+#[cfg(feature = "std")]
+const SPLIT_CACHE_MAX_MASK: usize = 0xffff;
+
+/// Scan the splits of absolute frame range `[split_lo, split_hi)` from a
+/// window view whose byte 0 sits at absolute frame offset `abs_base`,
+/// emitting each split's view position and fingerprint. Starts with a
+/// neutral rolling state: the first 64 fed bytes shift that state out
+/// before the first split can trigger, so every emitted split equals the
+/// stock strip scan's position-pure trigger.
+#[cfg(feature = "std")]
+fn scan_split_range(
+    win: &[u8],
+    abs_base: u64,
+    split_lo: u64,
+    split_hi: u64,
+    stop_mask: u64,
+    mut emit: impl FnMut(u64, u64),
+) {
+    if split_hi <= split_lo {
+        return;
+    }
+    let base = split_lo - abs_base;
+    let end = base + (split_hi - split_lo) + (MIN_MATCH_LENGTH as u64 - 1);
+    debug_assert!(end as usize <= win.len());
+    let mut rolling = 0u64;
+    let mut batch = [0u64; BATCH_SIZE];
+    let mut pos = base;
+    while pos < end {
+        let (n, count) = gear_scan(win, 0, pos, end, base, stop_mask, &mut rolling, &mut batch);
+        for &split in &batch[..count] {
+            emit(split, split_fp_any(win, split as usize));
+        }
+        pos += n as u64;
+    }
+}
+
+/// Build one cached chunk's packed splits for the absolute split range
+/// `[chunk_abs, chunk_abs + CHUNK)` from the builder's view, fingerprinting
+/// each split while the scan bytes are hot. The caller guarantees the view
+/// holds bytes through `chunk_abs + CHUNK + MIN_MATCH_LENGTH - 1`.
+#[cfg(feature = "std")]
+fn build_split_chunk(win: &[u8], abs_base: u64, chunk_abs: u64, stop_mask: u64) -> Box<[u64]> {
+    let base = chunk_abs - abs_base;
+    let end = base + LdmSplitCache::CHUNK as u64 + (MIN_MATCH_LENGTH as u64 - 1);
+    debug_assert!(end as usize <= win.len());
+    let mut out: Vec<u64> = Vec::with_capacity(LdmSplitCache::CHUNK / 64 + 256);
+    let mut rolling = 0u64;
+    let mut batch = [0u64; BATCH_SIZE];
+    let mut pos = base;
+    while pos < end {
+        let (n, count) = gear_scan(win, 0, pos, end, base, stop_mask, &mut rolling, &mut batch);
+        for &split in &batch[..count] {
+            let fp = split_fp_any(win, split as usize);
+            out.push(pack_split((split - base) as u16, fp));
+        }
+        pos += n as u64;
+    }
+    out.into_boxed_slice()
+}
+
+/// The cached fill's insert loop: every split's bucket and cursor are
+/// prefetched as it enters a 32-entry ring and inserted when it leaves,
+/// keeping the prefetch-to-use distance at 32 inserts instead of a burst
+/// of 64 prefetches that overflows the fill buffers. Insert order stays
+/// ascending, so the round-robin table state matches the stock fill's.
+#[cfg(feature = "std")]
+struct SplitInserts<'a> {
+    ldm: &'a mut LdmState,
+    splits: [u64; LOOKAHEAD],
+    pairs: [(u32, u32); LOOKAHEAD],
+    head: usize,
+    len: usize,
+}
+
+#[cfg(feature = "std")]
+const LOOKAHEAD: usize = 32;
+
+#[cfg(feature = "std")]
+impl SplitInserts<'_> {
+    #[inline(always)]
+    fn push(&mut self, split: u64, hash: u32, checksum: u32) {
+        prefetch_bucket(self.ldm.table.as_ptr(), hash as usize);
+        prefetch_offset(self.ldm.bucket_offsets.as_ptr(), hash as usize);
+        if self.len == LOOKAHEAD {
+            let head = self.head;
+            let (old_hash, old_cks) = self.pairs[head];
+            // SAFETY: `old_hash` was masked with `self.ldm.hash_mask`.
+            unsafe {
+                self.ldm
+                    .insert_masked(old_hash as usize, self.splits[head], old_cks)
+            };
+            self.splits[head] = split;
+            self.pairs[head] = (hash, checksum);
+            self.head = (head + 1) & (LOOKAHEAD - 1);
+        } else {
+            let slot = (self.head + self.len) & (LOOKAHEAD - 1);
+            self.splits[slot] = split;
+            self.pairs[slot] = (hash, checksum);
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn flush(&mut self) {
+        while self.len != 0 {
+            let head = self.head;
+            let (hash, checksum) = self.pairs[head];
+            // SAFETY: `hash` was masked with `self.ldm.hash_mask`.
+            unsafe {
+                self.ldm
+                    .insert_masked(hash as usize, self.splits[head], checksum)
+            };
+            self.head = (head + 1) & (LOOKAHEAD - 1);
+            self.len -= 1;
+        }
+    }
+}
+
 /// Copy one LDM bucket table into an adopter through the non-temporal
 /// store kernel: the table streams to the worker's own DRAM copy, so the
 /// destination's read-for-ownership half is dead traffic beside the read
@@ -1246,6 +1557,163 @@ impl LdmState {
             return;
         }
         self.fill_serial(win, win_base, base, end);
+    }
+
+    /// Cached strip fill: [`Self::fill`]'s job geometry (`base == 0`, a
+    /// window view starting at absolute frame offset `abs_base`) with the
+    /// position-pure split scan shared through `cache` (see
+    /// [`LdmSplitCache`]). Chunks whose trailing window this view does not
+    /// hold, or that lie past the cache's extent, run the stock scan over
+    /// their clipped split range; every split is inserted in ascending
+    /// position order with this state's own restart clear, so the table,
+    /// `rolling`, `fed` and `arm` equal the stock fill's.
+    #[cfg(feature = "std")]
+    pub(super) fn fill_cached(
+        &mut self,
+        win: &[u8],
+        base: u64,
+        end: u64,
+        cache: &LdmSplitCache,
+        abs_base: u64,
+    ) {
+        debug_assert_eq!(base, 0);
+        debug_assert_eq!(end as usize, win.len());
+        debug_assert!(win.len() >= MIN_MATCH_LENGTH);
+        if self.hash_mask > SPLIT_CACHE_MAX_MASK {
+            // A bucket mask wider than the packed fingerprint field: stock
+            // fill.
+            return self.fill(win, 0, base, end);
+        }
+        // Count this fill against the concurrent-fill budget so its build
+        // lanes divide the free cores with every other running fill.
+        let _inflight = FillInFlight::new();
+        let inflight = FILLS_IN_FLIGHT.load(Ordering::Relaxed).max(1);
+        let lanes = (machine_cores() / inflight).clamp(1, 4);
+        self.ensure_fresh();
+        let stop_mask = self.stop_mask;
+        let hash_mask = self.hash_mask;
+        let last_split = end - MIN_MATCH_LENGTH as u64;
+        let split_hi = abs_base + last_split + 1;
+        let view_end_abs = abs_base + end;
+        let chunk = LdmSplitCache::CHUNK as u64;
+        let first_chunk = abs_base / chunk;
+        let last_chunk = split_hi.div_ceil(chunk).saturating_sub(1);
+        let chunk_count = cache.chunks.len() as u64;
+        let buildable = |cstart: u64| {
+            cstart >= abs_base && cstart + chunk + (MIN_MATCH_LENGTH as u64 - 1) <= view_end_abs
+        };
+        // Pass 1: claim and build every needed chunk this view can build.
+        // Claims come in small batches so concurrent jobs interleave over
+        // the frame instead of one job taking its whole window, and each
+        // batch builds across the free-core lane budget before pass 2.
+        let batch_target = (lanes * 48).max(16);
+        let mut ci = first_chunk;
+        while ci <= last_chunk {
+            let mut claims: Vec<SplitClaim<'_>> = Vec::with_capacity(batch_target);
+            while ci <= last_chunk && claims.len() < batch_target {
+                if ci < chunk_count {
+                    let idx = ci as usize;
+                    let cstart = ci * chunk;
+                    if buildable(cstart) && cache.state(idx) == SPLIT_EMPTY && cache.try_claim(idx)
+                    {
+                        claims.push(SplitClaim {
+                            cache,
+                            index: idx,
+                            cstart,
+                            committed: false,
+                        });
+                    }
+                }
+                ci += 1;
+            }
+            if claims.is_empty() {
+                continue;
+            }
+            if lanes > 1 && claims.len() >= lanes * 4 {
+                let per = claims.len().div_ceil(lanes);
+                std::thread::scope(|scope| {
+                    for (lane, slice) in claims.chunks_mut(per).enumerate() {
+                        if lane == 0 {
+                            build_claims(slice, win, abs_base, stop_mask);
+                        } else {
+                            scope.spawn(move || build_claims(slice, win, abs_base, stop_mask));
+                        }
+                    }
+                });
+            } else {
+                build_claims(&mut claims, win, abs_base, stop_mask);
+            }
+        }
+        // Pass 2: insert this job's window splits in ascending order.
+        {
+            let mut sink = SplitInserts {
+                ldm: self,
+                splits: [0u64; LOOKAHEAD],
+                pairs: [(0u32, 0u32); LOOKAHEAD],
+                head: 0,
+                len: 0,
+            };
+            let mut ci = first_chunk;
+            while ci <= last_chunk {
+                let cstart = ci * chunk;
+                let need_lo = abs_base.max(cstart);
+                let need_hi = split_hi.min(cstart + chunk);
+                let idx = ci as usize;
+                let mut cached = false;
+                if ci < chunk_count {
+                    loop {
+                        match cache.state(idx) {
+                            SPLIT_READY => {
+                                cached = true;
+                                break;
+                            },
+                            SPLIT_BUILDING => cache.wait_ready(idx),
+                            _ => {
+                                if buildable(cstart) && cache.try_claim(idx) {
+                                    let mut claim = SplitClaim {
+                                        cache,
+                                        index: idx,
+                                        cstart,
+                                        committed: false,
+                                    };
+                                    let splits =
+                                        build_split_chunk(win, abs_base, cstart, stop_mask);
+                                    cache.publish(idx, splits);
+                                    claim.committed = true;
+                                    cached = true;
+                                }
+                                break;
+                            },
+                        }
+                    }
+                }
+                if cached {
+                    let splits = cache.splits(idx);
+                    let off_lo = need_lo - cstart;
+                    let off_hi = need_hi - cstart;
+                    let lo = splits.partition_point(|&v| u64::from(v & 0xffff) < off_lo);
+                    let hi = splits.partition_point(|&v| u64::from(v & 0xffff) < off_hi);
+                    for &v in &splits[lo..hi] {
+                        let off = v & 0xffff;
+                        let fp_low = ((v >> 16) & 0xffff) as usize;
+                        let checksum = (v >> 32) as u32;
+                        sink.push(
+                            cstart + off - abs_base,
+                            (fp_low & hash_mask) as u32,
+                            checksum,
+                        );
+                    }
+                } else {
+                    scan_split_range(win, abs_base, need_lo, need_hi, stop_mask, |split, fp| {
+                        sink.push(split, ((fp as usize) & hash_mask) as u32, (fp >> 32) as u32);
+                    });
+                }
+                ci += 1;
+            }
+            sink.flush();
+        }
+        self.rolling = gear_entry(win, 0, end);
+        self.fed = end;
     }
 
     /// The shared prefix walk's fill entry (see `encoder_mt`'s
@@ -2116,6 +2584,8 @@ const WALK_PARALLEL_MIN: u64 = 4 << 20;
 
 #[cfg(test)]
 mod tests {
+    use alloc::format;
+
     use super::*;
 
     /// Deterministic random bytes (xorshift64*).
@@ -2393,6 +2863,63 @@ mod tests {
                 assert_eq!(whole.fed, split.fed);
                 assert_eq!(whole.rolling, split.rolling);
             }
+        }
+    }
+
+    /// The cached strip fill equals the stock serial fill on every window
+    /// shape the stream core hands it: views at aligned and unaligned
+    /// absolute bases, windows whose trailing chunk extends past the strip
+    /// end, chunks already cached by an earlier job, and windows past the
+    /// cache's chunk cap.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cached_fill_matches_stock_fill() {
+        let data = rand_bytes(3 << 20, 0xca11_ab1e);
+        let view = |base: usize, len: usize| &data[base..base + len];
+        let stock = |base: usize, len: usize| {
+            let mut st = LdmState::new(20, 1 << 20);
+            st.restart(0);
+            st.fill(view(base, len), 0, 0, len as u64);
+            st
+        };
+        let cached = |st: &mut LdmState, base: usize, len: usize, cache: &LdmSplitCache| {
+            st.restart(0);
+            st.fill_cached(view(base, len), 0, len as u64, cache, base as u64);
+        };
+        let assert_same = |a: &LdmState, b: &LdmState, ctx: &str| {
+            assert!(a.snapshot().same_as(&b.snapshot()), "table diverged: {ctx}");
+            assert_eq!(a.fed, b.fed, "fed diverged: {ctx}");
+            assert_eq!(a.arm, b.arm, "arm diverged: {ctx}");
+            assert_eq!(a.rolling, b.rolling, "rolling diverged: {ctx}");
+        };
+        let cases = [
+            (0usize, 64usize),
+            (0, 300),
+            (0, 1 << 20),
+            (0, (2 << 20) + 123),
+            (12345, 1 << 20),
+            (LdmSplitCache::CHUNK + 7, (1 << 20) + 1),
+            (1 << 20, (1 << 20) + 4096),
+            ((2 << 20) + 999, (1 << 20) - 999),
+        ];
+        // A shared cache populated in job order, with an aligned and an
+        // unaligned view over the same bytes.
+        let cache = LdmSplitCache::new(None);
+        for &(base, len) in &cases {
+            let mut cand = LdmState::new(20, 1 << 20);
+            cached(&mut cand, base, len, &cache);
+            assert_same(&cand, &stock(base, len), &format!("base {base} len {len}"));
+        }
+        // Cap fallback: a cache too short for the view still matches.
+        let short = LdmSplitCache::with_chunks(2);
+        for &(base, len) in &cases {
+            let mut cand = LdmState::new(20, 1 << 20);
+            cached(&mut cand, base, len, &short);
+            assert_same(
+                &cand,
+                &stock(base, len),
+                &format!("cap base {base} len {len}"),
+            );
         }
     }
 

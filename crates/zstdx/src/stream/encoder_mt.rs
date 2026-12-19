@@ -148,7 +148,7 @@ use crate::{
             CompressState, JobSpf, compress_job_blocks_inner, reset_slice_state_mode,
         },
         frame_header::FrameHeader,
-        ldm::LdmSeq,
+        ldm::{LdmSeq, LdmSplitCache},
         match_generator::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
@@ -784,6 +784,11 @@ enum JobKind {
         /// `FarDead` when the frame's far-class screen rejected the far
         /// class (see `FarClass`), `Job` everywhere else.
         ldm: LdmArming,
+        /// The frame's shared LDM split cache for an armed stock strip
+        /// prefill (see [`LdmSplitCache`]): carried by jobs whose window the
+        /// frame-level cache serves, `None` on every other arm.
+        #[cfg(feature = "std")]
+        ldm_splits: Option<Arc<LdmSplitCache>>,
         /// The job's share of a frame-level prefix-fill schedule (see
         /// [`JobSpfStream`]): the finish tail's snapshot, or the fast
         /// rows' engaged capture cold-fill flag.
@@ -1337,6 +1342,7 @@ fn run_claimed_job(
             last_frame_block,
             overlap,
             ldm,
+            ldm_splits,
             donation,
             spf,
             out,
@@ -1611,7 +1617,10 @@ fn run_claimed_job(
                     // path (chain tables over the reach tail, LDM
                     // cold-filled over the clamped window span).
                     cold @ (JobSpfStream::Windowed | JobSpfStream::None) => {
-                        deferred(run_job_with::<JobOut>(
+                        state
+                            .matcher
+                            .set_ldm_split_cache(ldm_splits.as_ref(), *view_base);
+                        let out = run_job_with::<JobOut>(
                             state,
                             src,
                             *first..frozen.end,
@@ -1636,7 +1645,9 @@ fn run_claimed_job(
                             job.bt_domain,
                             job.opt_fill,
                             0,
-                        ))
+                        );
+                        state.matcher.set_ldm_split_cache(None, 0);
+                        deferred(out)
                     },
                     // The serial feed's job (the opt rows' far class): the
                     // posted span replaces the driver's own LDM, the
@@ -1898,6 +1909,11 @@ pub(crate) struct MtEncoderCore {
     /// the buffer holds then and handed to every job, so no job resolves
     /// the verdict from its strip window.
     bal_store: FrameBalStore,
+    /// Frame-level LDM split cache for the armed deep-row stock jobs (see
+    /// [`LdmSplitCache`]): built lazily at the first eligible post and
+    /// carried by every such job of the frame.
+    #[cfg(feature = "std")]
+    ldm_splits: Option<Arc<LdmSplitCache>>,
     /// The frame's dictionary (see [`Job`]'s `dict`): seeds the frame's
     /// first job and its header's dictID/window; `None` on plain frames.
     dict: Option<Arc<crate::encoding::dictionary::EncDictionary>>,
@@ -2183,6 +2199,30 @@ impl MtEncoderCore {
         #[cfg(feature = "job_trace")]
         crate::encoding::job_trace::add_bal_head(trace_head);
         self.bal_store.head()
+    }
+
+    /// Whether the frame's stock jobs share the frame-level LDM split cache
+    /// (see [`LdmSplitCache`]): an unpledged, dictionary-free, far-alive
+    /// balanced-row frame whose strip spans at least 32 MiB, with no shared
+    /// prefix fill or feed schedule owning its prefill.
+    fn ldm_splits_subject(&self) -> bool {
+        self.pledged.is_none()
+            && self.dict.is_none()
+            && self.ldm_mode != crate::LdmMode::Disable
+            && self.job_ldm == LdmArming::Job
+            && matches!(self.bal_store, FrameBalStore::Row(_))
+            && self.strip_span() >= 32 * 1024 * 1024
+            && self.ldm_chain.is_none()
+            && self.feed.is_none()
+    }
+
+    /// The frame's shared LDM split cache, created at the first eligible
+    /// post (its chunk extent follows the length hint when one is present).
+    fn job_ldm_splits(&mut self) -> Arc<LdmSplitCache> {
+        let hint = self.shape.len;
+        self.ldm_splits
+            .get_or_insert_with(|| Arc::new(LdmSplitCache::new(hint)))
+            .clone()
     }
 
     /// Pin the open opt rows' Growing grid at two tree-fill strips per job
@@ -2563,6 +2603,8 @@ impl MtEncoderCore {
             opt_fill: None,
             opt_grid_pending,
             bal_store: FrameBalStore::Pending,
+            #[cfg(feature = "std")]
+            ldm_splits: None,
             dict,
             header_dict_id,
 
@@ -5620,12 +5662,18 @@ impl MtEncoderCore {
                 None => self.fast_share(start, true),
             }
         };
+        let bal_head = self.frame_bal_head();
+        let ldm_splits = if matches!(&spf, JobSpfStream::None) && self.ldm_splits_subject() {
+            Some(self.job_ldm_splits())
+        } else {
+            None
+        };
         let job = Arc::new(Job {
             level: self.level,
             choice: self.choice,
             bt_domain: self.frame_bt_domain(),
             opt_fill: self.frame_opt_fill(),
-            bal_head: self.frame_bal_head(),
+            bal_head,
             shape: self.shape,
             ldm_mode: self.ldm_mode,
             dict: (start == 0).then(|| self.dict.clone()).flatten(),
@@ -5635,6 +5683,7 @@ impl MtEncoderCore {
                 first,
                 overlap: job_overlap,
                 ldm: self.job_ldm,
+                ldm_splits,
                 last_frame_block,
                 spf: Mutex::new(spf),
                 donation: Mutex::new(donation),
@@ -7858,6 +7907,7 @@ mod tests {
                     last_frame_block: false,
                     overlap: 0,
                     ldm: LdmArming::Job,
+                    ldm_splits: None,
                     spf: Mutex::new(JobSpfStream::None),
                     donation: Mutex::new(None),
                     view_base: base,
@@ -8054,6 +8104,7 @@ mod tests {
                 last_frame_block: false,
                 overlap: 0,
                 ldm: LdmArming::Job,
+                ldm_splits: None,
                 spf: Mutex::new(JobSpfStream::None),
                 donation: Mutex::new(None),
                 view_base: 0,
@@ -8105,6 +8156,7 @@ mod tests {
                     last_frame_block: false,
                     overlap: 0,
                     ldm: LdmArming::Job,
+                    ldm_splits: None,
                     spf: Mutex::new(JobSpfStream::None),
                     donation: Mutex::new(None),
                     view_base: 0,
@@ -8198,6 +8250,7 @@ mod tests {
                 last_frame_block: false,
                 overlap: 0,
                 ldm: LdmArming::Job,
+                ldm_splits: None,
                 spf: Mutex::new(JobSpfStream::None),
                 donation: Mutex::new(None),
                 view_base: 0,

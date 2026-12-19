@@ -531,6 +531,15 @@ pub struct MatchGeneratorDriver {
     /// Gear-hash long-distance matcher state for chain rows with
     /// [`LevelParams::ldm`] (see [`super::ldm`]); `None` elsewhere.
     ldm: Option<LdmState>,
+    /// Frame-level LDM split cache for one armed stream job's stock strip
+    /// prefill (see [`super::ldm::LdmSplitCache`]): set by the stream core
+    /// around the job's parse and cleared before the state returns to its
+    /// pool; `None` on every other path.
+    #[cfg(feature = "std")]
+    ldm_splits: Option<alloc::sync::Arc<super::ldm::LdmSplitCache>>,
+    /// Absolute frame offset of the armed job's window view index 0.
+    #[cfg(feature = "std")]
+    ldm_splits_abs_base: u64,
     /// The alphabet gate's parking spot for [`Self::ldm`]: the state is
     /// disabled for the frame, not dropped — a pooled state on a
     /// low-alphabet shape once re-allocated the table on every frame.
@@ -1911,6 +1920,10 @@ impl MatchGeneratorDriver {
             probe_stats: None,
             dubt_stale: false,
             ldm: None,
+            #[cfg(feature = "std")]
+            ldm_splits: None,
+            #[cfg(feature = "std")]
+            ldm_splits_abs_base: 0,
             ldm_parked: None,
             ldm_seqs: Vec::new(),
             ldm_feed: None,
@@ -2018,6 +2031,10 @@ impl MatchGeneratorDriver {
             probe_stats: None,
             dubt_stale: false,
             ldm: None,
+            #[cfg(feature = "std")]
+            ldm_splits: None,
+            #[cfg(feature = "std")]
+            ldm_splits_abs_base: 0,
             ldm_parked: None,
             ldm_seqs: Vec::new(),
             ldm_feed: None,
@@ -3456,6 +3473,21 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// Install or clear the frame-level LDM split cache for the next stock
+    /// strip prefill (see [`super::ldm::LdmSplitCache`]): `abs_base` is the
+    /// absolute frame offset of the prefill window's index 0. The stream
+    /// core sets it around one armed job's parse and clears it before the
+    /// driver returns to its pool.
+    #[cfg(feature = "std")]
+    pub(crate) fn set_ldm_split_cache(
+        &mut self,
+        cache: Option<&alloc::sync::Arc<super::ldm::LdmSplitCache>>,
+        abs_base: u64,
+    ) {
+        self.ldm_splits = cache.cloned();
+        self.ldm_splits_abs_base = abs_base;
+    }
+
     /// Capture the current strip-fill state (see [`StripSnapshot`]):
     /// valid right after `prefill_window`/`strip_fill_continue` on a
     /// chain-row driver, where the strip fill is the head/chain grid plus
@@ -4504,7 +4536,27 @@ impl MatchGeneratorDriver {
             if data.len() >= super::ldm::MIN_MATCH_LENGTH && !gated {
                 #[cfg(feature = "job_trace")]
                 let trace_ldm = std::time::Instant::now();
-                ldm.fill(data, base, base, base + data.len() as u64);
+                #[cfg(feature = "std")]
+                let cached = base == 0 && self.ldm_splits.is_some();
+                #[cfg(feature = "std")]
+                if cached {
+                    let cache = self
+                        .ldm_splits
+                        .as_deref()
+                        .expect("checked ldm_splits above");
+                    ldm.fill_cached(
+                        data,
+                        base,
+                        base + data.len() as u64,
+                        cache,
+                        self.ldm_splits_abs_base,
+                    );
+                }
+                #[cfg(not(feature = "std"))]
+                let cached = false;
+                if !cached {
+                    ldm.fill(data, base, base, base + data.len() as u64);
+                }
                 #[cfg(feature = "job_trace")]
                 super::job_trace::add_ldm_fill(trace_ldm);
             }

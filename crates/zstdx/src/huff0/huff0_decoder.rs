@@ -599,14 +599,17 @@ impl HuffmanTable {
         self.flat_len
     }
 
-    /// Symbol for each code value of the uniform code (`2^flat_len` entries).
+    /// Symbol for each code value of the uniform code; exactly
+    /// `1 << flat_len` entries when `flat_len != 0`.
     pub(crate) fn flat_syms(&self) -> &[u8] {
         &self.flat_syms
     }
 
     /// Two-symbol lookup for a uniform code: index is the `2*flat_len`-bit
     /// field with the first code in its high half, value is the pair of
-    /// symbols with the first in the low byte.
+    /// symbols with the first in the low byte. Exactly `1 << (2 * flat_len)`
+    /// entries when `flat_len != 0`; `build_flat_tables` is the only builder
+    /// and the cache snapshot copies `flat_len` with both tables.
     pub(crate) fn flat_pairs(&self) -> &[u16] {
         &self.flat_pairs
     }

@@ -405,3 +405,33 @@ Locked position-balanced dec-st A/B against base 7d623882 (4 alternating invocat
 Callgrind against base 7d623882 prices cold path parity: textreal.zst3 first bulk decode 462,203,367 to 462,211,332 instructions (+0.0017%), one fresh streaming decode of jsonreal.zst1 210,963,059 to 210,981,163 (+0.0086%). Wall gain from admitted large-frame hits and within-frame hits, not cold instruction cut. dll100.zst19.stream keeps residual frontend tax: perf stat on five-decode cell read 124,354 against 92,436 `l1-icache-load-misses`, 13,323 against 6,937 `itlb-load-misses`, 222.9M against 205.2M `stalled-cycles-frontend`. Outlining entry points recovered part, leaving 0.8-1.1 percent stream deficit in two-pair reading; recorded as code layout tax with reopening condition of isolated codegen unit for cache helpers.
 
 Gates green on final binary: tierdiff 32 files/96 cells ALL OK, mtcheck corpus and big ALL OK, parity 2000 cases MT 2,4 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), corrupt 128 rounds on five frames no panic, cargo test -p zstdx 663 lib + 2 `decoder_alloc` + 14 `mt_piece_decode` + 1 ignored `giant_stream` + 25 doctests, paranoid lib 662 with `the_fill_registration_spans_the_scan` flake passing alone under `-- --test-threads=1`, `cargo check --no-default-features` passes. Binaries/logs/callgrind/patch under `/root/programs/fork/zstdx-targets/r154-q/`: `r154-q-cache-admission.patch`, `zstdx-bench-{base,final}`, `ab-final/`, `ab-def/`, `ab-ctrl/`, `cg/`, `gate-*.log`.
+
+### The R158 uniform literal lane cursor
+
+Recorded 2026-12-19 (R158 lane U). R151 lane AR's uniform-code literal path (`decode_flat_lane`) indexed `pairs[idx]` and sliced `stream[ip-8..ip]` in the inner loop, so the compiler emitted a bounds check and conditional branch per lookup: skewed.zst1 bulk read 23.70M branch instructions per decode. The landing moves the window load, pair-table read and output store onto raw pointers behind the lane geometry gate in `try_decompress_4streams_flat`; `pairs.len() == 1 << (2 * flat_len)` is the `HuffmanTable::flat_pairs` construction invariant, checked with `debug_assert`.
+
+Perf stat per decode over ten (bulk) or forty (zst19) decodes, ours versus base:
+
+| cell | instructions | cycles | branches |
+|---|---:|---:|---:|
+| skewed.zst1 bulk | 155.86M to 105.54M (-32.3%) | 35.60M to 29.20M (-18.0%) | 23.70M to 2.73M (-88.5%) |
+| skewed.zst1 stream | 174.27M to 118.91M (-31.8%) | 41.68M to 33.33M (-20.0%) | 26.33M to 3.27M (-87.6%) |
+| skewed.zst3 stream | 351.54M to 311.21M (-11.5%) | 94.83M to 87.93M (-7.3%) | 49.72M to 32.91M (-33.8%) |
+| skewed.zst19 bulk | 171.53M to 121.47M (-29.2%) | 39.49M to 33.44M (-15.3%) | 26.18M to 5.31M (-79.7%) |
+| skewed.zst19 stream | 180.09M to 128.77M (-28.5%) | 45.64M to 37.19M (-18.5%) | 27.29M to 5.90M (-78.4%) |
+
+Locked position-balanced `dec-st` A/B against base `9c013b6e` (eight alternating pairs, 300 ms, `--parallel 1`, medians MiB/s):
+
+| cell | base | landed | delta | paired ratio |
+|---|---:|---:|---:|---:|
+| skewed.zst1.bulk | 5017.0 | 5929.5 | +18.19% | 1.1823 |
+| skewed.zst1.stream | 4684.0 | 5579.0 | +19.11% | 1.2001 |
+| skewed.zst19.bulk | 4309.0 | 4930.5 | +14.42% | 1.1453 |
+| skewed.zst19.stream | 3974.0 | 4631.0 | +16.53% | 1.1626 |
+| skewed.zst3.bulk | 1971.0 | 2056.0 | +4.31% | 1.0430 |
+| skewed.zst3.stream | 1926.0 | 2027.0 | +5.24% | 1.0535 |
+| skewed.zst9.stream | 1013.0 | 1016.0 | +0.30% | 1.0015 |
+
+Control sessions (eight alternating pairs each, 120 ms): json, text, random and zeros 20 cells inside -0.39 to +0.51 percent; jsonreal, textreal and dll100 zst1/3/9/19 20 cells inside -0.42 to +0.41 percent. The scalar byte-index form refused in [negative](../negative/decoding.md) read -12.54/-6.57 percent on skewed.zst1 bulk/stream, -9.48/-5.37 on zst19 and -3.48/-2.36 on zst3.
+
+Gates green on the landed tree: tierdiff 32 files/96 cells ALL OK, mtcheck corpus and big ALL OK, parity 2000 cases MT 2,4 0 hard divergences (37 oneshot-asymmetry, 16 block-cap), corrupt 128 rounds on skewed zst1/3/19 and jsonreal.zst3 no panic, default nextest 752 passed (1 skipped), release nextest 747 passed (1 skipped), paranoid lib 736 passed, `cargo check --no-default-features` passes. Binaries and logs at `/root/programs/fork/zstdx-targets/r158-u/` (`zstdx-bench-{base,final,cand5}`, `ab-skew-final2/`, `ab-ctrl-core/`, `ab-ctrl-real/`, `ab-byteload-refusal/`, `perfstat-{base,final}-skew.log`, `final-*.log`).

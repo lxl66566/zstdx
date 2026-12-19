@@ -434,21 +434,37 @@ fn decode_flat_lane<const L: u32, const K: usize>(
     let mut ip = rem * code_bits / 8;
     let mut o = head;
     let mut left = rem / 2;
-    while left * pair_bits >= 64 {
+    debug_assert_eq!(pairs.len(), 1usize << pair_bits);
+    let stream_ptr = stream.as_ptr();
+    let pairs_ptr = pairs.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    let window_pairs = 64usize.div_ceil(pair_bits);
+    while left >= window_pairs {
         debug_assert!(left >= K);
-        let mut win = u64::from_le_bytes(stream[ip - 8..ip].try_into().unwrap());
+        // SAFETY: `ip == left * pair_bits / 8`, so the loop condition gives
+        // `ip >= 8`; the lane geometry keeps `ip <= stream.len() - 1` because
+        // the stream holds `floor(total_bits / 8) + 1` bytes and the head
+        // consumed the unaligned prefix. The u64 load is unaligned and read
+        // little-endian.
+        let mut win = unsafe {
+            stream_ptr
+                .add(ip - 8)
+                .cast::<u64>()
+                .read_unaligned()
+                .to_le()
+        };
         for _ in 0..K {
             let idx = (win >> (64 - pair_bits)) as usize;
             win <<= pair_bits;
-            // SAFETY: `o + 2 <= lane_len` because every lookup writes two
-            // symbols of a zone whose remaining symbol count is even; the u16
-            // store is unaligned and little-endian so the pair's low byte
-            // lands at `out[o]`.
+            // SAFETY: `idx < 1 << pair_bits == pairs.len()` because the shift
+            // leaves only the low `pair_bits` bits; `o + 2 <= lane_len`
+            // because every lookup writes two symbols of a zone whose
+            // remaining symbol count is even, and `K <= window_pairs` keeps
+            // `left >= K` inside the loop. The u16 store is unaligned and
+            // little-endian so the pair's low byte lands at `out[o]`.
             unsafe {
-                out.as_mut_ptr()
-                    .add(o)
-                    .cast::<u16>()
-                    .write_unaligned(pairs[idx].to_le());
+                let pair = *pairs_ptr.add(idx);
+                out_ptr.add(o).cast::<u16>().write_unaligned(pair.to_le());
             }
             o += 2;
         }
