@@ -2,7 +2,7 @@
 
 This page states what the implementation can do today, how far it is from libzstd, and where the detail lives. It carries the capability table, the level ladder, code layout, and verification discipline. Detailed measurements stay on the [benchmark pages](bench/snapshot.md), the [perf pages](perf/matchers.md), and the negative records.
 
-The snapshot covers the 2026-12-20 release pass for v0.9.0 plus the recorded R135-R158 landings. The branch goal from `AGENTS.md` is feature parity with upstream zstd and performance beyond it. Upstreaming is out of scope. Unsafe code, SIMD, and new instruction sets are allowed.
+The snapshot covers the 2026-12-20 release pass for v0.9.0, the cross-platform streaming decode and MT poison-test repairs, and the recorded R135-R158 landings. The branch goal from `AGENTS.md` is feature parity with upstream zstd and performance beyond it. Upstreaming is out of scope. Unsafe code, SIMD, and new instruction sets are allowed.
 
 ## Capability table
 

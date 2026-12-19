@@ -46,7 +46,7 @@ The fuzz crate is outside every gate above, and the workflows fire on tag pushes
 
 ### nextest
 
-`cargo nextest run --workspace --exclude zstdx-gungraun` runs every lib/bin/integration test in its own process, which keeps one panicking test from taking down its binary-mates and reports per-test times. It never runs doctests, so pair it with the `--doc` command above. Configuration lives in `.config/nextest.toml`: tests slower than 60 s are reported as slow, and a test still running after 10 slow periods (600 s) is terminated, which turns a hang into a failure instead of an infinitely stalled run. The full workspace completes in roughly 130 s locally, against roughly 170 s under libtest.
+`cargo nextest run --workspace --exclude zstdx-gungraun` runs every lib/bin/integration test in its own process, which keeps one panicking test from taking down its binary-mates and reports per-test times. It never runs doctests, so pair it with the `--doc` command above. Configuration lives in `.config/nextest.toml`: test threads are capped at four because each test process carries its own memory gate, so a high-core host would otherwise multiply the heavy MT and stream rows past available memory; tests slower than 60 s are reported as slow, and a test still running after 10 slow periods (600 s) is terminated, which turns a hang into a failure instead of an infinitely stalled run. The full workspace completes in roughly 130 s locally, against roughly 170 s under libtest.
 
 The MT-heavy subset for iteration:
 

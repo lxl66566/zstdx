@@ -4253,10 +4253,13 @@ mod tests {
         // park in `SharedRowStripGate::wait`) and the whole-prefix build
         // (`wait_prefix_build`). The fixtures are the arming classes
         // `shared_row_strip_bulk_mt_is_pooled_deterministic` and
-        // `mt_midsize_prefix_ldm_keeps_far_repeats` run.
-        for (label, len, workers, adopters) in [
-            ("row strip", 16 << 20, 8, 3),
-            ("whole prefix", (16 << 20) + (512 << 10), 8, 1),
+        // `mt_midsize_prefix_ldm_keeps_far_repeats` run. The build panic
+        // fires on the first demand, so later jobs may observe the poison at
+        // their loop head without ever parking; the wake pin covers the
+        // demanding adopter, and the watchdog covers the join.
+        for (label, len, workers) in [
+            ("row strip", 16 << 20, 8),
+            ("whole prefix", (16 << 20) + (512 << 10), 8),
         ] {
             let (tx, rx) = std::sync::mpsc::channel();
             let handle = std::thread::spawn(move || {
@@ -4284,8 +4287,8 @@ mod tests {
                 assert_eq!(msg, Some("injected shared build panic"), "{label}");
                 let woke = super::POISON_WAKE_COUNT.load(Ordering::Relaxed) - woke;
                 assert!(
-                    woke >= adopters,
-                    "{label}: {woke} adopters woke off the poison, expected at least {adopters}"
+                    woke >= 1,
+                    "{label}: {woke} adopters woke off the poison, expected at least 1"
                 );
                 // Pool recovery: the poisoned frame's builder states leaked
                 // on the unwind, and the next frame must not stall on them.

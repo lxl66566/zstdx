@@ -369,6 +369,11 @@ impl FlatOut {
 
         // Vector storage (never-wrapping frames, All strategy growth, and
         // the non-Linux fallback): the original two-generation layout.
+        // The All strategy keeps the whole frame as one generation on every
+        // target, matching the ring migration path's disabled wrapping.
+        if force {
+            self.wrap_enabled = false;
+        }
         if self.start == self.end
             && self.wrap_enabled
             && self.end + self.block_max > self.cap + self.dict_prefill
