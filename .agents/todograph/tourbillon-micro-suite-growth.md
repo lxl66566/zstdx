@@ -5,8 +5,8 @@ status: done
 priority: 3
 type: task
 created_at: 2026-12-01T18:03:56.105330791Z
-updated_at: 2026-12-08T16:10:00Z
-done_at: 2026-12-08T16:10:00.000000000Z
+updated_at: 2026-12-18T18:52:51.60448538Z
+done_at: 2026-12-08T16:10:00Z
 ---
 From the 2026-12-02 tourbillon-micro landing (docs/src/dev/bench/tourbillon.md). Closed 2026-12-08 except the growth points recorded at the end.
 
@@ -23,3 +23,5 @@ Copy-sensitive cells: priced, not all resolvable. The harness's doctrine holds: 
 Upstream ergonomics: `AbPairSpec::with_arm_names` is adopted, so the arms report as `<id>/zstdx` and `<id>/zstd`. `--no-ab` stays unused because every cell here is a pair.
 
 Open growth points, in value order: `enc/json/4m/l17` and `l19` if the pair loop ever gets a per-pair cap above 10 s; a wall A/B for the decode cells at the sizes the real corpus actually hits (the real-corpus decode cells now exist, but their `jsonreal` readings sit at parity and stop at `inconclusive (placement)`); and the prefill micros, which are the cheapest cells in the suite and could take the real-corpus shapes.
+
+R157 lane B workflow migration (2026-12-19): `bench/pass.sh` now runs the daily set `ratio micro`; `micro` and `lanes` are native `cargo bench` sections with `--json` run documents, each section takes its own short `flock -x` window with the timeout inside and output files, and the legacy `dec-st`/`enc-st`/`enc-stream`/`small` stages are gone. Wide/MT diagnostics stay as explicit release sections (`dec-mt`, `files-dll`, `files-multi`, `enc-mt8`, `enc-mt16`, `lanes` bounded controls smoke, ladders, real-corpus sections); deterministic options are `mtcheck`, `parity`, `tierdiff`, `dump`, `dump-stream`. Build-to-build timing A/B uses native `cargo bench ... -- --compare-bin <base-bench-binary>`. `bench/micro_gate.py` stays as a small JSON-only pair-ratio delta gate because tourbillon 0.4.1 compares solo rows only and never `ab` pair rows; that limitation is documented in `docs/src/dev/bench/tourbillon.md`, and the gate never runs, locks or times a bench. `bench/pass.sh` rejects ad-hoc `bench/ab*.py`, `bench/ab*.sh`, `bench/lock*.sh` timing wrappers; the old ad-hoc `ab.py`/`ab.sh`/`lockrun.sh`/`locktime.sh` wrappers in the `r156-*` target archives that no doc names as evidence were removed, keeping doc-referenced scripts, patches, binaries and logs.

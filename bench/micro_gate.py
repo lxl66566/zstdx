@@ -15,6 +15,13 @@ comparable, and a baseline captured on another host or another
 fingerprint is refused instead of silently compared. Re-capture after
 every landing.
 
+This is a JSON-only gate: it reads run documents written by
+`cargo bench ... -- --json <path>` and never starts, locks or times a
+bench. Tourbillon 0.4.1's `--compare`/`--compare-bin` compares solo
+bench rows only, not `ab` pair rows, so pair-ratio movement stays on this
+baseline gate while build-to-build timing A/B uses the native compare
+flow (see docs/src/dev/bench/tourbillon.md).
+
 Usage:
   micro_gate.py record --out baseline.json run1.json run2.json [run3.json ...]
   micro_gate.py gate --baseline baseline.json run.json

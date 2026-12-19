@@ -42,6 +42,7 @@ Walk the contracts below before changing an encoding hot path. Every one comes f
 3. Semantics-preserving refactors: `diff -r` of `dump --all-levels` and `dump --stream --all-levels` against the baseline must be empty (corpus: bench/corpus).
 4. Refactors of a hot loop in the same file: bisect gungraun Ir **hunk by hunk**. Placement effects do not add up linearly, and even an unexecuted loop body can move ±3% Ir. Keep the loop body's instruction shape stable and put the guards outside the loop.
 5. Pooling or boundary fixes: feed the multi-payload fuzz targets for `encode` and `encode_stream` (layout `[level, opts, k, chunks]`, chunk i at `(level+i)%23`). For a smoke run use `crates/zstdx-fuzz/smoke.sh <target> <seconds>` (saturates every core, splits the replay across workers, QUICK=1 skips the full replay; see that directory's Readme).
+6. Wall A/B: use the tourbillon targets (`cargo bench -p zstdx-bench --bench micro|lanes -- --compare-bin <base-bench-binary>` or the target's in-process pairs) under the lock discipline; do not add ad-hoc shell/Python pair loops or lock wrappers.
 
 ## Further reading
 

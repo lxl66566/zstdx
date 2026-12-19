@@ -16,13 +16,13 @@ Every misaligned cut manufactures depth-guarantee violations from legal mid-job 
 
 The Zen4 32-core box has ±10% noise plus a slow drift phase. Mornings are stable at ±1%, while in the afternoon the same binary can be 25% to 50% slower.
 
-Cross-time-of-day conclusions count only as git-stash back-to-back same-machine A/B. Every single benchmark must be re-run a second time.
+Cross-time-of-day conclusions count only as a same-machine A/B through the tourbillon targets (`cargo bench -p zstdx-bench --bench micro|lanes -- --compare-bin <base-bench-binary>`, or the target's in-process pair rows). Every single benchmark must be re-run a second time.
 ## Phantom regressions from sequential A/B
 
 
 The 2026-09-20 measurement of `prof enc` on json.fast sampled only about 1.4 s per invocation. One byte-identical binary read 419, 454, 455 to 459 and 468 to 474 MiB/s across about 30 minutes of sequential blocks, a ±6% spread. A 2026-10-17 base-by-three then patch-by-three protocol minutes apart produced a phantom 8% regression that nearly reverted a byte-identical-output change.
 
-Sub-10% wall claims on fast solo cells need position-alternating interleaving of the two binaries in one session, or gungraun Ir, which is immune. Same-source forced rebuilds through `cargo clean -p` plus a build are byte-identical by hash, so the spread is machine drift. A relink lottery would require the hashes to differ.
+Sub-10% wall claims on fast solo cells need the tourbillon targets' alternating interleave in one session (`--compare-bin` against the base bench binary or the target's in-process pairs), or gungraun Ir, which is immune. Same-source forced rebuilds through `cargo clean -p` plus a build are byte-identical by hash, so the spread is machine drift. A relink lottery would require the hashes to differ.
 ## Re-run long-pass regressions standalone
 
 
@@ -114,7 +114,7 @@ The collapsed state recurred 5 of 5 reproducer rounds in one four-minute window,
 
 random reads 1388 or 2027 MiB/s depending on frequency drift at 73% scaling and SMT sibling scheduling. skewed.Fastest readings are heavily affected by the sibling core and settle back after one re-run round. The `bench_matrix` x factor drifts ±10% across runs even for unchanged cells, and the canonical criteria list is in [methodology](../../bench/methodology.md).
 
-- Position bias favors whichever binary runs later. Within one test, the later binary consistently gets a 4% to 5% advantage from cache and frequency phase, so A/B must be position-aligned, alternating first and second and comparing by position.
+- Position bias favors whichever binary runs later. Within one test, the later binary consistently gets a 4% to 5% advantage from cache and frequency phase, so use the tourbillon targets' alternating interleave for timing A/B; an ad-hoc single-arm measurement still needs position alignment.
 ## Allocator cross-contamination
 
 

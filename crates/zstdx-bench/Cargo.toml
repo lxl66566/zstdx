@@ -10,6 +10,10 @@ publish      = false
 harness = false
 name    = "micro"
 
+[[bench]]
+harness = false
+name    = "lanes"
+
 [dependencies]
 clap  = { version = "4.6", features = ["derive"] }
 rayon = "1.12.0"

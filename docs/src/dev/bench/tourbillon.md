@@ -1,6 +1,6 @@
-# Tourbillon micro bench
+# Tourbillon bench targets
 
-This page records the tourbillon-harness bench target that gates zstdx against libzstd outside the `cargo run` subcommands. It covers what the suite measures, how to run it, which numbers to trust, and how the daily gate reads movement.
+This page records the tourbillon-harness bench targets outside the `cargo run` subcommands: `micro` gates zstdx against libzstd through in-process A/B pairs, and `lanes` times the recurring lane cells as solo zstdx benches for base-vs-candidate comparison. It covers what each suite measures, how to run it, which numbers to trust, and how the gates read movement.
 
 ## What it is
 
@@ -41,6 +41,19 @@ The first run of a new binary measures every arm too, 150 to 180 s. Later runs l
 
 The harness renders to the terminal width and drops columns to fit, falling back to 80 columns when stdout is not a terminal. Set `COLUMNS=200` when the log goes to a file, otherwise the throughput column is dropped.
 
+## Native A/B against a base bench binary
+
+Build-to-build timing A/B uses the harness's replay interleave against a base bench binary instead of an ad-hoc pair loop. The base binary must have run at least once in this workspace on this machine, so its fingerprint names a recorded run:
+
+```sh
+cargo bench -p zstdx-bench --bench micro -- \
+    --compare-bin <base-bench-binary> --no-ab --json <path>
+```
+
+`--compare-bin` pairs each solo bench id with the baseline run and spawns both binaries as workers, alternating order per pair, so machine drift cancels. The candidate binary's fingerprint identifies its own recorded run; the compare exit code is 1 on any `regressed` row, which makes the native flow the gate. `--no-ab` skips the pair loop for the gate form because the micro suite's recorded synthetic encode regressions keep the absolute pair exit code at 1; dropping `--no-ab` produces the pair table and the arm comparisons in one run. The same command shape applies to `lanes`.
+
+Tourbillon 0.4.1's `--compare` and `--compare-bin` paths compare solo bench rows only. An `ab` pair row is always re-measured in the current process and is never paired against a stored run, so build-to-build movement of the pair ratios stays on the JSON delta gate below. The solo arms of every pair report under `<id>/zstdx` and `<id>/zstd`, so the compare rows carry the same cells at arm granularity.
+
 ## How to read it
 
 Two tables print per run. The solo table carries the arms (candidate = zstdx, baseline = libzstd) and the prefill micros. The `A/B pairs` table carries the interleaved verdicts and is the primary output:
@@ -78,7 +91,7 @@ The harness's own doctrine bounds what a budget can buy. `inconclusive (placemen
 
 ## The delta gate
 
-The suite exits 1 on the current tree in every run, twice in a row, because of the recorded synthetic encode regressions (`enc/*/4m/l1`, `enc/text/4m/l9`, `small/text/64k/l9`, ...). Those are an encoder job, so the run reports them and the absolute verdicts never fail a pass. The gate is movement against a recorded baseline: `bench/micro_gate.py` reads tourbillon run documents (`cargo bench ... -- --json <path>`) and compares per cell.
+The suite exits 1 on the current tree in every run, twice in a row, because of the recorded synthetic encode regressions (`enc/*/4m/l1`, `enc/text/4m/l9`, `small/text/64k/l9`, ...). Those are an encoder job, so the run reports them and the absolute verdicts never fail a pass. The gate is movement against a recorded baseline: `bench/micro_gate.py` reads tourbillon run documents (`cargo bench ... -- --json <path>`) and compares per cell. It is a JSON-only gate and never starts, locks or times a bench; pair-ratio movement cannot move to `--compare`/`--compare-bin` because tourbillon 0.4.1 compares solo rows only.
 
 ```sh
 # capture: at least two, `pass.sh` uses three, runs of one binary
@@ -96,7 +109,7 @@ A capture's width is the max-min of its runs, so it is a lower bound of the true
 
 ## The `pass.sh` section
 
-`bench/pass.sh` runs the suite as its `micro` section, last in the daily set, under the pass's machine lock. Record mode is the default: the section writes the pair table to `<out>/micro.log`, keeps the run documents beside it, and prints the verdict counts plus the harness exit code in the summary line, which is not part of the pass's exit status.
+`bench/pass.sh` runs the daily set `ratio micro`; `all` adds the bounded `lanes` release section (`--max-suite-time 90s tag:controls`, a controls smoke). The `micro` and `lanes` sections call `cargo bench` with an explicit timeout inside their own exclusive machine-lock window and write their JSON run documents beside `<out>/micro.log` and `<out>/lanes.log`. Full lane cell A/B runs `cargo bench -p zstdx-bench --bench lanes -- <filter>` directly. Record mode is the default: the section prints the pair table, the verdict counts and the harness exit code in the summary line, which is not part of the pass's exit status; usage, IO and timeout errors fail the pass.
 
 ```sh
 bash bench/pass.sh micro --out bench/scratch/micro            # record
@@ -104,9 +117,9 @@ bash bench/pass.sh micro --capture-baseline bench/data/micro-baseline.json
 bash bench/pass.sh micro --baseline bench/data/micro-baseline.json   # gate
 ```
 
-`--baseline` is the gating form and fails the pass on a moved cell. `--capture-baseline` runs the suite three times and records a fresh baseline; it is an explicit action, never part of a daily pass, because a capture costs three suite runs. No baseline is tracked in the repository: it names one binary fingerprint and one host, so it is captured after a landing and kept beside the pass logs it gated.
+`--baseline` is the gating form and fails the pass on a moved cell. `--capture-baseline` runs the suite three times, each run in its own lock window and timeout, and records a fresh baseline; it is an explicit action, never part of a daily pass, because a capture costs three suite runs. No baseline is tracked in the repository: it names one binary fingerprint and one host, so it is captured after a landing and kept beside the pass logs it gated.
 
-`--no-ab` stays unused: every cell in this suite is a pair, and the solo arm numbers it would report are the harness's bookkeeping, not a verdict this suite reads.
+The legacy `zstdx-bench` timing subcommands are release/wide diagnostics, not lane iteration tools; `pass.sh` exposes their sections only outside the daily set. Timing A/B between builds runs through `cargo bench ... -- --compare-bin <base-bench-binary>` as above.
 
 ## Runtime price
 
@@ -142,6 +155,65 @@ The pair grid grew to the cells the round record needs, in the order the growth 
 
 The landing pair table on the current text corpus, whose readings move with the corpus because `gen_corpus.sh` flattens this repository's source tree into `text.raw`. Bulk decode improves on every core frame that settles, from -3.5 to -26.4 percent; `random`, `zeros` and `skewed/zst19` read at parity and stop at `inconclusive (placement)`. The real-corpus frames read -11.6 and -16.3 percent on `textreal` at zst3 and zst9, and parity on all three `jsonreal` frames. Encode regresses +25.9% on `json/4m/l1`, +5.3% at l3, +28.5% at l9, +60.7% on `text/4m/l1`, +123.5% on `text/4m/l9` and +145.8% on `small/text/64k/l9`, and improves -56.5% on `json/4m/l13`, -8.8% on `text/4m/l13`, -16.3% on `text/4m/l17`, -29.8% on `json/64k/l9` and -4.6% on `json/4k/l9`. The real-corpus strips regress +29.8/+13.8/+62.9 percent on jsonreal and +80.4/+6.3/+91.7 on textreal at l1/l3/l9.
 
+## The `lanes` target: lane timing cells
+
+`cargo bench -p zstdx-bench --bench lanes` registers 260 solo zstdx cells for the lane timing work that `micro` does not cover. These cells have no in-process second arm: base-vs-candidate lane A/B uses tourbillon's `--compare` and `--compare-bin` replay interleave on two builds of the same binary, and `--json` writes the run document. In-process `ab_pair` and `ab_pair_state` stay the instrument for zstdx-vs-libzstd cells in `micro`. Lane timing uses `lanes`; ad-hoc shell or Python pair scripts are retired.
+
+Every cell is deterministic, borrows its payload from a static `LazyLock`, and roundtrip-gates its own frame through `FrameDecoder` once in setup before timing. Every registration declares `Throughput::Bytes` over the raw payload. Real-corpus and dll shapes register only when their payload file exists; absent shapes are named on stderr in one warning line, and the plan is otherwise identical across runs.
+
+| Family | Cells | Coverage |
+|---|---|---|
+| `bulk` | 32 | `bulk/<shape>/l<level>` for `json`, `text`, `jsonreal` and `textreal` at levels 1/3/6/7/8/9/13/17: the full 32 MiB shape through `compress_slice_opts` with checksum off, the `prof enc` bulk cell. |
+| `stream` | 216 | `stream/<feed>/<workers>/<pledge>/<shape>/l<level>` with feed `read`, `owned` or `write`, workers `st`, `mt8` or `mt16`, pledge `open` or `pledged`. `read` is `read::Encoder` with 64 KiB pulls and checksum off (the `prof enc-stream-read` shape); `owned` is `read::OwnedEncoder` over `OwnedSource::Static` (that cell's `owned` flag); `write` is `stream::write::Encoder` with 64 KiB chunk copies and crate-default checksum on (the `prof enc-stream` shape). Corpus and real shapes cover `read` open at levels 1/3/6/9/13/17/19 on `st` and `mt8`, `read` pledged at levels 1/3/9/13/17/19 on both, `owned` on `st` at levels 1/3/9 and `owned` on `mt8` at levels 1/3/9/13/17/19. `dll100` and `dll400` cover `read` and `owned` on `mt8` and `mt16` at levels 1/3/9 open and level 9 pledged, plus `write` at level 9 open and pledged on `mt8` and `mt16`. |
+| `field` | 12 | `field/<shape>/l<level>/w<workers>` for `dll100` and `dll400`, levels 1/3/9, workers 8/16: the 7-Zip/FFI field cell with `stream::write::Encoder`, 128 KiB writes, `InputShape::with_len` length hint, no pledge and checksum off (the `matrix enc-feed` shape). |
+
+Every cell carries family tags (`bulk`, `stream`, `field`), feed tags (`read`, `owned`, `write`), worker tags (`st`, `mt`, `w8`, `w16`), pledge tags (`open`, `pledged`), its shape tag (`json`, `text`, `jsonreal`, `textreal`, `dll100`, `dll400`, with `real` or `dll`), its level tag (`l1` to `l19`), and the class tags `controls` (levels 1/3), `row` (levels 6 through 9), `best` (level 13), `opt` (levels 17/19) and `deep` (levels 13 and up).
+
+```sh
+cargo bench -p zstdx-bench --bench lanes -- --list
+cargo bench -p zstdx-bench --bench lanes -- tag:bulk
+cargo bench -p zstdx-bench --bench lanes -- tag:stream
+cargo bench -p zstdx-bench --bench lanes -- tag:field
+cargo bench -p zstdx-bench --bench lanes -- tag:controls
+cargo bench -p zstdx-bench --bench lanes -- '^bulk/textreal/l17$'
+cargo bench -p zstdx-bench --bench lanes -- '^stream/owned/mt8/pledged/textreal/l9$'
+```
+
+Patterns match id substrings, so anchor exact ids: `bulk/json/l1` also matches `l13` and `l17`. `tag:` switches to tags and matches when any one tag matches; combine a tag selection with `--skip` or use an anchored id for a single cell.
+
+### Base-vs-candidate lane A/B
+
+Linked git worktrees share one tourbillon workspace history, because the workspace key resolves through `.git` to the main repository. Record the baseline with the same measurement knobs the candidate will use, then compare:
+
+```sh
+# base worktree: record the selected cells under the base binary's fingerprint
+cargo bench -p zstdx-bench --bench lanes -- --max-time 12s --json /tmp/lanes-base.json '^bulk/textreal/l13$'
+# candidate worktree: replay-interleave against the recorded baseline
+cargo bench -p zstdx-bench --bench lanes -- --max-time 12s --compare latest --json /tmp/lanes-cand.json '^bulk/textreal/l13$'
+```
+
+Use `--compare <fingerprint-prefix>` instead of `latest` when several runs are recorded; `base.json` and `--log` carry the fingerprints. `--compare-bin /abs/path/to/lanes-binary` names a baseline binary outside the workspace, such as a colleague's build or an archived artifact. That binary must first run once in this workspace so its results exist under its fingerprint; `cargo bench -p zstdx-bench --bench lanes --no-run` prints the built executable path. Pass an absolute path because the bench addresses the path from its own working directory.
+
+When the baseline executable cannot be replayed, the comparison falls back to the loaded cross-session check labeled low confidence; `--no-replay` requests that fallback deliberately. Keep `--max-time`, `--slice`, `--precision`, `--noise-threshold`, `--min-samples` and `--timer` equal on both sides, because a pairing across measurement knobs is annotated `baseline config differs`. A regressed cell exits 1; `--no-fail-on-regressed` keeps a recording run at exit 0. The JSON document keeps both sides' raw paired samples and the verdicts.
+
+### Heavy cells and time caps
+
+Fast cells settle in milliseconds to a few seconds. Depth costs seconds per pass: in the R156 sessions `bulk/textreal/l17` read 4.5 s a pass, `bulk/json/l17` 3.5 s, `bulk/textreal/l13` about 2.5 s, `bulk/text/l6` 1.9 s, and `dll400` level-9 cells about 1.2 to 1.5 s. The default `--max-time` is 10 s and the default sample floor is 16, so a 4.5 s cell exits `imprecise` after its first sampling batch at the default cap. Give a deep cell an explicit cap, and lower the floor for a screen:
+
+```sh
+cargo bench -p zstdx-bench --bench lanes -- --max-time 120s '^bulk/textreal/l17$'
+cargo bench -p zstdx-bench --bench lanes -- --max-time 90s --min-samples 4 '^bulk/textreal/l17$'
+cargo bench -p zstdx-bench --bench lanes -- --max-time 180s --min-samples 4 --compare-bin /abs/path/to/lanes-base '^bulk/textreal/l17$'
+```
+
+A `--compare` or `--compare-bin` draw probes both sides and then runs a four-pair batch, about four passes for the probes plus eight sample passes of the cell; the `--max-time` cap counts the sample passes, so a cap below eight passes exits `inconclusive (cap)` on the first batch. With `--min-samples 4` a clear verdict can settle on that first four-pair batch, while the default sixteen-pair floor costs thirty-two sample passes plus the probes. `--max-suite-time` bounds a whole run and lists skipped ids in the run-end summary, `--progress` lines and the JSON `skipped` array:
+
+```sh
+cargo bench -p zstdx-bench --bench lanes -- --max-suite-time 120s tag:opt
+```
+
+The unfiltered `cargo bench -p zstdx-bench --bench lanes` runs all 260 cells including the `deep` tag and takes hours. Select a family tag or an anchored id instead. Run measurement under the exclusive machine lock with the timeout inside (`flock -x /tmp/myflock.lock timeout ...`), serially, and write the output to a file with `COLUMNS=200` when the throughput column should stay in the log.
+
 ## Relationship to the other tools
 
-The subcommands remain the wide instruments: `matrix` sweeps the full level ladder, streaming and MT shapes, and `ratio` owns the compression-rate gate. The tourbillon suite is the fast daily A/B whose verdicts and caching make it cheap to run after every encoder change, and its exit code can fail a job without parsing any table. Remaining growth points live in todograph; the priced-and-rejected cells above are the recorded reason they stop where they do.
+The tourbillon targets (`micro`, `lanes`) are the timing A/B workflow: pair rows interleave zstdx against libzstd in-process, `--compare-bin` interleaves a candidate binary against a base bench binary, and the exit code reports regressed rows without parsing a table. The legacy subcommands remain release/wide diagnostics and profiler targets: `matrix` sweeps the full level ladder, streaming and MT shapes, `files` and `small` target diagnostics, and `ratio` owns the deterministic compression-rate gate. Ad-hoc shell or Python pair loops and lock wrappers are not part of the workflow; remaining growth points live in todograph, and the priced-and-rejected cells above are the recorded reason they stop where they do.

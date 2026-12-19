@@ -1,7 +1,7 @@
 # Build and cargo
 
 
-- A/B always runs back-to-back on the same machine through `git stash`. After a stash round-trip, `target/` is not rebuilt automatically, and one session spent half a day objdump-ing the stale BASE binary while analyzing why BMI2 was not generated.
+- Build-to-build A/B runs back-to-back on the same machine through the tourbillon targets (`cargo bench -p zstdx-bench --bench micro|lanes -- --compare-bin <base-bench-binary>` or the target's in-process pairs), never through an ad-hoc binary swap or shell pair loop. After a rebuild or a base-binary swap, `target/` is not rebuilt automatically, and one session spent half a day objdump-ing the stale BASE binary while analyzing why BMI2 was not generated.
 ## Shared stash stack
 
 

@@ -1,4 +1,9 @@
 # Benchmark tooling
+## Timing A/B uses tourbillon, not ad-hoc pair loops
+
+Timing A/B between builds runs through the tourbillon bench targets: `cargo bench -p zstdx-bench --bench micro|lanes -- --compare-bin <base-bench-binary> [--json <path>]`. The base binary must have run once in this workspace; `--compare-bin` alternates the two binaries in replay workers, so machine drift cancels and the exit code gates regressed rows. Add `--no-ab` when the suite's absolute pair exit code is known to be nonzero and only the arm compare rows are wanted. Pair rows (`ab`) are always re-measured and are never compared by tourbillon 0.4.1; `bench/micro_gate.py` is the JSON-only pair-ratio baseline gate and never starts, locks or times a bench.
+
+Do not add `ab.py`, `ab.sh`, `lockrun.sh`, `locktime.sh`, `ab_batch.sh` or any other shell/Python timing wrapper, inline pair loop or whole-pass lock holder. `bench/pass.sh` rejects ad-hoc timing wrapper names under `bench/` and runs each section in its own `flock -x` window with the timeout inside and output in files. Scripts stay limited to deterministic gates, corpus generators, profilers and plotting (`bench/baseline/*`, `bench/gen_*.sh`, `bench/plot_*.py`).
 ## Instrumentation must be opt-in
 
 
@@ -42,7 +47,7 @@ A baseline worktree carries its own untracked `Cargo.lock`, and drift between it
 
 A follow-up command in the same shell bucket blocks until the locked bench finishes, and the queued command's client has long timed out, so its output is lost while the command still executes. A queued `rm` once deleted a finished matrix run's only output copy.
 
-Launch long locked benches detached with `nohup flock ... &`, poll from a separate session, and never queue cleanup commands into a bucket that might be blocked.
+Launch long locked benches detached with `nohup flock ... &`, poll from a separate session, and never queue cleanup commands into a bucket that might be blocked. `bench/pass.sh` acquires one short `flock -x` window per section with the command timeout inside, so no pass holds the lock across sections.
 
 ## A long shared lock starves the exclusive benches
 
