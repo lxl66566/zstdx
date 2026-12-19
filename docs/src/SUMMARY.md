@@ -78,6 +78,7 @@
 - [R152 audit lane 18: reach-band shared row strip prefix snapshots](dev/review/r152-audit2.md)
 - [R154 audit: the merged landings and the round regression gates](dev/review/r154-audit.md)
 - [R155 audit: the merged landings and the round integration gates](dev/review/r155-audit.md)
+- [R156-R157 audit: the landed changes and the integration gates](dev/review/r156-r157-audit.md)
 
 ## Falsified Directions
 

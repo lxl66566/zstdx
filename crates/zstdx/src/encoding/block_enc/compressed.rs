@@ -2406,6 +2406,21 @@ enum LitOutcome {
     NewTable(huff0_encoder::HuffmanTable),
 }
 
+/// Lower bound on the serialized weight-description length for an `n`-symbol
+/// alphabet. `write_weights_desc_scratch` writes `n - 1` weights: the raw
+/// form spends a header byte plus the 4-bit pairs, and the FSE form spends
+/// a length byte plus a non-empty stream.
+fn literal_desc_min(n: usize) -> usize {
+    let weights = n.saturating_sub(1);
+    if weights < 4 {
+        1 + weights.div_ceil(2)
+    } else if n <= 128 {
+        3
+    } else {
+        1
+    }
+}
+
 fn compress_literals(
     literals: &[u8],
     last_table: Option<&huff0_encoder::HuffmanTable>,
@@ -2515,13 +2530,7 @@ fn compress_literals(
         Some(table) if encodable => Some(table.estimate_compressed_size(&counts[..=max_symbol])),
         _ => None,
     };
-    let desc_min = if n < 4 {
-        1 + n.div_ceil(2)
-    } else if n <= 128 {
-        3
-    } else {
-        1
-    };
+    let desc_min = literal_desc_min(n);
     let reuse_proven = old_cost.is_some_and(|old_cost| {
         old_cost <= new_cost.saturating_add(desc_min) || literals.len() <= desc_min + 12
     });
@@ -3221,6 +3230,32 @@ mod tests {
                 FseTableMode::Encoded(t) => assert_eq!(t.max_symbol(), uncovered),
                 _ => panic!("uncovered max symbol {uncovered} chose non-encoded mode"),
             }
+        }
+    }
+
+    /// The description lower bound never exceeds the serialized weight
+    /// description on any alphabet size, including the 2-4 symbol sizes
+    /// whose last weight is omitted from the wire form.
+    #[test]
+    fn literal_desc_min_bounds_serialized_description() {
+        assert_eq!(literal_desc_min(1), 1);
+        assert_eq!(literal_desc_min(2), 2);
+        assert_eq!(literal_desc_min(3), 2);
+        assert_eq!(literal_desc_min(4), 3);
+        let mut fse = FseBuildScratch::default();
+        let mut huff = huff0_encoder::HuffScratch::default();
+        for n in 2..=129 {
+            let counts = alloc::vec![1usize; n];
+            let (built_n, ..) =
+                huff0_encoder::build_lengths_weights_into(&counts, n, n - 1, None, &mut huff);
+            assert_eq!(built_n, n);
+            huff0_encoder::write_weights_desc_scratch(n, &mut fse, &mut huff);
+            assert!(
+                huff.desc.len() >= literal_desc_min(n),
+                "alphabet {n}: description {} below lower bound {}",
+                huff.desc.len(),
+                literal_desc_min(n)
+            );
         }
     }
 

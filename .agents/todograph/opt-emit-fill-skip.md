@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, matchers, opt]
 created_at: 2026-12-17T19:14:55.687518795Z
-updated_at: 2026-12-18T16:40:00.000000000Z
+updated_at: 2026-12-19T08:14:30.242608002Z
 ---
 Current state: R155 lane K landed the opt/ultra emitted-match fill skip at `opt.rs`'s `run_once_impl`; the row/chain/fast families were refused.
 
@@ -19,3 +19,5 @@ Next slice: the ratio trade is the operator's call on `jsonreal.opt`/`text.opt` 
 R156 lane B (2026-12-18), base `b39e9c2a`: the skip condition split probe shows the byte cost sits in the non-repcode and offset>match-length matches while the wall gain needs them: repcode-only skip recovers 46,257 B on jsonreal l17 bulk-ST (2,811,332 -> 2,765,075 B) at +55.4 percent wall (`prof enc 17 1`), and sparse interior re-insert anchors at stride 32 recover 19,550 B for +9.8 percent wall. Both refused; record in docs/src/dev/negative/matchers.md, 'R156 lane B: the opt fill depth, interior anchors and skip splits refused'.
 
 R156 lane F (2026-12-18), base `60c363e3`: the lane K interior recovery is refused on wall. On jsonreal l17 bulk-ST (base 2,811,332, no-skip 2,758,687 B), tail-window insert anchors recover down to 2,763,328 B at W=2048 and head-window anchors down to 2,767,525 B at W=512, with sparse head grids at 2,780,820 at W=256/S=4; head-only table writes without ring slots fail the in-process roundtrip, ring-EMPTY heads are sparser than stock, and shallow insert budgets lose the recovery. Same-probe-binary wall deltas run +4.8 percent at head W=8 and +12.9 to +48.2 percent across the wider anchors because the recovered near candidates change the DP to emit more short near matches and raise fill volume: jsonreal fill walks and steps read stock 7,510,033 / 54,723,820, head W=64/S=4 9,008,268 / 65,476,644 and head W=32 10,735,252 / 81,907,050. Record: docs/src/dev/negative/matchers.md, 'R156 lane F: the opt rows' ST fill depth, selective descent budgets and interior recovery refused'; follow-up todo `opt-st-row-term`.
+
+R158 lane B (2026-12-19), base `fdf63134`: the lane K skip class frontier re-read at HEAD on l17 bulk-ST with an env-latched mode probe: landed mode 1 (`jsonreal` 2,809,228 B, `textreal` 9,370,748, `text` 575,346), repcode-only mode 2 (2,760,620, +57.16 percent wall median, 48,608 B), non-repcode mode 3 (2,792,161, +14.29 percent, 17,067 B), `of_value > ml` mode 4 (2,792,091, +12.45 percent, 17,137 B), offset > 2 ml mode 6 (2,792,333) and offset > 4 ml mode 7 (2,790,288, +19.63 percent, 18,940 B); skip-off reads 1.7035 median wall over mode 1 for +55,202 B. Every recovery class pays at least 0.73 percent wall per KB, so no class split clears the 2 percent bar. Record: docs/src/dev/negative/matchers.md, "R158 lane B: the opt skip-class refinements, fill budget 24 and the hint and descent forms refused".

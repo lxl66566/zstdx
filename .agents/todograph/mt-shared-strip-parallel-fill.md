@@ -6,9 +6,8 @@ priority: 2
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-11T18:26:11.079177863Z
-updated_at: 2026-12-18T11:30:00.000000000Z
+updated_at: 2026-12-19T09:17:30.323218932Z
 ---
-
 The R138 partition (`r138-k`, `9839e2ba`, unmerged) splits the reach-band shared build across the first wave by position: byte-identical on the whole 392-frame stream grid, and 573 against 610 MiB/s on `text.balanced.mt8` in three alternating pairs, a 7 percent regression. The serial form itself reads the build at 21.0 to 24.1 ms per 32 MiB frame, 23.5 percent of jsonreal w4 and 40.9 percent of text w4, with the first wave parked 16 ms.
 
 Reopen with the merge off the critical path, or with the slice census shared between participants instead of summed after the fill. The bar is the serial form wall plus the build share, measured as an interleaved A/B on `text.balanced.mt8` and `jsonreal.balanced`.
@@ -39,3 +38,7 @@ Recorded 2026-12-18. The stream shared row tail's build cuts landed as the strid
 ## R156 lane O note
 
 Recorded 2026-12-18. Re-measured the bulk prefix-snapshot build on base `6f7dd8c2`: fill 12.30 to 12.76 ms on text, 12.69 to 14.32 ms on jsonreal and 13.09 to 13.26 ms on textreal across 7.34M stride-4 inserts, plus six snapshot copies 1.31 to 2.22 ms and the last-boundary move 0.00 ms. The copy/hash overlap handshake from the R153 reopen is bounded by the 1.3 to 2.2 ms copy term and needs a 4.2 MiB whole-segment hash scratch, about 50 MiB of extra write and read per frame; R153's chunked hash-then-insert already regressed the real jsonreal wall 3.1 to 4.6 percent. Eager builder demand was built and priced flat on locked six-pair A/B (text 1.0011, jsonreal 1.0013, textreal 0.9892 paired base over cand, controls 0.9764 and 0.9708), and the start delay is the calling thread's worker-spawn loop rather than the demand wait. No parallel form divides the 7.34M stores without a whole-span pass or staged buckets; the reopen stands. Records: `docs/src/dev/perf/mt-stream.md` and `docs/src/dev/negative/mt-stream.md`, R156 lane O sections; artifacts in `/root/programs/fork/zstdx-targets/r156-o/`.
+
+## R158 lane F note
+
+Recorded 2026-12-19. The in-tree shared row-strip fill floor is now measured on base `4104813c`: the 7.34M stride-4 inserts cost 1.6-1.7 ns per insert (11.8-12.2 ms per 28 MiB union) for both the stock block-swap fill and the byte-identical parity-block form, so per-block hash-array copies are hidden by the out-of-order window and per-insert micro-optimizations cannot produce the 2 percent wall cut. Serial fill floor stands; the parallel-fill reopen still needs a division of the inserts without a whole-span pass or staged buckets. Records in `docs/src/dev/perf/mt-stream.md` and `docs/src/dev/negative/mt-stream.md`, R158 lane F sections; artifacts in `/root/programs/fork/zstdx-targets/r158-f/`.

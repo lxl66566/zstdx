@@ -156,7 +156,15 @@ impl SharedGateGap {
     /// frame-aligned replay; callers check the alignment first.
     pub(crate) fn scan(data: &[u8], block: usize) -> Self {
         const SLOTS: usize = 1 << GATE_PROBE_LOG;
-        debug_assert!(block >= GATE_MIN_BLOCK);
+        // `seed_gate_probe` skips every segment below `GATE_MIN_BLOCK` and
+        // leaves the probe cleared; mirror that for a sub-minimum block.
+        if block < GATE_MIN_BLOCK {
+            return Self {
+                table: vec![0u32; SLOTS],
+                mask: vec![0u64; SLOTS / 64],
+                last_pos: vec![0u64; SLOTS],
+            };
+        }
         debug_assert_eq!(data.len() % block, 0);
         let mut table = vec![0u32; SLOTS];
         let mut mask = vec![0u64; SLOTS / 64];
@@ -599,6 +607,28 @@ mod tests {
         super::{MatchGeneratorDriver, Matcher},
         *,
     };
+
+    /// A gap scanned below `GATE_MIN_BLOCK` stays empty, matching the stock
+    /// replay's cleared probe, and never reaches the block-grid scan.
+    #[test]
+    fn shared_gate_gap_below_gate_block_stays_empty() {
+        let mut acc = MatchGeneratorDriver::new_direct();
+        acc.set_input_shape(crate::InputShape {
+            len: None,
+            window_log: Some(10),
+        });
+        acc.reset(crate::Level::Fastest);
+        let block = acc.block_size();
+        assert_eq!(block, 1024);
+        let data = alloc::vec![0x5au8; 2 * GATE_MIN_BLOCK];
+        let gap = acc.shared_gate_scan(&data);
+        let mut prefix = SharedGatePrefix::new();
+        prefix.merge_at(&gap, 0);
+        let mut table = alloc::vec![0u32; 1 << GATE_PROBE_LOG];
+        prefix.copy_into(&mut table);
+        acc.seed_gate_probe(&data, false);
+        assert_eq!(table, acc.probe, "sub-minimum block gap must stay cleared");
+    }
 
     /// A sliding window `[win_base, start)` filtered from the accumulated
     /// prefix provenance equals the stock from-scratch replay over that

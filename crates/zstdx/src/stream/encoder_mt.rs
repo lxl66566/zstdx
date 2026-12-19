@@ -1477,6 +1477,7 @@ fn run_claimed_job(
                         let prev_start = if start > 0 && block > 0 {
                             shared.previous_ticket_start(ticket, start).filter(|&prev| {
                                 prev >= base
+                                    && base.is_multiple_of(block)
                                     && prev.is_multiple_of(block)
                                     && start.is_multiple_of(block)
                             })
