@@ -1,12 +1,13 @@
 ---
 id: mt-stream-job-strip-width
-description: Unpledged stream-MT jobs keep the frame strip at every worker count; the body-capped band form is byte-priced but its wall needs an idle box
-status: open
+description: "R152 refused the body-capped stream-MT job strip: row-storage bytes regress and the w8 wall target no longer reproduces"
+status: done
 priority: 1
 type: task
 tags: [perf, encode, mt, stream]
 created_at: 2026-12-12T02:35:00Z
-updated_at: 2026-12-14T15:48:10.608864461Z
+updated_at: 2026-12-16T06:05:00Z
+done_at: 2026-12-16T06:05:00Z
 ---
 State: priced, unlanded. The Growing grid cuts one job per worker, so the job count follows the pool width while each job keeps the frame's `strip_span()`: 16 MiB at row 9, 8 MiB at rows 17 and 19, worker-count independent. Summed strip work doubles from w4 to w8 (random.balanced 48 to 112 MiB, textreal.opt 24 to 56 MiB), and the same doubling costs the four extra job boundaries (jsonreal.opt 2,803,166 to 2,841,222 B, textreal.opt 9,500,247 to 9,601,091, textreal.ultra 9,226,091 to 9,319,545).
 
@@ -15,6 +16,8 @@ The fills are band-bounded (`chain_strip_floor` is one chain reach, `opt_tree_st
 Not landed: the box stayed at a load average near 10 through the window, so the deep-row cells read with a spread wider than the effect (textreal.opt w8 four arms across 4.44 to 8.54 s) and the dump gate did not run.
 
 Reopen condition: an idle-box pass with the latch, `dump --stream --all-levels --parallel 1` at `--workers 4` and `--mt-workers 8`, the 32 MiB deep-row cells at w8 against a 20 percent bar, and the 120-cell ratio geo-mean as the byte gate.
+
+Closed in R152: the idle-box pass ran, the wall target no longer reproduces and the row-storage byte contract refuses both band arms; see the final section.
 
 Evidence: docs/src/dev/negative/mt-stream.md `### The unpledged Growing grid's per-job strip (R139)`.
 
@@ -33,3 +36,13 @@ The wait is not a wall term, so it does not reopen the cut. The per-job ledger p
 ## The wait rows on the R146 tree
 
 Recorded 2026-12-14 (R146). The R144 rows above were re-read on the tree the round's landings produced (`08cf3fe2`), two fresh-process rounds per cell, `jobdecomp <file> --level balanced --modes stream-mt --hint --iters 2` on the `job_trace` build with `ZSTDX_TRACE_TIMELINE`: `dll400 l9 w8` wall 1626 to 1725 ms with the write loop 1333 to 1420, live-tail copies 43 to 47 (192.0 MiB, 2 calls) and the wait 1102 to 1156 (1 wait); `dll400 l9 w16` 1416 to 1558 with 1064 to 1245, 54 to 77 and 738 to 846; `dll100 l9 w16` 430 to 464 with a 10.7 to 11.5 write loop and no wrap or wait because one growing epoch fits the 256 MiB cap. Payloads: dll100 fingerprint `5ef484e5138aa800`, dll400 fingerprint `8a69a56fa017a9d5`. The per-job ledger still ends the finish span 270 to 310 ms ahead of the wall's last completion at both widths. The round's three landings move the job body and the head parse, no schedule constant, so the strip-width premise is unaffected. Rows in `docs/src/dev/perf/mt-stream.md` `## The retirement wait after the caller build stand-downs (R144)`.
+
+## The R152 re-derivation and refusal
+
+Recorded 2026-12-16 (R152). The idle-box pass ran and refused. Two band arms were rebuilt on the current tree: `band4.patch` keeps the R139 chain-reach band (`BalancedStore::Chain`, `strip_domain`-mapped domain, 4 MiB at level 9), while `refined.patch` resolves the frame storage reach (16 MiB on the level-9 row twin) and the btlazy domain.
+
+Byte contract: `dump --all-levels` 98/98 identical; `dump --stream --all-levels --workers 4` over 392 frames moves exactly two on the literal arm, `jsonreal.raw.stream-mt4.l9` 2,834,051 to 2,882,333 B (+48,282, +1.704 percent) and `textreal.raw.stream-mt4.l9` 10,403,981 to 10,419,040 (+15,059, +0.145 percent). The literal arm breaks `disabled_strip_cap_follows_the_frame_storage_reach` (both arms 14,171,213 B). The 120-cell ratio sweep at mt-workers 4 is identical at +4.03 percent geo-mean; `--mt-workers 8` moves only `text.opt.stream-mt` 576,172 to 575,815 (-357 B). The 32 MiB real cells at w8 move more: `jsonreal.opt` 2,802,746 to 2,822,440 (+0.703 percent), `textreal.opt` 9,453,787 to 9,454,560, `textreal.l9` 10,411,146 to 10,488,783 (+0.746 percent, literal), while `textreal.ultra` and `json.best` stay identical.
+
+Wall: locked 6-round/side position-balanced `prof enc-stream-read` reads `random.balanced` w8 0.2314 against 0.2448 s (pair alt/base 1.067) and w4 0.2730 against 0.2405 s, i.e. 3.9 to 4.6 ms per 32 MiB frame on both binaries, so the deferred table fill has already removed the 43.5 ms fill-bound cell R139 priced and the recorded gain does not reproduce. The unchanged-span controls read inside 2 percent except `textreal.ultra` at 2.0 to 2.8 percent slower; the resolved arm leaves `random.balanced` unchanged by construction and moves `jsonreal.opt` 0.703 percent for flat wall.
+
+Verdict: refused, no code lands. Patches `band4.patch` and `refined.patch` and binaries `zstdx-bench-band4`, `zstdx-bench-refined` against `zstdx-bench-base` stay in `/root/programs/fork/zstdx-targets/r152-strip/`. Full record: `docs/src/dev/negative/mt-stream.md` `## The unpledged Growing grid's per-job strip on the R152 tree`. Reopening needs a form that keeps the row twin's 16 MiB reach and closes the gate/seed span on a still strip-bound cell.

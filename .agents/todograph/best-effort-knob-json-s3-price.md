@@ -1,11 +1,14 @@
 ---
 id: best-effort-knob-json-s3-price
-description: json.best's search-log S3 point buys 5.5 percent of wall for 0.198 percent of size; an operator ratio trade
-status: open
+description: "Best-tier search-log knob priced on Near, Dense and Far classes: stock S4 is the knee everywhere; S3/S2 stay operator ratio trades"
+status: done
 priority: 3
 type: task
 tags: [encode, matchers, tree-rows]
 created_at: 2026-12-14T07:15:51.85956655Z
-updated_at: 2026-12-14T07:16:04.918937148Z
+updated_at: 2026-12-16T06:59:43.455936551Z
+done_at: 2026-12-16T06:59:43.455936551Z
 ---
 R145 measured the Best rows' effort knob on the `json.best` cell (level 13, Near class, 4,635,395 B at 78 to 79 MiB/s, x0.46 against libzstd-13) through a throwaway `ZSTDX_BT_SEARCH_LOG` latch, three interleaved rounds per level: S2 4,707,999 B at 106 to 109 MiB/s, S3 4,644,593 at 83 to 87, S4 (stock) 4,635,395 at 78 to 79, S5 4,635,541 at 76 to 77, S6 4,635,258 at 73 to 74. The curve is a knee at the stock row on both axes; S3 is +0.198 percent of size for +5.5 percent of wall and S2 +1.566 for +35. The cell's budget is not the wall (98.2 percent of the walks end at the admission, 1.84 at the 16-compare budget), so the point is a pure ratio trade the operator owns, and the same latch on the Dense and Far classes has to price textreal and dll100 before any such decision. Record: docs/src/dev/perf/matchers.md ('The json Best cell's search budget (R145)').Correction to the S3 point in the records above: the three-round medians read S4 0.406 s against S3 0.377 s, i.e. +7.7 percent of wall for +0.198 percent of size (S5 3 percent and S6 8 percent slower than stock).
+
+R152 lane 9 priced the same latch on the Dense and Far classes at level 13 bulk single-thread on base 71bb2882: textreal and dll100 resolve Dense, jsonreal Far. Sizes and walls (five position-balanced interleaved rounds per level on jsonreal and dll100, nine on textreal, medians; stock S4 14.5 MiB/s on textreal, 47.5 on jsonreal, 39.4 on dll100): textreal S2 10,539,717 B (+4.700%) at 0.491x S4 wall, S3 10,257,223 (+1.894%) at 0.731x, S5 10,009,753 (-0.565%) at 1.166x, S6 10,000,008 (-0.661%) at 1.238x; dll100 S2 19,853,662 (+1.412%) at 0.680x, S3 19,693,434 (+0.594%) at 0.831x, S5 19,524,579 (-0.269%) at 1.208x, S6 19,507,744 (-0.355%) at 1.350x; jsonreal S2 2,969,874 (+3.262%) at 0.508x, S3 2,913,255 (+1.293%) at 0.716x, S5 2,868,425 (-0.265%) at 1.287x, S6 2,870,511 (-0.193%) at 1.688x. The latch reproduces R145's json sizes byte-for-byte. The stock S4 row is still the knee: above it S5/S6 do move bytes on Dense/Far but at 0.009-0.034 percent of size per 1 percent of wall, and jsonreal's S6 is dominated by S5 (0.072% sparser at 1.31x S5's wall); below it S3/S2 cut 17-51 percent of wall at 0.035-0.092 percent of size per 1 percent of wall. If an operator authorizes a class-specific ratio trade, S3 is the point with the best exchange (dll100 Dense +0.594% for 17% wall, jsonreal Far +1.293% for 28% wall, textreal Dense +1.894% for 27% wall). Default effort unchanged. Record: docs/src/dev/perf/matchers.md ('The Best-tier search budget across the Dense and Far classes (R152)'); latch patch zstdx-targets/r152-ladder/r152-bt-searchlog.patch with the measured binary beside it.

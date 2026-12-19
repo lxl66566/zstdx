@@ -21,6 +21,72 @@ fn hash_small_word(v: u64, log: u32, width: ChainHashWidth) -> usize {
     ((v & width.mask()).wrapping_mul(HASH_PRIME) >> (64 - log)) as usize
 }
 
+/// Word read in place of a candidate whose index fails the upper bound:
+/// bytes a probed window word is unlikely to match, so the unconditional
+/// compare usually misses and the hit path stays cold.
+const DFAST_DUMMY: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0];
+
+/// Select the candidate address: `win + idx` when `idx < ip`, else
+/// `dummy_ptr` (libzstd's `selectAddr` form). The inline asm keeps the
+/// comparison branchless and prevents LLVM from turning the probe back
+/// into the branchy bound form.
+#[inline(always)]
+fn select_candidate_ptr(idx: u32, ip: u32, win: *const u8, dummy_ptr: *const u8) -> *const u8 {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: baseline x86-64 register arithmetic only; the select
+    // dereferences nothing, and the operands occupy distinct registers.
+    unsafe {
+        let p: *const u8;
+        core::arch::asm!(
+            "leaq ({win}, {idx}, 1), {p}",
+            "cmpl {ip:e}, {idx:e}",
+            "cmovae {d}, {p}",
+            idx = in(reg) idx as usize,
+            ip = in(reg) ip,
+            win = in(reg) win,
+            d = in(reg) dummy_ptr,
+            p = out(reg) p,
+            options(nostack, att_syntax),
+        );
+        p
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let valid_ptr = win.wrapping_add(idx as usize);
+        if idx < ip {
+            valid_ptr
+        } else {
+            dummy_ptr
+        }
+    }
+}
+
+/// Candidate word load kept behind the address select: the asm load cannot
+/// be sunk or reordered under the branch, so the probe keeps one branch on
+/// the byte compare.
+#[inline(always)]
+unsafe fn load_candidate_u64(p: *const u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut v: u64;
+        // SAFETY: see the call site contract; the asm reads 8 bytes at `p`.
+        unsafe {
+            core::arch::asm!(
+                "movq ({p}), {v}",
+                p = in(reg) p,
+                v = out(reg) v,
+                options(nostack, att_syntax),
+            );
+        }
+        v
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // SAFETY: see the call site contract.
+        unsafe { crate::bit_io::load_le64(p) }
+    }
+}
+
 impl MatchGeneratorDriver {
     /// The double-hash strategy loop (level [`Level::Fast`], libzstd's
     /// dfast): one 8-byte long-hash probe and one 5-byte short-hash probe
@@ -162,29 +228,20 @@ impl MatchGeneratorDriver {
             self.ldm_won = false;
         }
 
-        // Resolve a table entry to a window index. Same entry-domain form
-        // as the fast loop's `resolve`: a live entry sits above the window
-        // base and at or before the position whose store wrote it, so
-        // `entry - (win_base + 1) <= pos - win_base` rejects the empty
-        // sentinel, previous-4-GiB-cycle entries and entries past the
-        // scanning position, while `entry + max_window > pos` is the
-        // window bar. The index is `entry - (win_base + 1)`, so neither a
-        // distance nor a clamped reach stays live. Invalid entries alias the
-        // scanning position itself, whose bytes always compare equal — the
-        // byte compare plus `cand != ip_idx` then rejects them with
-        // predictable branches (libzstd's selectAddr trick).
+        // Resolve a table entry to a window index in the entry domain. The
+        // long probe selects the window address or [`DFAST_DUMMY`] with a
+        // branchless `idx < ip` compare (libzstd's selectAddr form), compares
+        // the bytes there, and only on a byte match test the `idx < ip`
+        // admission and the window bar; `idx = entry - lo` wraps above `ip`
+        // for the empty sentinel, previous-cycle entries and entries past the
+        // scanning position, so an invalid index never reaches a window
+        // address. The short probe keeps the strict `idx < ip` bound form.
         //
         // `pos - shift` stays within the fast epoch span and `max_window`
-        // within the window log, so the index, the pair position and the
-        // index plus one past `max_window` all fit u32; the wrap test over
-        // u32 rejects exactly the entries below the window base because
-        // `lo + ip = pos_abs + 1` never reaches 2^32. The probe sites test
-        // `idx < ip` directly: an entry resolving to the current position
-        // is never a candidate, so the strict bound folds that rejection
-        // into the window-index bound and the invalid case skips the
-        // window read altogether.
+        // within the window log, so `lo + ip = pos_abs + 1` never reaches
+        // 2^32 and the index arithmetic is exact in u32.
         let lo = (win_base + 1) as u32;
-        let reach_plus = (max_window + 1) as u32;
+        let max_window_u32 = max_window as u32;
         debug_assert!(win_base + block_len as u64 + max_window + 1 < (1 << 32));
 
         // The current segment's bounds, retargeted per segment: `seg_limit`
@@ -331,54 +388,61 @@ impl MatchGeneratorDriver {
                 // Long probe: a full 8-byte match at the long-hash candidate.
                 {
                     let idx = entry_l0.wrapping_sub(lo);
-                    if idx < ip_idx as u32
-                        && idx + reach_plus > ip_idx as u32
-                        && read8(win, idx as usize) == v0
-                        && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + idx as u64)
-                    {
-                        let cand = idx as usize;
-                        let mut start = ip_idx;
-                        let mut c = cand;
-                        // Gap bound folded into the extend, as above.
-                        let mut ml = if $ldm {
-                            extend_match_gap(win, ip_idx, cand, seg_end - ip_idx)
-                        } else {
-                            extend_match(win, ip_idx, cand)
-                        };
-                        let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
-                        // Backward catch-up into the pending literals; the
-                        // offset (start - c) stays constant.
-                        while start > anchor_idx && c > cfl && win[c - 1] == win[start - 1] {
-                            c -= 1;
-                            start -= 1;
-                            ml += 1;
-                        }
-                        let of_value = (start - c + 3) as u32;
-                        anchor_idx =
-                            emit.emit(win, anchor_idx, ip_idx, start, ml, of_value, &mut rep);
-                        if ip1_idx < anchor_idx {
-                            // The emit moved the anchor past ip1, so the
-                            // match covers it: indexing it cannot pollute
-                            // later probes.
-                            long.put(hl1, lo.wrapping_add(ip1_idx as u32));
-                        }
-                        // A literal offset shifts the decoder's history one
-                        // slot down; after the third one a job-start gate
-                        // has fully converged and repcode use is safe
-                        // again.
-                        if $gated {
-                            rep_pending = rep_pending.saturating_sub(1);
-                            ip_idx = if rep_pending == 0 {
-                                emit.rep_chain::<RAMPED, $ldm>(win, anchor_idx, seg_limit, &mut rep, ramp)
+                    let cand_ptr =
+                        select_candidate_ptr(idx, ip_idx as u32, win.as_ptr(), DFAST_DUMMY.as_ptr());
+                    // SAFETY: `select_candidate_ptr` picks `win + idx` only
+                    // for `idx < ip_idx <= limit_idx`, so the 8-byte word lies
+                    // in the window, and `DFAST_DUMMY` otherwise.
+                    let word = unsafe { load_candidate_u64(cand_ptr) };
+                    if word == v0 {
+                        if idx < ip_idx as u32
+                            && idx.wrapping_add(max_window_u32) >= ip_idx as u32
+                            && !ramp_blocks::<RAMPED>(ramp, pos_abs, win_base + idx as u64)
+                        {
+                            let cand = idx as usize;
+                            let mut start = ip_idx;
+                            let mut c = cand;
+                            // Gap bound folded into the extend, as above.
+                            let mut ml = if $ldm {
+                                extend_match_gap(win, ip_idx, cand, seg_end - ip_idx)
                             } else {
-                                anchor_idx
+                                extend_match(win, ip_idx, cand)
                             };
-                        } else {
-                            ip_idx = emit.rep_chain::<RAMPED, $ldm>(win, anchor_idx, seg_limit, &mut rep, ramp);
+                            let cfl = ramp_ext_floor::<RAMPED>(ramp, cand, win_base);
+                            // Backward catch-up into the pending literals; the
+                            // offset (start - c) stays constant.
+                            while start > anchor_idx && c > cfl && win[c - 1] == win[start - 1] {
+                                c -= 1;
+                                start -= 1;
+                                ml += 1;
+                            }
+                            let of_value = (start - c + 3) as u32;
+                            anchor_idx =
+                                emit.emit(win, anchor_idx, ip_idx, start, ml, of_value, &mut rep);
+                            if ip1_idx < anchor_idx {
+                                // The emit moved the anchor past ip1, so the
+                                // match covers it: indexing it cannot pollute
+                                // later probes.
+                                long.put(hl1, lo.wrapping_add(ip1_idx as u32));
+                            }
+                            // A literal offset shifts the decoder's history one
+                            // slot down; after the third one a job-start gate
+                            // has fully converged and repcode use is safe
+                            // again.
+                            if $gated {
+                                rep_pending = rep_pending.saturating_sub(1);
+                                ip_idx = if rep_pending == 0 {
+                                    emit.rep_chain::<RAMPED, $ldm>(win, anchor_idx, seg_limit, &mut rep, ramp)
+                                } else {
+                                    anchor_idx
+                                };
+                            } else {
+                                ip_idx = emit.rep_chain::<RAMPED, $ldm>(win, anchor_idx, seg_limit, &mut rep, ramp);
+                            }
+                            // The chain's matches advance the anchor too.
+                            anchor_idx = ip_idx;
+                            continue $outer;
                         }
-                        // The chain's matches advance the anchor too.
-                        anchor_idx = ip_idx;
-                        continue $outer;
                     }
                 }
 
@@ -389,7 +453,7 @@ impl MatchGeneratorDriver {
                 {
                     let idx = entry_s0.wrapping_sub(lo);
                     if idx < ip_idx as u32
-                        && idx + reach_plus > ip_idx as u32
+                        && idx.wrapping_add(max_window_u32) >= ip_idx as u32
                         && read4(win, idx as usize) == v0 as u32
                     {
                         let cand = idx as usize;
@@ -403,7 +467,7 @@ impl MatchGeneratorDriver {
                         };
                         let idx1 = entry_l1.wrapping_sub(lo);
                         if idx1 < ip1_idx as u32
-                            && idx1 + reach_plus > ip1_idx as u32
+                            && idx1.wrapping_add(max_window_u32) >= ip1_idx as u32
                             && read8(win, idx1 as usize) == v1
                         {
                             let c1 = idx1 as usize;

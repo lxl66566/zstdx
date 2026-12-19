@@ -1512,3 +1512,55 @@ A buffer recycle is the only point where the live input moves. `make_space` mate
 **Controls.** Ten pairs of the level-9 w8 read cells read `text` 612.1 to 616.2 MiB/s (ratio mean 1.0068, median 1.0049) and `json` 397.3 to 393.9 (0.9920, 1.0000); eight pairs read `skewed` 738.8 to 735.8 (1.0059, 0.9922) and `dll100` 279.2 to 278.6 (0.9980, 1.0036). Six pairs of `matrix --mode enc-mt --mt-grid --shape random,skewed --level balanced --workers 8 --mt-workers 8 --budget-ms 250` read `random.balanced.mt8` 2024.3 to 2012.5 (0.9942, 0.9975) and `skewed.balanced.mt8` 658.3 to 672.7 (1.0223, 0.9912).
 
 **Byte identity and gates.** `dump --all-levels` (98 frames), `dump --stream --workers 4` (28 frames), `dump --stream --levels 9 --workers 4` (28 frames) and `dump --stream --levels 20,21,22 --workers 4` (84 frames) all diff empty against `r151-base`. `cargo test -p zstdx -- --test-threads 1`, `cargo test --profile paranoid -p zstdx -- --test-threads 1`, both clippy invocations and `cargo fmt --all -- --check` pass.
+
+## The reach band's stream port refused on its wall (R152)
+
+Recorded 2026-12-16. The bulk reach band (`shared_row_strip_arms`) was transported to the stream planner on pledged fixed-grid wide-head row-9 frames: a builder thread publishes a row-prefix table at every adopting job's own start, adopters clone it without the stock-strip replay and parse in frame-absolute coordinates. The 392-frame `dump --stream --all-levels` differential moves exactly two pledged frames of 392: jsonreal level 9 3,014,432 to 2,835,507 B (-5.94 percent, 0.65 percent under its bulk-mt4 twin) and textreal 10,488,783 to 10,411,288 B (-0.74 percent, 0.30 percent under its twin); every open cell, ST cell and the byte-identical text pledged control stay put.
+
+The wall refuses the form: the same-binary locked position-balanced A/B reads jsonreal pledged 520 to 464 MiB/s at w4 and 643 to 449 at w8, textreal 178 to 155 and 229 to 198, and the byte-identical text control 742 to 705 and 713 to 680. `jobdecomp` prices the builder at 51.4 to 58.0 ms per 32 MiB frame (19.5 to 22.9 ms fill plus 31.9 to 35.1 ms of seven per-start snapshot clones) against the stream pump's ~5 ms feed, with adopter waits of 11.5 to 54.4 ms and a per-adopter 10 MiB clone added; the widened 16 MiB reach also raises jsonreal's per-job parse from 32 to 73 ms. The form stays out of the tree; the full decomposition, the byte and wall tables and the reopening conditions are in [negative MT](../negative/mt-stream.md#the-reach-bands-stream-port-r152), and the patch and measured binary are under `/root/programs/fork/zstdx-targets/r152-stream/`.
+
+## The serial LDM feed's value under the dense strip (R152)
+
+Recorded 2026-12-16 (R152). R140 landed the opt rows' dense strip and undercut the feed's own synthetic tiling fixture (`opt_serial_ldm_feed_carries_far_repeats` reads feed 5,063,404 B against stock 5,063,591, 187 B), leaving open whether the serial feed's machinery was dead weight on every far-armed frame. The same-binary A/B answers no: the dense strip is in both arms, and the feed still moves 3.4 to 12.6 percent of frame bytes on the pinned dll payloads for a wall that is flat to 11 percent faster. The feed stays and no code is removed.
+
+Vehicle: `bench/gen_big.sh pinned` (`dll100.raw` sha256 `ee6483c7b25dab5dd0515747d338d1f3d61d538405e05406e45c8933bbf2207b`, `dll32.raw` sha256 `21e5a1e3f9a45cdd3215700f5812c254a06e1575c1a51747074f283323408713`), release `zstdx-bench`, checksums off. A temporary bench harness (`feedab`, not committed) called `zstdx::set_ldm_feed_for_tests(false/true)` around each encode in one process and roundtripped both arms per cell before timing. The feed flag flips `opt_ldm_feed_band`, so the delta is the whole R92/R95 feed channel: the serial pass, the per-job published span, the widened row-window adoption and the window-span gate replay.
+
+**Bytes.** Feed on/off frame sizes, identical at both worker counts for dll32 and for pledged streams, which equal the bulk frames byte for byte in both arms:
+
+| cell | feed on B | feed off B | delta vs feed off |
+|---|---:|---:|---:|
+| dll100 l16 (btopt) w4 / w8 | 18,170,788 / 18,281,963 | 18,913,355 / 19,970,723 | -3.93% / -8.46% |
+| dll100 l17 (opt) w4 / w8 | 18,176,312 / 18,266,736 | 18,854,548 / 19,122,946 | -3.60% / -4.48% |
+| dll100 l18 (btultra) w4 / w8 | 17,125,638 / 17,140,703 | 17,777,848 / 17,944,168 | -3.67% / -4.48% |
+| dll100 l19 (ultra) w4 / w8 | 17,122,259 / 17,136,957 | 17,773,898 / 17,940,319 | -3.67% / -4.48% |
+| dll32 l16 w4 / w8 | 4,202,792 | 4,808,307 | -12.59% |
+| dll32 l17 w4 / w8 | 4,182,280 | 4,332,284 | -3.46% |
+| dll32 l18 w4 / w8 | 3,927,358 | 4,066,005 | -3.41% |
+| dll32 l19 w4 / w8 | 3,926,501 | 4,065,099 | -3.41% |
+
+The open matrix `enc-stream` cells never arm the feed: `MtEncoderCore::resolve_opt_feed` returns `Off` when `pledged` is `None`, before `opt_ldm_feed_band`, so `set_ldm_feed_for_tests` is inert there and bytes match on/off (dll100 l17 w4 18,979,538, w8 19,178,783, l19 w4 17,853,028, w8 17,964,259; dll32 l17 w4 4,332,235, w8 4,805,103, l19 w4 4,065,098, w8 4,513,870). The armed stream cells are the pledged ones, which carry the bulk frame's bytes and the same delta. The feed does not arm on the prose and structured-text classes: `ldm_head_parses`' 128-symbol alphabet bar rejects their heads, and textreal, jsonreal and the corpus five read byte-identical on/off (textreal l17 9,432,528, l19 9,113,713; jsonreal l17 2,779,682, l19 2,632,010; corpus l19 bulk and pledged json 4,521,538, text 594,614, skewed 16,782,236, random 33,555,210, zeros 1,034).
+
+**Wall.** Locked same-binary position-balanced A/B under `/tmp/myflock.lock` in exclusive mode, one process at a time, arm order alternating every round; medians of 4 or 8 paired rounds, with `on/off` below 1 meaning the feed arm is faster:
+
+| cell | feed on ms | feed off ms | on/off | rounds |
+|---|---:|---:|---:|---:|
+| dll100 l17 bulk mt4 | 2435.4 | 2400.0 | 1.013 | 8 |
+| dll100 l17 bulk mt8 | 1783.0 | 1841.2 | 0.967 | 4 |
+| dll100 l17 stream pledged mt4 | 2366.7 | 2389.0 | 0.992 | 4 |
+| dll100 l17 stream pledged mt8 | 1810.8 | 1868.3 | 0.969 | 4 |
+| dll100 l19 bulk mt4 | 6432.4 | 6769.0 | 0.965 | 4 |
+| dll100 l19 bulk mt8 | 5381.6 | 5477.8 | 0.981 | 8 |
+| dll100 l19 stream pledged mt4 | 6777.0 | 6861.7 | 0.986 | 8 |
+| dll100 l19 stream pledged mt8 | 5419.3 | 5557.2 | 0.972 | 8 |
+| dll32 l17 bulk mt4 | 762.9 | 767.6 | 0.992 | 8 |
+| dll32 l17 bulk mt8 | 718.2 | 793.1 | 0.901 | 4 |
+| dll32 l17 stream pledged mt4 | 781.8 | 799.6 | 0.963 | 4 |
+| dll32 l17 stream pledged mt8 | 791.0 | 793.3 | 0.984 | 8 |
+| dll32 l19 bulk mt4 | 1978.6 | 2094.1 | 0.954 | 4 |
+| dll32 l19 bulk mt8 | 1774.9 | 1998.4 | 0.900 | 8 |
+| dll32 l19 stream pledged mt4 | 2064.5 | 2116.7 | 0.955 | 4 |
+| dll32 l19 stream pledged mt8 | 2026.0 | 2151.1 | 0.944 | 8 |
+
+Level 16 carries the largest byte win and the same wall direction: dll100 bulk mt8 1980.2 against 2139.7 ms (0.931), pledged mt8 2002.6 against 2105.9 (0.932), dll32 bulk mt8 646.7 against 744.1 (0.886). The dll32 cells carry the larger session spread: dll32 l19 bulk mt8 read 0.943 and 0.900 over two sessions and pledged mt8 0.947, 0.996 and 0.944 over three, so its paired wall is flat to faster and never a measured tax. Controls: open dll100 l19 mt8 is 6406.8 against 6408.1 ms (0.997, feed inert by construction); textreal bulk l19 mt8 is 5596.4 against 5581.9 (1.004) and jsonreal bulk l17 mt8 822.7 against 854.2 (0.982), both byte-identical and screen-rejected.
+
+**Verdict: kept.** The tiling fixture is the synthetic period-5 MiB class whose far repeats the dense strip already finds; the armed wide-alphabet dll population still takes 3.4 to 12.6 percent of frame bytes from the feed's serial pass, published spans and widened window, with no wall penalty. Removing the feed machinery would regress every dll opt-row cell on the byte axis. Recorded on policy item `r140-feed-value-on-dense-strips`, closed with these numbers.

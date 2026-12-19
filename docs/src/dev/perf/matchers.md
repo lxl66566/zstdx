@@ -2476,6 +2476,35 @@ The effort knob, one throwaway `ZSTDX_BT_SEARCH_LOG` latch on the class resoluti
 
 The curve is a knee at the stock row on both axes: one step of budget more buys nothing in bytes (S5 and S6 sit inside the ladder's own ±0.15 percent geometry noise) and loses 3 to 8 percent of wall, and one step less buys 7.7 percent of wall (0.406 against 0.377 s medians) for 0.198 percent of size. **The budget is not the cell's wall**, which is what 98.2 percent admission exits and a 28.1 percent improve rate say: the search visits the tree's insertion path, and the counter that would shorten it is already at its knee. The S3 point is a ratio trade the operator has not authorized this round; the refusal with the three other candidates is in [negative/matchers.md](../negative/matchers.md#the-json-best-cells-search-budget-r145).
 
+### The Best-tier search budget across the Dense and Far classes (R152)
+
+R145 priced the `json.best` cell's search budget on the `Near` class and left the Dense and Far classes unmeasured; this pass finished that pricing on the same latch at level 13 bulk single-thread, per the R145 loan note. **The stock S4 row stays the knee on all three classes, and no default effort changes.**
+
+**Method.** One throwaway `ZSTDX_BT_SEARCH_LOG` latch in `apply_level` overrides the btlazy rows' `OptKnobs::search_log` (patch `r152-bt-searchlog.patch` and the measured binary in `zstdx-targets/r152-ladder/`, reverted before the round's commit). Sizes are deterministic from `prof enc 13 1 <file>` (`xor` carries the frame length at one iteration, checksums off); wall is the median of five position-balanced interleaved rounds per level for `jsonreal` and `dll100` and nine for `textreal`, each payload in its own exclusive-lock hold, one fresh process per encode on base `71bb2882`. `textreal` and `dll100` resolve `Dense` at their heads and `jsonreal` resolves `Far`, so the three payloads cover both classes the loan note named; the latch reproduces R145's `Near` sizes on `json` exactly (S2 4,707,999; S3 4,644,593; S4 4,635,395; S5 4,635,541; S6 4,635,258). Corpus fingerprints are the R147 table's.
+
+**The table.** `Δ vs S4` is frame bytes against the stock row, `median s` and `MiB/s` are the median encode wall, and `wall vs S4` is that median over the stock median.
+
+<!-- prettier-ignore -->
+| payload (class) | search log | frame B | Δ vs S4 | median s | MiB/s | wall vs S4 |
+|---|---:|---:|---:|---:|---:|---:|
+| textreal (Dense) | S2 | 10,539,717 | +4.700% | 1.088 | 29.4 | 0.491 |
+| textreal (Dense) | S3 | 10,257,223 | +1.894% | 1.618 | 19.8 | 0.731 |
+| textreal (Dense) | S4 (stock) | 10,066,586 | 0 | 2.214 | 14.5 | 1.000 |
+| textreal (Dense) | S5 | 10,009,753 | -0.565% | 2.581 | 12.4 | 1.166 |
+| textreal (Dense) | S6 | 10,000,008 | -0.661% | 2.740 | 11.7 | 1.238 |
+| jsonreal (Far) | S2 | 2,969,874 | +3.262% | 0.342 | 93.6 | 0.508 |
+| jsonreal (Far) | S3 | 2,913,255 | +1.293% | 0.482 | 66.4 | 0.716 |
+| jsonreal (Far) | S4 (stock) | 2,876,056 | 0 | 0.673 | 47.5 | 1.000 |
+| jsonreal (Far) | S5 | 2,868,425 | -0.265% | 0.866 | 37.0 | 1.287 |
+| jsonreal (Far) | S6 | 2,870,511 | -0.193% | 1.136 | 28.2 | 1.688 |
+| dll100 (Dense) | S2 | 19,853,662 | +1.412% | 1.723 | 58.0 | 0.680 |
+| dll100 (Dense) | S3 | 19,693,434 | +0.594% | 2.107 | 47.5 | 0.831 |
+| dll100 (Dense) | S4 (stock) | 19,577,206 | 0 | 2.535 | 39.4 | 1.000 |
+| dll100 (Dense) | S5 | 19,524,579 | -0.269% | 3.062 | 32.7 | 1.208 |
+| dll100 (Dense) | S6 | 19,507,744 | -0.355% | 3.423 | 29.2 | 1.350 |
+
+**The knee and the operator trade.** On the `Near` cell the S4 row is a knee on both axes (S5 and S6 buy no bytes and lose 3 to 8 percent of wall; S3 buys 7.7 percent of wall for +0.198 percent of size). On `Dense` and `Far` the same row is still the turning point, but the slopes differ by class. Above stock, S5 and S6 do move bytes on all three payloads, unlike `Near`: `textreal` -0.565 and -0.661 percent for 1.166x and 1.238x wall, `dll100` -0.269 and -0.355 for 1.208x and 1.350x, `jsonreal` -0.265 and -0.193 for 1.287x and 1.688x; `jsonreal`'s S6 is 0.193 percent denser than stock but 0.072 percent sparser than S5 (2,870,511 against 2,868,425 B) at 1.31x S5's wall, so S6 is dominated by S5 inside the knob on that cell. Below stock, S3 and S2 cut wall much harder than on `Near`: `textreal` S3 0.731x for +1.894 percent and S2 0.491x for +4.700 percent of size; `dll100` 0.831x for +0.594 and 0.680x for +1.412; `jsonreal` 0.716x for +1.293 and 0.508x for +3.262. The marginal byte-per-wall rate is therefore steepest below stock (0.035 to 0.092 percent of size per 1 percent of wall for S2/S3 against 0.009 to 0.034 for S5/S6), so the stock S4 row remains the recommended default for every class; if an operator authorizes a class-specific ratio trade, S3 is the wall point with the best exchange (the cheapest size cost is `Dense` `dll100` at +0.594 percent for 17 percent of wall, the largest `Far` wall buy is `jsonreal` at 28 percent for +1.293 percent of size), and S5/S6 are not competitive with S3/S2 on that exchange. Per the loan note, the default effort is unchanged.
+
 ### The R146 encode-speed census
 
 The last whole-ladder census is R139's, and the record's per-tier figures since then carry mixed dates, so this lane re-measured the shipped ladder at `a9d0ffe4` in one session. **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.** Cells are the matrix's interleaved per-round A/B medians at `--parallel 1`, one exclusive lock hold for the whole run, `--budget-ms 200` per side. Bulk: `matrix --mode enc-st --full-ladder --level 1,3,6,9,13,17,19 --shape json,text,skewed,random,textreal,jsonreal --file bench/big/dll100.raw`. Stream: `matrix --mode enc-stream --no-mt --full-ladder` with the same level list and `--shape textreal` (the harness also emits its `json` and `text` rows). The 32 MiB shapes are `json`, `text`, `skewed`, `random`, `jsonreal` and `textreal`; `dll100` is the 104,857,600 B payload at fingerprint `5ef484e5138aa800`.
@@ -3854,7 +3883,7 @@ Reproduction. The unlanded measurement diff is `zstdx-targets/r147-bs/r147-block
 
 The ladder spans levels 1 to 22 and every rung was hand-tuned at some point, so a rung that another rung reaches at least as densely and at least as fast is dead weight in the product: a caller who picks it gets a strictly worse deal and the curve's shape misleads every downstream reading. This pass measures every rung against libzstd at the same numeric level on the five payloads and answers the domination question on that grid. **The `x` column is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.** `ratio` is raw bytes over frame bytes, and `d%` is our ratio's sign at the paired libzstd rung, positive = denser than libzstd.
 
-**Method.** One `matrix --mode enc-st --full-ladder` pass per payload on base `20d0ee9d`, interleaved A/B medians (2 samples per side), `--parallel 4 --budget-ms 20`, corpora in `bench/corpus` plus `bench/big/dll100.raw`; both arms at the same numeric level with checksums off. The `--parallel 4` pool inflates the absolute MiB/s on deep cells about twofold against a serial reading (an isolated `textreal.l13` control at `--parallel 1` reads 13 MiB/s and x1.185 against the 7 MiB/s and x1.126 below), so the MiB/s columns order rungs within this pass and are not serial throughput. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`. The five named cells ran first; `dll100` levels 17-22 were starved by the machine's exclusive lock (four lanes queued on it) and are marked unmeasured, so this record is mid-table on that one payload.
+**Method.** One `matrix --mode enc-st --full-ladder` pass per payload on base `20d0ee9d`, interleaved A/B medians (2 samples per side), `--parallel 4 --budget-ms 20`, corpora in `bench/corpus` plus `bench/big/dll100.raw`; both arms at the same numeric level with checksums off. The `--parallel 4` pool inflates the absolute MiB/s on deep cells about twofold against a serial reading (an isolated `textreal.l13` control at `--parallel 1` reads 13 MiB/s and x1.185 against the 7 MiB/s and x1.126 below), so the MiB/s columns order rungs within this pass and are not serial throughput. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`. The five named cells ran first; `dll100` levels 17-22 were measured separately on base `71bb2882` with the same recipe at `--parallel 1 --budget-ms 20` in one-rung serial exclusive-lock holds (rows 17-22 therefore carry serial throughput while the rest of the `dll100` column is the parallel-4 pass; ordering within the deep rows is serial throughout).
 
 **The table.**
 
@@ -3964,29 +3993,32 @@ The ladder spans levels 1 to 22 and every rung was hand-tuned at some point, so 
 | dll100 | l14 | 5.37 | 4.68 | +14.74% | 18 | 19 | 1.047 |
 | dll100 | l15 | 5.38 | 4.70 | +14.47% | 16 | 14 | 0.862 |
 | dll100 | l16 | 6.02 | 4.84 | +24.38% | 10 | 12 | 1.155 |
-| dll100 | l17 | - | - | - | - | - | not measured |
-| dll100 | l18 | - | - | - | - | - | not measured |
-| dll100 | l19 | - | - | - | - | - | not measured |
-| dll100 | l20 | - | - | - | - | - | not measured |
-| dll100 | l21 | - | - | - | - | - | not measured |
-| dll100 | l22 | - | - | - | - | - | not measured |
+| dll100 | l17 | 6.03 | 5.06 | +19.15% | 16 | 14 | 0.857 |
+| dll100 | l18 | 6.31 | 5.26 | +20.01% | 10 | 10 | 0.998 |
+| dll100 | l19 | 6.32 | 5.28 | +19.85% | 9 | 9 | 0.946 |
+| dll100 | l20 | 5.48 | 5.57 | -1.72% | 9 | 8 | 0.859 |
+| dll100 | l21 | 5.57 | 6.35 | -12.23% | 9 | 7 | 0.810 |
+| dll100 | l22 | 6.32 | 6.37 | -0.79% | 9 | 5 | 0.610 |
 
-**Rung by rung against libzstd.** Denser than the paired libzstd rung on levels 1, 9, 16 and 18 of `textreal`; 1, 4 and 18-22 of `text`; 1, 3-16 and 18 of `jsonreal`; 1-16 and 20 of `json`; 1-5, 9 and 13-16 of the measured `dll100` rows. Faster (x below 1) on 11, 12, 15, 17, 20 and 21 of `textreal`; 9, 11, 12 and 16-22 of `text`; 9, 11, 12, 14, 15 and 17-22 of `jsonreal`; 9, 11-15 and 17-22 of `json`; 2, 11, 12 and 15 of the measured `dll100` rows. Both denser and faster on no `textreal` rung, on `text` 18-22, on `jsonreal` 9, 11, 12, 14 and 15, on `json` 9, 11-15 and 20, and on `dll100` 2 and 15. The two real axes are the weak side of the ladder's density: `textreal` is denser than libzstd on four rungs and never on both axes, and `dll100` loses the ratio on rows 6-8 and 10-12 by 0.6% to 3.5% while winning it on 1-5 and 9.
+**Rung by rung against libzstd.** Denser than the paired libzstd rung on levels 1, 9, 16 and 18 of `textreal`; 1, 4 and 18-22 of `text`; 1, 3-16 and 18 of `jsonreal`; 1-16 and 20 of `json`; 1-5, 9, 13-16 and 17-19 of `dll100`. Faster (x below 1) on 11, 12, 15, 17, 20 and 21 of `textreal`; 9, 11, 12 and 16-22 of `text`; 9, 11, 12, 14, 15 and 17-22 of `jsonreal`; 9, 11-15 and 17-22 of `json`; 2, 11, 12, 15 and 17-22 of `dll100`. Both denser and faster on no `textreal` rung, on `text` 18-22, on `jsonreal` 9, 11, 12, 14 and 15, on `json` 9, 11-15 and 20, and on `dll100` 2, 15 and 17-19. The two real axes are the weak side of the ladder's density: `textreal` is denser than libzstd on four rungs and never on both axes, and `dll100` loses the ratio on rows 6-8 and 10-12 by 0.6% to 3.5% while winning it on 1-5, 9 and 13-16; rows 20-22 return to a sparser frame against libzstd's long-range rows (l20 -1.72%, l21 -12.23%, l22 -0.79%) after the W26+LDM rows 13-19.
 
-**Domination verdict: no rung qualifies on the measured grid, and nothing is remapped.** A rung counts as dominated only where one other rung is at least as dense on every payload and at least as fast on every payload. Levels 1-16 on all five payloads and levels 17-22 on the four 32 MiB payloads meet that bar nowhere. The pairs closest to it, each refused for one axis on one cell, are the round's near-misses:
+**Domination verdict: no rung qualifies on the complete five-payload grid, and nothing is remapped.** A rung counts as dominated only where one other rung is at least as dense on every payload and at least as fast on every payload; the check now covers all 22 rungs on all five payloads, the deep `dll100` rows included. The pairs closest to it, each refused for one axis, are the round's near-misses:
 
-- `l9` against `l8`: `l9` is denser on all five and faster on `text` (816 against 69 MiB/s), `json` (121 against 114) and `dll100` (109 against 95), but slower on `textreal` (47 against 54) and `jsonreal` (178 against 180). Refused: the speed edge fails on two payloads. It is the tightest near-miss in the table, 1 to 2 percent of wall inside the parallel-4 spread on the two losing cells.
+- `l9` against `l8`: `l9` is denser on all five and faster on `text` (816 against 69 MiB/s in the parallel-4 pass), `json` (121 against 114), `dll100` (109 against 95) and `jsonreal` (178 against 180), but slower on `textreal` (47 against 54). The serial confirmation on base `71bb2882` (`prof enc <level> 1`, five alternating rounds per payload, medians: `textreal` l8 10,647,379 B 0.449 s against l9 10,388,175 B 0.457 s; `text` 7,168,530 B 0.361 s against 642,448 B 0.036 s; `jsonreal` 3,265,813 B 0.149 s against 2,829,985 B 0.132 s; `json` 4,680,387 B 0.239 s against 4,661,008 B 0.197 s; `dll100` 27,844,726 B 0.792 s against 19,570,844 B 0.562 s) keeps the sign: `l9` reads 0.10x, 0.90x, 0.82x and 0.71x `l8`'s wall on `text`, `jsonreal`, `json` and `dll100`, and 1.022x on `textreal` (per-round ratio 1.004 to 1.029, both alternating orders over 1.0). Refused: the speed edge fails on `textreal`, and the serial gap is real rather than parallel-4 noise.
 - `l10` against `l9`: `l10` is the denser and slower rung on `text` alone; it loses ratio to `l9` on `textreal` (+0.01% of frame), `jsonreal` (+8.1%), `json` (+0.28%) and `dll100` (+17.9%), where `l9`'s chain plus LDM is the far-class source. Refused: a remap would move `text` the wrong way.
 - `l15` against `l14`: `l15` is denser on four payloads but `l14` is denser on `jsonreal` (2,868,143 against 2,870,249 B) and faster on all five. Refused: the density edge fails on `jsonreal`.
 - `l3` against `l2`: `l2` is faster on all five and denser on `json` (6.39 against 5.30); `l3` is denser on the other four. Refused: `json` inverts, mirroring libzstd's own json inversion at these rows.
 - `l16` against `l15`: `l16` is denser on four payloads and faster on `text` (89 against 83 MiB/s) but sparser on `jsonreal` (11.31 against 11.69). Refused.
+- `l18` against `l19`: `l19` is at least as dense as `l18` on the four 32 MiB rows at the table's two-decimal resolution and denser on `dll100` (16,584,145 against 16,611,509 B), but `l18` is faster on `text` (58 against 54 MiB/s) and on `dll100` (10 against 9); R135's exact bytes also put `l18` 274 B denser on `json` (4,519,168 against 4,519,442), so the density edge is not strict there either. Refused.
+- `l17` against `l16`: `l17` is denser on all five (the 32 MiB rows 3.57/58.28/12.16/7.48 against 3.54/58.19/11.31/7.30, `dll100` 17,398,450 against 17,411,922 B) but slower on `jsonreal` (11 against 14 MiB/s) and `json` (5 against 6), and the `dll100` wall cells use different protocols. Refused.
+- `l22` against `l21`: `l22` is at least as dense on all five at the table's resolution (`jsonreal` 13.56 against 13.55, `dll100` 6.32 against 5.57, the other three ties inside rounding) but slower on `json` (1 against 2 MiB/s), where both sit at the pass's resolution floor. Refused.
 - `l9` against `l1`: `l9` is denser on all five and faster on `text` (816 against 331), while `l1` is faster on the other four by 2x to 12x. Refused.
 
 **Payload-only domination pockets** (not rung domination, recorded because they shape the curve): `textreal` l9 is both denser (10,388,175 against 10,389,120 B) and faster (47 against 39 MiB/s) than l10; `json` l2 is both denser (6.39 against 5.30) and faster (566 against 426) than l3; `jsonreal` l9 is denser (2,829,985 against 2,876,056 B) and 5x faster than l13, the R146 finding reproduced here; `json` l13-l15 are one flat plateau at 7.24 (4,635,395 B, the store gate's frame) where libzstd keeps gaining, so their x crashes to 0.17-0.36 without a ratio gain. `text` l19-l22 sit within 24 B of each other with l22 reading 50 against l21's 47 MiB/s, which is below this pass's speed resolution and not a domination claim.
 
-**Open.** The deep `dll100` rows 17-22 are unmeasured, so a domination among l17-l22 or of l18 by l19 (on the four 32 MiB payloads l19 is at least as dense as l18 and ties its rounded speed) cannot be ruled out; the operator decision is filed as todograph `r147-dominance-dll-deep`. The recorded recommendation is no remap from this pass, and the near-miss pair `l8`/`l9` is the one worth a serial confirmation run.
+**Deep rows and the serial l8/l9 confirmation (R152).** The six deep `dll100` rows were measured one rung per serial exclusive-lock hold with the recorded recipe (release binary on base `71bb2882`, `matrix --mode enc-st --full-ladder --level <rung> --shape zeros --file bench/big/dll100.raw --parallel 1 --budget-ms 20`, checksums off, interleaved A/B medians, 2 rounds per side). `l17`-`l19` are the dense rungs against libzstd (+19.15, +20.01 and +19.85 percent at x0.857, 0.998 and 0.946); `l20` and `l21` are 15 and 13 percent sparser than `l19` (19,144,802 and 18,825,120 against 16,584,145 B) at x0.859 and 0.810, and `l22` returns to `l19`'s density (16,585,226 B, 1,081 B sparser) at x0.610 against libzstd's much slower l22 (libzstd's wall is 1.6x ours). With those six rows folded in, the domination check over all five payloads finds no dominated rung: `l19` cannot take `l18` (slower on `text` and `dll100`), `l22` cannot take `l21` (slower on `json`), and no other pair is at least as dense and at least as fast on every payload. The serial `l8`/`l9` confirmation above also rejects that pair on `textreal`'s wall. **Verdict: no rung is remapped and the `LEVEL_PARAMS` ladder is unchanged; the item is closed.**
 
-Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-dm/build cargo build --release -j 4 -p zstdx-bench`, then one `zstdx-bench matrix --mode enc-st --full-ladder --shape <shape> --parallel 4 --budget-ms 20` per 32 MiB payload and `--shape zeros --file bench/big/dll100.raw --level <rows>` for the 100 MiB payload inside an exclusive `flock -x` hold. Logs `bench/scratch/r147-dm/{textreal,text,jsonreal,json,dll100-a,dll100-b}.log`. No tree change is proposed, so the frame gate is not owed.
+Reproduction. `CARGO_TARGET_DIR=/root/programs/fork/zstdx-targets/r147-dm/build cargo build --release -j 4 -p zstdx-bench`, then one `zstdx-bench matrix --mode enc-st --full-ladder --shape <shape> --parallel 4 --budget-ms 20` per 32 MiB payload; for `dll100` levels 17-22 one serial hold per rung, `flock -x /tmp/myflock.lock -c 'timeout 170 ./target/release/zstdx-bench matrix --mode enc-st --full-ladder --level <rung> --shape zeros --file bench/big/dll100.raw --parallel 1 --budget-ms 20'` on base `71bb2882`. Logs `bench/scratch/r147-dm/{textreal,text,jsonreal,json,dll100-a,dll100-b}.log` and `bench/scratch/r152-ladder/dll100-l17.log` through `dll100-l22.log`; the serial l8/l9 confirmation is `prof enc <level> 1` in five alternating rounds per payload, log `bench/scratch/r152-ladder/l8l9.log`. No tree change is proposed, so the frame gate is not owed.
 
 ## The entropy stage's two heuristics against their block oracles (R147, entropy)
 
@@ -4242,7 +4274,6 @@ Position-balanced interleaved `prof enc <level> 1` rounds on one core, mean seco
 The 31 ms and 55 ms `skewed` and `text` cells quantize near a millisecond per sample, and `skewed.l6`'s four pairs span 9 points around a mean inside the range.
 
 Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels --stream --workers 4` over the 392-frame stream ladder diff empty against `zstdx-targets/r151-base`; `cargo test -p zstdx -- --test-threads 1` and `cargo test --profile paranoid -p zstdx -- --test-threads 1` exit zero; `cargo clippy --workspace --all-targets` and `cargo clippy -p zstdx --no-default-features --all-targets` exit zero with the pre-existing warnings; `cargo fmt --all -- --check` is clean. Reproduce by building `zstdx-bench` at `fee4f811` and on this commit, then alternating `prof enc <level> 1 bench/corpus/<shape>.raw` per row and `perf stat -x, -e instructions,cycles,branch-misses prof enc 6 2 bench/corpus/textreal.raw`.
-||||||| parent of 9f9f6a59 (perf(opt): prefetch both child nodes in the tree descent)
 ## The opt descent's next-node prefetch (R151 lane AS)
 
 Lane AO put the opt tree descent's cycles on the consumer of the child-pair load: each step reads the 8-byte ring pair of the current candidate, compares the candidate with the scan position, and follows one of the two links. The window compare and the pair load issue together, and the next step's ring line waits for the compare's branch. Both children are already named by the pair before the compare resolves, so their ring addresses are available one step ahead of the selected arm.
@@ -4286,3 +4317,221 @@ Gates: `dump --all-levels` over the 98-frame bulk ladder and `dump --all-levels 
 
 Reproduce with the binaries `zstdx-targets/r151-as/out/bin-base` and `bin-cand2` (the candidate build of this commit), the drivers `run1.sh`, `run2.sh`, `ctl.sh` and `gates.sh`, and the logs under `zstdx-targets/r151-as/out/`.
 (perf(opt): prefetch both child nodes in the tree descent)
+
+## The Best tier's compare volume by descent step and the certified-equality probe (R152)
+
+The R152 lane 1 target sheet names the Best tier's compare volume as the wall lever behind `dll100.best` (x1.079 bulk-st and x1.56 stream-mt8 recorded) and `textreal.l13` (x1.285). Both recordings predate the R146 sort-age cap (`SORT_AGE_CAP`) and the R151 byte-zero compare. At this base, `matrix --mode enc-st --shape json,text,jsonreal,textreal --level best --file bench/big/dll100.raw --budget-ms 300 --parallel 1` reads `dll100.best` x0.992 ±0.028 (n=2), `textreal.best` x1.062 ±0.008 (n=2), `jsonreal.best` x0.943, `text.best` x1.090 and `json.best` x0.422, so the two named cells sit at parity and a 6 percent deficit. This pass counted the compare volume by descent step, attributed the compare's wall share, and built one structural reuse form. **Nothing lands; the form is refused in [negative/matchers.md](../negative/matchers.md#the-best-tiers-long-compare-volume-and-the-certified-equality-reuse-form-r152).** The `x` values here are `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.
+
+**The step census.** `scan_census`'s `step` counters (`census::step`, called from `insert_dubt1` and `find_best_inner`) split each compare site's volume into the descent's entry compare and the compares below it, each with call count, resolved length, calls past the 64 B band edge with their length, and the at-limit compares. One `prof enc 13 1` pass per payload on one pinned core. Call counts in millions, bytes in MB; `long` is the >64 B class:
+
+<!-- prettier-ignore -->
+| cell | site | first calls / bytes | first long calls / bytes | later calls / bytes | later long calls / bytes | at-limit |
+|---|---|---:|---:|---:|---:|---:|
+| dll100 L13 | sort | 16.342 / 4,699.8 | 0.331 / 4,547.6 | 55.092 / 3,811.4 | 0.671 / 3,317.9 | 187 |
+| dll100 L13 | descent | 11.487 / 80.9 | 0.013 / 2.5 | 41.356 / 355.3 | 0.032 / 5.2 | 8,621 |
+| textreal L13 | sort | 16.304 / 130.4 | 0.064 / 9.3 | 68.041 / 545.4 | 0.154 / 19.7 | 0 |
+| textreal L13 | descent | 9.131 / 66.6 | 0.004 / 0.4 | 43.732 / 348.2 | 0.014 / 1.5 | 225 |
+| jsonreal L13 | sort | 5.528 / 787.4 | 0.615 / 711.7 | 16.477 / 3,225.7 | 1.843 / 2,910.2 | 4 |
+| jsonreal L13 | descent | 2.007 / 34.7 | 0.021 / 6.8 | 7.296 / 169.0 | 0.133 / 21.2 | 402 |
+| text L13 | sort | 1.286 / 17.0 | 0.028 / 4.2 | 4.867 / 57.9 | 0.067 / 10.5 | 0 |
+| text L13 | descent | 0.575 / 5.3 | 0.001 / 0.3 | 2.529 / 24.3 | 0.004 / 1.0 | 31 |
+| json L13 | sort | 2.819 / 38.0 | 0 / 0 | 11.593 / 158.6 | 0 / 0 | 0 |
+| json L13 | descent | 3.921 / 58.8 | 0 / 0 | 13.249 / 239.8 | 0 / 0 | 293 |
+
+**The long band is the batch sort's, split across both halves of its descent.** `dll100`'s sort carries 7.87 GB of its 8.51 GB in the >64 B band, 4.55 GB on entry compares at a 13.76 KB mean and 3.32 GB on later compares at a 4.94 KB mean; the entry compare against the fill-time chain predecessor is the single largest compare class and the later steps still carry 39 percent of the tail. The descent is short on every cell: 7.7 MB of `dll100`'s 436 MB and 1.9 MB of `textreal`'s 415 MB are past 64 B. `textreal`'s sort reads 675.9 MB over 84.3M compares at an 8.0 B mean with 29.0 MB in the long band, and `json` has no compare past 64 B at all.
+
+**The compare's wall share sits in the vector kernel.** `perf record` of a release build with debug info (`--config profile.release.debug=2`) on `prof enc 13 1` for `dll100` (8,481 samples, 14.32G cycles) and three iterations for `jsonreal` (6,200 samples), with line numbers at the base `c7c2036c`:
+
+<!-- prettier-ignore -->
+| region | dll100 | jsonreal |
+|---|---:|---:|
+| `find_best_inner` (both walks inlined) | 76.5% | 75.4% |
+| `run_block_lazy` (fill and lazy driver inlined) | 15.9% | 13.2% |
+| `count_from_avx512` (64 B kernel loop) | 4.0% | 9.9% |
+| scalar `count_run` asm loop (64 B phase) | 0.8% | 4.6% |
+| unsorted-chain ring read (dubt.rs:725) | 11.3% | 13.8% |
+| sort entry compare first-word load (dubt.rs:463) | 5.5% | 4.5% |
+| descent compare first-word load (dubt.rs:820) | 3.5% | 1.6% |
+| fill stores (dubt.rs:994, 996) | 5.8% | 6.9% |
+| ring link stores (dubt.rs:517, 525) | 3.4% | 3.5% |
+
+`dll100`'s 7.87 GB long band runs through `count_from_long`'s AVX-512 kernel at 64 B per step, so its whole compare-tail cost is the kernel's 4.0 percent plus the call wrapper, and `textreal` holds 2.8 percent of its compare bytes in the tail. `jsonreal` is the one cell where the tail has a double-digit share, 9.9 percent in the kernel and 4.6 in its 64 B scalar phase.
+
+**The certified-equality probe.** The one structural form this pass built reuses an already verified equality instead of re-verifying a shared run. A compare of the window suffix at `curr` against `curr - d` that resolves at `ml` proves `win[x] == win[x - d]` for every `x` in `[curr, curr + ml)`, and when the compare stopped at a mismatch it also resolved the order byte there. In repetitive content the chain-predecessor distance is constant across consecutive positions and the mismatch lands on the same absolute byte, so one recorded `(d, p, t, order)` triple answers every later pair with the same `d` and `curr` in `[p, t)`: `ml` is `t - curr` and the order is the recorded one; a `t` at or past the compare limit answers at-limit. The form holds eight direct-mapped slots on the finder's stack frame, zero ring bytes, probes the slot only after the two-word prime matched, and is byte-identical by construction. `zstdx-targets/r152-dubt/r152-cert.patch` carries it on this commit, with `r152-cert-base.patch` against base `c7c2036c`. Hit counts from the same build with `scan_census` probe counters (`census2`), per encode at L13; `hit bytes` is the compare length the hit skipped:
+
+<!-- prettier-ignore -->
+| cell | long-path probes | hits | hit bytes |
+|---|---:|---:|---:|
+| dll100 L13 | 12,533,462 | 358,488 | 5.61 GB |
+| jsonreal L13 | 14,405,289 | 930,759 | 1.64 GB |
+| textreal L13 | 5,381,810 | 97,659 | 9.8 MB |
+| text L13 | 1,216,775 | 53,238 | 6.4 MB |
+| json L13 | 10,753,125 | 0 | 0 |
+
+The form skips 5.61 of `dll100`'s 8.95 GB compare bytes (62.7 percent) and 1.64 of `jsonreal`'s 4.22 GB (38.9 percent), and it still misses the wall bar. Position-balanced interleaved `prof enc 13 1` A/B, eight pairs per cell, the two binaries alternating first position, on core 24 under the machine lock; the ratio is the candidate's seconds over the base's, and the A/A row is the same protocol run against the base twice:
+
+<!-- prettier-ignore -->
+| cell | base s | cand s | ratio median | ratio mean | pair ratios | A/A median |
+|---|---:|---:|---:|---:|---|---:|
+| dll100 | 2.526 | 2.497 | 0.9858 | 0.9831 | 0.997 0.964 0.974 0.987 0.995 0.985 1.005 0.958 | n/a |
+| jsonreal | 0.635 | 0.630 | 0.9913 | 0.9916 | 0.983 0.995 0.989 0.997 0.989 0.997 0.992 0.991 | 1.0016 |
+| textreal | 2.205 | 2.260 | 1.0208 | 1.0245 | 1.002 1.027 0.983 1.010 1.036 1.014 1.030 1.094 | 0.9883 |
+| text | 0.162 | 0.165 | 1.0303 | 1.0342 | 1.030 1.026 0.994 1.030 1.031 1.012 1.071 1.079 | 0.9968 |
+| json | 0.378 | 0.384 | 1.0159 | 1.0165 | 1.016 1.019 1.016 1.021 1.011 1.016 1.019 1.016 | 1.0000 |
+
+The probe's own instruction cost accounts for the controls. `json` enters the long path 10.75M times and records no certificate at all, so its 1.6 percent regression is the probe with no benefit. `dll100`'s 5.61 GB of skipped kernel work is 63 percent of the tail at 4.0 percent of the cell's cycles, which bounds the measured gain at 1.4 percent. The refusal record carries the ceilings of the other forms and the reopen condition.
+
+Reproduction. Binaries `zstdx-targets/r152-dubt/out/bench-base` (base `c7c2036c`) and `bench-cert` (`r152-cert.patch`), the A/B driver `out/ab.sh`, the A/A driver `out/aa.sh`, the logs `out/ab2.log` and `out/aa1.log`, the census build `zstdx-targets/r152-dubt/census2/` from `r152-cert-census.patch`, the step census build `census3` from this commit, and the `perf` captures under `zstdx-targets/r152-dubt/prof/`. Corpus fingerprints at the versions the matrix prints (`bench/big/dll100.raw` `5ef484e5138aa800`, `textreal.raw` `7b761c83755b8efb`, `jsonreal.raw` `bd4618ad550291b3`, `text.raw` `f6d7f4f79cb4c8ac`, `json.raw` `7630a167b1692a09`).
+
+## The dfast long probe's selectAddr admission (R152 lane 3)
+
+The R146 census left level 3 as the dfast row's real-cell deficit, and R151's entry-domain resolve, strict probe bounds and probe-word reuse closed the table-side terms. A fresh 32 MiB cell-scale split at level 3 against the base tree and a libzstd 1.6.0 reference (`zstd-sys` 2.2.0 sources at `-O2 -g`, one `ZSTD_compressCCtx` per input) located the remaining `jsonreal` gap in branch misses rather than instruction volume. `perf stat -e cycles,instructions,branches,branch-misses` over four encodes per side reads:
+
+| cell | side | instructions | branches | branch misses |
+|---|---|---:|---:|---:|
+| `textreal` | base | 5,453.5M | 655.2M | 20.91M |
+| `textreal` | libzstd ref | 5,244.7M | 462.4M | 18.82M |
+| `jsonreal` | base | 1,689.2M | 205.3M | 9.81M |
+| `jsonreal` | libzstd ref | 1,747.7M | 173.0M | 6.12M |
+
+On `jsonreal` the reference runs 3.5 percent more instructions and 37.5 percent fewer branch misses, and its whole cell is 8.7 percent faster wall; on `textreal` ours is near the reference wall with 10 percent more misses. `perf record -e branch-misses:u` on the 32 MiB cells places 96.3 and 93.5 percent of the misses inside `start_matching_dfast::<false,false,17,16,false>`, on the probe branches. Callgrind over 1 MiB prefixes (`textreal` 41.19M Ir, `jsonreal` 15.58M) prices the admission bounds at 99k of `textreal`'s 304k simulated mispredicts and 66k of `jsonreal`'s 162k, with the long probe's `idx < ip` branch the largest site (49.5k on `textreal`, 34k on `jsonreal`); the byte-compare exits add 48k and 52k on the long and short probes and 9k and 7k on the upgrade probe.
+
+**Mechanism.** libzstd's `ZSTD_selectAddr` folds an admission bound into a conditional move selecting a dummy buffer, runs the byte compare unconditionally, and checks the admission predicate only when the compare matches. The landed form applies it to the long probe: `select_candidate_ptr` emits x86-64 `leaq (win, idx), p; cmpl ip, idx; cmovae dummy, p` with a portable select fallback; `load_candidate_u64` reads the selected word through an asm load so LLVM cannot sink the load under an admission branch; the probe branches once on `word == v0`, then tests the admission bound `idx < ip_idx` (dummy rejection) and the window bar `idx.wrapping_add(max_window_u32) >= ip_idx` in the hit path. `idx < ip` is the wrapping safety bound that rejects the sentinel, previous-cycle entries and entries past the scan position before the select, so an invalid index never reaches a window address. The short probe keeps the strict `idx < ip && idx + max_window >= ip` form, with the latter written as the wrapping add (exact under the existing `lo + ip + max_window < 2^32` debug assert). `far_screen::twin_chunk` also keeps its twin count local, iterates through an unchecked slice, and checks the accept bar only on twin increments, trimming the LDM gate cost on the real heads (2.06 percent of `textreal` cycles and 0.71 of `jsonreal` in the perf cycle profile).
+
+**Counters.** One alternating pair of `perf stat` passes over four encodes per cell:
+
+| cell | metric | base | candidate | delta |
+|---|---|---:|---:|---:|
+| `textreal` | instructions | 5,453.5M | 5,349.2M | -1.91% |
+| `textreal` | branches | 655.2M | 624.7M | -4.67% |
+| `textreal` | branch misses | 20.98M | 19.59M | -6.63% |
+| `jsonreal` | instructions | 1,689.2M | 1,672.6M | -0.99% |
+| `jsonreal` | branches | 205.3M | 197.6M | -3.75% |
+| `jsonreal` | branch misses | 9.81M | 7.31M | -25.42% |
+
+**Wall.** Position-balanced interleaved `prof enc <level> <iters>` A/B of the base and new release binaries on one pinned core under the exclusive machine lock, with base and candidate order swapped every pair; ratios are candidate seconds over base seconds:
+
+<!-- prettier-ignore -->
+| cell | pairs | iters | base median s | cand median s | median ratio | gain | pair range |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `textreal.l3` | 8 | 4 | 0.4970 | 0.4895 | 0.98791 | +1.22% | 0.9569 .. 1.0040 |
+| `jsonreal.l3` | 8 | 4 | 0.1655 | 0.1520 | 0.92125 | +8.55% | 0.8982 .. 0.9458 |
+| `text.l3` | 6 | 4 | 0.3690 | 0.3665 | 0.98926 | +1.09% | 0.9756 .. 0.9973 |
+| `json.l3` | 6 | 4 | 0.2925 | 0.2770 | 0.94504 | +5.82% | 0.9281 .. 0.9588 |
+| `dll100.l3` | 4 | 2 | 0.4100 | 0.4025 | 0.98170 | +1.86% | 0.9781 .. 0.9854 |
+
+Controls stay inside 1 percent: `text.l1` -0.29, `json.l1` 0.00, `text.l6` +0.21, `json.l6` +0.15, `text.l9` +0.39 and `json.l9` +0.12 percent (the first l9 pass at two iterations read a noisy -1.54 percent on `json.l9`; the six-pair four-iteration rerun is flat). `jsonreal.l3` clears the 2 percent bar by a wide margin with every pair positive, `textreal.l3` is positive, and `json.l3` gains on the same row. The only other level-3 warm cell checked, `dll100.l3`, gains 1.86 percent.
+
+**Byte identity and gates.** `dump --all-levels` over the 98-frame bulk ladder and `dump --stream --all-levels --parallel 2` over the 392-frame stream ladder both `diff -r` empty against the base build; quick levels 1, 3 and 4 bulk and levels 1 and 3 stream also match. `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets`, `cargo clippy -p zstdx --no-default-features --all-targets`, `cargo test -p zstdx`, `cargo test -p zstdx --no-default-features`, and `cargo test --profile paranoid -p zstdx -- --test-threads=1` are all green.
+
+**Reproduction.** Build `zstdx-bench` at base `c7c2036c` and on this commit; run the two dumps and `diff -r` each against the base; run `perf stat -x, -e cycles:u,instructions:u,branches:u,branch-misses:u -- <bench> prof enc 3 4 bench/corpus/<shape>.raw` for both real shapes; run the wall pairs with `prof enc 3 4` and the controls at their named levels. Reference binaries and logs are under `zstdx-targets/r152-dfast/{base,out}/`.
+
+## The row family's level-6 and level-9 wall at R152 (R152 lane 10)
+
+The row family's remaining deficits were re-measured at base `e549415d`, attributed on the 32 MiB cells with the `scan_census` build, `perf stat`, `perf record` and callgrind, and six byte-identical candidate forms were built and priced; the refusal is in [negative/matchers.md](../negative/matchers.md#r152-lane-10-the-row-bands-per-probe-forms-refused). **The `x` below is `AbReport::print`'s duration ratio, zstdx time over libzstd time, so `x > 1` is our deficit.**
+
+**The deficit cells.** `matrix --mode enc-st --full-ladder --level 6,9 --shape textreal,jsonreal,json,text --file bench/big/dll100.raw --parallel 1 --budget-ms 300` against the harness's bundled libzstd 1.6.0:
+
+<!-- prettier-ignore -->
+| cell | zstdx MiB/s | libzstd MiB/s | x | zstdx frame | libzstd frame |
+|---|---:|---:|---:|---:|---:|
+| `textreal.l6` | 107 | 113 | 1.062 ±0.000 | 11,001,814 B | 10,952,448 B |
+| `textreal.l9` | 72 | 75 | 1.056 ±0.001 | 10,388,175 B | 10,442,826 B |
+| `text.l6` | 135 | 140 | 1.035 ±0.002 | 7,458,974 B | 7,433,598 B |
+| `text.l9` | 1002 | 653 | 0.651 ±0.001 | 642,448 B | 640,329 B |
+| `json.l6` | 199 | 139 | 0.698 ±0.003 | 5,033,697 B | 5,829,475 B |
+| `json.l9` | 162 | 118 | 0.723 ±0.017 | 4,661,008 B | 5,639,335 B |
+| `jsonreal.l6` | 300 | 295 | 0.983 ±0.002 | 3,348,276 B | 3,393,824 B |
+| `jsonreal.l9` | 252 | 225 | 0.891 ±0.001 | 2,829,985 B | 3,139,622 B |
+| `dll100.l6` | 178 | 177 | 0.996 ±0.001 | 28,324,150 B | 27,788,011 B |
+| `dll100.l9` | 178 | 148 | 0.830 ±0.001 | 19,570,844 B | 22,701,602 B |
+
+The three cells still behind are `textreal.l6` x1.062, `textreal.l9` x1.056 and `text.l6` x1.035; every other row cell is at or ahead of the reference, `text.l9` being the W26 corpus artifact the R146 records already describe. The R146 census's x1.228 and x1.229 on the two real cells were recorded on the pre-R151 tree; the R151 F/T/AA/AP landings between moved those pairs to near parity against the same bundled reference. Corpus fingerprints: `textreal.raw` 33,554,432 B `7b761c83755b8efb`, `text.raw` 33,554,432 B `f6d7f4f79cb4c8ac`, `jsonreal.raw` 33,554,432 B `bd4618ad550291b3`, `json.raw` 33,554,523 B `7630a167b1692a09`, `dll100.raw` 104,857,600 B `5ef484e5138aa800`.
+
+**The row body is 94 percent of the level-6 cell and 96 percent of the level-9 cell.** `perf stat -x, -e instructions,cycles,branches,branch-misses,L1-dcache-load-misses` on `prof enc 6 2` and `prof enc 9 2 bench/corpus/textreal.raw` (base, per encode):
+
+<!-- prettier-ignore -->
+| cell | instructions | cycles | IPC | branches | branch misses | L1d load misses |
+|---|---:|---:|---:|---:|---:|---:|
+| `textreal.l6` | 4,754.4M | 1,660.5M | 2.86 | 560.5M | 17.39M | 97.8M |
+| `textreal.l9` | 6,803.0M | 2,494.1M | 2.73 | 947.2M | 27.40M | 140.9M |
+
+One `textreal.l6` encode also reads 204.6M frontend-stalled cycles (11.9 percent of its 1,723.0M cycles). The hardware branch-miss total prices at about 309M cycles (18 percent of the level-6 cell) at the usual 17-cycle penalty.
+
+**The census** (`scan_census` build, `prof enc 6 1` and `prof enc 9 1` on the 32 MiB payload):
+
+<!-- prettier-ignore -->
+| census line | `textreal.l6` | `textreal.l9` |
+|---|---:|---:|
+| row searches | 8,757,162 | 11,009,095 |
+| collected candidates / search | 4.87 | 10.05 |
+| beat-check gates / search | 1.070 | 1.367 |
+| improving candidates / search | 1.069 | 1.364 |
+| row inserts (total / scan) | 36,160,375 / 0.563 per search | 35,460,858 / 0.357 |
+| covered-fill inserts | 31,229,887 | 31,530,105 |
+| scan steps | 4,930,488 | 3,930,753 |
+| step outcome: lazy / step-1 miss / gone | 0.675 / 0.251 / 0.073 | 0.759 / 0.192 / 0.048 |
+| `price_of` calls | 6,738,832 | 9,575,457 |
+| offset gate (rejects) | 3,162,722 (40,290) | 2,886,696 (82,038) |
+
+**Cycle attribution.** `perf record -q -F 8000 -e cycles:u` on the `-C debuginfo=2` base binary over `prof enc 6 4 bench/corpus/textreal.raw`, `perf annotate -l`, region sums of `start_matching_row::<4, false, false>`'s own samples (the function is 93.9 percent of the level-6 cell; its two inlined `row_search` copies are the scan's and the lazy turn's):
+
+<!-- prettier-ignore -->
+| region (`parse_row.rs` address span) | share of the function |
+|---|---:|
+| block setup, scan frame, emit tail (entry..`0x376440`) | 6.0 |
+| scan mask + search setup | 4.1 |
+| scan phase-1 collection (+ tag-0 copy) | 8.5 |
+| scan phase-2 beat-check loop (the `if hit` branch alone 4.84) | 7.4 |
+| scan extend (`extend_match` inlined) | 5.4 |
+| scan phase-2 tail | 1.1 |
+| scan repcode probe | 3.4 |
+| scan insert + store gate | 4.6 |
+| store-gate body, lazy setup, first-turn hash and rep probe | 8.1 |
+| lazy mask + setup / phase-1 / phase-2 loop / extend | 1.3 / 5.8 / 6.6 (hit branch 4.01) / 4.9 |
+| lazy walk, price checks, emit prep | 13.0 |
+| covered fill (`while p < seg_end`, the `inc` after the entry store alone 10.6) | 17.7 |
+| remaining (`0x377800..`, tails) | 2.1 |
+
+At level 9 the same annotation leads with the phase-2 beat-check branch (`parse_row.rs:440` 12.15 percent of the function), the phase-1 candidate-buffer store (`maybe_uninit.rs:575` 11.95), the extend inlines (7.3), the covered fill (5.04) and the row head/slot assignment (`parse_row.rs:487` 3.56): the 10.05 candidates per search spread the same per-candidate loops over a 1.43x larger cell than level 6's.
+
+**Branch misses.** Callgrind `--branch-sim=yes` over the 1 MiB `textreal` prefix at level 6 (935,548 simulated conditional mispredicts; the hardware total is 18.17M per encode): the phase-2 loop-exit iterator 23.84 percent, the phase-1 head `while matches != 0 && remaining > 0` 17.66, the covered-fill exit `while p < seg_end` 12.50, unidentified macro lines 12.00, the `if hit` beat-check branch 8.36, the backward-extension loop 5.00, the lazy `if 6 * len2 - price2 > thr` 4.39, the ramp prefetch guard 3.27, `if ml >= 6` in `pays_for_offset_lit` 3.13 and the extend's `if eq != 0` 1.87. The hardware count is consistent with two variable-trip loops per search (phase 1 and phase 2) each exiting once, one per emit for the fill, and about one mispredict per improving candidate on the beat-check branch (9.4M at level 6).
+
+**Forms measured.** All against the same base binary; counters are two-encode totals on `prof enc <level> 2 bench/corpus/textreal.raw` (base: l6 9,508.1M instructions / 3,321.0M cycles / 34.79M branch misses; l9 13,606.0M / 4,988.2M / 54.81M). The branchless probe-0, backward-slot, unconditional-extend, end-sentinel and rep-prefetch forms were refused on the counters before any wall or dump run; the rotate cleared the rows-5-8 bulk dump gate and was wall-timed.
+
+<!-- prettier-ignore -->
+| form | byte gate | l6 Ir | l6 cycles | l6 bm | l9 Ir | l9 cycles | l9 bm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| u16/u32 mask rotate (`rorw`) | rows 5-8 bulk empty | -0.31% | -0.68% | -0.66% | -0.11% | -1.63% | -0.81% |
+| branchless probe-0 bitmask + set-bit verify | not run | +14.51% | +14.12% | +0.63% | +22.19% | +17.01% | -2.39% |
+| backward candidate-slot index (no write cursor) | not run | +1.96% | +1.49% | +2.51% | +1.16% | +2.23% | -0.83% |
+| unconditional extend + select best | not run | +8.17% | +4.82% | +2.94% | +17.50% | +7.48% | +2.93% |
+| phase-2 end sentinel (4-instruction miss path) | not run | +1.82% | +0.90% | +1.52% | -0.49% | -0.07% | +2.62% |
+| rep-probe candidate prefetch at scan top | not run | +1.19% | -0.75% | -0.42% | +0.78% | -0.79% | -1.23% |
+| tag-carrying pos32 (R146 f1 form) | **FAILS** (16 of 112 rows-5-8 frames differ) | +0.15% | -1.25% | +0.76% | -0.76% | -1.70% | +5.38% |
+
+**The rotate is flat on wall.** Position-balanced interleaved `prof enc <level> 1 bench/corpus/textreal.raw` on one pinned core under the exclusive lock, eight pairs a side, candidate-over-base per-pair ratios: `textreal.l6` base mean 0.3019 s against candidate 0.3015 s (mean -0.12 percent, median 0.00, pairs -1.31 to +0.66), `textreal.l9` base 0.4570 s against candidate 0.4616 s (mean +1.01 percent, median +0.55, pairs -0.22 to +4.34). Six alternating `matrix --mode enc-st --full-ladder --level 6,9 --shape textreal --parallel 1 --budget-ms 600` pairs read x medians `textreal.l6` 1.066 base against 1.070 candidate and `textreal.l9` 1.067 against 1.061, inside the pair-to-pair spread. The instruction and cycle deltas do not convert because the rotation was already off the search's critical chain once the head load and the row-mask compare overlap.
+
+**The tag-carrying entry is not byte-identical.** Built on the R151 T admission base, the R146-named f1 form (`pos32t = (pos32 & POS24_MASK) | (hash << 24)`, entry tags cancel in the high byte, no 24-bit mask after the distance subtraction) changes 16 of the 112 rows-5-8 bulk frames: every row 5-8 frame of `json`, `jsonreal`, `text` and `textreal` differs, with `textreal.l6` 11,001,818 to 11,016,566 B, `text.l6` 7,458,978 to 7,472,375 B, `jsonreal.l6` 3,348,280 to 3,380,045 B and `json.l6` 5,037,701 to 5,032,333 B (first difference at compressed byte 5,545,845 of `textreal.l6`, the input's 16 MiB wrap). The masked distance wraps a stored entry that sits ahead of the search position modulo 2^24 into a small `t` and admits it when `t < reach`, rebuilding it as the in-period phantom candidate `idx - 1 - t`; the tag-cancelling subtraction leaves that case as a borrow at `2^32 - x` and rejects it. The R146 packing-floor record priced this form on instructions alone ("It is exact ... the same unsigned compare rejects it") and never dump-gated it; the wrap case is byte-load-bearing, so the 24-bit one-compare family is closed on bytes as well as on json's instruction arithmetic.
+
+**Other forms.** The branchless probe-0 bitmask formed the probe-0 beat checks into a `u64` and iterated the set bits, replacing the per-candidate hit branch with no equivalent gain in branch misses: the mask loop's own exit and the set-bit loop's exit are two variable-trip branches per search, so the budget read 35.00M at l6 against 34.79M base and 53.50M at l9 against 54.81M. The backward-slot form folded the write cursor into the remaining budget, and LLVM emitted a `mov $0x0,%r8d` in the collection loop to materialize the post-loop `remaining == 0` value, cancelling the removed `inc`; the slice reorder cost the rest. The unconditional-extend form dropped the beat check and the probe registers, but LLVM kept a `ja` on `ml > best_len` to guard the block-end break, so the mispredicting branch survived and every candidate paid an extend. The phase-2 end sentinel (candidate slot `n` holds the searched position, whose word equals the carried probe word at every probe) did shrink the miss path to load, advance, compare, branch in the disassembly, 4 instructions against 6, and removed the trip-count branch, but the surrounding register re-roll added 1.8 percent instructions at level 6 and raised level-9 branch misses 2.6 percent. The rep-probe candidate prefetch added an address, guard and hint per step for no cycle gain, since `rep[0]`'s candidate line is usually already hot.
+
+Reproduction. Base binary `zstdx-targets/r152-row/zstdx-bench-base` built at `e549415d`; `zstdx-targets/r152-row/zstdx-bench-base-census` from the tree's `scan_census` feature; `zstdx-targets/r152-row/zstdx-bench-base-dbg` with `RUSTFLAGS="-C debuginfo=2 -C strip=none"` for `perf record` and callgrind; variant patches and the measured binaries under `zstdx-targets/r152-row/{variants,zstdx-bench-cand,zstdx-bench-f1}`; profile outputs in `zstdx-targets/r152-row/{out,cg}`. Dumps: `zstdx-targets/r152-row/{dump-base-5678,dump-f1-5678}` for rows 5-8.
+## The Fastest row's post-R151 cell split (R152 lane 11)
+
+Recorded 2026-12-16 (R152). The Fastest row's prose cells were re-derived on base `5138c3c2` after R151's SSE2 extend, pair-length fold and covered-fill unroll, using whole-payload callgrind (`--dump-instr=yes --branch-sim=yes`, one `prof enc 1 1` pass per payload on the release build), `perf stat` and `perf record -F 6000` on the same 32 MiB `textreal` and `text` payloads, and a debug-info build (`RUSTC_WRAPPER= RUSTFLAGS="-C debuginfo=2 -C strip=none"`) for the per-instruction annotation and disassembly.
+
+**Cell split (release callgrind).**
+
+| cell | total Ir | spine Ir | fill Ir | encode_sequences Ir | other top functions |
+|---|---:|---:|---:|---:|---|
+| `textreal` | 1,461.77M | 811.25M (55.5%) | 197.02M (13.5%) | 233.72M (16.0%) | `write_packed_codes_dual_bmi2` 80.18M, `far_screen::twin_chunk` 50.43M, `histogram_literals` 28.58M, `choose_tables_fast` 26.38M |
+| `text` | 1,222.35M | 658.99M (53.9%) | 227.54M (18.6%) | 232.15M (19.0%) | `write_packed_codes_dual_bmi2` 36.07M, `choose_tables_fast` 26.20M, `histogram_literals` 13.04M |
+
+The sampled cycle shares agree: `textreal` reads 50.6 percent `start_matching_fast`, 13.9 percent `insert_covered_fast`, 10.4 percent `encode_sequences`, 4.4 percent the packed bit writer, 3.0 percent literal histogram and 2.7 percent the far screen; `text` reads 48.5, 21.3, 12.7, 2.0, 1.7 and under 0.5 percent. Branch misses are concentrated in the same two functions: `textreal` reads 4.44M of 6.47M callgrind mispredicts in the spine and 1.62M in the fill, `text` 3.97M of 6.53M and 2.34M.
+
+**Per-instruction reading (debug-info build, textreal).** The steady plain spine's hot body is 156.4 instructions per pair over 5.187M pairs. Its loop head (pair hash of both positions, both table lookups and stores, the anchor compare and the repcode gate) is 39 instructions executed per pair, 202.3M Ir (24.9 percent of the spine). The fold block (both candidate resolves, the two `m` xor/shift masks and the admission branch) is 35 instructions per pair, 189.9M Ir (23.4 percent of the spine). The repcode prefilter executes another 12 instructions per pair, 62.2M Ir. The remaining spine volume is the miss path at 43.0M, the emit/extend arms, and `rep1_chain`'s post-emit early exit at 31.7M (13 instructions over 2.434M emissions, 34k mispredicts). The fold's critical path is the `prev0` table load through two serial cmovs in `resolve` into the `read8(win, cand0)` load and the two-branch admission; the loop's 12 stack operations per pair (spilled `miss_count`, `pos`, `idx0`, `prev1`, `pending`, `rep0`, `hash_log`, table pointer and window constants) are the allocator's answer to that live set.
+
+The fill reads 14.2 Ir per covered insert on `textreal` (13.9M inserts across 2.434M calls) and 11.4 on `text`. Its fixed per-call prologue is 44.4M on `textreal`, the tail position store is 29.2M, and the pair loops are 94.2M (`textreal` mixes 1.64M strided calls and 0.64M dense calls; `text` is entirely dense at 2.09M calls). The dense pair loop is 15 instructions per two inserts, 129.1M on `text`; its exit branch account is 2.05M mispredicts over 2.09M calls, so the variable trip count leaves about one unavoidable exit miss per call in any branchy loop. `perf stat` per encode reads `textreal` 1,496.7M instructions, 562.9M cycles, 139.9M branches and 5.80M branch misses, and `text` 1,246.4M instructions, 489.9M cycles, 117.0M branches and 5.98M branch misses.
+
+Two byte-identical structural forms were built and refused on wall; their numbers and reopen conditions are in [negative matchers](../negative/matchers.md#r152-lane-11-the-fastest-rows-post-r151-fill-and-fold-forms). Reproduction artifacts live in `zstdx-targets/r152-fast/`: `base-zstdx-bench`, `out/cg-base-{textreal,text}.out`, `out/cg-dbg-{textreal,text}.out`, `out/annot-*.txt`, `out/perf-*.data`, and the two candidate patches and binaries.

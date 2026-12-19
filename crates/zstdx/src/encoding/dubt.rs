@@ -444,6 +444,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             let mut smaller: *mut u32 = own;
             let mut larger: *mut u32 = own.add(1);
             let mut v: u32 = *smaller; // the fill-time chain link
+            #[cfg(feature = "scan_census")]
+            let mut step = 0usize;
             while nb > 0 {
                 if !admit.admits(PackedPos::from_slot(v)) {
                     break;
@@ -485,11 +487,24 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     at_end = curr_idx + ml >= block_end_idx;
                 }
                 #[cfg(feature = "scan_census")]
-                crate::encoding::match_generator::census::cmp(
-                    crate::encoding::match_generator::census::CmpSite::Sort,
-                    ml as u64,
-                    0,
-                );
+                {
+                    crate::encoding::match_generator::census::cmp(
+                        crate::encoding::match_generator::census::CmpSite::Sort,
+                        ml as u64,
+                        0,
+                    );
+                    crate::encoding::match_generator::census::step(
+                        crate::encoding::match_generator::census::CmpSite::Sort,
+                        if step == 0 {
+                            crate::encoding::match_generator::census::StepClass::First
+                        } else {
+                            crate::encoding::match_generator::census::StepClass::Later
+                        },
+                        ml as u64,
+                        at_end,
+                    );
+                    step += 1;
+                }
                 if at_end {
                     break;
                 }
@@ -769,6 +784,8 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
             // The descent's entry floor, as in insert_dubt1: the candidate
             // is older than `pos` by the tree's invariant.
             let admit = Admit::new(pos_low, (idx as u64).min(self.max_window) as u32);
+            #[cfg(feature = "scan_census")]
+            let mut step = 0usize;
             // `d >= ring_half` is `cidx <= idx - ring_half` in the
             // window-index domain; a window shorter than the ring admits
             // nothing past it (`cidx >= 1` by construction).
@@ -833,11 +850,24 @@ impl<const MLS: usize, const LONG: bool, const REPS: bool> DubtFinder<'_, '_, ML
                     }
                 }
                 #[cfg(feature = "scan_census")]
-                crate::encoding::match_generator::census::cmp(
-                    crate::encoding::match_generator::census::CmpSite::Descent,
-                    ml as u64,
-                    0,
-                );
+                {
+                    crate::encoding::match_generator::census::cmp(
+                        crate::encoding::match_generator::census::CmpSite::Descent,
+                        ml as u64,
+                        0,
+                    );
+                    crate::encoding::match_generator::census::step(
+                        crate::encoding::match_generator::census::CmpSite::Descent,
+                        if step == 0 {
+                            crate::encoding::match_generator::census::StepClass::First
+                        } else {
+                            crate::encoding::match_generator::census::StepClass::Later
+                        },
+                        ml as u64,
+                        at_end,
+                    );
+                    step += 1;
+                }
                 if ml > best_len {
                     if self.win_base + cidx as u64 + ml as u64 > match_end {
                         match_end = self.win_base + cidx as u64 + ml as u64;

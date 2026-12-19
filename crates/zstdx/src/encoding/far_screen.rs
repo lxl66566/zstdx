@@ -371,6 +371,7 @@ fn twin_chunk(
 ) -> bool {
     let mut h = 0xffff_ffff_0000_0000u64;
     let mut i = 0usize;
+    let mut count = *twins;
     if lo >= WIN {
         // The chain state at `lo` is a function of the [`WIN`] bytes below
         // it; the primed positions belong to the chunk that covers them.
@@ -381,25 +382,41 @@ fn twin_chunk(
         }
     }
     while i + 4 <= hi {
-        let (c1, c2, c3, c4) = gear4(&GEAR_TAB, &head[i..], h);
+        // SAFETY: the loop guard keeps `i + 4 <= hi <= head.len()`.
+        let w = unsafe { head.get_unchecked(i..) };
+        let (c1, c2, c3, c4) = gear4(&GEAR_TAB, w, h);
         h = c4;
         if c1 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i) {
-            *twins += 1;
+            count += 1;
+            if count >= TWIN_ACCEPT {
+                *twins = count;
+                return true;
+            }
         }
         if c2 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 1) {
-            *twins += 1;
+            count += 1;
+            if count >= TWIN_ACCEPT {
+                *twins = count;
+                return true;
+            }
         }
         if c3 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 2) {
-            *twins += 1;
+            count += 1;
+            if count >= TWIN_ACCEPT {
+                *twins = count;
+                return true;
+            }
         }
         if c4 & TRIGGER_MASK == 0 && twin_at(head, table, mask, i + 3) {
-            *twins += 1;
+            count += 1;
+            if count >= TWIN_ACCEPT {
+                *twins = count;
+                return true;
+            }
         }
         i += 4;
-        if *twins >= TWIN_ACCEPT {
-            return true;
-        }
     }
+    *twins = count;
     false
 }
 

@@ -214,6 +214,49 @@ const SORT_BANDS: usize = SORT_BOUNDS.len() + 1;
 static SORT_BAND: [AtomicU64; SORT_BANDS] = [const { AtomicU64::new(0) }; SORT_BANDS];
 static SORT_BYTES: [AtomicU64; SORT_BANDS] = [const { AtomicU64::new(0) }; SORT_BANDS];
 
+/// A compare's position inside its descent: the entry compare against the
+/// node the walk starts from, or one of the compares below it. The two
+/// classes carry different volume: the entry compare resolves against the
+/// fill-time chain predecessor, the deeper ones against the walk's path.
+#[derive(Clone, Copy, Debug)]
+pub enum StepClass {
+    /// The descent's first compare.
+    First,
+    /// Every later compare of the same descent.
+    Later,
+}
+
+const STEP_CLASSES: usize = StepClass::Later as usize + 1;
+const STEP_N: usize = CMP_SITES * STEP_CLASSES;
+
+/// Step-class counters, flat `[site * STEP_CLASSES + class]`: call count,
+/// resolved length, calls past the long edge and their resolved length,
+/// and at-limit compares (the compare stopped at the block end).
+static STEP_CALLS: [AtomicU64; STEP_N] = [const { AtomicU64::new(0) }; STEP_N];
+static STEP_ML: [AtomicU64; STEP_N] = [const { AtomicU64::new(0) }; STEP_N];
+static STEP_LONG: [AtomicU64; STEP_N] = [const { AtomicU64::new(0) }; STEP_N];
+static STEP_LONG_ML: [AtomicU64; STEP_N] = [const { AtomicU64::new(0) }; STEP_N];
+static STEP_END: [AtomicU64; STEP_N] = [const { AtomicU64::new(0) }; STEP_N];
+
+/// Long edge of [`STEP_LONG`]: 64 bytes, the batch-sort band edge.
+const STEP_LONG_EDGE: u64 = 64;
+
+/// Record one `site` compare of resolved length `ml` at `class`; `at_end`
+/// marks a compare that stopped at its limit.
+#[inline]
+pub fn step(site: CmpSite, class: StepClass, ml: u64, at_end: bool) {
+    let k = site as usize * STEP_CLASSES + class as usize;
+    STEP_CALLS[k].fetch_add(1, Ordering::Relaxed);
+    STEP_ML[k].fetch_add(ml, Ordering::Relaxed);
+    if ml > STEP_LONG_EDGE {
+        STEP_LONG[k].fetch_add(1, Ordering::Relaxed);
+        STEP_LONG_ML[k].fetch_add(ml, Ordering::Relaxed);
+    }
+    if at_end {
+        STEP_END[k].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Band of a batch-sort compare of resolved length `ml`. A compare resolving
 /// exactly on an edge belongs to the upper band, which matches the half-open
 /// documentation above.
@@ -464,6 +507,23 @@ pub fn report() {
         SORT_BYTES[4].load(Ordering::Relaxed),
         SORT_BYTES[5].load(Ordering::Relaxed),
     );
+    for site in [CmpSite::Sort, CmpSite::Descent] {
+        let base = site as usize * STEP_CLASSES;
+        let first = base + StepClass::First as usize;
+        let later = base + StepClass::Later as usize;
+        std::println!(
+            "census step {site:?}: first={}/{} long={}/{} later={}/{} long={}/{} end={}",
+            STEP_CALLS[first].load(Ordering::Relaxed),
+            STEP_ML[first].load(Ordering::Relaxed),
+            STEP_LONG[first].load(Ordering::Relaxed),
+            STEP_LONG_ML[first].load(Ordering::Relaxed),
+            STEP_CALLS[later].load(Ordering::Relaxed),
+            STEP_ML[later].load(Ordering::Relaxed),
+            STEP_LONG[later].load(Ordering::Relaxed),
+            STEP_LONG_ML[later].load(Ordering::Relaxed),
+            STEP_END[first].load(Ordering::Relaxed) + STEP_END[later].load(Ordering::Relaxed),
+        );
+    }
     std::println!(
         "census price: price_of={} gate={} gate_reject={}",
         get(Ev::PriceOf),
@@ -495,6 +555,11 @@ pub fn report() {
         .chain(CMP_LT4.iter())
         .chain(SORT_BAND.iter())
         .chain(SORT_BYTES.iter())
+        .chain(STEP_CALLS.iter())
+        .chain(STEP_ML.iter())
+        .chain(STEP_LONG.iter())
+        .chain(STEP_LONG_ML.iter())
+        .chain(STEP_END.iter())
     {
         c.store(0, Ordering::Relaxed);
     }

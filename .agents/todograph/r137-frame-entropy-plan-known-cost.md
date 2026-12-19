@@ -1,12 +1,13 @@
 ---
 id: r137-frame-entropy-plan-known-cost
-description: "Frame-level entropy plan: measured-cost repeat pricing on a bounded tie band is the one open slice; the whole description budget is 0.12-1.16%"
-status: open
+description: "Frame-level entropy plan: measured-cost repeat pricing on a bounded tie band is refused on the R152 tree; the whole description budget is 0.12-1.16%"
+status: done
 priority: 3
 type: task
 tags: [ratio, encode, entropy]
 created_at: 2026-12-11T04:50:18.574141282Z
-updated_at: 2026-12-11T04:50:18.574141282Z
+updated_at: 2026-12-16T06:30:20.870667353Z
+done_at: 2026-12-16T06:30:20.870667353Z
 ---
 ## Current state
 
@@ -19,3 +20,7 @@ The census leaves one direction open: price the sequence repeat/fresh compare by
 ## Reopen condition
 
 A frame shape or level whose table descriptions exceed 0.5% of the frame, or a measured-cost probe that flips decisions inside a band and reads denser on the textreal axis where the exact arm comes closest.
+
+## R152 lane 7 closure (2026-12-16)
+
+The 512-bit tie-band probe was rebuilt on base `8135cab5` from the landed heuristic path and refused. Across 20 cells at levels 3, 9, 13 and 19 the band census reads 11,974 decision points with 10,593 inside 512 bits (508/1,140/2,235/4,319/7,046/9,420 at 8/16/32/64/128/256), 1,329 flips (1,178 to repeat, 151 to fresh) and all 20 frames moved. The 16-cell geo-mean gain is 0.00450% and the 20-cell gain 0.00376%; textreal is denser at all four levels while jsonreal.l19 reads +85 B (+0.00323%) sparser, so the real-axis landing condition fails, and the worst cell remains json.l9 +241 B. Locked position-balanced bulk A/B medians read textreal l9/l13/l19 +0.32%/-2.56%/-1.44%, jsonreal l9/l13/l19 +0.19%/-0.20%/-1.40%, json l9 -0.31% and the text l9 control 0.00%, with no affected cell regressing 2%; 21 candidate frames at levels 9/13/19 pass the dump roundtrip gate. No code lands. Patch `r152-tie-band.patch`, binaries and logs stay under `/root/programs/fork/zstdx-targets/r152-entropy/`; record in `docs/src/dev/negative/entropy.md` `### Measured-cost repeat tie band`. Reopen only on a sequence-estimate or table-description change that cuts the per-block comparison error near 3 bits mean (about 20x) or a frame whose table descriptions exceed 0.5%, plus removal of the jsonreal.l19 loss for a real-axis landing.
