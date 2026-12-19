@@ -1,13 +1,15 @@
 ---
 id: r154-p-dict-table-restore-floor
-description: "The dictionary restore still copies the search tables per call: level 3's Dfast tables are 768 KiB of a 22.4 us call; needs a dual match state"
+description: Fast/dfast dictionary tables attach read-only since R155; chain/row/BtLazy/opt table copies remain
 status: open
 priority: 3
 type: task
 tags: [perf, encode, dict]
 created_at: 2026-12-17T09:20:28.170216136Z
-updated_at: 2026-12-17T09:20:28.170216136Z
+updated_at: 2026-12-17T15:37:02.815189786Z
 ---
 The dictionary restore no longer copies the window content or the gate probe table, and the small-src BtLazy rows reuse a cached dictionary prefix fill. The search tables themselves are still copied per frame: level 3's Dfast head and short tables are 768 KiB and read 11.6 of the 22.4 microseconds of the 4 KiB dictionary call in `HeadTables::restore`, level 1's fast head table is 128 KiB, and the opt rows restore 0.5 to 1 MiB of filled tree tables.
 
 Reopen: a dual match state where `EncDictionary` owns the read-only dictionary tables and the frame searches its own payload tables beside them, libzstd's CDict attach model, which removes the per-frame table copy without changing a frame byte. The seed-image design was built as CDict digesting without that attach model.
+
+R155 lane E landed the fast/dfast attach: the seed image owns the dictionary-filled table as a read-only Arc (DictMatchTables) and the frame searches its payload table beside it with a per-frame generation tag (payload_tag); restore advances the tag instead of copying. Attached on fast payload <= 8 KiB and dfast dict-row payload <= 32 KiB under a 16 MiB span; plain reset materializes the exact single-tree residue. Measured 4 KiB json over the 110 KiB dict: L1 10.00 -> 8.78 us (-12%), L3 22.00 -> 8.48 us (-61%); levels 9/13/15/19 flat; 64 KiB payload flat. Remaining: chain (256 KiB H15/C15 copy at levels 4-8, calls 120-624 us), BtLazy skip-shape cached DUBT fill copy (~90 us call), opt tree tables 0.5-1 MiB (~1-2% of 630-670 us calls), row family, unpledged streaming (span unknown), and MT job zero (fresh reset, no seed cache). Reopen on a byte-neutral chain/row or tree merge proof or a copy-bound dict call in those rows. Record: docs/src/dev/perf/encoding.md "Dictionary match-table attach for fast and dfast (R155)"; artifacts /root/programs/fork/zstdx-targets/r155-e/.

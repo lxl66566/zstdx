@@ -216,7 +216,12 @@ pub(crate) fn reset_with_dictionary_mode<M: Matcher>(
 /// their neutrality arguments), with the window content and gate-probe
 /// table copies elided while the driver's identity tokens show the live
 /// bytes still carry the captured content (see
-/// `match_generator::MatchGeneratorDriver::win_gen` and `probe_gen`).
+/// `match_generator::MatchGeneratorDriver::win_gen` and `probe_gen`). The
+/// fast/dfast dictionary rows additionally keep the seeding's dictionary
+/// table read-only in the image (see `DictMatchTables`): a restore attaches
+/// it beside the frame's payload table instead of copying it into the live
+/// table, mirroring libzstd's CDict attach split within this per-state
+/// cache.
 #[cfg(feature = "std")]
 pub(crate) struct SeedCache {
     /// Pins the key's address (see the type doc).

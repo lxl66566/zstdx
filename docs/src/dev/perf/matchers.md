@@ -4862,3 +4862,44 @@ Recorded 2026-12-17 (R154). Base `5fe1f254`. This census priced the Best tier's 
 | field hoisting, `r154k-fieldhoist.patch` | `dll100.l13` | 16,265.6M -> 16,279.8M (+0.09%) | same pass | noisy session | not measured |
 
 MT cells under the sliding profiles, `matrix --mode enc-mt --mt-grid --level 13 --mt-workers 8 --budget-ms 150`, two alternating invocations per side: `dll100.best.mt8` x0.488/0.484 to x0.480/0.477, `textreal.best.mt8` x0.688/0.676 to x0.669/0.690. The forms' wall spread on the shared host was 4 to 8 percent per pair in the loaded sessions, which is why the refusal rests on the deterministic instruction counts and the quiet-window sessions beside them.
+
+## The btlazy finder's long-match fill skip (R155 lane F)
+
+Recorded 2026-12-17 (R155). Base `964c9f8f`. `block_lazy_segments` now advances `next_update` to `max(next_update, match_end - 8)` after an emitted match longer than `LONG_MATCH_FILL_SKIP = 1024`, at both the lazy emission and the immediate offset-2 rep chain. The tree descent already applies the same last-eight-byte cursor to a candidate match (`match_end - 8`); long emitted matches now apply it at emission, leaving the searched and emitted positions indexed and skipping the interior positions of matches over 1 KiB. The skipped positions are interior to a long match and rarely win as candidates, while the fill dominates long-match shapes: on `text.l13` the fill is about 24 percent of cycles and the skip cuts wall 31.8 percent; `dll100.l13` drops 5.1 percent wall and 2.2 percent instructions, with searches 17.615M to 17.513M, sorts per search 1.022 to 0.968 and sort compares per search 4.055 to 3.910. `textreal.l13` is flat: its long-match share is small, so the skip moves its events under 0.5 percent and its wall stays inside the host's spread; its 13-15 bytes stay slightly denser.
+
+**Threshold sweep.** Byte deltas are deterministic frame bytes against base at level 13 on the five 32 MiB shapes (negative is denser). The wall rows are locked position-balanced interleaved `prof enc` pairs with the candidate-over-base position-median average; the probe binaries are `probe-skip{64,128,256,512,1024,2048}` under `zstdx-targets/r155-f/`.
+
+| threshold | textreal ΔB | dll100 ΔB | text ΔB | jsonreal ΔB | json ΔB |
+|---|---:|---:|---:|---:|---:|
+| 64 | +2,740 (+0.027%) | +32,530 (+0.166%) | +516 (+0.083%) | +44,203 (+1.54%) | 0 |
+| 128 | +694 (+0.0069%) | +23,683 (+0.121%) | -76 (-0.012%) | +36,430 (+1.27%) | 0 |
+| 256 | -233 (-0.0023%) | +20,908 (+0.107%) | -168 (-0.027%) | +24,878 (+0.865%) | 0 |
+| 512 | -51 (-0.0005%) | +20,067 (+0.103%) | +16 (+0.003%) | +13,072 (+0.455%) | 0 |
+| 1024 (landed) | -15 (-0.0001%) | +19,533 (+0.100%) | -3 (-0.0005%) | +10,709 (+0.372%) | 0 |
+| 2048 | 0 | +19,096 (+0.098%) | -6 (-0.0010%) | +8,222 (+0.286%) | 0 |
+
+The threshold trades wall for `jsonreal` bytes: T=256 reads `jsonreal.l13` -25.4 percent wall for +0.865 percent bytes, T=1024 reads -16.1 percent wall for +0.372 percent bytes, and T=2048 reads -14.4 percent for +0.286 percent. `dll100.l13` wall is -4.9, -5.1 and -4.2 percent at T=256, 1024 and 2048; `textreal.l13` reads -0.07, -0.51 and -1.27 percent with the host's order spread, so no threshold moves `textreal` past the round's 2 percent bar. `text.l13` reads -30.9 percent at T=2048 and -31.8 percent at T=1024. T=1024 was taken as the wall/density point.
+
+**Final wall, locked position-balanced A/B against `zstdx-bench-base`, one pinned core, order swapped per pair.** The pos-median delta is the mean of the base-first and candidate-first pair medians; the spread is the all-pair ratio range.
+
+| cell (iters, pairs) | base median s | cand median s | pos-median Δ | all-pair median | spread |
+|---|---:|---:|---:|---:|---|
+| `dll100.l13` (1, 8) | 2.4925 | 2.3595 | -5.10% | 0.9486 | 0.9178 .. 0.9667 |
+| `dll100.l13` repeat (1, 6) | 2.6100 | 2.4655 | -5.03% | 0.9497 | 0.9254 .. 0.9773 |
+| `text.l13` (2, 6) | 0.3230 | 0.2210 | -31.83% | 0.6817 | 0.6687 .. 0.7194 |
+| `text.l13` repeat (2, 4) | 0.3315 | 0.2250 | -32.45% | 0.6682 | 0.6341 .. 0.7315 |
+| `textreal.l13` (1, 12) | 2.2530 | 2.2240 | -0.51% | 1.0050 | 0.9011 .. 1.0471 |
+| `textreal.l13` repeat (1, 8) | 2.2125 | 2.2380 | +1.35% | 1.0086 | 0.9612 .. 1.0375 |
+| `jsonreal.l13` (1, 6) | 0.6320 | 0.5335 | -16.05% | 0.8422 | 0.8288 .. 0.8592 |
+| `json.l13` (2, 6) | 0.7435 | 0.7300 | -1.80% | 0.9820 | 0.8843 .. 1.0484 |
+| `dll32.l13` (1, 4) | 0.5015 | 0.4650 | -7.21% | 0.9203 | 0.8792 .. 0.9919 |
+| control `text.l1` (8, 4) | 0.7010 | 0.6940 | -0.89% | 0.9907 | 0.9858 .. 0.9971 |
+| control `text.l9` (4, 4) | 0.1340 | 0.1320 | -1.48% | 0.9851 | 0.9632 .. 1.0075 |
+| control `text.l17` (1, 2) | 0.2515 | 0.2535 | +0.79% | 1.0079 | 0.9920 .. 1.0238 |
+| control `textreal.l9` (1, 4) | 0.4650 | 0.4670 | -0.65% | 1.0129 | 0.9284 .. 1.0197 |
+
+**Byte deltas (deterministic, final binary).** At level 13: `json` 0, `text` -3 B, `skewed` 0, `random` 0, `zeros` 0, `jsonreal` +10,709 B (+0.372%, 2,876,056 to 2,886,765), `textreal` -15 B (10,066,586 to 10,066,571), `dll32` +1,434 B (+0.034%, 4,230,385 to 4,231,819), `dll100` +19,533 B (+0.100%, 19,577,206 to 19,596,739). At levels 14 and 15 the same pattern holds: `jsonreal` +14,012 (+0.488%) and +14,882 (+0.518%), `text` -37 and -50, `textreal` -13 and -12, every other shape 0. `ratio --no-ref --level best --shape json,text,skewed,random,zeros,jsonreal,textreal`: `jsonreal.best.bulk-st` and `.stream-st` +10,709 B (+0.372%), `.bulk-mt` and `.stream-mt` +5,014 B (+0.174%), `text.best` -3 B, `textreal.best` -15 B bulk-st and +50 B stream-mt, all other best cells identical. Small-src btlazy frames at levels 6/9/10 move one tested 64 KiB json slice by +17 B (8,773 to 8,790); the other tested 4 KiB to 120 KiB slices are identical. Level 9 row cells stay byte-identical on all big shapes; levels 1, 3, 6 and 9 xors match on `text`, `textreal`, `jsonreal` and `json`.
+
+**Gates.** `cargo test -p zstdx --lib encoding::` passes 203 debug, 199 release, 128 `--no-default-features` and 203 `--profile paranoid` tests; `cargo fmt --all -- --check` is clean; `dump --levels 13,14,15 --parallel 2` (21 bulk frames) and `dump --stream --levels 13,14,15 --workers 4 --parallel 2` (84 stream frames) complete; `mtcheck bench/corpus` reads ALL OK.
+
+Reproduction. Base `zstdx-bench-base`, measured candidate `zstdx-bench-final2` (code section identical to `zstdx-bench-final`), probes `probe-skip{64,128,256,512,1024,2048}`, patch `r155f-skip1024.patch`, threshold log `skip-thresholds-pass1.log`, A/B logs `ab-final-1.log`, `ab-final-2.log`, `ab-final-fmt.log`, `ab-r2-1.log`, byte log `final-byte-deltas.log`, ratio logs `ratio-base-best-real.log` and `ratio-skip1024-best-real.log`, dump logs `dump-bulk-final.log` and `dump-stream-final.log`, test logs under `zstdx-targets/r155-f/`.

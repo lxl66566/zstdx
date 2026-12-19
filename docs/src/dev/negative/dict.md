@@ -54,6 +54,12 @@ The idea was to disarm the x8 chain walk budget together with the width at 32 Mi
 
 The idea was to keep width 4 armed below or at every span, the residual of the landed form. text -9 dict-ST read 59,827 against the armed build's 59,082, or +1.3%, and still -0.4% against libzstd. Width 4 pays on text's 4-byte word vocabulary at any span, while json needs it off above 256 KiB at -14 to -16%. A payload-shape key, with width 4 only when the head looks word-tiled, would spend a head screen on a non-hot path to serve one cell. It is recorded and not taken.
 
+## Match-table attach outside fast/dfast
+
+### Chain, row and tree tables stay copied
+
+The R155 attach split landed on the fast and dfast rows and left the chain, row and tree rows on the seed-image copy. Measured on core 16 against the base tree, the remaining copies sit inside parse-dominated calls: the small-payload chain rows at levels 4 to 8 restore 256 KiB of H15 head and C15 link table inside 120 to 624 microsecond calls, the BtLazy small-src skip shapes copy their cached DUBT fill inside the ~90 microsecond level-9 call, and the opt rows restore 0.5 to 1 MiB of filled tree tables inside 630 to 670 microsecond calls (1 to 2%). The payload band is deliberate on fast/dfast too: the dual-state probe pays an extra stale-slot dictionary read per payload probe, so fast regresses +2-4% at 16 KiB payload, dfast ~+7% on 64 KiB text, and both take the copied image past the gate (8 KiB fast, 32 KiB dfast). A chain attach would have to reproduce the link ring's payload/bucket aliasing and both coordinate origins exactly; a tree attach would have to merge the frozen dictionary tree with the payload tree without changing candidate order, which the single-tree parse does not promise. Reopen if a byte-neutral proof for those rows lands, or if a dictionary call in them becomes copy-bound (for example a smaller payload or a shallower parse row turns the 256 KiB and 1 MiB copies into a visible share).
+
 ## Reach probe on dictionary MT
 
 ### Arming the reach probe

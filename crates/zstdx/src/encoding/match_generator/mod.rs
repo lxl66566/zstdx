@@ -175,6 +175,25 @@ pub struct MatchGeneratorDriver {
     /// returns before touching the table there).
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     probe_gen: u64,
+    /// Per-frame generation bias of the attached dictionary frames' payload
+    /// table entries (fast/dfast dual-state search): payload writes store
+    /// `pack_pos(pos).wrapping_add(payload_tag)`, and an entry at or below
+    /// `payload_tag` is stale (previous frame) and falls back to the read-only
+    /// dictionary tables in [`Self::dict_attach`]. The restore advances the
+    /// tag past every position the previous frame wrote, so a restore never
+    /// clears the table. Zero outside attached frames.
+    payload_tag: u32,
+    /// Read-only dictionary-side match tables attached to the current
+    /// dictionary frame (fast/dfast only; see [`DictMatchTables`]);
+    /// `None` on every other path. Shared with the seed image's `Arc`, so a
+    /// cache hit re-attaches it without copying.
+    #[cfg(feature = "std")]
+    dict_attach: Option<alloc::sync::Arc<DictMatchTables>>,
+    /// The loaded dictionary's full content length (before the window trim);
+    /// the seeding's `shape.len` counts it, so the attached-table payload
+    /// gate derives the payload length from the pair.
+    #[cfg(feature = "std")]
+    dict_full_len: u64,
     /// Cached dictionary prefix fill for small-src BtLazy dictionary frames
     /// (see [`Self::adopt_dict_btlazy_fill`]); cleared by reset and every
     /// dictionary load so it only ever serves the key it was built for.
@@ -638,6 +657,28 @@ const CHAIN_EPOCH_ROLL: i64 = (1 << 32) - (1 << 29);
 /// (entries older than the clear are already beyond every reach).
 pub(super) const FAST_EPOCH_SPAN: u64 = 1 << 31;
 
+/// Largest dictionary-frame span (`dict + payload`, the seeding shape's
+/// length) that takes the fast/dfast attached-table representation. The
+/// payload table entries carry a per-frame generation bias (see
+/// [`MatchGeneratorDriver::payload_tag`]) in the packed u32 position
+/// domain, so the tag plus the frame's written positions must stay below
+/// 2^32; bounding the span leaves room for the bias history and keeps the
+/// copy-elision to the small-payload cells whose per-call table copy
+/// dominates. Frames past the bound keep the seed-image table copy.
+pub(super) const ATTACH_SPAN_MAX: u64 = 16 * 1024 * 1024;
+
+/// Largest dictionary-frame payload that takes the attached representation,
+/// per table family: the copy it removes is the table's fixed size (the
+/// fast head 128 KiB, dfast's pair 768 KiB at the small-payload rows) while
+/// the dual-state probe pays an extra stale-slot dictionary read per payload
+/// probe, so past this band the parse dominates and the copied seed image
+/// stays faster. Measured rows behind the two bars: fast is flat at 8 KiB
+/// (json -5%, text flat) and regresses +2-4% at 16 KiB; dfast saves -62% at
+/// 4 KiB, -50% at 8 KiB json (-41% text), -29% at 16 KiB json (-16% text)
+/// and -11% at 32 KiB json, and regresses ~+7% on text at 64 KiB.
+pub(super) const ATTACH_PAYLOAD_MAX_FAST: u64 = 8 * 1024;
+pub(super) const ATTACH_PAYLOAD_MAX_DFAST: u64 = 32 * 1024;
+
 /// Captured strip-fill state of a [`MatchGeneratorDriver`] (the streaming
 /// core's shared prefix fill): the chain row's head/chain grid tables plus
 /// the LDM fill state after a fill covering `[base, base + upto)` —
@@ -945,6 +986,16 @@ impl BtlazyDictFill {
 /// would rewind below the entries written since the capture), the DUBT
 /// ring behind heads the deferred `dubt_stale` clear zeroes.
 ///
+/// The fast/dfast attached form (see [`dict_attach_ok`]) captures the
+/// dictionary-filled table once as a read-only `Arc` in `attach` instead of
+/// in `tables`: a restore re-attaches it beside the frame's own payload
+/// table, whose entries are tagged with `MatchGeneratorDriver::payload_tag`;
+/// the restore advances the tag past every position the previous frame wrote
+/// so the stale payload entries fall back to the dictionary table without a
+/// copy. The payload table itself is not captured; a plain reset materializes
+/// the exact single-tree state by merging the live payload entries over the
+/// attached dictionary table.
+///
 /// Deliberately NOT captured, each with its neutrality argument:
 /// - `shape`: the seeding's every shape-derived decision is the cache key's `DictSeedKey` half, so
 ///   the image carries no shape of its own; the restore leaves the live shape in place and
@@ -980,9 +1031,15 @@ pub struct DriverSeedImage {
     win_gen: u64,
     /// The fused head/second/row table (`tables[..]`) with its `second`
     /// split; empty for the opt/btlazy rows (their seeding writes none of
-    /// it -- see the type doc).
+    /// it -- see the type doc) and for the fast/dfast attached form (the
+    /// read-only dictionary half lives in `attach` instead).
     tables: Vec<u32>,
     second: usize,
+    /// Read-only dictionary-side match tables for the fast/dfast attached
+    /// form: the seeding's dictionary-filled table held in an `Arc`, so a
+    /// restore re-attaches it beside the frame's own payload table instead
+    /// of copying it back into `tables`.
+    attach: Option<alloc::sync::Arc<DictMatchTables>>,
     row_heads: Vec<u8>,
     probe: Vec<u32>,
     /// The driver's gate-probe identity token at capture (see
@@ -1064,6 +1121,10 @@ pub struct DriverSeedImage {
 pub struct DictSeedKey {
     params: LevelParams,
     dict_row: bool,
+    /// Whether the fast/dfast attached-table representation applies (see
+    /// [`dict_attach_ok`]): part of the key because a capture under one
+    /// representation can only restore under the same one.
+    attach_ok: bool,
     lit_streams: LitStreams,
 }
 
@@ -1224,10 +1285,35 @@ pub(crate) fn dict_seed_key(
     } else if dict_rows_armed && payload.is_some() {
         midband_dict_opt_row(&mut params.strategy);
     }
+    let attach_ok = dict_attach_ok(shape, &params, dict_row, dict_len);
     DictSeedKey {
         params,
         dict_row,
+        attach_ok,
         lit_streams: LitStreams::for_frame(shape.len),
+    }
+}
+
+/// Whether a dictionary seeding's resolved shape and params take the
+/// fast/dfast attached-table representation (see [`ATTACH_SPAN_MAX`]). A
+/// pure function of the seeding's own resolutions, shared by
+/// [`dict_seed_key`], the capture, and the mirror gate.
+#[cfg(feature = "std")]
+fn dict_attach_ok(shape: InputShape, params: &LevelParams, dict_row: bool, dict_len: u64) -> bool {
+    let Some(span) = shape.len else {
+        return false;
+    };
+    if span > ATTACH_SPAN_MAX {
+        return false;
+    }
+    let payload = span.saturating_sub(dict_len);
+    match params.strategy {
+        Strategy::Fast => payload <= ATTACH_PAYLOAD_MAX_FAST,
+        // The dfast attached form runs the dictionary-row MM4 runtime
+        // instantiation so the dictionary fill's short-table width
+        // matches the scan's.
+        Strategy::Dfast(_) => dict_row && payload <= ATTACH_PAYLOAD_MAX_DFAST,
+        _ => false,
     }
 }
 
@@ -1675,6 +1761,11 @@ impl MatchGeneratorDriver {
             win: HugeBuf::with_capacity(2 * MAX_WINDOW + slice_size),
             win_gen: 0,
             probe_gen: 0,
+            payload_tag: 0,
+            #[cfg(feature = "std")]
+            dict_attach: None,
+            #[cfg(feature = "std")]
+            dict_full_len: 0,
             #[cfg(feature = "std")]
             dict_btlazy_fill: None,
             #[cfg(feature = "std")]
@@ -1772,6 +1863,11 @@ impl MatchGeneratorDriver {
             win: HugeBuf::new(),
             win_gen: 0,
             probe_gen: 0,
+            payload_tag: 0,
+            #[cfg(feature = "std")]
+            dict_attach: None,
+            #[cfg(feature = "std")]
+            dict_full_len: 0,
             #[cfg(feature = "std")]
             dict_btlazy_fill: None,
             #[cfg(feature = "std")]
@@ -2594,6 +2690,12 @@ impl MatchGeneratorDriver {
     /// The frame reset shared by `reset` and `reset_balanced`; `verdict`
     /// pre-resolves the balanced-row storage and attempt budget.
     fn reset_frame(&mut self, level: Level, verdict: Option<(BalancedStore, RowAttempts)>) {
+        // The attached dictionary frame's payload table is only half of the
+        // single-tree table a plain frame inherits as residue: merge the
+        // read-only dictionary half back in before the reset overwrites the
+        // geometry, so a plain frame after a dictionary frame sees exactly
+        // the table the single-tree restore would have left.
+        self.materialize_dict_attach();
         // Teardown of the ended frame's window first: `apply_level`'s
         // capacity policy (grow, and the level-down shrink) runs against
         // an empty buffer, so a shrink never copies the dead prefix.
@@ -2605,6 +2707,7 @@ impl MatchGeneratorDriver {
             self.dict_btlazy_fill = None;
             self.dict_btlazy_allowed = false;
             self.dict_keep = u64::MAX;
+            self.dict_full_len = 0;
         }
         // The cleared backing's wall span is stale; the frame's first
         // staging re-establishes it.
@@ -2789,6 +2892,10 @@ impl MatchGeneratorDriver {
             self.dict_btlazy_fill = None;
             self.dict_btlazy_allowed = false;
             self.dict_keep = keep as u64;
+            // The full dictionary length (before the window trim): the
+            // attached-table payload gate keys on the seeding's
+            // `dict + payload` shape against it.
+            self.dict_full_len = dict_len;
         }
         let content = &content[content.len() - keep..];
         self.win.clear();
@@ -4068,6 +4175,13 @@ impl MatchGeneratorDriver {
         fill: StripFill,
         snapshot_stride: usize,
     ) {
+        // A strip fill replaces the tables' whole content; an attached
+        // dictionary frame's payload table is only half of the single-tree
+        // table, so merge before the fill overwrites it (single-tree
+        // semantics on any path that reaches here attached).
+        if grid != FillGrid::Dictionary {
+            self.materialize_dict_attach();
+        }
         // A job strip's table half waits for the first table-touching block
         // (see [`DeferredStrip`]); every other caller fills here.
         let deferred =
@@ -4252,6 +4366,7 @@ impl MatchGeneratorDriver {
                                 WinPos::new(base, base + idx as u64),
                                 shift,
                                 log,
+                                0,
                             );
                             idx += PREFILL_STRIDE;
                         }
@@ -4265,7 +4380,7 @@ impl MatchGeneratorDriver {
                         let mut idx = 0;
                         while idx < last {
                             let pos = WinPos::new(base, base + idx as u64);
-                            insert_at(data, heads, pos, shift, log);
+                            insert_at(data, heads, pos, shift, log, 0);
                             backfill_empty(heads, data, pos, shift, log, last);
                             idx += PREFILL_STRIDE;
                         }
@@ -4285,7 +4400,7 @@ impl MatchGeneratorDriver {
                 let mut idx = 0;
                 while idx < last {
                     let pos = WinPos::new(base, base + idx as u64);
-                    put_both(long, small, data, pos, shift, long_log, small_log, width);
+                    put_both(long, small, data, pos, shift, long_log, small_log, width, 0);
                     if grid == FillGrid::Dictionary && idx + 2 < last {
                         // Beyond libzstd's dict fill, whose small table
                         // stays on the stride grid (off-grid twins stay
@@ -4514,7 +4629,10 @@ impl MatchGeneratorDriver {
     /// the tests).
     #[cfg(feature = "std")]
     pub(crate) fn seed_key_mirror_ok(&self, key: &DictSeedKey) -> bool {
-        self.params == key.params && self.dict_row == key.dict_row
+        self.params == key.params
+            && self.dict_row == key.dict_row
+            && dict_attach_ok(self.shape, &self.params, self.dict_row, self.dict_full_len)
+                == key.attach_ok
     }
 
     #[cfg(feature = "std")]
@@ -4643,19 +4761,147 @@ impl MatchGeneratorDriver {
         }
     }
 
+    /// The attached read-only dictionary match tables, when the current
+    /// frame runs the fast/dfast dual-state search. `None` in every other
+    /// row and on the non-attached build.
+    #[inline]
+    fn dict_attach_tables(&self) -> Option<&DictMatchTables> {
+        #[cfg(feature = "std")]
+        {
+            self.dict_attach.as_deref()
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            None
+        }
+    }
+
+    /// Generation bias of the attached payload table's entries (`0` outside
+    /// attached frames).
+    #[inline]
+    fn attach_bias(&self) -> u32 {
+        if self.dict_attach_tables().is_some() {
+            self.payload_tag
+        } else {
+            0
+        }
+    }
+
+    /// Merge the attached dictionary table under the live payload entries
+    /// and detach: the table becomes the exact single-tree table the
+    /// dictionary frame leaves behind. Plain frames' residue carries it, and
+    /// an attached stream past its span pledge continues on it.
+    #[inline]
+    fn materialize_dict_attach(&mut self) {
+        #[cfg(feature = "std")]
+        if let Some(dict) = self.dict_attach.take() {
+            let tag = self.payload_tag;
+            if self.tables.len() == dict.len() && self.tables.head_len() == dict.head_len() {
+                let data = self.tables.buf_mut();
+                for (slot, &d) in data.iter_mut().zip(dict.buf()) {
+                    let e = *slot;
+                    *slot = if e > tag {
+                        e.wrapping_sub(tag)
+                    } else {
+                        d
+                    };
+                }
+            } else {
+                self.tables.restore(dict.buf(), dict.head_len());
+            }
+        }
+        self.payload_tag = 0;
+    }
+
+    /// Drop the attached dictionary tables without materializing (the
+    /// single-tree table is being cleared, as on the fast/dfast epoch
+    /// rollover).
+    fn drop_dict_attach(&mut self) {
+        #[cfg(feature = "std")]
+        {
+            self.dict_attach = None;
+        }
+        self.payload_tag = 0;
+    }
+
+    /// Build the read-only dictionary table snapshot for the attached
+    /// representation and clear the live payload table; returns the `Arc`
+    /// the seed image carries.
+    #[cfg(feature = "std")]
+    fn take_attach_tables_for_capture(&mut self) -> Option<alloc::sync::Arc<DictMatchTables>> {
+        if !dict_attach_ok(self.shape, &self.params, self.dict_row, self.dict_full_len) {
+            return None;
+        }
+        // Dictionary fill clears the tables with fast_shift 0 (see
+        // `fill_window_grid`); the attached scans rely on that coordinate.
+        debug_assert_eq!(self.fast_shift, 0);
+        if self.fast_shift != 0 {
+            return None;
+        }
+        let second = self.tables.head_len();
+        let dict = alloc::sync::Arc::new(DictMatchTables::new(self.tables.buf().to_vec(), second));
+        clear_table(self.tables.buf_mut());
+        self.payload_tag = 0;
+        self.dict_attach = Some(alloc::sync::Arc::clone(&dict));
+        Some(dict)
+    }
+
+    /// Restore the attached state of a seed image: re-attach the read-only
+    /// dictionary tables and advance the payload generation bias past every
+    /// position the previous frame wrote (so its entries read stale), or
+    /// clear once when the live table is not the previous attached frame's.
+    #[cfg(feature = "std")]
+    fn restore_dict_attach(
+        &mut self,
+        dict: &alloc::sync::Arc<DictMatchTables>,
+        image: &DriverSeedImage,
+    ) {
+        debug_assert_eq!(image.second, dict.head_len());
+        let geom_match =
+            self.tables.len() == dict.len() && self.tables.head_len() == dict.head_len();
+        let can_reuse = self.dict_attach.is_some() && geom_match;
+        let mut tag = 0u32;
+        if can_reuse {
+            let prev_max = self
+                .pos
+                .saturating_sub(self.fast_shift)
+                .min(u32::MAX as u64) as u32;
+            let reserve =
+                (ATTACH_SPAN_MAX + crate::common::MAX_BLOCK_SIZE as u64 + 2).min(u32::MAX as u64);
+            let next = self.payload_tag as u64 + prev_max as u64 + 1;
+            if next <= u32::MAX as u64 - reserve {
+                tag = next as u32;
+            } else {
+                clear_table(self.tables.buf_mut());
+            }
+        } else if geom_match {
+            clear_table(self.tables.buf_mut());
+        } else {
+            self.tables.rebuild(dict.head_len(), dict.len());
+        }
+        self.payload_tag = tag;
+        self.dict_attach = Some(alloc::sync::Arc::clone(dict));
+    }
+
     /// Capture the post-seed image (see [`DriverSeedImage`]); call after
     /// `reset` + `load_dictionary` with
     /// [`Self::canonicalize_for_seed_capture`] and
     /// [`Self::seed_fill_dictionary_tree`] applied.
     #[cfg(feature = "std")]
-    pub(crate) fn capture_seed_image(&self) -> DriverSeedImage {
+    pub(crate) fn capture_seed_image(&mut self) -> DriverSeedImage {
+        let attach = self.take_attach_tables_for_capture();
         let ldm_stale = self.ldm.as_ref().is_some_and(LdmState::is_stale);
         let filled = self.dict_tree_filled();
         DriverSeedImage {
             win: self.win.to_vec(),
             win_gen: self.win_gen,
-            tables: self.tables.buf().to_vec(),
+            tables: if attach.is_some() {
+                Vec::new()
+            } else {
+                self.tables.buf().to_vec()
+            },
             second: self.tables.head_len(),
+            attach,
             row_heads: self.row_heads.clone(),
             probe: self.probe.clone(),
             probe_gen: self.probe_gen,
@@ -4836,6 +5082,16 @@ impl MatchGeneratorDriver {
         }
         #[cfg(debug_assertions)]
         self.win_poison_drop();
+        #[cfg(feature = "std")]
+        if let Some(dict) = image.attach.as_ref() {
+            self.restore_dict_attach(dict, image);
+        } else {
+            // The image carries the whole single-tree table; any previous
+            // attached frame's dictionary half is superseded by it.
+            self.drop_dict_attach();
+            self.tables.restore(&image.tables, image.second);
+        }
+        #[cfg(not(feature = "std"))]
         self.tables.restore(&image.tables, image.second);
         if self.row_heads.len() == image.row_heads.len() {
             self.row_heads.copy_from_slice(&image.row_heads);
@@ -5116,7 +5372,7 @@ impl Matcher for MatchGeneratorDriver {
     }
 
     #[cfg(feature = "std")]
-    fn capture_seed_image(&self) -> Option<DriverSeedImage> {
+    fn capture_seed_image(&mut self) -> Option<DriverSeedImage> {
         Some(MatchGeneratorDriver::capture_seed_image(self))
     }
 
@@ -5456,6 +5712,7 @@ impl Matcher for MatchGeneratorDriver {
         // The window holds the committed block, so the cursor pair cannot
         // wrap.
         let idx = (self.block_start - self.win_base) as usize;
+        let attach_bias = self.attach_bias();
         let win = window_slice(&self.win, self.ext.as_ref());
         if idx + HASH_READ <= win.len() {
             match self.params.strategy {
@@ -5488,6 +5745,7 @@ impl Matcher for MatchGeneratorDriver {
                         self.params.hash_log,
                         small_log,
                         ChainHashWidth::of(self.dict_row),
+                        attach_bias,
                     );
                 },
                 Strategy::Fast => {
@@ -5498,6 +5756,7 @@ impl Matcher for MatchGeneratorDriver {
                         WinPos::new(self.win_base, self.block_start),
                         self.fast_shift,
                         log,
+                        attach_bias,
                     );
                 },
                 Strategy::Row(row_log) => {
@@ -5617,6 +5876,17 @@ impl MatchGeneratorDriver {
             self.absorb_probe_stats(literals, seqs);
             return;
         }
+        #[cfg(feature = "std")]
+        if self.dict_attach.is_some()
+            && (!self.dict_prefix || self.pos.saturating_sub(self.fast_shift) > ATTACH_SPAN_MAX)
+        {
+            // The attached representation's tagged u32 entries reserve room
+            // for every block a frame up to `ATTACH_SPAN_MAX` can write; a
+            // stream past its pledge (or a path that dropped the dictionary
+            // prefix through a strip prefill) merges the dictionary half
+            // back in and continues on the stock single-tree table.
+            self.materialize_dict_attach();
+        }
         if !matches!(self.params.strategy, Strategy::Opt(_) | Strategy::BtLazy(_)) {
             // Fast/dfast epoch rollover first, so the gap fill below and
             // the scan write the same rebased coordinates the cleared
@@ -5671,48 +5941,48 @@ impl MatchGeneratorDriver {
                 // which binds the empty slice constant and folds back to
                 // the stock single-segment scan.
                 macro_rules! scan_fast {
-                    ($ldm:literal) => {
+                    ($ldm:literal, $attach:literal) => {
                         match (self.ramp.is_armed(), self.scan_density) {
                             (false, ScanDensity::Plain) => {
                                 if self.params.small_src && self.win_small_wide_fast() {
-                                    self.start_matching_fast::<false, false, RUNTIME_LOG, true, $ldm>(
+                                    self.start_matching_fast::<false, false, RUNTIME_LOG, true, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 } else {
-                                    self.start_matching_fast::<false, false, RUNTIME_LOG, false, $ldm>(
+                                    self.start_matching_fast::<false, false, RUNTIME_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 }
                             },
                             (true, ScanDensity::Plain) => {
                                 if self.params.small_src && self.win_small_wide_fast() {
-                                    self.start_matching_fast::<true, false, RUNTIME_LOG, true, $ldm>(
+                                    self.start_matching_fast::<true, false, RUNTIME_LOG, true, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 } else {
-                                    self.start_matching_fast::<true, false, RUNTIME_LOG, false, $ldm>(
+                                    self.start_matching_fast::<true, false, RUNTIME_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 }
                             },
                             (false, ScanDensity::Dense) => {
                                 if self.params.hash_log == HASH_LOG && !self.dict_prefix {
-                                    self.start_matching_fast::<false, true, DENSE_HASH_LOG, false, $ldm>(
+                                    self.start_matching_fast::<false, true, DENSE_HASH_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 } else {
-                                    self.start_matching_fast::<false, true, RUNTIME_LOG, false, $ldm>(
+                                    self.start_matching_fast::<false, true, RUNTIME_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 }
                             },
                             (true, ScanDensity::Dense) => {
                                 if self.params.hash_log == HASH_LOG && !self.dict_prefix {
-                                    self.start_matching_fast::<true, true, DENSE_HASH_LOG, false, $ldm>(
+                                    self.start_matching_fast::<true, true, DENSE_HASH_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 } else {
-                                    self.start_matching_fast::<true, true, RUNTIME_LOG, false, $ldm>(
+                                    self.start_matching_fast::<true, true, RUNTIME_LOG, false, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 }
@@ -5720,10 +5990,17 @@ impl MatchGeneratorDriver {
                         }
                     };
                 }
+                let attach = self.dict_attach_tables().is_some();
                 if self.ldm.is_some() {
-                    scan_fast!(true);
+                    if attach {
+                        scan_fast!(true, true);
+                    } else {
+                        scan_fast!(true, false);
+                    }
+                } else if attach {
+                    scan_fast!(false, true);
                 } else {
-                    scan_fast!(false);
+                    scan_fast!(false, false);
                 }
                 // This block's parse density picks the next block's
                 // covered-fill policy. Structured shapes never fire
@@ -5773,7 +6050,7 @@ impl MatchGeneratorDriver {
                 // structured frames keep the 5-byte width (their 4-byte
                 // candidates are net-negative).
                 macro_rules! scan_dfast {
-                    ($ldm:literal) => {
+                    ($ldm:literal, $attach:literal) => {
                         if self.dict_row || (self.params.small_src && self.win_small_wide_fast()) {
                             if self.ramp.is_armed() {
                                 self.start_matching_dfast::<
@@ -5782,6 +6059,7 @@ impl MatchGeneratorDriver {
                                                             RUNTIME_LOG,
                                                             RUNTIME_LOG,
                                                             $ldm,
+                                                            $attach,
                                                         >(literals, seqs);
                             } else {
                                 self.start_matching_dfast::<
@@ -5790,6 +6068,7 @@ impl MatchGeneratorDriver {
                                                             RUNTIME_LOG,
                                                             RUNTIME_LOG,
                                                             $ldm,
+                                                            $attach,
                                                         >(literals, seqs);
                             }
                         } else {
@@ -5797,22 +6076,22 @@ impl MatchGeneratorDriver {
                             let small_log = self.tables.second_len().trailing_zeros();
                             match (self.ramp.is_armed(), long_log, small_log) {
                                 (false, 17, 16) => {
-                                    self.start_matching_dfast::<false, false, 17, 16, $ldm>(
+                                    self.start_matching_dfast::<false, false, 17, 16, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 },
                                 (true, 17, 16) => {
-                                    self.start_matching_dfast::<true, false, 17, 16, $ldm>(
+                                    self.start_matching_dfast::<true, false, 17, 16, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 },
                                 (false, 18, 18) => {
-                                    self.start_matching_dfast::<false, false, 18, 18, $ldm>(
+                                    self.start_matching_dfast::<false, false, 18, 18, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 },
                                 (true, 18, 18) => {
-                                    self.start_matching_dfast::<true, false, 18, 18, $ldm>(
+                                    self.start_matching_dfast::<true, false, 18, 18, $ldm, $attach>(
                                         literals, seqs,
                                     );
                                 },
@@ -5824,6 +6103,7 @@ impl MatchGeneratorDriver {
                                                                     RUNTIME_LOG,
                                                                     RUNTIME_LOG,
                                                                     $ldm,
+                                                            $attach,
                                                                 >(literals, seqs);
                                     } else {
                                         self.start_matching_dfast::<
@@ -5832,6 +6112,7 @@ impl MatchGeneratorDriver {
                                                                     RUNTIME_LOG,
                                                                     RUNTIME_LOG,
                                                                     $ldm,
+                                                            $attach,
                                                                 >(literals, seqs);
                                     }
                                 },
@@ -5839,10 +6120,54 @@ impl MatchGeneratorDriver {
                         }
                     };
                 }
-                if self.ldm.is_some() {
-                    scan_dfast!(true);
+                if self.dict_attach_tables().is_some() {
+                    // Attached dictionary frames are gated to the dict-row
+                    // geometry: the MM4 runtime-log body, with the payload
+                    // table beside the read-only dictionary pair.
+                    debug_assert!(self.dict_row);
+                    if self.ldm.is_some() {
+                        if self.ramp.is_armed() {
+                            self.start_matching_dfast::<
+                                true,
+                                true,
+                                RUNTIME_LOG,
+                                RUNTIME_LOG,
+                                true,
+                                true,
+                            >(literals, seqs);
+                        } else {
+                            self.start_matching_dfast::<
+                                false,
+                                true,
+                                RUNTIME_LOG,
+                                RUNTIME_LOG,
+                                true,
+                                true,
+                            >(literals, seqs);
+                        }
+                    } else if self.ramp.is_armed() {
+                        self.start_matching_dfast::<
+                            true,
+                            true,
+                            RUNTIME_LOG,
+                            RUNTIME_LOG,
+                            false,
+                            true,
+                        >(literals, seqs);
+                    } else {
+                        self.start_matching_dfast::<
+                            false,
+                            true,
+                            RUNTIME_LOG,
+                            RUNTIME_LOG,
+                            false,
+                            true,
+                        >(literals, seqs);
+                    }
+                } else if self.ldm.is_some() {
+                    scan_dfast!(true, false);
                 } else {
-                    scan_dfast!(false);
+                    scan_dfast!(false, false);
                 }
             },
             Strategy::Chain(_) => {
@@ -6128,6 +6453,7 @@ impl MatchGeneratorDriver {
             self.params.strategy,
             Strategy::Fast | Strategy::Dfast(_)
         ));
+        self.drop_dict_attach();
         clear_table(self.tables.buf_mut());
         self.fast_shift = self.win_base.max(self.pos - FAST_EPOCH_SPAN);
     }
@@ -6209,6 +6535,7 @@ impl MatchGeneratorDriver {
         // The fast/dfast inserts ride their tables' coordinate epoch
         // (`fast_shift`; zero on chain/row states, which never set it).
         let shift = self.fast_shift;
+        let attach_bias = self.attach_bias();
         match self.params.strategy {
             Strategy::Fast => {
                 let log = self.fast_fill_log();
@@ -6220,6 +6547,7 @@ impl MatchGeneratorDriver {
                         WinPos::new(win_base, win_base + idx as u64),
                         shift,
                         log,
+                        attach_bias,
                     );
                     idx += 1;
                 }
@@ -6240,6 +6568,7 @@ impl MatchGeneratorDriver {
                         long_log,
                         small_log,
                         width,
+                        attach_bias,
                     );
                     idx += 1;
                 }
@@ -6473,11 +6802,44 @@ pub(crate) fn same_seeded_state(a: &MatchGeneratorDriver, b: &MatchGeneratorDriv
     // Head tables: fully cleared and refilled at seeding. The chain ring
     // is position-keyed: only the dictionary's own slots are written
     // (a fresh state holds zeros in the rest; residue there is
-    // unreachable).
-    let tables = a.tables.heads() == b.tables.heads() && {
-        let (ring_a, ring_b) = (a.tables.second(), b.tables.second());
-        let written = (a.pos as usize).min(ring_a.len());
-        ring_a.len() == ring_b.len() && ring_a[..written] == ring_b[..written]
+    // unreachable). An attached fast/dfast state keeps its dictionary half
+    // out of `tables`: the logical table is the attached snapshot with no
+    // live payload writes, so compare that snapshot to the fresh state's
+    // full table (and to the other state's snapshot when both attach).
+    let tables = {
+        let no_live_payload = |d: &MatchGeneratorDriver| {
+            let tag = d.payload_tag;
+            d.tables.buf().iter().all(|&e| e <= tag)
+        };
+        match (a.dict_attach_tables(), b.dict_attach_tables()) {
+            (None, None) => {
+                a.tables.heads() == b.tables.heads() && {
+                    let (ring_a, ring_b) = (a.tables.second(), b.tables.second());
+                    let written = (a.pos as usize).min(ring_a.len());
+                    ring_a.len() == ring_b.len() && ring_a[..written] == ring_b[..written]
+                }
+            },
+            (Some(da), Some(db)) => {
+                da.buf() == db.buf()
+                    && da.head_len() == db.head_len()
+                    && a.tables.len() == da.len()
+                    && b.tables.len() == db.len()
+                    && no_live_payload(a)
+                    && no_live_payload(b)
+            },
+            (None, Some(db)) => {
+                a.tables.buf() == db.buf()
+                    && a.tables.head_len() == db.head_len()
+                    && b.tables.len() == db.len()
+                    && no_live_payload(b)
+            },
+            (Some(da), None) => {
+                b.tables.buf() == da.buf()
+                    && b.tables.head_len() == da.head_len()
+                    && a.tables.len() == da.len()
+                    && no_live_payload(a)
+            },
+        }
     };
     // Tree tables: full equality on the eager-fill shapes (the seeding
     // canonicalized them to zero before filling, so every slot -- written

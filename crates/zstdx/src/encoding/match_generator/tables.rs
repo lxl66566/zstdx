@@ -330,6 +330,88 @@ impl TableHandle {
     }
 }
 
+/// Read-only handle over one dictionary-side u32 table (the attached half of
+/// the fast/dfast dual-state search; see [`DictMatchTables`]). By value like
+/// [`TableHandle`], with a const base pointer and slot mask.
+#[derive(Clone, Copy)]
+pub(super) struct ReadTableHandle {
+    ptr: *const u32,
+    mask: usize,
+}
+
+impl ReadTableHandle {
+    /// Handle over `1 << log` read-only slots. The slice must cover the whole
+    /// table; the caller keeps it alive for the handle's use.
+    #[inline(always)]
+    pub(super) fn of_slice(slice: &[u32], log: u32) -> Self {
+        debug_assert_eq!(slice.len(), 1usize << log);
+        Self {
+            ptr: slice.as_ptr(),
+            mask: (1usize << log) - 1,
+        }
+    }
+
+    /// Placeholder for the non-attached scan instantiations: never read.
+    #[inline(always)]
+    pub(super) fn dummy() -> Self {
+        Self {
+            ptr: core::ptr::null(),
+            mask: 0,
+        }
+    }
+
+    /// Slot load; `h` is a masked index.
+    #[inline(always)]
+    pub(super) fn get(self, h: usize) -> u32 {
+        debug_assert!(h <= self.mask);
+        // SAFETY: h is masked to the table's `1 << log` slots, and the slice
+        // the handle was built from is alive for the scan.
+        unsafe { *self.ptr.add(h) }
+    }
+}
+
+/// Read-only dictionary-side match tables attached to a dictionary frame for
+/// the fast/dfast dual-state search. The layout mirrors [`HeadTables`]:
+/// `data[..second]` is the head (fast; dfast long) table, `data[second..]`
+/// the dfast short table; a fast table keeps `second == data.len()`. Entries
+/// are the seeding's own unbiased `pack_pos` values.
+pub(super) struct DictMatchTables {
+    data: Vec<u32>,
+    second: usize,
+}
+
+impl DictMatchTables {
+    pub(super) fn new(data: Vec<u32>, second: usize) -> Self {
+        debug_assert!(second <= data.len());
+        Self { data, second }
+    }
+
+    #[inline]
+    pub(super) fn buf(&self) -> &[u32] {
+        &self.data
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    pub(super) fn head_len(&self) -> usize {
+        self.second
+    }
+
+    #[inline]
+    pub(super) fn heads(&self) -> &[u32] {
+        &self.data[..self.second]
+    }
+
+    #[inline]
+    pub(super) fn second(&self) -> &[u32] {
+        &self.data[self.second..]
+    }
+}
+
 // The opt strategies' never-valid table entry (see [`super::opt`] for the
 // biased monotone-position form).
 pub(super) const EMPTY: u32 = 0;
@@ -537,10 +619,17 @@ pub(super) fn chain_search(
 /// shift`, the driver's `fast_shift`). Caller guarantees the position's
 /// window index has at least 5 bytes of window behind it.
 #[inline(always)]
-pub(super) fn insert_at(win: &[u8], table: TableHandle, pos: WinPos, shift: u64, log: u32) {
+pub(super) fn insert_at(
+    win: &[u8],
+    table: TableHandle,
+    pos: WinPos,
+    shift: u64,
+    log: u32,
+    bias: u32,
+) {
     table.put(
         hash_at_log(win, pos.idx(), log),
-        pack_pos(pos.abs() - shift),
+        pack_pos(pos.abs() - shift).wrapping_add(bias),
     );
 }
 
@@ -888,6 +977,7 @@ impl TableEmit<'_> {
                     WinPos::new(self.win_base, $pos),
                     0,
                     self.hash_log,
+                    0,
                 )
             }};
         }
@@ -950,6 +1040,82 @@ impl TableEmit<'_> {
         }
     }
 
+    /// [`Self::insert_covered_fast`] for an attached dictionary frame: the
+    /// writes carry the payload generation bias `tag` (see
+    /// `MatchGeneratorDriver::payload_tag`), the scan loop's own stores use.
+    #[inline(never)]
+    pub(super) fn insert_covered_fast_attached(
+        &self,
+        win: &[u8],
+        start: usize,
+        match_len: usize,
+        tag: u32,
+    ) {
+        #[cfg(feature = "scan_census")]
+        {
+            use crate::encoding::match_generator::census;
+            census::add(census::Ev::CoveredCalls, 1);
+            census::add(census::Ev::CoveredBytes, match_len as u64);
+            if match_len > 16 {
+                census::add(census::Ev::CoveredLong, 1);
+            }
+        }
+        macro_rules! put {
+            ($pos:expr) => {{
+                #[cfg(feature = "scan_census")]
+                crate::encoding::match_generator::census::add(
+                    crate::encoding::match_generator::census::Ev::CoveredIns,
+                    1,
+                );
+                insert_at(
+                    win,
+                    self.table,
+                    WinPos::new(self.win_base, $pos),
+                    0,
+                    self.hash_log,
+                    tag,
+                )
+            }};
+        }
+        if match_len <= 16 {
+            let mut p = self.win_base + start as u64;
+            let end = (p + match_len as u64).min(self.insert_max);
+            if p >= end {
+                return;
+            }
+            if self.covered_fill == CoveredFill::Strided {
+                while p + 2 < end {
+                    put!(p);
+                    put!(p + 2);
+                    p += 4;
+                }
+                let last = if p < end {
+                    p
+                } else {
+                    p.wrapping_sub(2)
+                };
+                put!(last);
+                return;
+            }
+            while p + 1 < end {
+                put!(p);
+                put!(p + 1);
+                p += 2;
+            }
+            put!(end - 1);
+        } else {
+            let base = self.win_base + start as u64;
+            let hi = base + match_len as u64 - 2;
+            if hi <= self.insert_max {
+                let lo = base + 2;
+                put!(lo);
+                if hi > lo {
+                    put!(hi);
+                }
+            }
+        }
+    }
+
     /// Emit the sequence for a match covering `match_len` bytes at window
     /// index `start`, update the repeated-offset history, index the covered
     /// range and return the new cursor (which is also the new anchor). The
@@ -962,7 +1128,7 @@ impl TableEmit<'_> {
     /// call.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn emit(
+    pub(super) fn emit<const ATTACH: bool>(
         &mut self,
         win: &[u8],
         anchor: u64,
@@ -970,6 +1136,7 @@ impl TableEmit<'_> {
         match_len: usize,
         of_value: u32,
         rep: &mut [u32; 3],
+        tag: u32,
     ) -> u64 {
         #[cfg(feature = "scan_census")]
         {
@@ -994,7 +1161,12 @@ impl TableEmit<'_> {
             self.literals,
             self.seqs,
         );
-        self.insert_covered_fast(win, start, match_len);
+        if ATTACH {
+            self.insert_covered_fast_attached(win, start, match_len, tag);
+        } else {
+            let _ = tag;
+            self.insert_covered_fast(win, start, match_len);
+        }
         self.win_base + match_end as u64
     }
 
@@ -1122,7 +1294,7 @@ impl TableEmit<'_> {
     /// on its own. Returns the cursor after the last chained match.
     /// `inline(always)` for the same budget reason as [`DfastEmit::rep_chain`].
     #[inline(always)]
-    pub(super) fn rep1_chain<const RAMPED: bool>(
+    pub(super) fn rep1_chain<const RAMPED: bool, const ATTACH: bool>(
         &mut self,
         win: &[u8],
         chain: Option<TableHandle>,
@@ -1130,6 +1302,7 @@ impl TableEmit<'_> {
         block_end: u64,
         rep: &mut [u32; 3],
         ramp: RampGate,
+        tag: u32,
     ) -> u64 {
         let mut pos = pos;
         while block_end - pos >= MIN_MATCH as u64 {
@@ -1164,7 +1337,7 @@ impl TableEmit<'_> {
             debug_assert!(ml >= MIN_MATCH);
             pos = match chain {
                 Some(links) => self.emit_linked(win, links, pos, pidx, ml, rep),
-                None => self.emit(win, pos, pidx, ml, 1, rep),
+                None => self.emit::<ATTACH>(win, pos, pidx, ml, 1, rep, tag),
             };
             // The emit's literal advance can push the cursor past the
             // bound; the clamp keeps the loop-bar subtraction above
@@ -1218,8 +1391,9 @@ pub(super) fn put_both(
     long_log: u32,
     small_log: u32,
     width: ChainHashWidth,
+    bias: u32,
 ) {
-    let entry = pack_pos(pos.abs() - shift);
+    let entry = pack_pos(pos.abs() - shift).wrapping_add(bias);
     long.put(hash8_at_log(win, pos.idx(), long_log), entry);
     small.put(hash_at_width(win, pos.idx(), small_log, width), entry);
 }

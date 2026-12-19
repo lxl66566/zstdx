@@ -308,7 +308,7 @@ pub trait Matcher {
     #[cfg(feature = "std")]
     fn seed_fill_dictionary_tree(&mut self) {}
     #[cfg(feature = "std")]
-    fn capture_seed_image(&self) -> Option<match_generator::DriverSeedImage> {
+    fn capture_seed_image(&mut self) -> Option<match_generator::DriverSeedImage> {
         None
     }
     #[cfg(feature = "std")]

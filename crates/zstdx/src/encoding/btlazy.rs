@@ -143,6 +143,13 @@ pub(crate) enum LongCompare {
 /// with `count_from_long`'s 64 B kernel switch point.
 pub(crate) const LONG_COMPARE_ML: u32 = 64;
 
+/// Emitted matches longer than this advance the fill cursor to the last
+/// eight bytes of the match, skipping its interior fill. Long matches
+/// dominate the fill on tiled and repeated content while their interior
+/// positions rarely win as candidates; the threshold is priced in
+/// `docs/src/dev/perf/matchers.md`.
+const LONG_MATCH_FILL_SKIP: usize = 1024;
+
 /// Compile-time profile ids for the stock Best rows (levels 13-15) across
 /// the three tree-domain classes: each row's hash log and search log with the
 /// class's ring log (`Far` 23, `Dense` 22, `Near` 12).
@@ -664,6 +671,10 @@ fn block_lazy_segments<
             if *rep_pending != 0 && best.off > 3 {
                 *rep_pending -= 1;
             }
+            if ml > LONG_MATCH_FILL_SKIP {
+                *finder.next_update =
+                    (*finder.next_update).max((win_base + match_end as u64).saturating_sub(8));
+            }
             pos = win_base + match_end as u64;
             anchor = pos;
 
@@ -676,6 +687,10 @@ fn block_lazy_segments<
                 let pidx = (pos - win_base) as usize;
                 let (_, me) =
                     push_seq_packed(win, win_base, pos, pidx, ml2, 1, rep, literals, seqs);
+                if ml2 > LONG_MATCH_FILL_SKIP {
+                    *finder.next_update =
+                        (*finder.next_update).max((win_base + me as u64).saturating_sub(8));
+                }
                 pos = win_base + me as u64;
                 anchor = pos;
             }

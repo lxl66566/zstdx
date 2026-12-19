@@ -1597,3 +1597,52 @@ fn dict_btlazy_small_src_fill_cache_matches_fresh_seeding() {
         }
     }
 }
+
+/// A pledged dictionary stream seeds with a known span, so the fast/dfast
+/// attached-table representation engages on the pooled stream core too; its
+/// frame must match the single-tree fresh seeding byte for byte.
+#[cfg(feature = "std")]
+#[test]
+fn dict_attach_stream_pledged_byte_identity() {
+    extern crate std;
+    use alloc::vec::Vec;
+    let Some(f) = seed_cache_fixtures() else {
+        return;
+    };
+    let parsed = crate::EncoderDictionary::parse(&f.formatted).unwrap();
+    let shared = parsed.shared();
+    for level in [crate::Level::from_zstd(1), crate::Level::from_zstd(3)] {
+        for payload in &f.payloads {
+            // Single-tree fresh reference with the pledged content size.
+            let expected = crate::encoding::compress_slice_with_dictionary(
+                payload,
+                level,
+                false,
+                crate::InputShape {
+                    len: Some(payload.len() as u64),
+                    window_log: None,
+                },
+                &shared,
+                Some(payload.len() as u64),
+            );
+            let mut sink = Vec::new();
+            let mut enc = crate::stream::write::Encoder::with_options(
+                &mut sink,
+                crate::EncoderOptions::new(level)
+                    .checksum(false)
+                    .parsed_dictionary(&parsed)
+                    .pledged_size(Some(payload.len() as u64)),
+            )
+            .unwrap();
+            crate::io::Write::write_all(&mut enc, payload).unwrap();
+            enc.finish().unwrap();
+            assert_eq!(
+                sink,
+                expected,
+                "pledged stream dict frame L{} payload {}",
+                level.as_i32(),
+                payload.len()
+            );
+        }
+    }
+}

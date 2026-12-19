@@ -3902,3 +3902,201 @@ fn best_tier_two_row_selector_is_refused_by_its_oracle() {
         }
     }
 }
+
+/// Deterministic filler for the attached-table tests.
+#[cfg(feature = "std")]
+fn attach_lcg(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut x = seed;
+    while out.len() < len {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// The fast/dfast attached-table representation is a pure representation
+/// change: capture and repeated restores emit the same frame bytes as the
+/// single-tree fresh seeding, the restore advances the payload generation
+/// tag instead of clearing the table, and a plain reset materializes the
+/// exact single-tree residue the dictionary frame leaves behind.
+#[cfg(feature = "std")]
+#[test]
+fn dict_attach_dual_state_matches_single_tree() {
+    use crate::encoding::{
+        dictionary::{self, EncDictionary},
+        frame_compressor::{compress_with_state_dictionary, new_owned_state},
+    };
+    let dict_bytes = attach_lcg(64 * 1024, 0x9e37_79b9);
+    // A payload that repeats dictionary substrings so both the probe hits
+    // and the covered emits run, with random tails so misses insert too.
+    let mut payload = dict_bytes[10_000..14_096].to_vec();
+    payload.extend_from_slice(&attach_lcg(2048, 0x1234_5678));
+    let dict = alloc::sync::Arc::new(EncDictionary::raw_content(&dict_bytes));
+    let shape = crate::InputShape {
+        len: Some((dict_bytes.len() + payload.len()) as u64),
+        window_log: None,
+    };
+    for level_raw in [1i32, 3] {
+        let level = crate::Level::from_zstd(level_raw);
+        let fresh_frame = |p: &[u8]| {
+            let mut s = new_owned_state();
+            dictionary::reset_with_dictionary_mode(
+                &mut s,
+                &dict,
+                level,
+                shape,
+                crate::LdmMode::Auto,
+            );
+            compress_with_state_dictionary(&mut s, p, dict.header_id(), false, None)
+        };
+        let mut state = new_owned_state();
+        dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+        assert!(
+            state.matcher.dict_attach_tables().is_some(),
+            "attached tables must engage at L{level_raw}"
+        );
+        let first =
+            compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+        assert_eq!(first, fresh_frame(&payload), "capture frame L{level_raw}");
+        let mut last_tag = state.matcher.payload_tag;
+        for round in 0..6 {
+            dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+            assert!(
+                state.matcher.dict_attach_tables().is_some(),
+                "restore must re-attach at L{level_raw}"
+            );
+            assert!(
+                state.matcher.payload_tag > last_tag,
+                "restore must advance the payload tag (round {round})"
+            );
+            last_tag = state.matcher.payload_tag;
+            let frame =
+                compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+            assert_eq!(
+                frame,
+                fresh_frame(&payload),
+                "restored frame L{level_raw} round {round}"
+            );
+        }
+        // Plain-frame residue: after one dictionary frame the state's next
+        // reset must leave exactly the single-tree table a fresh seeded
+        // state leaves.
+        let mut fresh = new_owned_state();
+        dictionary::reset_with_dictionary_mode(
+            &mut fresh,
+            &dict,
+            level,
+            shape,
+            crate::LdmMode::Auto,
+        );
+        let _ = compress_with_state_dictionary(&mut fresh, &payload, dict.header_id(), false, None);
+        dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+        let _ = compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+        state.matcher.reset(level);
+        fresh.matcher.reset(level);
+        assert!(
+            state.matcher.dict_attach_tables().is_none(),
+            "reset detaches the attached tables"
+        );
+        assert_eq!(
+            state.matcher.tables.buf(),
+            fresh.matcher.tables.buf(),
+            "plain-frame residue table differs from single-tree at L{level_raw}"
+        );
+        assert_eq!(
+            state.matcher.tables.head_len(),
+            fresh.matcher.tables.head_len(),
+            "plain-frame residue split differs at L{level_raw}"
+        );
+        // Re-attaching after the plain-frame reset clears the merged residue
+        // once and reproduces the fresh-seeded frame.
+        dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+        assert!(state.matcher.dict_attach_tables().is_some());
+        let reattached =
+            compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+        assert_eq!(
+            reattached,
+            fresh_frame(&payload),
+            "re-attached frame after plain residue L{level_raw}"
+        );
+    }
+}
+
+/// A stale-tag restore whose accumulated bias would overflow the packed u32
+/// entry domain clears the payload table once and restarts the tag at zero;
+/// the frame stays byte-identical to the fresh single-tree frame.
+#[cfg(feature = "std")]
+#[test]
+fn dict_attach_tag_overflow_clears_payload_table() {
+    use crate::encoding::{
+        dictionary::{self, EncDictionary},
+        frame_compressor::{compress_with_state_dictionary, new_owned_state},
+    };
+    let dict_bytes = attach_lcg(32 * 1024, 0xabcdef01);
+    let payload = dict_bytes[4096..8192].to_vec();
+    let dict = alloc::sync::Arc::new(EncDictionary::raw_content(&dict_bytes));
+    let shape = crate::InputShape {
+        len: Some((dict_bytes.len() + payload.len()) as u64),
+        window_log: None,
+    };
+    let level = crate::Level::Fastest;
+    let mut state = new_owned_state();
+    dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+    assert!(state.matcher.dict_attach_tables().is_some());
+    let _ = compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+    // Simulate a tag that would exceed the reserved entry headroom on the
+    // next restore.
+    let reserve =
+        (super::ATTACH_SPAN_MAX + crate::common::MAX_BLOCK_SIZE as u64 + 2).min(u32::MAX as u64);
+    state.matcher.payload_tag = u32::MAX - reserve as u32;
+    dictionary::seed_with_cache(&mut state, &dict, level, shape, crate::LdmMode::Auto);
+    assert_eq!(state.matcher.payload_tag, 0, "overflow clears and restarts");
+    assert!(
+        state.matcher.tables.buf().iter().all(|&e| e == 0),
+        "the overflow path clears the payload table"
+    );
+    assert!(state.matcher.dict_attach_tables().is_some());
+    let frame = compress_with_state_dictionary(&mut state, &payload, dict.header_id(), false, None);
+    let mut fresh = new_owned_state();
+    dictionary::reset_with_dictionary_mode(&mut fresh, &dict, level, shape, crate::LdmMode::Auto);
+    let reference =
+        compress_with_state_dictionary(&mut fresh, &payload, dict.header_id(), false, None);
+    assert_eq!(frame, reference, "overflow-cleared frame bytes");
+}
+
+/// The attach gate keys on the seeding's own shape/row resolution.
+#[cfg(feature = "std")]
+#[test]
+fn dict_attach_gate_shapes() {
+    use crate::encoding::match_generator::{ATTACH_SPAN_MAX, dict_seed_key};
+    let key = |level: i32, len: Option<u64>| {
+        dict_seed_key(
+            crate::Level::from_zstd(level),
+            crate::InputShape {
+                len,
+                window_log: None,
+            },
+            crate::LdmMode::Auto,
+            16 * 1024,
+        )
+        .attach_ok
+    };
+    // Fast/dfast small spans attach; unpledged streams and spans past the
+    // bound keep the copied seed image; chain/row/btlazy/opt rows do not
+    // attach.
+    assert!(key(1, Some(24 * 1024)));
+    assert!(key(3, Some(24 * 1024)));
+    assert!(!key(1, None));
+    assert!(!key(1, Some(ATTACH_SPAN_MAX + 1)));
+    assert!(!key(3, None));
+    assert!(!key(3, Some(ATTACH_SPAN_MAX + 1)));
+    // Dfast past the dict-row span ceiling runs the stock row, no attach.
+    assert!(!key(3, Some(300 * 1024)));
+    for level in [5i32, 9, 13, 19] {
+        assert!(!key(level, Some(24 * 1024)), "L{level} keeps its row path");
+    }
+}

@@ -113,6 +113,7 @@ impl MatchGeneratorDriver {
         const LONG_LOG: u32,
         const SMALL_LOG: u32,
         const LDM: bool,
+        const ATTACH: bool,
     >(
         &mut self,
         literals: &mut Vec<u8>,
@@ -189,6 +190,31 @@ impl MatchGeneratorDriver {
             1usize << LONG_LOG
         };
         let (long, small) = self.tables.dfast_pair(split, long_log, small_log);
+        // Attached dictionary frame: the read-only dictionary long/short
+        // tables beside the payload pair, and the payload generation bias.
+        let tag: u32 = if ATTACH {
+            self.payload_tag
+        } else {
+            0
+        };
+        #[cfg(feature = "std")]
+        let (dict_long, dict_small) = if ATTACH {
+            debug_assert_eq!(shift, 0, "attached tables live in unshifted coordinates");
+            let dict = self
+                .dict_attach_tables()
+                .expect("attached dictionary frame");
+            (
+                ReadTableHandle::of_slice(dict.heads(), long_log),
+                ReadTableHandle::of_slice(dict.second(), small_log),
+            )
+        } else {
+            (ReadTableHandle::dummy(), ReadTableHandle::dummy())
+        };
+        #[cfg(not(feature = "std"))]
+        let (dict_long, dict_small) = {
+            let _ = ATTACH;
+            (ReadTableHandle::dummy(), ReadTableHandle::dummy())
+        };
         // Dictionary frames hash the short table over 4 bytes (libzstd's
         // small-table dfast rows, minMatch 4 — see `dict_row`); every other
         // instantiation keeps the 5-byte width, so its body compiles
@@ -208,7 +234,11 @@ impl MatchGeneratorDriver {
             long_log,
             small_log,
             width: short_width,
-            entry_base: (win_base as u32).wrapping_add(1),
+            entry_base: if ATTACH {
+                (win_base as u32).wrapping_add(1).wrapping_add(tag)
+            } else {
+                (win_base as u32).wrapping_add(1)
+            },
         };
 
         // Long-distance candidates of this block ([`Self::ldm_generate`]):
@@ -241,6 +271,13 @@ impl MatchGeneratorDriver {
         // within the window log, so `lo + ip = pos_abs + 1` never reaches
         // 2^32 and the index arithmetic is exact in u32.
         let lo = (win_base + 1) as u32;
+        // The payload table's entry base carries the generation tag; the
+        // dictionary handles keep the unbiased `lo`.
+        let table_lo = if ATTACH {
+            lo.wrapping_add(tag)
+        } else {
+            lo
+        };
         let max_window_u32 = max_window as u32;
         debug_assert!(win_base + block_len as u64 + max_window + 1 < (1 << 32));
 
@@ -286,7 +323,7 @@ impl MatchGeneratorDriver {
                 let entry_s0 = small.get(hs0);
                 let pos_abs = win_base + ip_idx as u64;
                 // Insert after both lookups, before probing (newest-wins).
-                let entry = lo.wrapping_add(ip_idx as u32);
+                let entry = table_lo.wrapping_add(ip_idx as u32);
                 long.put(hl0, entry);
                 small.put(hs0, entry);
 
@@ -387,7 +424,13 @@ impl MatchGeneratorDriver {
 
                 // Long probe: a full 8-byte match at the long-hash candidate.
                 {
-                    let idx = entry_l0.wrapping_sub(lo);
+                    let idx = if ATTACH && entry_l0 > tag {
+                        entry_l0.wrapping_sub(table_lo)
+                    } else if ATTACH {
+                        dict_long.get(hl0).wrapping_sub(lo)
+                    } else {
+                        entry_l0.wrapping_sub(lo)
+                    };
                     let cand_ptr =
                         select_candidate_ptr(idx, ip_idx as u32, win.as_ptr(), DFAST_DUMMY.as_ptr());
                     // SAFETY: `select_candidate_ptr` picks `win + idx` only
@@ -423,7 +466,7 @@ impl MatchGeneratorDriver {
                                 // The emit moved the anchor past ip1, so the
                                 // match covers it: indexing it cannot pollute
                                 // later probes.
-                                long.put(hl1, lo.wrapping_add(ip1_idx as u32));
+                                long.put(hl1, table_lo.wrapping_add(ip1_idx as u32));
                             }
                             // A literal offset shifts the decoder's history one
                             // slot down; after the third one a job-start gate
@@ -451,7 +494,13 @@ impl MatchGeneratorDriver {
                 // Short probe: 4 bytes at the short-hash candidate, upgraded
                 // by the long probe prepared for the next position.
                 {
-                    let idx = entry_s0.wrapping_sub(lo);
+                    let idx = if ATTACH && entry_s0 > tag {
+                        entry_s0.wrapping_sub(table_lo)
+                    } else if ATTACH {
+                        dict_small.get(hs0).wrapping_sub(lo)
+                    } else {
+                        entry_s0.wrapping_sub(lo)
+                    };
                     if idx < ip_idx as u32
                         && idx.wrapping_add(max_window_u32) >= ip_idx as u32
                         && read4(win, idx as usize) == v0 as u32
@@ -465,7 +514,13 @@ impl MatchGeneratorDriver {
                         } else {
                             extend_match(win, ip_idx, cand)
                         };
-                        let idx1 = entry_l1.wrapping_sub(lo);
+                        let idx1 = if ATTACH && entry_l1 > tag {
+                            entry_l1.wrapping_sub(table_lo)
+                        } else if ATTACH {
+                            dict_long.get(hl1).wrapping_sub(lo)
+                        } else {
+                            entry_l1.wrapping_sub(lo)
+                        };
                         if idx1 < ip1_idx as u32
                             && idx1.wrapping_add(max_window_u32) >= ip1_idx as u32
                             && read8(win, idx1 as usize) == v1
@@ -501,7 +556,7 @@ impl MatchGeneratorDriver {
                                 // The emit moved the anchor past ip1, so the
                                 // match covers it: indexing it cannot pollute
                                 // later probes.
-                                long.put(hl1, lo.wrapping_add(ip1_idx as u32));
+                                long.put(hl1, table_lo.wrapping_add(ip1_idx as u32));
                             }
                             if $gated {
                                 rep_pending = rep_pending.saturating_sub(1);
