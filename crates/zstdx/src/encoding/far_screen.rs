@@ -733,7 +733,7 @@ pub(crate) fn reset_body_probe_count() {
 /// Body-probe calls on this thread (tests).
 #[cfg(all(test, feature = "std"))]
 pub(crate) fn body_probe_count() -> usize {
-    BODY_PROBES.with(|c| c.get())
+    BODY_PROBES.with(core::cell::Cell::get)
 }
 
 /// The sparse-head body fixture: 128 KiB of wide-alphabet sparse bytes

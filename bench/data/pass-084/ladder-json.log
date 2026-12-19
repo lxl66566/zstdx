@@ -1,0 +1,48 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes json.l1  ruz   5232221 (r    6.41)   zstd   5495185 (r    6.11)
+json.l1                       748       799  x 1.071 ±0.020  [0.930..1.091]  n=12
+sizes json.l2  ruz   5254157 (r    6.39)   zstd   5860803 (r    5.73)
+json.l2                       633       613  x 0.968 ±0.004  [0.953..0.992]  n=10
+sizes json.l3  ruz   6336103 (r    5.30)   zstd   6339220 (r    5.29)
+json.l3                       493       460  x 0.933 ±0.005  [0.922..0.958]  n=8
+sizes json.l4  ruz   6344069 (r    5.29)   zstd   6350188 (r    5.28)
+json.l4                       448       429  x 0.955 ±0.004  [0.939..0.960]  n=7
+sizes json.l5  ruz   5694965 (r    5.89)   zstd   6022328 (r    5.57)
+json.l5                       265       257  x 0.969 ±0.022  [0.945..1.005]  n=5
+sizes json.l6  ruz   5033697 (r    6.67)   zstd   5829475 (r    5.76)
+json.l6                       197       185  x 0.937 ±0.002  [0.935..0.942]  n=3
+sizes json.l7  ruz   4973556 (r    6.75)   zstd   5749212 (r    5.84)
+json.l7                       165       161  x 0.962 ±0.010  [0.924..0.972]  n=3
+sizes json.l8  ruz   4680387 (r    7.17)   zstd   5599426 (r    5.99)
+json.l8                       133       121  x 0.907 ±0.008  [0.899..0.922]  n=3
+sizes json.l9  ruz   4661008 (r    7.20)   zstd   5639335 (r    5.95)
+json.l9                       185       112  x 0.614 ±0.002  [0.607..0.616]  n=3
+sizes json.l10  ruz   4673885 (r    7.18)   zstd   5566726 (r    6.03)
+json.l10                       92        83  x 0.908 ±0.001  [0.827..0.909]  n=3
+sizes json.l11  ruz   4628393 (r    7.25)   zstd   5519273 (r    6.08)
+json.l11                       68        59  x 0.842 ±0.007  [0.834..0.856]  n=3
+sizes json.l12  ruz   4629213 (r    7.25)   zstd   5517458 (r    6.08)
+json.l12                       59        49  x 0.843 ±0.007  [0.767..0.850]  n=3
+sizes json.l13  ruz   4635395 (r    7.24)   zstd   5500580 (r    6.10)
+json.l13                       81        29  x 0.361 ±0.006  [0.331..0.367]  n=3
+sizes json.l14  ruz   4635541 (r    7.24)   zstd   5474371 (r    6.13)
+json.l14                       77        21  x 0.295 ±0.004  [0.265..0.299]  n=3
+sizes json.l15  ruz   4635258 (r    7.24)   zstd   5444664 (r    6.16)
+json.l15                       69        11  x 0.176 ±0.007  [0.157..0.183]  n=3
+sizes json.l16  ruz   4594108 (r    7.30)   zstd   4725236 (r    7.10)
+json.l16                       10         8  x 0.787 ±0.035  [0.752..0.822]  n=2
+sizes json.l17  ruz   4480307 (r    7.49)   zstd   4481382 (r    7.49)
+json.l17                        8         5  x 0.672 ±0.014  [0.658..0.687]  n=2
+sizes json.l18  ruz   4519168 (r    7.42)   zstd   4521676 (r    7.42)
+json.l18                        4         4  x 0.988 ±0.028  [0.960..1.016]  n=2
+sizes json.l19  ruz   4519442 (r    7.42)   zstd   4522548 (r    7.42)
+json.l19                        3         3  x 0.889 ±0.021  [0.868..0.910]  n=2
+sizes json.l20  ruz   4522372 (r    7.42)   zstd   4530090 (r    7.41)
+json.l20                        3         2  x 0.726 ±0.000  [0.726..0.726]  n=2
+sizes json.l21  ruz   4526339 (r    7.41)   zstd   4530612 (r    7.41)
+json.l21                        2         2  x 0.843 ±0.017  [0.826..0.860]  n=2
+sizes json.l22  ruz   4527481 (r    7.41)   zstd   4530482 (r    7.41)
+json.l22                        2         1  x 0.540 ±0.037  [0.503..0.577]  n=2
+-- checksum overhead (ours; A/B = off/on time ratio) --
+json.fast.cksum-on/off        504       529  x 1.049 ±0.002  [1.046..1.062]  n=8

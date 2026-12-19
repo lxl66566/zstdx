@@ -143,7 +143,7 @@ pub(crate) struct CompressState<M: Matcher> {
 // a nested compressor) cannot observe the borrow.
 #[cfg(feature = "std")]
 std::thread_local! {
-    static SLICE_STATE: core::cell::RefCell<Option<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>>> =
+    static SLICE_STATE: core::cell::RefCell<Option<Box<CompressState<MatchGeneratorDriver>>>> =
         const { core::cell::RefCell::new(None) };
 }
 
@@ -156,7 +156,7 @@ std::thread_local! {
 // window). Same reentrancy contract as `SLICE_STATE`.
 #[cfg(feature = "std")]
 std::thread_local! {
-    static DICT_STATE: core::cell::RefCell<Option<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>>> =
+    static DICT_STATE: core::cell::RefCell<Option<Box<CompressState<MatchGeneratorDriver>>>> =
         const { core::cell::RefCell::new(None) };
 }
 

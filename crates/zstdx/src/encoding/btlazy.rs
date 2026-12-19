@@ -1351,7 +1351,7 @@ mod tests {
         const DCHAIN: usize = 2560;
         let pos2 = POS1 + FIRST;
         let cstart = pos2 - DCHAIN;
-        assert!(cstart + LONG_MATCH_FILL_SKIP + 1 <= POS1);
+        assert!(cstart + LONG_MATCH_FILL_SKIP < POS1);
         for chain_len in [LONG_MATCH_FILL_SKIP, LONG_MATCH_FILL_SKIP + 1] {
             let total_end = pos2 + chain_len;
             let mut win = alloc::vec![0u8; total_end];

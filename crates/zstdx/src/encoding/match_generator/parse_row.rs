@@ -709,8 +709,9 @@ fn row_search_cap4_avx<const RAMPED: bool, const LANES8: bool>(
         // SAFETY: slots below `n` were initialized by the collect and slot
         // `n` by the copy above; the pair read stays inside the buffer.
         let c0 = unsafe { cands.get_unchecked(i).assume_init() } as usize;
+        // SAFETY: same initialized pair as `c0`.
         let c1 = unsafe { cands.get_unchecked(i + 1).assume_init() } as usize;
-        // SAFETY: `probe_base.add(cand)` is the probe's own candidate word,
+        // SAFETY: `probe_base.add(c0)` is the probe's own candidate word,
         // inside the window by the carried-probe argument.
         let hit0 = !(RAMPED && ramp.blocks(pos_abs, win_base + c0 as u64))
             && unsafe { crate::bit_io::load_le32(probe_base.add(c0)) } == probe_word;
@@ -718,6 +719,8 @@ fn row_search_cap4_avx<const RAMPED: bool, const LANES8: bool>(
             i += 1;
             c0
         } else {
+            // SAFETY: `probe_base.add(c1)` is the probe's own candidate word,
+            // inside the window by the carried-probe argument.
             let hit1 = !(RAMPED && ramp.blocks(pos_abs, win_base + c1 as u64))
                 && unsafe { crate::bit_io::load_le32(probe_base.add(c1)) } == probe_word;
             i += 2;

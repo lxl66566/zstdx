@@ -1494,9 +1494,8 @@ mod profile {
     pub(super) const fn mls(p: u32) -> u32 {
         match p {
             OPT16 | OPT17 => 4,
-            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 3,
-            DICT14_S4 | DICT14_S5 | DICT15_S5 | DICT15_S6 | DICT15_S7 | DICT15_S8 | DICT15_S9
-            | DICT15_S10 => 3,
+            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 | DICT14_S4 | DICT14_S5 | DICT15_S5
+            | DICT15_S6 | DICT15_S7 | DICT15_S8 | DICT15_S9 | DICT15_S10 => 3,
             _ => 0,
         }
     }
@@ -1505,9 +1504,8 @@ mod profile {
     pub(super) const fn min_match(p: u32) -> u32 {
         match p {
             OPT16 | OPT17 => 4,
-            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 => 3,
-            DICT14_S4 | DICT14_S5 | DICT15_S5 | DICT15_S6 | DICT15_S7 | DICT15_S8 | DICT15_S9
-            | DICT15_S10 => 3,
+            ULTRA18 | ULTRA19 | ULTRA21 | ULTRA22 | DICT14_S4 | DICT14_S5 | DICT15_S5
+            | DICT15_S6 | DICT15_S7 | DICT15_S8 | DICT15_S9 | DICT15_S10 => 3,
             _ => 0,
         }
     }
@@ -1519,9 +1517,8 @@ mod profile {
             OPT17 | ULTRA18 => 64,
             ULTRA19 => 256,
             ULTRA21 => 512,
-            ULTRA22 => 999,
-            DICT14_S4 | DICT14_S5 | DICT15_S5 | DICT15_S6 | DICT15_S7 | DICT15_S8 | DICT15_S9
-            | DICT15_S10 => 999,
+            ULTRA22 | DICT14_S4 | DICT14_S5 | DICT15_S5 | DICT15_S6 | DICT15_S7 | DICT15_S8
+            | DICT15_S9 | DICT15_S10 => 999,
             _ => 0,
         }
     }
@@ -1529,16 +1526,11 @@ mod profile {
     #[inline(always)]
     pub(super) const fn search_log(p: u32) -> u32 {
         match p {
-            OPT16 | OPT17 => 5,
-            ULTRA18 => 6,
-            ULTRA19 | ULTRA21 => 7,
-            ULTRA22 => 8,
+            OPT16 | OPT17 | DICT14_S5 | DICT15_S5 => 5,
+            ULTRA18 | DICT15_S6 => 6,
+            ULTRA19 | ULTRA21 | DICT15_S7 => 7,
+            ULTRA22 | DICT15_S8 => 8,
             DICT14_S4 => 4,
-            DICT14_S5 => 5,
-            DICT15_S5 => 5,
-            DICT15_S6 => 6,
-            DICT15_S7 => 7,
-            DICT15_S8 => 8,
             DICT15_S9 => 9,
             DICT15_S10 => 10,
             _ => 0,
@@ -3024,6 +3016,7 @@ fn seed_dict_tree_impl<const PROFILE: u32>(
     // `HASH_READ` positions always stay with the frame because their
     // hash reads cross the dictionary end.
     let tail_repeat = suffix_repeat_len(win, OPT_NUM.min(win.len()));
+    #[allow(clippy::manual_clamp)]
     let tail = tail_repeat.max(HASH_READ).min(OPT_NUM).min(win.len());
     let fill_target = win.len() - tail;
     // A dictionary shorter than `HASH_READ` leaves the whole content to the
@@ -3089,7 +3082,7 @@ fn suffix_repeat_len(win: &[u8], limit: usize) -> usize {
             let x = w ^ pat0;
             let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
             while mask != 0 {
-                let b = (63 - mask.leading_zeros()) as usize / 8;
+                let b = mask.ilog2() as usize / 8;
                 mask &= !(0x80u64 << (8 * b));
                 if check(i + b) {
                     return true;
@@ -3237,7 +3230,7 @@ fn run_once_profile_opt(
 }
 
 /// [`run_once_profile_opt`]'s ultra side.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_once_profile_ultra(
     profile_id: u32,
     knobs: &OptKnobs,
@@ -5275,6 +5268,8 @@ mod tests {
         }
     }
 
+    type DictStateSummary = (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>);
+
     fn opt_dict_state(
         profile_id: u32,
         win: &[u8],
@@ -5282,7 +5277,7 @@ mod tests {
         bt_log: u32,
         hash3_log: u32,
         search_log: u32,
-    ) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>) {
+    ) -> DictStateSummary {
         macro_rules! go {
             ($p:expr) => {
                 opt_dict_state_at::<$p>(win, table_log, bt_log, hash3_log, search_log)
@@ -5308,7 +5303,7 @@ mod tests {
         bt_log: u32,
         hash3_log: u32,
         search_log: u32,
-    ) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>) {
+    ) -> DictStateSummary {
         let mut table = alloc::vec![0u32; 1usize << table_log];
         let mut bt = alloc::vec![0u32; 2usize << bt_log];
         let mut hash3 = alloc::vec![0u32; 1usize << hash3_log];
@@ -5452,7 +5447,7 @@ mod tests {
         bt_log: u32,
         hash3_log: u32,
         cached: bool,
-    ) -> (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>) {
+    ) -> DictStateSummary {
         let keep = dict.len();
         let mut table = alloc::vec![0u32; 1usize << table_log];
         let mut bt = alloc::vec![0u32; 2usize << bt_log];
@@ -5616,6 +5611,7 @@ mod tests {
         assert!(literals.capacity() >= strip + 8);
     }
 
+    #[cfg(feature = "std")]
     fn brute_longest_repeating_suffix(win: &[u8], limit: usize) -> usize {
         let keep = win.len();
         let max_r = limit.min(keep.saturating_sub(1));
@@ -5697,10 +5693,7 @@ mod tests {
         bt_log: u32,
         hash3_log: u32,
         cached: bool,
-    ) -> (
-        (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>),
-        u64,
-    ) {
+    ) -> (DictStateSummary, u64) {
         let mut table = alloc::vec![0u32; 1usize << table_log];
         let mut bt = alloc::vec![0u32; 2usize << bt_log];
         let mut hash3 = alloc::vec![0u32; 1usize << hash3_log];

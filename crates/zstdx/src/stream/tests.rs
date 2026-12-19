@@ -1563,8 +1563,8 @@ mod mt {
     /// keys on the worker count by design.
     #[test]
     fn pledged_best_grid_matches_bulk_at_the_head_density() {
-        let _mem = heavy_mem(HeavyMem::Mid);
         const MIB: usize = 1024 * 1024;
+        let _mem = heavy_mem(HeavyMem::Mid);
         let len = 8 * MIB + 123;
         let sparse = lcg(len);
         let unit = lcg(441 * 1024);
@@ -1613,10 +1613,10 @@ mod mt {
     /// unpledged stream keeps the head-only fallback without probing.
     #[test]
     fn body_probe_promotes_best_frames_across_entries() {
-        let _mem = heavy_mem(HeavyMem::Mid);
         use crate::encoding::far_screen::{
             body_probe_count, reset_body_probe_count, sparse_head_body_fixture,
         };
+        let _mem = heavy_mem(HeavyMem::Mid);
         let with_copy = sparse_head_body_fixture(true);
         let control = sparse_head_body_fixture(false);
         let len = with_copy.len() as u64;

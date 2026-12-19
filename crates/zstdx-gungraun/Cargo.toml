@@ -48,7 +48,7 @@ zstdx = { path = "../zstdx" }
 # 0.20's macro-generated perf harness misresolves on stable-channel rustc
 # (E0425 `__arg` at every `#[library_benchmark]`), so 0.19.4 is pinned
 # until upstream ships a fix. The runner must stay version-matched.
-gungraun = "0.19.4"
+gungraun = "0.20.1"
 
 [lints]
 workspace = true

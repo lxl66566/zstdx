@@ -1,0 +1,91 @@
+# ratio sweep: 48 cells (2 shapes x 6 levels x 4 modes), checksums off, parallel 16, mt-workers 4, ref zstd crate
+# corpus: jsonreal 33554432, textreal 33554432, fingerprint fad8370447f1614d
+cell                              raw     zstdx        r      zstd        r       Δ%
+jsonreal.fastest.bulk-st     33554432   4224162     7.943    4253671     7.888    +0.70%
+jsonreal.fastest.bulk-mt     33554432   4245037     7.904    4276813     7.846    +0.75%
+jsonreal.fastest.stream-st   33554432   4303648     7.797    4254361     7.887    -1.15%
+jsonreal.fastest.stream-mt   33554432   4321179     7.765    4276812     7.846    -1.03%
+jsonreal.fast.bulk-st        33554432   3684504     9.107    3691265     9.090    +0.18%
+jsonreal.fast.bulk-mt        33554432   3668122     9.148    3711854     9.040    +1.19%
+jsonreal.fast.stream-st      33554432   3684507     9.107    3698550     9.072    +0.38%
+jsonreal.fast.stream-mt      33554432   3667664     9.149    3711853     9.040    +1.20%
+jsonreal.balanced.bulk-st    33554432   2829985    11.857    3139622    10.687   +10.94%
+jsonreal.balanced.bulk-mt    33554432   2842022    11.807    3163414    10.607   +11.31%
+jsonreal.balanced.stream-st  33554432   2829988    11.857    3141701    10.680   +11.01%
+jsonreal.balanced.stream-mt  33554432   2834051    11.840    3163413    10.607   +11.62%
+jsonreal.best.bulk-st        33554432   2886765    11.624    3105113    10.806    +7.56%
+jsonreal.best.bulk-mt        33554432   2884272    11.634    3127130    10.730    +8.42%
+jsonreal.best.stream-st      33554432   2886768    11.624    3106348    10.802    +7.61%
+jsonreal.best.stream-mt      33554432   2884271    11.634    3127129    10.730    +8.42%
+jsonreal.opt.bulk-st         33554432   2809224    11.944    2751723    12.194    -2.05%
+jsonreal.opt.bulk-mt         33554432   2796759    11.998    2752563    12.190    -1.58%
+jsonreal.opt.stream-st       33554432   2809227    11.944    2753306    12.187    -1.99%
+jsonreal.opt.stream-mt       33554432   2796758    11.998    2752562    12.190    -1.58%
+jsonreal.ultra.bulk-st       33554432   2645152    12.685    2630370    12.757    -0.56%
+jsonreal.ultra.bulk-mt       33554432   2639922    12.710    2630971    12.754    -0.34%
+jsonreal.ultra.stream-st     33554432   2645155    12.685    2632504    12.746    -0.48%
+jsonreal.ultra.stream-mt     33554432   2639921    12.710    2630970    12.754    -0.34%
+textreal.fastest.bulk-st     33554432  13561072     2.474   13687841     2.451    +0.93%
+textreal.fastest.bulk-mt     33554432  13567681     2.473   13691621     2.451    +0.91%
+textreal.fastest.stream-st   33554432  13565062     2.474   13688287     2.451    +0.91%
+textreal.fastest.stream-mt   33554432  13577507     2.471   13691620     2.451    +0.84%
+textreal.fast.bulk-st        33554432  11896929     2.820   11895743     2.821    -0.01%
+textreal.fast.bulk-mt        33554432  11901712     2.819   11903905     2.819    +0.02%
+textreal.fast.stream-st      33554432  11896932     2.820   11945274     2.809    +0.41%
+textreal.fast.stream-mt      33554432  11905321     2.818   11903904     2.819    -0.01%
+textreal.balanced.bulk-st    33554432  10388175     3.230   10442826     3.213    +0.53%
+textreal.balanced.bulk-mt    33554432  10433940     3.216   10452954     3.210    +0.18%
+textreal.balanced.stream-st  33554432  10388178     3.230   10445453     3.212    +0.55%
+textreal.balanced.stream-mt  33554432  10416590     3.221   10452953     3.210    +0.35%
+textreal.best.bulk-st        33554432  10066571     3.333   10076215     3.330    +0.10%
+textreal.best.bulk-mt        33554432  10089094     3.326   10089034     3.326    -0.00%
+textreal.best.stream-st      33554432  10066574     3.333   10078955     3.329    +0.12%
+textreal.best.stream-mt      33554432  10118322     3.316   10089033     3.326    -0.29%
+textreal.opt.bulk-st         33554432   9370744     3.581    9341776     3.592    -0.31%
+textreal.opt.bulk-mt         33554432   9423762     3.561    9342974     3.591    -0.86%
+textreal.opt.stream-st       33554432   9370747     3.581    9342835     3.591    -0.30%
+textreal.opt.stream-mt       33554432   9423761     3.561    9342973     3.591    -0.86%
+textreal.ultra.bulk-st       33554432   9111625     3.683    9111253     3.683    -0.00%
+textreal.ultra.bulk-mt       33554432   9114074     3.682    9112396     3.682    -0.02%
+textreal.ultra.stream-st     33554432   9111628     3.683    9112317     3.682    +0.01%
+textreal.ultra.stream-mt     33554432   9114073     3.682    9112395     3.682    -0.02%
+
+== summary ==
+-- per level, mode bulk-st (geo-mean Δ% over shapes) --
+fastest                    +0.82%
+fast                       +0.09%
+balanced                   +5.61%
+best                       +3.76%
+opt                        -1.18%
+ultra                      -0.28%
+-- per level, mode bulk-mt (geo-mean Δ% over shapes) --
+fastest                    +0.83%
+fast                       +0.60%
+balanced                   +5.60%
+best                       +4.12%
+opt                        -1.22%
+ultra                      -0.18%
+-- per level, mode stream-st (geo-mean Δ% over shapes) --
+fastest                    -0.12%
+fast                       +0.39%
+balanced                   +5.65%
+best                       +3.80%
+opt                        -1.15%
+ultra                      -0.24%
+-- per level, mode stream-mt (geo-mean Δ% over shapes) --
+fastest                    -0.10%
+fast                       +0.59%
+balanced                   +5.84%
+best                       +3.97%
+opt                        -1.22%
+ultra                      -0.18%
+-- per mode (geo-mean Δ% over cells) (geo-mean Δ%, + = denser than zstd) --
+bulk-st                    +1.44%
+bulk-mt                    +1.60%
+stream-st                  +1.36%
+stream-mt                  +1.45%
+-- per shape (geo-mean Δ% over cells) (geo-mean Δ%, + = denser than zstd) --
+jsonreal                   +2.81%
+textreal                   +0.13%
+geo-mean Δ over 48 comparisons: +1.46% | worst jsonreal.opt.bulk-st (-2.05%) best jsonreal.balanced.stream-mt (+11.62%) | wall 44.7s (parallel 16, mt-workers 4)
+sizes are deterministic: diff two runs (or two builds) to spot regressions

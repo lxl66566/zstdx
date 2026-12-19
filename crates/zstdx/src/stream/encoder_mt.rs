@@ -1030,7 +1030,7 @@ impl OwnedView {
 /// The core's live input bytes ([buf_base, pos) in absolute stream offsets)
 /// with that base: the heap accumulate buffer under the Read/write feeds, the
 /// stable owned source (base 0) under the zero-copy feed.
-fn input_parts<'a>(buf: &'a [u8], owned: &Option<OwnedView>, buf_base: u64) -> (&'a [u8], u64) {
+fn input_parts<'a>(buf: &'a [u8], owned: Option<&OwnedView>, buf_base: u64) -> (&'a [u8], u64) {
     match owned {
         // SAFETY: the enclosing encoder owns the source for the core's
         // lifetime (see `OwnedView`).
@@ -1331,6 +1331,7 @@ pub(super) fn serve_queue(
 
 /// Encode or donate one claimed job through a worker-local (or donated)
 /// state, publishing the bytes (encode) or the parked verdict (donation).
+#[allow(clippy::too_many_lines)]
 fn run_claimed_job(
     job: &Job,
     state: &mut Option<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>>,
@@ -2047,7 +2048,7 @@ impl MtEncoderCore {
     /// carry the absolute span `[buf_base, pos)`. Callers must not hold the
     /// borrow across a `&mut self` call.
     fn input(&self) -> &[u8] {
-        input_parts(&self.buf, &self.owned, self.buf_base).0
+        input_parts(&self.buf, self.owned.as_ref(), self.buf_base).0
     }
 
     /// Whether the planning resolve must wait for the body probe span:
@@ -3151,7 +3152,7 @@ impl MtEncoderCore {
                     buf_base,
                     ..
                 } = self;
-                let (src, src_base) = input_parts(buf, owned, *buf_base);
+                let (src, src_base) = input_parts(buf, owned.as_ref(), *buf_base);
                 out_queue
                     .front()
                     .unwrap()
@@ -3190,7 +3191,7 @@ impl MtEncoderCore {
             #[cfg(debug_assertions)]
             vec_poison::assert(head.inline_wall(), "mt out head (split entry)");
             let n = (head.len() - *queue_read).min(buf.len() - taken);
-            let (src, src_base) = input_parts(in_buf, owned, *buf_base);
+            let (src, src_base) = input_parts(in_buf, owned.as_ref(), *buf_base);
             head.copy_range(
                 *queue_read,
                 *queue_read + n,
@@ -6032,7 +6033,7 @@ impl MtEncoderCore {
             buf_base,
             ..
         } = self;
-        let (src, src_base) = input_parts(buf, owned, *buf_base);
+        let (src, src_base) = input_parts(buf, owned.as_ref(), *buf_base);
         for seg in out_queue.iter_mut() {
             if !seg.is_deferred() {
                 continue;
@@ -6848,7 +6849,7 @@ mod tests {
     /// undelivered core holds (the tests read finished cores).
     fn undelivered(core: &MtEncoderCore) -> Vec<u8> {
         let mut out = Vec::with_capacity(core.pending_output());
-        let (src, src_base) = input_parts(&core.buf, &core.owned, core.buf_base);
+        let (src, src_base) = input_parts(&core.buf, core.owned.as_ref(), core.buf_base);
         for (i, seg) in core.out_queue.iter().enumerate() {
             let from = if i == 0 {
                 core.queue_read
@@ -7343,7 +7344,7 @@ mod tests {
         assert!(matches!(core.grid, JobGrid::Fixed(size) if size == btlazy_job_size(strip)));
         assert_eq!(core.overlap, 1 << 26);
         assert_eq!(
-            core.feed.as_ref().map(|f| f.window()),
+            core.feed.as_ref().map(SerialLdmFeed::window),
             Some(1 << 26),
             "the dense-long binary head arms the open serial LDM feed"
         );

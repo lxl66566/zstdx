@@ -114,7 +114,9 @@ impl MatchGeneratorDriver {
             chain_profile::L9_SHRINK => self
                 .start_matching_chain_impl::<21, { chain_profile::L9_SHRINK }, LDM>(literals, seqs),
             _ => {
-                self.start_matching_chain_impl::<0, { chain_profile::RUNTIME }, LDM>(literals, seqs)
+                self.start_matching_chain_impl::<0, { chain_profile::RUNTIME }, LDM>(
+                    literals, seqs,
+                );
             },
         }
     }
@@ -160,11 +162,7 @@ impl MatchGeneratorDriver {
             0 => self.params.min_match as usize,
             v => v,
         };
-        let dict_row = if PROFILE == chain_profile::RUNTIME {
-            self.dict_row
-        } else {
-            false
-        };
+        let dict_row = PROFILE == chain_profile::RUNTIME && self.dict_row;
         let width = ChainHashWidth::of(self.dict_row);
         // The dictionary-armed greedy row (lazy_depth 0) runs the exact-once
         // insert discipline: its emission start is the scan-inserted position

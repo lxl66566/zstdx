@@ -38,7 +38,7 @@ esac
 # pair a decode cell against another generation's payload, so rebuild it.
 for lvl in 1 3 9 19; do
   if [ ! -f bench/big/dll100.zst$lvl ] || [ bench/big/dll100.raw -nt bench/big/dll100.zst$lvl ]; then
-    zstd -q -T0 -$lvl -k -o bench/big/dll100.zst$lvl bench/big/dll100.raw
+    zstd -q -f -T0 -$lvl -k -o bench/big/dll100.zst$lvl bench/big/dll100.raw
   fi
 done
 for f in bench/big/dll100.raw bench/big/dll32.raw; do

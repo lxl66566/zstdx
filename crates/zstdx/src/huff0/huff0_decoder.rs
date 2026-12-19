@@ -949,6 +949,9 @@ impl HuffmanTable {
                             }
                         },
                         2 => {
+                            // The u32 slots stay 4-byte aligned; the pair
+                            // writes go through unaligned stores.
+                            #[allow(clippy::cast_ptr_alignment)]
                             let mut q = p.cast::<u64>();
                             for &sym in symbols {
                                 let entry = (sym as u32) | single_head;

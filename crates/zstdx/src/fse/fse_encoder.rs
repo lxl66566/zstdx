@@ -195,6 +195,7 @@ impl<V: AsMut<Vec<u8>>> FSEEncoder<'_, V> {
             // index starts at `len - 4` and steps down by two to 0 or 1, so
             // `idx` and `idx + 1` are inside `data`.
             let hi = unsafe { *data.get_unchecked(idx + 1) };
+            // SAFETY: same bound argument as `hi`.
             let lo = unsafe { *data.get_unchecked(idx) };
             let (nb1, emit1) = step!(hi, state_1);
             let (nb2, emit2) = step!(lo, state_2);
@@ -562,10 +563,10 @@ impl FSETable {
                 return None;
             }
             let mut bits = 0.0f64;
-            // SAFETY: `max_symbol < nsym <= 256` and the cost array holds
-            // 256 entries.
             for s in 0..=max_symbol {
+                // SAFETY: `max_symbol < nsym <= 256` bounds the counts slice.
                 let c = unsafe { *counts.get_unchecked(s) };
+                // SAFETY: `max_symbol < nsym <= 256` bounds the cost array.
                 let cost = unsafe { *costs.get_unchecked(s) };
                 bits += c as f64 * cost;
             }
@@ -1891,9 +1892,9 @@ mod soa_tests {
             let nsym = 2 + (rand() % 20) as usize;
             let mut probs = vec![0i32; nsym];
             let mut remaining = table_size as i32;
-            for s in 0..nsym {
+            for (s, prob) in probs.iter_mut().enumerate().take(nsym) {
                 let left = (nsym - s - 1) as i32;
-                probs[s] = if s + 1 == nsym {
+                *prob = if s + 1 == nsym {
                     remaining
                 } else {
                     let max = remaining - left;

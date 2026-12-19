@@ -259,6 +259,7 @@ fn staging_take() -> StagingBuf {
     }
 }
 
+#[cfg_attr(not(debug_assertions), allow(unused_mut))]
 fn staging_put(mut bufs: StagingBuf) {
     let bytes = bufs.literals.capacity() + bufs.sequences.capacity() * size_of::<Sequence>();
     let pool = STAGING_POOL.get_or_init(|| StagingPool {

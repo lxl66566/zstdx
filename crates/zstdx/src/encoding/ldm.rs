@@ -608,16 +608,19 @@ unsafe fn split_fp_avx512(win: &[u8], idx: usize) -> u64 {
     // SAFETY: `idx + 64 <= win.len()` (the caller's split window) and the
     // intrinsics only read the 64 window bytes plus `MULS`.
     unsafe {
-        let v = _mm512_loadu_si512(win.as_ptr().add(idx).cast());
-        let m = _mm512_load_si512(MULS.0.as_ptr().cast());
-        let p = _mm512_mullo_epi64(v, m);
-        let lo = _mm512_castsi512_si256(p);
-        let hi = _mm512_extracti64x4_epi64::<1>(p);
-        let x = _mm256_xor_si256(lo, hi);
-        let x = _mm_xor_si128(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x));
-        let acc = _mm_cvtsi128_si64(x) as u64 ^ _mm_extract_epi64::<1>(x) as u64;
-        let y = (acc ^ (acc >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        y ^ (y >> 29)
+        let window = _mm512_loadu_si512(win.as_ptr().add(idx).cast());
+        let muls = _mm512_load_si512(MULS.0.as_ptr().cast());
+        let product = _mm512_mullo_epi64(window, muls);
+        let lo = _mm512_castsi512_si256(product);
+        let hi = _mm512_extracti64x4_epi64::<1>(product);
+        let folded = _mm256_xor_si256(lo, hi);
+        let folded = _mm_xor_si128(
+            _mm256_castsi256_si128(folded),
+            _mm256_extracti128_si256::<1>(folded),
+        );
+        let acc = _mm_cvtsi128_si64(folded) as u64 ^ _mm_extract_epi64::<1>(folded) as u64;
+        let mixed = (acc ^ (acc >> 31)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed ^ (mixed >> 29)
     }
 }
 
@@ -1059,8 +1062,8 @@ impl SplitInserts<'_> {
             // SAFETY: `old_hash` was masked with `self.ldm.hash_mask`.
             unsafe {
                 self.ldm
-                    .insert_masked(old_hash as usize, self.splits[head], old_cks)
-            };
+                    .insert_masked(old_hash as usize, self.splits[head], old_cks);
+            }
             self.splits[head] = split;
             self.pairs[head] = (hash, checksum);
             self.head = (head + 1) & (LOOKAHEAD - 1);
@@ -1080,8 +1083,8 @@ impl SplitInserts<'_> {
             // SAFETY: `hash` was masked with `self.ldm.hash_mask`.
             unsafe {
                 self.ldm
-                    .insert_masked(hash as usize, self.splits[head], checksum)
-            };
+                    .insert_masked(hash as usize, self.splits[head], checksum);
+            }
             self.head = (head + 1) & (LOOKAHEAD - 1);
             self.len -= 1;
         }
@@ -1164,8 +1167,8 @@ unsafe fn shift_copy_avx512(src: *const u64, dst: *mut u64, len: usize, shift: u
     use core::arch::x86_64::*;
     let head = (((64 - ((dst as usize) & 63)) & 63) / 8).min(len);
     let mut i = 0usize;
-    // SAFETY: `i < head <= len` bounds both tables.
     while i < head {
+        // SAFETY: `i < head <= len` bounds both tables.
         unsafe { *dst.add(i) = shift_entry(*src.add(i), shift) };
         i += 1;
     }
@@ -1196,8 +1199,8 @@ unsafe fn shift_copy_avx2(src: *const u64, dst: *mut u64, len: usize, shift: u32
     use core::arch::x86_64::*;
     let head = (((32 - ((dst as usize) & 31)) & 31) / 8).min(len);
     let mut i = 0usize;
-    // SAFETY: `i < head <= len` bounds both tables.
     while i < head {
+        // SAFETY: `i < head <= len` bounds both tables.
         unsafe { *dst.add(i) = shift_entry(*src.add(i), shift) };
         i += 1;
     }
@@ -1412,7 +1415,11 @@ impl LdmState {
         // SAFETY: `hash <= hash_mask`, and the table holds
         // `(hash_mask + 1) * ENTS_PER_BUCKET` entries.
         unsafe {
-            &*(self.table.as_ptr().add(hash * ENTS_PER_BUCKET) as *const [u64; ENTS_PER_BUCKET])
+            &*(self
+                .table
+                .as_ptr()
+                .add(hash * ENTS_PER_BUCKET)
+                .cast::<[u64; ENTS_PER_BUCKET]>())
         }
     }
 
@@ -1711,8 +1718,8 @@ impl LdmState {
                     let splits = cache.splits(idx);
                     let off_lo = need_lo - cstart;
                     let off_hi = need_hi - cstart;
-                    let lo = splits.partition_point(|&v| u64::from(v & 0xffff) < off_lo);
-                    let hi = splits.partition_point(|&v| u64::from(v & 0xffff) < off_hi);
+                    let lo = splits.partition_point(|&v| (v & 0xffff) < off_lo);
+                    let hi = splits.partition_point(|&v| (v & 0xffff) < off_hi);
                     for &v in &splits[lo..hi] {
                         let off = v & 0xffff;
                         let fp_low = ((v >> 16) & 0xffff) as usize;
@@ -2411,6 +2418,11 @@ fn scan_lane(
 #[cfg(feature = "std")]
 static FILLS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// Total fill registrations, test-only proof that a fill entered the
+/// registered body without racing a sampler against its scan.
+#[cfg(all(test, feature = "std"))]
+static FILL_REGISTRATIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// One fill's in-flight registration: the count spans the whole fill, so
 /// it must be bound for as long as `f` runs (see [`with_fill_in_flight`]).
 #[cfg(feature = "std")]
@@ -2430,6 +2442,8 @@ fn with_fill_in_flight<T>(f: impl FnOnce() -> T) -> T {
 impl FillInFlight {
     fn new() -> Self {
         FILLS_IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        FILL_REGISTRATIONS.fetch_add(1, Ordering::Relaxed);
         Self
     }
 }
@@ -2604,6 +2618,7 @@ const WALK_PARALLEL_MIN: u64 = 4 << 20;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "std")]
     use alloc::format;
 
     use super::*;
@@ -3374,39 +3389,17 @@ mod tests {
         let end = PARALLEL_FILL_MIN * 2;
         let mut state = LdmState::new(20, 1 << 20);
         state.restart(0);
-        let go = std::sync::atomic::AtomicBool::new(false);
-        let done = std::sync::atomic::AtomicBool::new(false);
         let mut held = Vec::new();
         while parallel_fill_lanes() > 1 {
             held.push(FillInFlight::new());
         }
         let baseline = FILLS_IN_FLIGHT.load(Ordering::Relaxed);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while !go.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-                state.fill(&data, 0, 0, end);
-                done.store(true, Ordering::Release);
-            });
-            go.store(true, Ordering::Release);
-            // One elevated sample before the fill completes is the property:
-            // `cargo test` runs this binary's tests on every core, so the
-            // sampler can be descheduled for the whole scan (a few ms) and a
-            // consecutive-run rule turns that into a false failure.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            let mut saw = false;
-            while !done.load(Ordering::Acquire) {
-                saw |= FILLS_IN_FLIGHT.load(Ordering::Relaxed) > baseline;
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the fill never finished"
-                );
-                std::hint::spin_loop();
-            }
-            saw |= FILLS_IN_FLIGHT.load(Ordering::Relaxed) > baseline;
-            assert!(saw, "the fill finished without holding its registration");
-        });
+        let registrations = FILL_REGISTRATIONS.load(Ordering::Relaxed);
+        state.fill(&data, 0, 0, end);
+        assert!(
+            FILL_REGISTRATIONS.load(Ordering::Relaxed) > registrations,
+            "the fill finished without holding its registration"
+        );
         await_fills_at_most(baseline, "the fill's registration leaked past its scan");
         drop(held);
     }

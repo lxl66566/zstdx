@@ -607,6 +607,7 @@ impl FrameEncoderCoreSt {
     /// [`BT_DOMAIN_DENSE_SPAN`], then the body gate holds the frame until
     /// the probe span is buffered and resolves the domain. Once resolved
     /// the staged prefix hands over to the window feed.
+    #[allow(clippy::if_not_else)]
     fn stage_body_gate(&mut self, data: &mut &[u8]) {
         loop {
             let Some(gate) = self.body_gate else { return };
@@ -1352,6 +1353,7 @@ impl FrameEncoderCore {
     /// One finish slice with output handoff for the write path's stepped
     /// drain; the single-threaded core closes the frame in one call.
     pub(crate) fn finish_slice(&mut self, handoff: bool) -> Result<()> {
+        let _ = handoff;
         match self {
             Self::Single(core) => core.finish(),
             #[cfg(feature = "std")]

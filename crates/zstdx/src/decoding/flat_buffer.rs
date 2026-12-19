@@ -552,6 +552,7 @@ impl FlatOut {
     /// The decode cursor position used for checksum spans: absolute logical
     /// position on the ring (monotonic across generations), active
     /// generation offset on the two-generation `Vec` layout.
+    #[cfg(feature = "hash")]
     pub fn end_abs(&self) -> usize {
         match &self.storage {
             #[cfg(target_os = "linux")]

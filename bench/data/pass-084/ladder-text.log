@@ -1,0 +1,48 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes text.l1  ruz   9329932 (r    3.60)   zstd   9549366 (r    3.51)
+text.l1                       373       493  x 1.321 ±0.011  [1.289..1.334]  n=6
+sizes text.l2  ruz   9052011 (r    3.71)   zstd   9004982 (r    3.73)
+text.l2                       350       408  x 1.166 ±0.007  [1.141..1.185]  n=6
+sizes text.l3  ruz   8379687 (r    4.00)   zstd   8389670 (r    4.00)
+text.l3                       369       341  x 0.920 ±0.012  [0.888..0.941]  n=6
+sizes text.l4  ruz   8291273 (r    4.05)   zstd   8298734 (r    4.04)
+text.l4                       350       330  x 0.942 ±0.007  [0.916..0.993]  n=6
+sizes text.l5  ruz   7815260 (r    4.29)   zstd   7771081 (r    4.32)
+text.l5                       197       195  x 0.988 ±0.003  [0.975..0.993]  n=4
+sizes text.l6  ruz   7458974 (r    4.50)   zstd   7433598 (r    4.51)
+text.l6                       144       141  x 0.975 ±0.000  [0.975..0.980]  n=3
+sizes text.l7  ruz   7271452 (r    4.61)   zstd   7250616 (r    4.63)
+text.l7                       137       123  x 0.902 ±0.002  [0.897..0.903]  n=3
+sizes text.l8  ruz   7168530 (r    4.68)   zstd   7146280 (r    4.70)
+text.l8                       108        96  x 0.889 ±0.000  [0.889..0.915]  n=3
+sizes text.l9  ruz    642448 (r   52.23)   zstd    640329 (r   52.40)
+text.l9                      1108       757  x 0.682 ±0.007  [0.645..0.840]  n=12
+sizes text.l10  ruz    635002 (r   52.84)   zstd    632460 (r   53.05)
+text.l10                      675       614  x 0.911 ±0.008  [0.846..0.952]  n=10
+sizes text.l11  ruz    630340 (r   53.23)   zstd    627300 (r   53.49)
+text.l11                      565       483  x 0.859 ±0.005  [0.806..0.864]  n=8
+sizes text.l12  ruz    629459 (r   53.31)   zstd    627115 (r   53.51)
+text.l12                      507       367  x 0.720 ±0.002  [0.698..0.727]  n=6
+sizes text.l13  ruz    620698 (r   54.06)   zstd    619408 (r   54.17)
+text.l13                      279       205  x 0.734 ±0.011  [0.643..0.747]  n=4
+sizes text.l14  ruz    614797 (r   54.58)   zstd    613277 (r   54.71)
+text.l14                      212       168  x 0.776 ±0.017  [0.759..0.793]  n=3
+sizes text.l15  ruz    612525 (r   54.78)   zstd    610126 (r   55.00)
+text.l15                      204       143  x 0.700 ±0.007  [0.691..0.707]  n=3
+sizes text.l16  ruz    578275 (r   58.03)   zstd    576041 (r   58.25)
+text.l16                      149       100  x 0.671 ±0.000  [0.593..0.672]  n=3
+sizes text.l17  ruz    575342 (r   58.32)   zstd    571863 (r   58.68)
+text.l17                      144        92  x 0.628 ±0.034  [0.571..0.663]  n=3
+sizes text.l18  ruz    569245 (r   58.95)   zstd    567688 (r   59.11)
+text.l18                       87        69  x 0.801 ±0.006  [0.758..0.807]  n=3
+sizes text.l19  ruz    566653 (r   59.22)   zstd    566688 (r   59.21)
+text.l19                       71        52  x 0.745 ±0.012  [0.733..0.764]  n=3
+sizes text.l20  ruz    566653 (r   59.22)   zstd    566687 (r   59.21)
+text.l20                       72        52  x 0.702 ±0.010  [0.692..0.729]  n=3
+sizes text.l21  ruz    566551 (r   59.23)   zstd    566677 (r   59.21)
+text.l21                       73        45  x 0.653 ±0.027  [0.580..0.679]  n=3
+sizes text.l22  ruz    566529 (r   59.23)   zstd    566662 (r   59.21)
+text.l22                       69        46  x 0.669 ±0.055  [0.612..0.724]  n=3
+-- checksum overhead (ours; A/B = off/on time ratio) --
+text.fast.cksum-on/off        371       381  x 1.026 ±0.002  [1.024..1.032]  n=6

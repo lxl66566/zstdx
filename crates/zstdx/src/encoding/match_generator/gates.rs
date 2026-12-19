@@ -400,6 +400,7 @@ pub(super) fn small_dense_wide(win: &[u8]) -> bool {
 
 /// Fold the sample grid's bytes `[start, end)` at `stride` into the four
 /// bitmap words (the branchless bucket form of [`sampled_distinct`]).
+#[cfg(any(feature = "std", test))]
 fn fold_sample_range(win: &[u8], start: usize, end: usize, stride: usize, words: &mut [u64; 4]) {
     let (mut w0, mut w1, mut w2, mut w3) = (words[0], words[1], words[2], words[3]);
     let mut i = start;
@@ -419,6 +420,7 @@ fn fold_sample_range(win: &[u8], start: usize, end: usize, stride: usize, words:
 /// Bitmap words of a sample grid restricted to the dictionary prefix
 /// `[0, dict_len)`: the per-dictionary share of [`small_dense_wide`], cached
 /// across frames because only the payload tail changes.
+#[cfg(any(feature = "std", test))]
 pub(super) fn prefix_sample_words(
     win: &[u8],
     dict_len: usize,
@@ -432,6 +434,7 @@ pub(super) fn prefix_sample_words(
 /// Distinct byte count of a sample grid whose dictionary-prefix words are
 /// already folded: the union of the prefix bitmap with the fresh payload
 /// tail samples at the same grid positions.
+#[cfg(any(feature = "std", test))]
 pub(super) fn distinct_with_prefix(
     win: &[u8],
     dict_len: usize,
@@ -445,6 +448,7 @@ pub(super) fn distinct_with_prefix(
     words.iter().map(|w| w.count_ones()).sum()
 }
 
+#[cfg(any(feature = "std", test))]
 fn count_words(words: &[u64; 4]) -> u32 {
     words.iter().map(|w| w.count_ones()).sum()
 }
@@ -453,6 +457,7 @@ fn count_words(words: &[u64; 4]) -> u32 {
 /// the prefix words only ever add bits to the payload tail's words, so a
 /// prefix count past the narrow bar or at the wide bar decides the screen
 /// without touching the tail samples.
+#[cfg(any(feature = "std", test))]
 pub(super) fn small_dense_wide_with_prefix(
     win: &[u8],
     dict_len: usize,
@@ -638,7 +643,7 @@ mod tests {
         let mut acc = MatchGeneratorDriver::new_direct();
         acc.reset(crate::Level::Fastest);
         let block = acc.block_size();
-        let mut data = alloc::vec::Vec::with_capacity(4 * block);
+        let mut data = Vec::with_capacity(4 * block);
         let mut state = 0x1234_5678_9abc_def0u64;
         while data.len() < 4 * block {
             state ^= state << 13;

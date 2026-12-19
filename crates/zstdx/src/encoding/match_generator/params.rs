@@ -1271,7 +1271,7 @@ pub(crate) fn bt_domain_class_frame(
     ldm_arming: LdmArming,
 ) -> BtDomain {
     let (domain, sparse) = bt_domain_class_parts(head);
-    if !(sparse && domain == BtDomain::Dense) || !(13..=15).contains(&level.as_i32()) {
+    if !(sparse && domain == BtDomain::Dense && (13..=15).contains(&level.as_i32())) {
         return domain;
     }
     let params = params_for_row(

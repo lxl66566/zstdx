@@ -573,7 +573,7 @@ fn choose_tables_fast<'a>(
     let mut of_counts = [0u32; SEQ_CODE_SPACE];
     let mut max_codes = [0usize; 3];
     let mut most_codes = [0u32; 3];
-    if nb_seq >= 128 && nb_seq <= u16::MAX as usize {
+    if nb_seq >= 128 && u16::try_from(nb_seq).is_ok() {
         // Four lane-split sub-histograms per channel: runs of one repeated
         // code (common in ll/ml) otherwise serialize on store-forward
         // latency. Small blocks keep the direct pass below — the lane
@@ -1150,21 +1150,20 @@ fn select_from_counts_dispatch<'a>(
     fse_scratch: &mut FseBuildScratch,
     hint: Option<(usize, u32)>,
 ) -> FseTableMode<'a> {
-    let (max_symbol, most_frequent) = match hint {
-        Some(pair) => pair,
-        None => {
-            let mut max_symbol = 0usize;
-            let mut most_frequent = 0u32;
-            for (i, &c) in counts.iter().enumerate() {
-                if c > 0 {
-                    max_symbol = i;
-                    if c > most_frequent {
-                        most_frequent = c;
-                    }
+    let (max_symbol, most_frequent) = if let Some(pair) = hint {
+        pair
+    } else {
+        let mut max_symbol = 0usize;
+        let mut most_frequent = 0u32;
+        for (i, &c) in counts.iter().enumerate() {
+            if c > 0 {
+                max_symbol = i;
+                if c > most_frequent {
+                    most_frequent = c;
                 }
             }
-            (max_symbol, most_frequent)
-        },
+        }
+        (max_symbol, most_frequent)
     };
     select_from_counts_known(
         counts,
@@ -2212,6 +2211,10 @@ pub(super) fn histogram_literals(literals: &[u8], counts: &mut [usize; 256]) -> 
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
         use crate::common::simd::{self, SimdTier};
+        // The small-alphabet kernel pays a fixed setup and slot-compare
+        // pass per chunk; short literal runs are cheaper in the scalar
+        // pass even when their alphabet fits.
+        const AVX_HIST_MIN: usize = 512;
         let wide_ok = simd::allows(SimdTier::Avx512)
             && std::is_x86_feature_detected!("avx512bw")
             && std::is_x86_feature_detected!("avx512vbmi")
@@ -2220,10 +2223,6 @@ pub(super) fn histogram_literals(literals: &[u8], counts: &mut [usize; 256]) -> 
             && simd::allows(SimdTier::Avx2)
             && std::is_x86_feature_detected!("avx2")
             && std::is_x86_feature_detected!("popcnt");
-        // The small-alphabet kernel pays a fixed setup and slot-compare
-        // pass per chunk; short literal runs are cheaper in the scalar
-        // pass even when their alphabet fits.
-        const AVX_HIST_MIN: usize = 512;
         if literals.len() >= AVX_HIST_MIN && wide_ok {
             // SAFETY: the features were just detected; every access stays
             // inside `literals` (the loop guards i + 64 <= len).
@@ -2886,19 +2885,15 @@ fn compress_literals(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(target_arch = "x86_64", feature = "std"))]
-    use alloc::vec::Vec;
-
     /// The histogram dispatch floor picks between the small-alphabet SIMD
     /// kernels and the scalar pass; both must return the exact counts.
     #[test]
     fn histogram_literals_dispatch_matches_direct_count() {
         for &len in &[1usize, 63, 64, 149, 511, 512, 513, 590, 1000] {
             for &width in &[1usize, 10, 17, 64, 200] {
-                let data: alloc::vec::Vec<u8> =
-                    (0..len).map(|i| ((i * 37 + 11) % width) as u8).collect();
+                let data: Vec<u8> = (0..len).map(|i| ((i * 37 + 11) % width) as u8).collect();
                 let mut counts = [0usize; 256];
-                let max = super::histogram_literals(&data, &mut counts);
+                let max = histogram_literals(&data, &mut counts);
                 let mut want = [0usize; 256];
                 for &b in &data {
                     want[b as usize] += 1;
@@ -3197,7 +3192,7 @@ mod tests {
             assert_eq!(wide.add_nb, want_add_nb);
             for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100, 600] {
                 for &wide_at in &[0usize, len / 2, len - 1] {
-                    let mut seqs: alloc::vec::Vec<_> = (0..len)
+                    let mut seqs: Vec<_> = (0..len)
                         .map(|i| {
                             if i % 3 == 0 {
                                 narrow
@@ -3211,7 +3206,7 @@ mod tests {
                     assert_eq!(max_add, want_add_nb);
                     assert!(!combined_eligible(len, max_add, table_bits));
                     for entry in [(0u64, 0usize), (0b101_0101, 7), (1, 63)] {
-                        let mut got = alloc::vec::Vec::new();
+                        let mut got = Vec::new();
                         {
                             let mut writer = BitWriter::from(&mut got);
                             writer.write_bits(entry.0, entry.1);
@@ -3226,7 +3221,7 @@ mod tests {
                             );
                             writer.flush();
                         }
-                        let mut want = alloc::vec::Vec::new();
+                        let mut want = Vec::new();
                         {
                             let mut writer = BitWriter::from(&mut want);
                             writer.write_bits(entry.0, entry.1);
@@ -3259,7 +3254,7 @@ mod tests {
         context: &str,
     ) {
         let max_add = block_max_add_nb(seqs);
-        let mut got = alloc::vec::Vec::new();
+        let mut got = Vec::new();
         {
             let mut writer = BitWriter::from(&mut got);
             writer.write_bits(entry.0, entry.1);
@@ -3274,7 +3269,7 @@ mod tests {
             );
             writer.flush();
         }
-        let mut want = alloc::vec::Vec::new();
+        let mut want = Vec::new();
         {
             let mut writer = BitWriter::from(&mut want);
             writer.write_bits(entry.0, entry.1);
@@ -3296,11 +3291,11 @@ mod tests {
         acc_log: u8,
         sparse: bool,
         state: &mut u64,
-    ) -> (FSETable, alloc::vec::Vec<u8>) {
+    ) -> (FSETable, Vec<u8>) {
         let table_size = 1usize << acc_log;
         let first = *codes.start() as usize;
         let last = *codes.end() as usize;
-        let mut live: alloc::vec::Vec<u8> = (first..=last).map(|c| c as u8).collect();
+        let mut live: Vec<u8> = (first..=last).map(|c| c as u8).collect();
         if sparse {
             live.retain(|&c| c & 1 == 1);
         }
@@ -3385,7 +3380,7 @@ mod tests {
             let (ll_table, ll_live) = sequence_table(ll_range, ll_log, sparse, &mut rng);
             let (ml_table, ml_live) = sequence_table(ml_range, ml_log, sparse, &mut rng);
             let (of_table, of_live) = sequence_table(of_range, of_log, sparse, &mut rng);
-            let mut pool: alloc::vec::Vec<_> = (0..100)
+            let mut pool: Vec<_> = (0..100)
                 .map(|_| random_sequence(&mut rng, &ll_live, &ml_live, &of_live))
                 .collect();
             if !branchless_round {
@@ -3440,7 +3435,7 @@ mod tests {
             rle_table(4, &mut scratch),
             rle_table(3, &mut scratch),
         );
-        let seqs: alloc::vec::Vec<_> = (0..100)
+        let seqs: Vec<_> = (0..100)
             .map(|i| pack_seq(7, 7, 8 + (i & 7) as u32))
             .collect();
         for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
@@ -3463,7 +3458,7 @@ mod tests {
         let wide = pack_seq(65536, 32771, (1 << 27) + 1);
         assert_eq!(wide.add_nb, 58);
         assert_eq!(wide.codes, u32::from_le_bytes([35, 51, 27, 0]));
-        let wide_seqs: alloc::vec::Vec<_> = (0..100)
+        let wide_seqs: Vec<_> = (0..100)
             .map(|i| pack_seq(65536, 32771, (1 << 27) + 1 + (i & 7) as u32))
             .collect();
         for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
@@ -3499,7 +3494,7 @@ mod tests {
         let ll_live = [0u8, 17, 35];
         let ml_live = [0u8, 30, 52];
         let of_live = [0u8, 10, 27];
-        let flat_seqs: alloc::vec::Vec<_> = (0..100)
+        let flat_seqs: Vec<_> = (0..100)
             .map(|_| random_sequence(&mut rng, &ll_live, &ml_live, &of_live))
             .collect();
         for &len in &[COMBINED_MIN_SEQ, COMBINED_MIN_SEQ + 1, 100] {
@@ -3523,7 +3518,7 @@ mod tests {
         for &len in &[
             0usize, 1, 3, 31, 32, 33, 63, 64, 65, 95, 96, 127, 128, 129, 600,
         ] {
-            let seqs: alloc::vec::Vec<_> = (0..len)
+            let seqs: Vec<_> = (0..len)
                 .map(|i| {
                     let ll = ((i * 4093) % 131072) as u32;
                     let ml = 3 + ((i * 7919) % 131070) as u32;
@@ -3564,7 +3559,7 @@ mod tests {
         let narrow = pack_seq(10, 8, 1234);
         let other = pack_seq(1, 5, 77);
         for &(wide, want_combined) in &[(at_limit, true), (over_limit, false)] {
-            let all: alloc::vec::Vec<_> = (0..600)
+            let all: Vec<_> = (0..600)
                 .map(|i| match i % 3 {
                     0 => wide,
                     1 => narrow,
@@ -3583,7 +3578,7 @@ mod tests {
                     want_combined && len >= COMBINED_MIN_SEQ
                 );
                 for entry in [(0u64, 0usize), (0b101_0101, 7)] {
-                    let mut got = alloc::vec::Vec::new();
+                    let mut got = Vec::new();
                     {
                         let mut writer = BitWriter::from(&mut got);
                         writer.write_bits(entry.0, entry.1);
@@ -3598,7 +3593,7 @@ mod tests {
                         );
                         writer.flush();
                     }
-                    let mut want = alloc::vec::Vec::new();
+                    let mut want = Vec::new();
                     {
                         let mut writer = BitWriter::from(&mut want);
                         writer.write_bits(entry.0, entry.1);

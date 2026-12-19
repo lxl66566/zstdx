@@ -1,4 +1,6 @@
-use alloc::{format, vec::Vec};
+#[cfg(feature = "std")]
+use alloc::format;
+use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
 use super::OptStripFill;
@@ -1293,10 +1295,10 @@ fn bt_domain_class_separates_head_classes() {
 /// control stays Dense with an empty far reading.
 #[test]
 fn bt_domain_body_probe_separates_sparse_head_duplicated_body() {
-    let _mem = heavy_mem(HeavyMem::Mid);
     use super::params::{bt_domain_class, bt_domain_class_frame, bt_domain_needs_body};
     use crate::encoding::far_screen::{body_far_reading, sparse_head_body_fixture};
 
+    let _mem = heavy_mem(HeavyMem::Mid);
     let with_copy = sparse_head_body_fixture(true);
     let no_copy = sparse_head_body_fixture(false);
     let head_len = 128 << 10;

@@ -409,6 +409,7 @@ impl SeenHashes {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct SeqCacheHit {
     slot: usize,
     bytes_read: u32,
@@ -519,7 +520,7 @@ impl SeqTableCache {
     #[inline(never)]
     pub(crate) fn record(&mut self, source: &[u8], bytes_read: usize) {
         self.pending = false;
-        if bytes_read < CACHE_MIN_KEY || bytes_read > CACHE_KEY_MAX || bytes_read > source.len() {
+        if !(CACHE_MIN_KEY..=CACHE_KEY_MAX).contains(&bytes_read) || bytes_read > source.len() {
             return;
         }
         let key = &source[..bytes_read];
@@ -609,6 +610,7 @@ impl SeqTableCache {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct HuffmanCacheHit {
     slot: usize,
     bytes_read: u32,
@@ -707,7 +709,7 @@ impl HuffmanTableCache {
         use_x2: bool,
         table: &HuffmanTable,
     ) {
-        if bytes_read < CACHE_MIN_KEY || bytes_read > CACHE_KEY_MAX || bytes_read > source.len() {
+        if !(CACHE_MIN_KEY..=CACHE_KEY_MAX).contains(&bytes_read) || bytes_read > source.len() {
             return;
         }
         let key = &source[..bytes_read];

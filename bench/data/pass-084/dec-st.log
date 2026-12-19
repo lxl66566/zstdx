@@ -1,0 +1,30 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 2
+== T1 decode ST (interleaved A/B; MiB/s of raw; xslow = ruz_time/zstd_time) ==
+json.zst1.bulk               2449      2127  x 0.869 ±0.001  [0.866..1.037]  n=34
+json.zst1.stream             2349      2066  x 0.880 ±0.001  [0.868..0.884]  n=33
+json.zst3.bulk               2209      1886  x 0.854 ±0.002  [0.847..1.039]  n=30
+json.zst3.stream             2183      1742  x 0.798 ±0.001  [0.793..0.804]  n=28
+json.zst9.bulk               2564      2232  x 0.871 ±0.001  [0.824..0.914]  n=35
+json.zst9.stream             2530      2029  x 0.802 ±0.001  [0.799..0.806]  n=32
+json.zst19.bulk              2750      2527  x 0.917 ±0.013  [0.741..1.043]  n=35
+json.zst19.stream            2638      2515  x 0.954 ±0.001  [0.923..0.972]  n=40
+text.zst1.bulk               2128      1827  x 0.859 ±0.004  [0.848..0.936]  n=29
+text.zst1.stream             2011      1753  x 0.872 ±0.001  [0.859..0.881]  n=28
+text.zst3.bulk               1812      1533  x 0.846 ±0.005  [0.836..0.930]  n=24
+text.zst3.stream             1887      1510  x 0.801 ±0.004  [0.788..0.825]  n=24
+text.zst9.bulk               6240      5823  x 0.932 ±0.005  [0.902..1.024]  n=91
+text.zst9.stream             7117      6656  x 0.935 ±0.002  [0.895..0.953]  n=104
+text.zst19.bulk              7113      6716  x 0.943 ±0.004  [0.926..0.962]  n=105
+text.zst19.stream            8449      8176  x 0.968 ±0.001  [0.937..1.068]  n=128
+skewed.zst1.bulk             8534      3072  x 0.360 ±0.003  [0.354..0.375]  n=48
+skewed.zst1.stream          11335      2831  x 0.250 ±0.002  [0.245..0.293]  n=45
+skewed.zst3.bulk             2262      1579  x 0.698 ±0.002  [0.693..0.737]  n=25
+skewed.zst3.stream           2343      1508  x 0.645 ±0.002  [0.638..0.662]  n=24
+skewed.zst9.bulk             1045       796  x 0.761 ±0.001  [0.760..0.829]  n=13
+skewed.zst9.stream           1022       718  x 0.702 ±0.001  [0.689..0.724]  n=12
+skewed.zst19.bulk            6382      2963  x 0.465 ±0.005  [0.451..0.507]  n=47
+skewed.zst19.stream          7631      2692  x 0.353 ±0.003  [0.344..0.374]  n=43
+random.zst3.bulk             8922      8950  x 1.006 ±0.007  [0.926..1.039]  n=139
+random.zst3.stream          10889      8510  x 0.782 ±0.004  [0.751..0.806]  n=133
+zeros.zst3.bulk             12060     11388  x 0.945 ±0.003  [0.884..0.986]  n=178
+zeros.zst3.stream           12979     12907  x 0.995 ±0.002  [0.959..1.027]  n=202

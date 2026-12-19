@@ -245,6 +245,7 @@ const OCCURRENCE_LOGS: usize = OCCURRENCE_LOG_MAX as usize - OCCURRENCE_LOG_MIN 
 /// of the largest covered log.
 const OCCURRENCE_STRIDE: usize = 1 << (OCCURRENCE_LOG_MAX + 1);
 
+#[allow(clippy::large_stack_arrays)]
 const fn build_occurrence_table() -> [u32; OCCURRENCE_STRIDE * OCCURRENCE_LOGS] {
     let mut entries = [0u32; OCCURRENCE_STRIDE * OCCURRENCE_LOGS];
     let mut log = OCCURRENCE_LOG_MIN;
@@ -357,6 +358,8 @@ fn build_packed_table(table: &FSETable, codes: &[u64], out: &mut [u64]) {
             // count (`max_symbol + 1`); the running state stays inside its
             // log's occurrence row.
             let code = unsafe { *codes.get_unchecked(symbol) };
+            // SAFETY: the running state stays inside its log's occurrence
+            // row (checked by the assert above and the distribution sum).
             let occ_entry = unsafe { *occ.get_unchecked(running as usize) } as u64;
             *slot = code | occ_entry;
         }
@@ -543,19 +546,18 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
             // pooled residue as table content; reject instead.
             return Err(unestablished_table());
         }
-        match scratch.ll_rle {
-            Some(c) => pack_rle_entry(LL_CODES[c as usize], &mut scratch.seq_packed[LL_SLOT]),
-            None => {
-                build_packed_table(
-                    &scratch.literal_lengths,
-                    &LL_CODES,
-                    &mut scratch.seq_packed[LL_SLOT..ML_SLOT],
-                );
-                scratch.ll_cache.promote(
-                    &scratch.literal_lengths,
-                    &scratch.seq_packed[LL_SLOT..ML_SLOT],
-                );
-            },
+        if let Some(c) = scratch.ll_rle {
+            pack_rle_entry(LL_CODES[c as usize], &mut scratch.seq_packed[LL_SLOT]);
+        } else {
+            build_packed_table(
+                &scratch.literal_lengths,
+                &LL_CODES,
+                &mut scratch.seq_packed[LL_SLOT..ML_SLOT],
+            );
+            scratch.ll_cache.promote(
+                &scratch.literal_lengths,
+                &scratch.seq_packed[LL_SLOT..ML_SLOT],
+            );
         }
         scratch.ll_seq_valid = true;
     }
@@ -563,19 +565,18 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
         if !table_established(&scratch.match_lengths, scratch.ml_rle) {
             return Err(unestablished_table());
         }
-        match scratch.ml_rle {
-            Some(c) => pack_rle_entry(ML_CODES[c as usize], &mut scratch.seq_packed[ML_SLOT]),
-            None => {
-                build_packed_table(
-                    &scratch.match_lengths,
-                    &ML_CODES,
-                    &mut scratch.seq_packed[ML_SLOT..OF_SLOT],
-                );
-                scratch.ml_cache.promote(
-                    &scratch.match_lengths,
-                    &scratch.seq_packed[ML_SLOT..OF_SLOT],
-                );
-            },
+        if let Some(c) = scratch.ml_rle {
+            pack_rle_entry(ML_CODES[c as usize], &mut scratch.seq_packed[ML_SLOT]);
+        } else {
+            build_packed_table(
+                &scratch.match_lengths,
+                &ML_CODES,
+                &mut scratch.seq_packed[ML_SLOT..OF_SLOT],
+            );
+            scratch.ml_cache.promote(
+                &scratch.match_lengths,
+                &scratch.seq_packed[ML_SLOT..OF_SLOT],
+            );
         }
         scratch.ml_seq_valid = true;
     }
@@ -583,18 +584,17 @@ fn pack_tables(scratch: &mut FSEScratch) -> Result<(), DecodeSequenceError> {
         if !table_established(&scratch.offsets, scratch.of_rle) {
             return Err(unestablished_table());
         }
-        match scratch.of_rle {
-            Some(c) => pack_rle_entry(OF_CODES[c as usize], &mut scratch.seq_packed[OF_SLOT]),
-            None => {
-                build_packed_table(
-                    &scratch.offsets,
-                    &OF_CODES,
-                    &mut scratch.seq_packed[OF_SLOT..],
-                );
-                scratch
-                    .of_cache
-                    .promote(&scratch.offsets, &scratch.seq_packed[OF_SLOT..]);
-            },
+        if let Some(c) = scratch.of_rle {
+            pack_rle_entry(OF_CODES[c as usize], &mut scratch.seq_packed[OF_SLOT]);
+        } else {
+            build_packed_table(
+                &scratch.offsets,
+                &OF_CODES,
+                &mut scratch.seq_packed[OF_SLOT..],
+            );
+            scratch
+                .of_cache
+                .promote(&scratch.offsets, &scratch.seq_packed[OF_SLOT..]);
         }
         scratch.of_seq_valid = true;
     }

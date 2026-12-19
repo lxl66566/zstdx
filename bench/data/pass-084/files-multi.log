@@ -1,0 +1,24 @@
+# payload: multi.zst3 5432935, fingerprint d344db07ea49d790
+bench/big/multi.zst3: 32.00 MiB raw, 4073 MiB/s (med; min 3893)
+  mt2: 4595 MiB/s (med; min 3071)
+  mt4: 6520 MiB/s (med; min 4783)
+  mt8: 9469 MiB/s (med; min 5492)
+  mt16: 9862 MiB/s (med; min 7224)
+# payload: multi_small.zst3 3298993, fingerprint 5b78840d356017ff
+bench/big/multi_small.zst3: 6.23 MiB raw, 3112 MiB/s (med; min 2981)
+  mt2: 3446 MiB/s (med; min 1703)
+  mt4: 4909 MiB/s (med; min 3371)
+  mt8: 6777 MiB/s (med; min 5444)
+  mt16: 7741 MiB/s (med; min 4716)
+# payload: multi_balanced.zst3 8372955, fingerprint 56bfb8bfdc1e7775
+bench/big/multi_balanced.zst3: 33.00 MiB raw, 2991 MiB/s (med; min 2843)
+  mt2: 3207 MiB/s (med; min 2137)
+  mt4: 4162 MiB/s (med; min 2998)
+  mt8: 6086 MiB/s (med; min 5158)
+  mt16: 7996 MiB/s (med; min 6178)
+# payload: multi_twodom.zst3 3171546, fingerprint 130bfce0534851e7
+bench/big/multi_twodom.zst3: 25.41 MiB raw, 3628 MiB/s (med; min 2348)
+  mt2: 4431 MiB/s (med; min 2595)
+  mt4: 4945 MiB/s (med; min 3356)
+  mt8: 4444 MiB/s (med; min 2550)
+  mt16: 5443 MiB/s (med; min 3494)

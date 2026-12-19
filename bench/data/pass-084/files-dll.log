@@ -1,0 +1,6 @@
+# payload: dll100.zst3 32870205, fingerprint 3c86b1906b99ce34
+bench/big/dll100.zst3: 100.00 MiB raw, 2092 MiB/s (med; min 2053)
+  mt2: 2855 MiB/s (med; min 2515)
+  mt4: 3214 MiB/s (med; min 2910)
+  mt8: 3325 MiB/s (med; min 3186)
+  mt16: 3432 MiB/s (med; min 3285)

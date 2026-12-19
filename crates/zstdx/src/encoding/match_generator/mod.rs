@@ -2096,23 +2096,23 @@ impl MatchGeneratorDriver {
             {
                 let dict_len = self.dict_keep as usize;
                 let win_len = win.len();
-                let entry = match self.dict_screen.iter().find(|e| e.win_len == win_len) {
-                    Some(e) => *e,
-                    None => {
-                        let mut words128 = [0u64; 4];
-                        let mut words512 = [0u64; 4];
-                        prefix_sample_words(win, dict_len, 128, &mut words128);
-                        prefix_sample_words(win, dict_len, 512, &mut words512);
-                        let entry = DictScreenEntry {
-                            win_len,
-                            words128,
-                            words512,
-                        };
-                        let slot = self.dict_screen_next % DICT_SCREEN_SLOTS;
-                        self.dict_screen_next = (slot + 1) % DICT_SCREEN_SLOTS;
-                        self.dict_screen[slot] = entry;
-                        entry
-                    },
+                let entry = if let Some(e) = self.dict_screen.iter().find(|e| e.win_len == win_len)
+                {
+                    *e
+                } else {
+                    let mut words128 = [0u64; 4];
+                    let mut words512 = [0u64; 4];
+                    prefix_sample_words(win, dict_len, 128, &mut words128);
+                    prefix_sample_words(win, dict_len, 512, &mut words512);
+                    let entry = DictScreenEntry {
+                        win_len,
+                        words128,
+                        words512,
+                    };
+                    let slot = self.dict_screen_next % DICT_SCREEN_SLOTS;
+                    self.dict_screen_next = (slot + 1) % DICT_SCREEN_SLOTS;
+                    self.dict_screen[slot] = entry;
+                    entry
                 };
                 small_dense_wide_with_prefix(win, dict_len, &entry.words128, &entry.words512)
             } else {
@@ -4408,6 +4408,7 @@ impl MatchGeneratorDriver {
     /// dispatch of [`Self::prefill_window`] and the dictionary load.
     /// `fill` names which of the state-writing phases this caller's
     /// consumer reads (see [`StripFill`]).
+    #[allow(clippy::too_many_lines)]
     fn fill_window_grid(
         &mut self,
         data: &[u8],

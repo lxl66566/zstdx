@@ -168,9 +168,9 @@ fn write_weights_desc_from(
         // libzstd's HUF_compressWeights pre-checks: single-symbol and
         // all-distinct weight streams compress worse than the raw form.
         let mut counts = [0u32; MAX_CODE_LENGTH + 1];
-        // SAFETY: every weight comes from a HuffmanTable code length, capped
-        // at MAX_CODE_LENGTH by the table builders.
         for &w in weights {
+            // SAFETY: every weight comes from a HuffmanTable code length,
+            // capped at MAX_CODE_LENGTH by the table builders.
             unsafe { *counts.get_unchecked_mut(w as usize) += 1 };
         }
         let mut max_w = 0usize;
@@ -625,9 +625,9 @@ fn build_from_weights_slice(
     let mut cursor = bucket_start;
     for (symbol, &weight) in weights.iter().enumerate() {
         if weight != 0 {
+            let w = weight as usize;
             // SAFETY: weights stay under MAX_CODE_LENGTH, live symbols tile
             // sorted[0..live_count] and live_count never exceeds 256.
-            let w = weight as usize;
             unsafe {
                 let pos = *cursor.get_unchecked(w) as usize;
                 *cursor.get_unchecked_mut(w) = (pos + 1) as u16;
@@ -936,6 +936,7 @@ fn build_lengths_plan(
             unsafe {
                 *weights.get_unchecked_mut(sym) = (max_len + 1 - len as usize) as u8;
                 cost_bits += *counts.get_unchecked(sym) * len as usize;
+                #[allow(clippy::verbose_bit_mask)]
                 if *packed.get_unchecked(sym) & 0xf == 0 {
                     cover_ok = false;
                 }
@@ -1048,6 +1049,20 @@ fn huf_sort(
 /// 0 acts as the count barrier that keeps the leaf index valid after the
 /// tail is exhausted.
 fn build_tree(nodes: &mut [NodeElt], last_leaf: usize) {
+    // Counts stay under 2^30 (block and dictionary literal totals), so the
+    // barrier at 0 and the not-yet-created markers can never be picked.
+    #[inline(always)]
+    fn take_lowest(nodes: &[NodeElt], low_s: &mut usize, low_n: &mut usize) -> usize {
+        let leaf = *low_s;
+        let internal = *low_n;
+        // SAFETY: leaf stays in 0..=last_leaf, internal in
+        // START_NODE..node_root, both inside the 513-entry node table.
+        let take_leaf = unsafe { nodes.get_unchecked(leaf) }.count
+            < unsafe { nodes.get_unchecked(internal) }.count;
+        *low_s = leaf - take_leaf as usize;
+        *low_n = internal + (!take_leaf) as usize;
+        core::hint::select_unpredictable(take_leaf, leaf, internal)
+    }
     // last_leaf leaves need last_leaf-1 internal nodes; the root lands at
     // START_NODE + (last_leaf-1) - 1.
     let node_root = START_NODE - 2 + last_leaf;
@@ -1063,20 +1078,6 @@ fn build_tree(nodes: &mut [NodeElt], last_leaf: usize) {
         node.count = 1 << 30;
     }
     nodes[0].count = u32::MAX;
-    // Counts stay under 2^30 (block and dictionary literal totals), so the
-    // barrier at 0 and the not-yet-created markers can never be picked.
-    #[inline(always)]
-    fn take_lowest(nodes: &[NodeElt], low_s: &mut usize, low_n: &mut usize) -> usize {
-        let leaf = *low_s;
-        let internal = *low_n;
-        // SAFETY: leaf stays in 0..=last_leaf, internal in
-        // START_NODE..node_root, both inside the 513-entry node table.
-        let take_leaf = unsafe { nodes.get_unchecked(leaf) }.count
-            < unsafe { nodes.get_unchecked(internal) }.count;
-        *low_s = leaf - take_leaf as usize;
-        *low_n = internal + (!take_leaf) as usize;
-        core::hint::select_unpredictable(take_leaf, leaf, internal)
-    }
     while node_nb <= node_root {
         let n1 = take_lowest(nodes, &mut low_s, &mut low_n);
         let n2 = take_lowest(nodes, &mut low_s, &mut low_n);

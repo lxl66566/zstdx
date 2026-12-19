@@ -1,0 +1,65 @@
+# bench matrix: zstdx vs zstd crate (libzstd 1.6.0, binding 10600), 32 cores, st cells parallel 1
+== T3 encode ST bulk, checksums off (interleaved A/B; MiB/s of raw) ==
+sizes json.fastest  ruz   5232221 (r    6.41)   zstd   5495185 (r    6.11)
+json.fastest                  747       826  x 1.107 ±0.003  [1.095..1.118]  n=12
+sizes json.fast  ruz   6336103 (r    5.30)   zstd   6339220 (r    5.29)
+json.fast                     502       466  x 0.926 ±0.002  [0.919..0.931]  n=8
+sizes json.balanced  ruz   4661008 (r    7.20)   zstd   5639335 (r    5.95)
+json.balanced                 196       118  x 0.598 ±0.018  [0.579..0.625]  n=3
+sizes json.best  ruz   4635395 (r    7.24)   zstd   5500580 (r    6.10)
+json.best                      92        35  x 0.377 ±0.008  [0.369..0.388]  n=3
+sizes json.opt  ruz   4480307 (r    7.49)   zstd   4481382 (r    7.49)
+json.opt                        9         7  x 0.758 ±0.005  [0.753..0.764]  n=2
+sizes json.ultra  ruz   4519442 (r    7.42)   zstd   4522548 (r    7.42)
+json.ultra                      3         3  x 0.892 ±0.009  [0.884..0.901]  n=2
+sizes text.fastest  ruz   9329932 (r    3.60)   zstd   9549366 (r    3.51)
+text.fastest                  378       497  x 1.315 ±0.007  [1.308..1.341]  n=6
+sizes text.fast  ruz   8379687 (r    4.00)   zstd   8389670 (r    4.00)
+text.fast                     366       342  x 0.933 ±0.003  [0.928..0.940]  n=6
+sizes text.balanced  ruz    642448 (r   52.23)   zstd    640329 (r   52.40)
+text.balanced                1136       765  x 0.673 ±0.003  [0.669..0.681]  n=12
+sizes text.best  ruz    620698 (r   54.06)   zstd    619408 (r   54.17)
+text.best                     294       216  x 0.732 ±0.006  [0.723..0.740]  n=4
+sizes text.opt  ruz    575342 (r   58.32)   zstd    571863 (r   58.68)
+text.opt                      146        93  x 0.632 ±0.000  [0.632..0.644]  n=3
+sizes text.ultra  ruz    566653 (r   59.22)   zstd    566688 (r   59.21)
+text.ultra                     79        60  x 0.768 ±0.004  [0.763..0.775]  n=3
+sizes skewed.fastest  ruz  16782185 (r    2.00)   zstd  16782141 (r    2.00)
+skewed.fastest               2875      1236  x 0.429 ±0.006  [0.420..0.440]  n=20
+sizes skewed.fast  ruz  17467510 (r    1.92)   zstd  17471754 (r    1.92)
+skewed.fast                   232       222  x 0.954 ±0.003  [0.951..0.958]  n=4
+sizes skewed.balanced  ruz  16782193 (r    2.00)   zstd  18263376 (r    1.84)
+skewed.balanced              1961        73  x 0.037 ±0.000  [0.036..0.038]  n=3
+sizes skewed.best  ruz  16786735 (r    2.00)   zstd  18210558 (r    1.84)
+skewed.best                   614        13  x 0.021 ±0.000  [0.021..0.022]  n=3
+sizes skewed.opt  ruz  16782193 (r    2.00)   zstd  16802359 (r    2.00)
+skewed.opt                   2022         3  x 0.001 ±0.000  [0.001..0.001]  n=2
+sizes skewed.ultra  ruz  16782193 (r    2.00)   zstd  16807639 (r    2.00)
+skewed.ultra                 2002         2  x 0.001 ±0.000  [0.001..0.001]  n=2
+sizes random.fastest  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.fastest               2215      1982  x 0.895 ±0.020  [0.851..0.960]  n=31
+sizes random.fast  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.fast                  2233      1925  x 0.855 ±0.011  [0.811..0.881]  n=31
+sizes random.balanced  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.balanced              2242      1507  x 0.669 ±0.016  [0.599..0.704]  n=24
+sizes random.best  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.best                  2260       240  x 0.105 ±0.002  [0.102..0.110]  n=4
+sizes random.opt  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.opt                   2219        11  x 0.005 ±0.000  [0.004..0.005]  n=3
+sizes random.ultra  ruz  33555206 (r    1.00)   zstd  33555210 (r    1.00)
+random.ultra                 2288         7  x 0.003 ±0.000  [0.003..0.003]  n=3
+sizes zeros.fastest  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.fastest               64398     10015  x 0.155 ±0.004  [0.147..0.276]  n=157
+sizes zeros.fast  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.fast                  64504      8685  x 0.135 ±0.003  [0.128..0.190]  n=136
+sizes zeros.balanced  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.balanced              37226      1748  x 0.047 ±0.001  [0.044..0.067]  n=35
+sizes zeros.best  ruz      1030 (r 32577.12)   zstd      1043 (r 32171.08)
+zeros.best                  37612       642  x 0.017 ±0.000  [0.016..0.021]  n=36
+sizes zeros.opt  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.opt                   28545       843  x 0.030 ±0.001  [0.028..0.037]  n=28
+sizes zeros.ultra  ruz      1030 (r 32577.12)   zstd      1042 (r 32201.95)
+zeros.ultra                 28550       623  x 0.022 ±0.001  [0.020..0.027]  n=28
+-- checksum overhead (ours; A/B = off/on time ratio) --
+json.fast.cksum-on/off        501       516  x 1.027 ±0.024  [0.983..1.100]  n=8
+text.fast.cksum-on/off        370       380  x 1.027 ±0.002  [1.025..1.039]  n=6
