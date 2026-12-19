@@ -1,6 +1,6 @@
 # Encoding pitfalls
 
-The encoder bugs, state-contract mistakes and measurement traps that cost real time, split by area. Each lesson keeps its counterexample, so the next change can avoid the same shape.
+Encoder bugs, state-contract mistakes and measurement traps that cost real time, split by area. Each lesson keeps its counterexample.
 
 - [Frame format](encoding/frame.md)
 - [Matcher](encoding/matcher.md)

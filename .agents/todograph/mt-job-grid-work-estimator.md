@@ -1,12 +1,13 @@
 ---
 id: mt-job-grid-work-estimator
 description: Price MT job boundaries from a per-band work estimate; the measured cost is superlinear and spiky at a scale a frame-head sample cannot resolve
-status: open
+status: done
 priority: 3
 type: task
 tags: [perf, encode, mt]
 created_at: 2026-12-12T18:33:53.962771671Z
-updated_at: 2026-12-18T09:16:26.390491682Z
+updated_at: 2026-12-19T05:57:34.46416854Z
+done_at: 2026-12-19T05:57:34.46416854Z
 ---
 State: refused for now. The direction was to price a cheap per-band work estimate and cut MT job boundaries where the estimate says the work is dense (the pinned lattice's equal-byte split leaves the dll cells one job at the makespan). Measured on dll100.raw md5 153849be1a1a8863bd59683835330fd9, open stream, level 13, per-job walls at eight workers (posting-thread instrument, three iterations):
 
@@ -21,3 +22,5 @@ Why an estimator cannot place these cuts: per-byte job cost is superlinear in sp
 Next slice: reopen with a statistic that predicts a band's cost from its first block only (a cheap row's emission over the band head), and price it on a boundary list that leaves the measured discontinuities untouched; the head ramp belongs to the schedule until then. Evidence: docs/src/dev/perf/mt-stream.md `## The deep rows' head ramp on the open stream (R140)`.
 
 R156 lane J (2026-12-18): the named first-block reopen was measured on the current tree and refused. Base `9d57f02f`, which carries lane E's 2 MiB `BtDomain::DenseCompare` domain and 8 MiB `btlazy_job_size` pin. Re-measured cost field, per-band walls and walls for bulk, open and pledged at l13-l15 w8/w16 with opt/ultra controls are in `docs/src/dev/perf/mt-stream.md` `## The current deep-band cost field and the band-head work estimator (R156 lane J)`. The 8 MiB pin reads dll100 l13 bulk-mt w8 wall 947 ms against 1076 ms at 4 MiB and 1110 ms at 16 MiB; the l13 w8 makespan is `[48,56)` at 937 ms and the `[16,24)` to `[88,96)` chain ties at 947 ms; dll32 l13 w8 reads 274 ms over four jobs. Head statistics do not predict the band wall: 256 KiB standalone emission at levels 1/3/9 reads Spearman -0.24/-0.30/-0.30 on the 8 MiB bands, 2 MiB-history marginal emission -0.18/+0.005/+0.005, and the 64 MiB-history greedy coverage -0.15 because a band head can sit in a repeat while the body crosses into unique content; `[4,8)` and `[12,16)` have near-identical head emissions and 7.6x different walls (65 and 496 ms), and `[40,48)` has 57 marginal head bytes against 646 ms. A content-keyed emission policy (B: 16/8/4 MiB on the 128 KiB level-9 head emission) clears 2 percent on dll100 l13-l15 w8 (paired ratios 1.038/1.050/1.026) and l14/l15 w16 at +0.096 to +0.100 percent bytes, while regressing the byte-identical first 32 MiB prefix (dll32) by 26.5 to 54.7 percent; the split-only variant D misses the w8 bar (+1.4 percent) and denser coverage policies A/A2/C are 4.6 to 7.8 percent slower. The open stream has no declared length to gate the policy and keeps its worker-independent grid, so the dll32 guard cannot transfer. Refused, no code lands; record in `docs/src/dev/negative/mt-stream.md` `## The MT job-grid work estimator refused on current main (R156 lane J)`. Next reopen: a statistic that resolves content inside the band, a length-free way to separate the 32 MiB and 100 MiB frames, or an operator decision accepting a length-gated dll-class policy at its measured byte cost.
+
+Closed 2026-12-19 R157 lane D docs audit: the per-band work estimator and its head-statistic reopen are measured and refused on dll32 and dll100.

@@ -1,12 +1,12 @@
 # R139 Encode Targets (2026-12-11)
 
-This page holds the fresh encode grid measured at R138's close, on `main` at e390658f, and turns it into R139's target list. The four R138 landings moved the far screen, the open frame grid and the strip caps, so the grid is re-measured instead of inherited from the R137 gate.
+This page holds the encode grid measured at R138's close on `main` at e390658f, which set R139's target list. The four R138 landings moved the far screen, the open frame grid and the strip caps, so the grid was re-measured rather than inherited from the R137 gate.
 
 The comparison target is libzstd 1.6.0 with `zstdmt` through the zstd crate's binding 10600. Every cell pairs both sides at the same numeric level: fastest/fast/balanced/best/opt/ultra against libzstd 1, 3, 9, 13, 17 and 19. The machine is the AMD Eng Sample 100-000000870-32_Y (16 cores, 32 visible threads, AVX-512, BMI2) with rustc 1.102.0-nightly (3839a756d 2026-12-08), release profile, one heavy process at a time under `/tmp/myflock.lock`. The corpus fingerprint is `5707501d12bb9ec7`, the same as the R137 gate's.
 
 ## Grid and how to read it
 
-Six modes cover the two axes the round's targets live on:
+Six modes cover the round's two target axes:
 
 | mode | harness invocation | jobs |
 |---|---|---|
@@ -17,7 +17,7 @@ Six modes cover the two axes the round's targets live on:
 
 Shapes are the seven corpus shapes plus `dll32` and `dll100` through `--file`. `x` is our time divided by the reference time, so `x > 1` means zstdx is slower. `Δ%` is `zstdx_bytes / zstd_bytes - 1`, so positive means zstdx is larger. The `drop` column marks `S` (slower than libzstd), `B` (more than 2 percent larger) and `~` (per-round ratio range wider than 10 percent of x).
 
-The harness's `matrix --mode enc-mt` fixed section walks `json`, `text` and `skewed` at fastest/fast/balanced only, and it has no per-shape full-tier A/B, so nine `bulk-mt` cells are the harness's own coverage. `ratio --mt-workers 4` supplies the deterministic four-mode byte grid for all seven corpus shapes (120 cells), and its summary is the one recorded gate-comparable number: **+4.03 percent geo-mean, bulk-st +2.24, bulk-mt +5.86, stream-st +2.21, stream-mt +5.87, worst `text.opt.bulk-st` -0.68, best `text.balanced.stream-mt` +60.05**. The real axis reads +1.52 percent over 48 cells, jsonreal +3.07 and textreal -0.01.
+`matrix --mode enc-mt` walks `json`, `text` and `skewed` at fastest/fast/balanced only and has no per-shape full-tier A/B, so nine `bulk-mt` cells are the harness's own coverage. `ratio --mt-workers 4` supplies the deterministic four-mode byte grid for all seven corpus shapes (120 cells), and its summary is the gate-comparable number: **+4.03 percent geo-mean, bulk-st +2.24, bulk-mt +5.86, stream-st +2.21, stream-mt +5.87, worst `text.opt.bulk-st` -0.68, best `text.balanced.stream-mt` +60.05**. The real axis reads +1.52 percent over 48 cells, jsonreal +3.07 and textreal -0.01.
 
 Mode geo-mean byte deltas over the measured grid: bulk-st -8.66, bulk-mt4 -8.64, bulk-mt8 -8.60, stream-st -8.69, stream-mt4 -10.28, stream-mt8 -9.77. Per shape: json -6.75, text -9.31, skewed -2.76, random 0.00, zeros -2.08, jsonreal -2.84, textreal +0.11, dll32 -31.95, dll100 -23.90.
 
@@ -149,7 +149,7 @@ Mode geo-mean byte deltas over the measured grid: bulk-st -8.66, bulk-mt4 -8.64,
 | jsonreal | opt | 2,758,686 | 2,753,306 | +0.20 | 17 | 14 | 0.821 | 0.013 | 0.808..0.833 | 2 |  |
 | jsonreal | ultra | 2,631,256 | 2,632,504 | -0.05 | 9 | 7 | 0.763 | 0.001 | 0.762..0.764 | 2 |  |
 | textreal | fastest | 13,565,062 | 13,688,287 | -0.90 | 301 | 426 | 1.414 | 0.003 | 1.411..1.420 | 5 | S |
-| textreal | fast | 11,896,932 | 11,945,274 | -0.40 | 248 | 249 | 1.005 | 0.002 | 0.989..1.008 | 4 | S |
+| textreal | fast | 11,898,932 | 11,945,274 | -0.40 | 248 | 249 | 1.005 | 0.002 | 0.989..1.008 | 4 | S |
 | textreal | balanced | 10,388,178 | 10,445,453 | -0.55 | 62 | 65 | 1.048 | 0.010 | 1.038..1.065 | 3 | S |
 | textreal | best | 10,031,684 | 10,078,955 | -0.47 | 12 | 14 | 1.212 | 0.010 | 1.202..1.222 | 2 | S |
 | textreal | opt | 9,410,392 | 9,342,835 | +0.72 | 6 | 5 | 0.785 | 0.005 | 0.781..0.790 | 2 |  |
@@ -317,19 +317,17 @@ Two classes carry the list. Raw-block and 100 MB DLL streams lose on the MT stre
 
 ## Regressions against the R137 gate
 
-The R137 gate's recorded numbers reproduce exactly. The 120-cell ratio sweep reads +4.03 percent geo-mean at the recorded fingerprint against the gate's +4.03, and the gate's two named cells read the same deltas: `text.opt.bulk-st` -0.68 and `text.balanced.stream-mt` +60.05. No ratio cell moved more than 1 percent.
+The R137 gate's numbers reproduce exactly. The 120-cell ratio sweep reads +4.03 percent geo-mean at the recorded fingerprint against the gate's +4.03, and the two named cells read the same deltas: `text.opt.bulk-st` -0.68 and `text.balanced.stream-mt` +60.05. No ratio cell moved more than 1 percent.
 
-The gate's open-frame absolute also holds: `textreal.balanced.stream-mt4` reads 10,403,981 B against the gate's post-landing 10,452,232 B, 0.46 percent denser and inside the 1 percent bar, so R138's four landings cost no recorded stream bytes.
-
-The gate's far-screen cost cell holds. `jsonreal.fastest` bulk-st reads x1.233 against the gate's post-landing 1.247 (pre-landing 1.217), 1.1 percent better than the gate's reading, and `dll32.fastest` bulk-st reads x0.623 against 0.652, 4.4 percent better. The prose gain the screen paid for is still present: textreal.fastest 1.525 bulk-st.
+The gate's open-frame absolute holds: `textreal.balanced.stream-mt4` reads 10,403,981 B against the gate's post-landing 10,452,232 B, 0.46 percent denser and inside the 1 percent bar, so R138's four landings cost no recorded stream bytes. The far-screen cost cell holds: `jsonreal.fastest` bulk-st x1.233 against the gate's post-landing 1.247 (pre-landing 1.217), 1.1 percent better, and `dll32.fastest` bulk-st x0.623 against 0.652, 4.4 percent better. The prose gain the screen paid for is still present: textreal.fastest 1.525 bulk-st.
 
 ## Noise
 
-Every grid cell ran one window. Cells in the rankings and cells whose per-round ratio range exceeded 10 percent of x ran a second window with the same flags. The second-window set is dll100 fastest/balanced/best at w8, dll100 fastest at w4, dll32 fastest at w4 and w8, random balanced ST and MT, text balanced ST and MT, and the two `enc-mt` worker sweeps.
+Every grid cell ran one window; cells in the rankings and cells whose per-round ratio range exceeded 10 percent of x ran a second window with the same flags. The second-window set is dll100 fastest/balanced/best at w8, dll100 fastest at w4, dll32 fastest at w4 and w8, random balanced ST and MT, text balanced ST and MT, and the two `enc-mt` worker sweeps.
 
-No cell swung more than 10 percent between its two windows. The largest swings are dll100.fastest.stream-mt4 1.487 to 1.368 (8.0 percent), dll100.fastest.stream-mt8 1.852 to 1.928 (4.1), dll100.best.stream-mt8 1.561 to 1.630 (4.4), dll32.fastest.stream-mt4 1.156 to 1.204 (4.2) and json.fastest.bulk-mt8 1.067 to 1.042 (2.4). `enc-st` ran twice end to end and every bulk-st cell reproduces within 5.6 percent, the widest being random.best at x0.107 against 0.113.
+No cell swung more than 10 percent between windows. The largest swings are dll100.fastest.stream-mt4 1.487 to 1.368 (8.0 percent), dll100.fastest.stream-mt8 1.852 to 1.928 (4.1), dll100.best.stream-mt8 1.561 to 1.630 (4.4), dll32.fastest.stream-mt4 1.156 to 1.204 (4.2) and json.fastest.bulk-mt8 1.067 to 1.042 (2.4). `enc-st` ran twice end to end and every bulk-st cell reproduces within 5.6 percent, the widest random.best at x0.107 against 0.113.
 
-96 of 234 cells carry a within-run ratio range wider than 10 percent of x, concentrated in the mt modes: bulk-st 11, bulk-mt4 7, bulk-mt8 8, stream-st 13, stream-mt4 25, stream-mt8 32. The widest are dll32.fastest.stream-mt4 (0.98..1.58, x1.156, n=17), dll32.balanced.stream-mt8 (0.77..1.33, n=3, mad 0.254), text.balanced.stream-mt8 (0.72..1.26, n=8), json.fastest.bulk-mt8 (0.86..1.38, n=58) and random.balanced.stream-mt8 (1.85..2.34, n=8). Deep-tier cells stop at two pairs (n=2 to 4) because a round pair costs seconds, so read those as one-pair readings. The mode's wall rankings above are stable across their windows.
+96 of 234 cells carry a within-run ratio range wider than 10 percent of x, concentrated in the mt modes: bulk-st 11, bulk-mt4 7, bulk-mt8 8, stream-st 13, stream-mt4 25, stream-mt8 32. The widest are dll32.fastest.stream-mt4 (0.98..1.58, x1.156, n=17), dll32.balanced.stream-mt8 (0.77..1.33, n=3, mad 0.254), text.balanced.stream-mt8 (0.72..1.26, n=8), json.fastest.bulk-mt8 (0.86..1.38, n=58) and random.balanced.stream-mt8 (1.85..2.34, n=8). Deep-tier cells stop at two pairs (n=2 to 4) because a round pair costs seconds, so read those as one-pair readings. The mode's wall rankings are stable across windows.
 
 ## Reproduce
 
