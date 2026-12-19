@@ -138,7 +138,7 @@ use super::{
 use crate::{
     EncoderOptions, Level,
     blocks::block::BlockType,
-    common::MAX_BLOCK_SIZE,
+    common::{MAX_BLOCK_SIZE, monitor::Monitor},
     encoding::{
         block_enc::JobOut,
         block_header::BlockHeader,
@@ -152,16 +152,18 @@ use crate::{
         match_generator::{
             BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
             BtDomain, LDM_FULL_WINDOW, LDM_MIDSIZE_WINDOW, LdmArming, LdmPrefixSnapshot,
-            MatchGeneratorDriver, OptStripFill, SPF_MIN_PREFIX, SPF_SEG, bt_domain_class,
+            MatchGeneratorDriver, OptStripFill, PREFILL_STRIDE, PoisonSlot, SPF_MIN_PREFIX,
+            SPF_SEG, SharedRowStripGate, SharedStripEntry, SharedStripPublish, bt_domain_class,
             bt_domain_class_frame, bt_domain_needs_body, far_repeat_dominant,
-            fast_row_screen_pending, ldm_head_parses,
+            fast_row_screen_pending, ldm_head_parses, publish_row_strip_snapshot,
+            publish_row_strip_snapshot_move,
         },
         mt::{
             CAPTURE_JOB_CAP, CaptureBand, MIN_JOB_SIZE, SerialLdmFeed, btlazy_job_size,
             capture_band, capture_job_size, deep_ldm_band, donate_keep_span, fast_capture_schedule,
             head_predicts_keep, job_size_for, job_size_for_level, job_size_for_level_pin,
-            opt_ldm_feed_band, plain_job_balanced_store, prepare_job_state, run_job_with,
-            windowed_plan_constants,
+            opt_ldm_feed_band, plain_job_balanced_store, prepare_job_state, put_shared_row_spare,
+            run_job_with, take_shared_row_spare, windowed_plan_constants,
         },
         reach_probe::{self, ProbeFeedback, ReachChoice},
     },
@@ -480,6 +482,45 @@ enum JobSpfStream {
     /// without waiting. `window` is the feed's reach (the gate replay's
     /// span and the job's adopted match window).
     Feed(Arc<Vec<LdmSeq>>, u64),
+    /// The open row-twin finish tail's shared row-strip adoption (see
+    /// [`StreamRowBuild`]): the worker waits for the prefix snapshot ending
+    /// at its own start, runs the stock gate replay and seed scan over its
+    /// reach strip, and adopts the snapshot's row tables in place.
+    RowShared(Arc<StreamRowGate>),
+}
+
+/// One frame's shared row-strip gate: the publication monitor the caller
+/// builds snapshots into and the poison slot an adopting worker polls while
+/// it waits for its prefix.
+struct StreamRowGate {
+    share: Monitor<SharedStripPublish>,
+    poison: PoisonSlot,
+}
+
+impl StreamRowGate {
+    /// Wake every adopter to the stock-fill fallback.
+    fn abort(&self) {
+        let mut g = self.share.lock();
+        if !g.aborted {
+            g.aborted = true;
+            drop(g);
+            self.share.notify_all();
+        }
+    }
+}
+
+/// The open growing finish tail's shared row-strip build: one builder state
+/// fills the frame prefix in job-boundary segments on the calling thread
+/// between finish drain slices, publishing a prefix snapshot at each adopter
+/// job's start while the workers parse. The drain advances segments only
+/// after an adopter demands a table touch (an all-gated frame builds
+/// nothing).
+struct StreamRowBuild {
+    gate: Arc<StreamRowGate>,
+    starts: Vec<u64>,
+    next: usize,
+    filled: u64,
+    builder: Option<alloc::boxed::Box<CompressState<MatchGeneratorDriver>>>,
 }
 
 impl Clone for JobSpfStream {
@@ -491,6 +532,7 @@ impl Clone for JobSpfStream {
             Self::FastPrefix(walk, ticket) => Self::FastPrefix(walk.clone(), *ticket),
             Self::WindowedSnap(snap) => Self::WindowedSnap(snap.clone()),
             Self::Feed(seqs, window) => Self::Feed(seqs.clone(), *window),
+            Self::RowShared(gate) => Self::RowShared(gate.clone()),
         }
     }
 }
@@ -1405,6 +1447,33 @@ fn run_claimed_job(
                             0,
                         ))
                     },
+                    // The open row-twin finish tail's adopter: wait for
+                    // the shared prefix snapshot at this job's start, run
+                    // the stock gate replay over its reach strip and adopt
+                    // the row tables in place (see `JobSpf::Shared`).
+                    JobSpfStream::RowShared(gate) => deferred(run_job_with::<JobOut>(
+                        state,
+                        src,
+                        *first..frozen.end,
+                        *overlap,
+                        *last_frame_block,
+                        job.level,
+                        job.shape,
+                        job.choice,
+                        *ldm,
+                        JobSpf::Shared(
+                            SharedRowStripGate {
+                                share: &gate.share,
+                                poison: &gate.poison,
+                            },
+                            *overlap,
+                        ),
+                        job.ldm_mode,
+                        bal_head,
+                        job.bt_domain,
+                        job.opt_fill,
+                        0,
+                    )),
                     // The fast rows' engaged capture: the SelfFill split's
                     // above-median arm, `run_job_with`'s `JobSpf::Windowed`
                     // path (chain tables over the reach tail, LDM
@@ -1646,6 +1715,10 @@ pub(crate) struct MtEncoderCore {
     /// The fast rows' far-class capture (see [`FastCapture`]): the
     /// pledged fast row's staging state, then its engaged schedule.
     fast_capture: FastCapture,
+    /// The open row-twin finish tail's shared row-strip build (see
+    /// [`StreamRowBuild`]): present from the tail's posts until the frame
+    /// closes, advanced by the finish drain.
+    shared_row: Option<StreamRowBuild>,
     /// Jobs buffered before a burst fires: at least one full round of
     /// workers, amortizing the thread spawn.
     burst_jobs: usize,
@@ -2280,6 +2353,7 @@ impl MtEncoderCore {
             probe_wait: None,
             donation: None,
             fast_capture,
+            shared_row: None,
             choice: ReachChoice::Keep,
             bt_domain: None,
             bt_body_wait: false,
@@ -2615,6 +2689,17 @@ impl MtEncoderCore {
                 self.surface_poison();
                 continue;
             }
+            if self.advance_shared_row() {
+                continue;
+            }
+            if self
+                .shared_row
+                .as_ref()
+                .is_some_and(|b| b.builder.is_some() && b.next < b.starts.len())
+            {
+                self.wait_shared_row_demand();
+                continue;
+            }
             if matches!(self.wait_progress(), WaitOutcome::Poisoned) {
                 // Same hole `drain_all` closes: a queued unclaimed job
                 // holds the incomplete count under the poison flag, so the
@@ -2645,6 +2730,7 @@ impl MtEncoderCore {
         self.push_out_segment(OutSeg::Owned(tail));
         self.retire_ldm_chain();
         self.retire_fast_prefix();
+        self.finish_shared_row();
         self.finished = true;
         #[cfg(feature = "job_trace")]
         {
@@ -4170,7 +4256,7 @@ impl MtEncoderCore {
                 self.resolve_probe(false);
                 continue;
             }
-            self.post_job(self.job_start, end, false, None);
+            self.post_job(self.job_start, end, false, None, None);
             self.job_start = end;
         }
     }
@@ -4305,6 +4391,243 @@ impl MtEncoderCore {
         bounds
     }
 
+    /// Arm the open growing finish tail's shared row-strip build when the
+    /// job grid makes the stock per-job strip fills redundant: the row
+    /// storage twin's search domain is the `BALANCED_ROW_REACH` reach tail
+    /// (16 MiB) while every tail job's strip is capped there, so jobs of a
+    /// smaller tail slice each refill overlapping 16 MiB prefixes. The gate
+    /// is handed to each adopter's post; the build itself advances in
+    /// [`Self::advance_shared_row`] only once an adopter demands a table
+    /// touch, so an all-gated frame builds nothing. Returns `None` and
+    /// leaves the stock schedule on every other class.
+    fn start_shared_row_strip(
+        &mut self,
+        last_frame_block: bool,
+        bounds: &[u64],
+    ) -> Option<Arc<StreamRowGate>> {
+        if !last_frame_block
+            || !matches!(self.grid, JobGrid::Growing)
+            || self.job_start != 0
+            || self.buf_base != 0
+            || self.choice != ReachChoice::Keep
+            || !self.far_class.dead()
+            || self.job_ldm != LdmArming::FarDead
+            || !matches!(self.bal_store, FrameBalStore::Row(_))
+            || self.dict.is_some()
+            || self.ldm_mode != crate::LdmMode::Auto
+            || self.feed.is_some()
+            || self.ldm_chain.is_some()
+            || self.fast_prefix.is_some()
+            || !matches!(self.fast_capture, FastCapture::Stock)
+            || matches!(self.deep_ldm, DeepLdm::Engaged)
+            || matches!(self.opt_feed, OptFeed::Engaged)
+        {
+            return None;
+        }
+        if bounds.len() < 4 {
+            return None;
+        }
+        let strip = self.strip_span() as u64;
+        if strip == 0 {
+            return None;
+        }
+        // Every tail job after job zero is an adopter: its strip is either
+        // the frame prefix `[0, start)` (start <= reach; the prefix fill is
+        // exact there) or the sliding reach strip `[start - reach, start)`
+        // (the whole-prefix snapshot carries the same in-reach candidates
+        // plus older table residue the reach-capped walk rejects).
+        let starts: Vec<u64> = bounds[1..bounds.len() - 1].to_vec();
+        if starts.len() < 2 {
+            return None;
+        }
+        let total: u64 = starts.iter().map(|&s| s.min(strip)).sum();
+        let union = *starts.last().unwrap();
+        // A snapshot copy costs about a grid-insert pass of 2 MiB; require
+        // the shared fill plus its copies to undercut the stock prefix
+        // fills before arming.
+        let copies = (starts.len() as u64).saturating_sub(1);
+        if union < SPF_MIN_PREFIX || total <= union.saturating_add(copies * (2 << 20)) {
+            return None;
+        }
+        let mut published = Vec::new();
+        if let Some(spare) = take_shared_row_spare() {
+            published.push(SharedStripEntry::Spare(spare));
+        }
+        let gate = Arc::new(StreamRowGate {
+            share: Monitor::new(SharedStripPublish {
+                published,
+                demanded: false,
+                aborted: false,
+                finished: 0,
+                adopters: starts.len(),
+            }),
+            poison: Mutex::new(None),
+        });
+        let bal_head = self.frame_bal_head();
+        let head = bal_head.as_deref().unwrap_or(&[]);
+        let mut builder = take_pooled_state();
+        prepare_job_state(
+            &mut builder,
+            self.level,
+            self.shape,
+            ReachChoice::Keep,
+            self.job_ldm,
+            0,
+            self.ldm_mode,
+            head,
+            self.frame_bt_domain(),
+            self.frame_opt_fill(),
+        );
+        self.shared_row = Some(StreamRowBuild {
+            gate: gate.clone(),
+            starts,
+            next: 0,
+            filled: 0,
+            builder: Some(builder),
+        });
+        Some(gate)
+    }
+
+    /// Advance the shared row-strip build by one prefix boundary when an
+    /// adopter has demanded it. Returns whether a segment ran; the finish
+    /// drain calls this before every wait so the build overlaps the
+    /// workers' parses. An aborted or fully gated build drops its builder
+    /// state and leaves the adopters' stock-fill fallback.
+    fn advance_shared_row(&mut self) -> bool {
+        let Some(mut build) = self.shared_row.take() else {
+            return false;
+        };
+        if build.builder.is_none() || build.next >= build.starts.len() {
+            self.shared_row = Some(build);
+            return false;
+        }
+        if self.shared.poisoned.load(Ordering::Acquire) {
+            self.retire_shared_row_build(Some(build));
+            return false;
+        }
+        let (demanded, all_finished, aborted) = {
+            let g = build.gate.share.lock();
+            (g.demanded, g.finished >= g.adopters, g.aborted)
+        };
+        if aborted || (!demanded && all_finished) {
+            self.retire_shared_row_build(Some(build));
+            return false;
+        }
+        if !demanded {
+            self.shared_row = Some(build);
+            return false;
+        }
+        let upto = build.starts[build.next];
+        debug_assert!(upto <= self.pos);
+        let data = self.input();
+        #[cfg(feature = "job_trace")]
+        let trace_row = std::time::Instant::now();
+        let matcher = &mut build.builder.as_mut().unwrap().matcher;
+        if build.next == 0 {
+            matcher.fill_row_strip_shared_build(&data[..upto as usize], 0, PREFILL_STRIDE);
+        } else {
+            matcher.fill_row_strip_shared_segment(
+                &data[..upto as usize],
+                0,
+                build.filled,
+                PREFILL_STRIDE,
+            );
+        }
+        build.filled = upto;
+        let last = build.next + 1 == build.starts.len();
+        if last {
+            publish_row_strip_snapshot_move(
+                &mut build.builder.as_mut().unwrap().matcher,
+                &build.gate.share,
+                upto,
+            );
+        } else {
+            publish_row_strip_snapshot(
+                &build.builder.as_ref().unwrap().matcher,
+                &build.gate.share,
+                upto,
+            );
+        }
+        #[cfg(feature = "job_trace")]
+        crate::encoding::job_trace::add_row_build(trace_row);
+        build.next += 1;
+        if build.next >= build.starts.len()
+            && let Some(state) = build.builder.take()
+        {
+            return_pooled_state(state);
+        }
+        self.shared_row = Some(build);
+        true
+    }
+
+    /// Wait on the shared row-strip gate until an adopter demands the
+    /// build, every adopter finishes gated, or the frame poisons. Only
+    /// entered while a build is pending and undemanded; the gate's condvar
+    /// carries the demand wake (the flush posts nothing that completes
+    /// before this resolves).
+    fn wait_shared_row_demand(&mut self) {
+        loop {
+            let Some(build) = self.shared_row.as_ref() else {
+                return;
+            };
+            if build.builder.is_none() || build.next >= build.starts.len() {
+                return;
+            }
+            let g = build.gate.share.lock();
+            if g.aborted || g.demanded || g.finished >= g.adopters {
+                return;
+            }
+            if self.shared.poisoned.load(Ordering::Acquire) {
+                build.gate.abort();
+                return;
+            }
+            let (g, _) = build.gate.share.wait_timeout(g, Duration::from_millis(1));
+            drop(g);
+        }
+    }
+
+    /// Abort a pending shared row-strip build and return its pooled builder
+    /// state; park the gate aborted so every waiting adopter falls back to
+    /// the stock strip fill.
+    fn retire_shared_row_build(&mut self, build: Option<StreamRowBuild>) {
+        let build = match build {
+            Some(b) => b,
+            None => match self.shared_row.take() {
+                Some(b) => b,
+                None => return,
+            },
+        };
+        build.gate.abort();
+        if let Some(state) = build.builder {
+            return_pooled_state(state);
+        }
+    }
+
+    /// Close the frame's shared row-strip gate: keep one adopter-returned
+    /// table pair as the calling thread's resident spare and drop the rest.
+    fn finish_shared_row(&mut self) {
+        let Some(build) = self.shared_row.take() else {
+            return;
+        };
+        let spare = {
+            let mut g = build.gate.share.lock();
+            let i = g
+                .published
+                .iter()
+                .position(|e| matches!(e, SharedStripEntry::Spare(_)));
+            i.map(|i| match g.published.swap_remove(i) {
+                SharedStripEntry::Spare(s) => s,
+                SharedStripEntry::Snapshot(_) => unreachable!(),
+            })
+        };
+        if let Some(spare) = spare {
+            put_shared_row_spare(spare);
+        }
+        if let Some(state) = build.builder {
+            return_pooled_state(state);
+        }
+    }
+
     /// Encode the jobs covering [job_start, hi) and wait them out: the
     /// flush/finish path, where the caller wants the bytes on return. A
     /// single short job on a pool-less core still runs inline (small inputs
@@ -4348,6 +4671,11 @@ impl MtEncoderCore {
         }
         self.emit_header();
         let bounds = self.build_bounds(hi);
+        let row_gate = if spf.is_none() {
+            self.start_shared_row_strip(last_frame_block, &bounds)
+        } else {
+            None
+        };
         if bounds.len() == 2 && self.pool_threads.is_empty() && spf.is_none() {
             self.run_inline_job(&bounds, hi, last_frame_block);
         } else {
@@ -4356,7 +4684,12 @@ impl MtEncoderCore {
             let post_t0 = std::time::Instant::now();
             for (i, w) in bounds.windows(2).enumerate() {
                 let spf = spf.as_ref().and_then(|p| p.pick(w[0]));
-                self.post_job(w[0], w[1], last_frame_block && i == last, spf);
+                let row = if i == 0 {
+                    None
+                } else {
+                    row_gate.clone()
+                };
+                self.post_job(w[0], w[1], last_frame_block && i == last, spf, row);
             }
             #[cfg(feature = "job_trace")]
             crate::encoding::job_trace::add_fin_post(post_t0);
@@ -4762,6 +5095,7 @@ impl MtEncoderCore {
         end: u64,
         last_frame_block: bool,
         spf: Option<Arc<LdmPrefixSnapshot>>,
+        row_gate: Option<Arc<StreamRowGate>>,
     ) {
         debug_assert!(self.pos >= end);
         // The far-class screen lands with the first post (the probe
@@ -4784,7 +5118,15 @@ impl MtEncoderCore {
         // holds — and the steady path re-runs it for free (the walk is
         // incremental).
         self.advance_ldm_chain();
-        let strip_lo = start.saturating_sub(self.strip_span() as u64);
+        // A shared-row adopter parses in frame-absolute coordinates (the
+        // snapshot's entries are frame-absolute), so its view starts at
+        // the frame head; the build arms only with `buf_base == 0`.
+        let strip_lo = if row_gate.is_some() {
+            debug_assert_eq!(self.buf_base, 0);
+            0
+        } else {
+            start.saturating_sub(self.strip_span() as u64)
+        };
         debug_assert!(self.buf_base <= strip_lo);
         let first = (start - strip_lo) as usize;
         let len = (end - strip_lo) as usize;
@@ -4823,7 +5165,9 @@ impl MtEncoderCore {
         // bands are row-disjoint and the tail build is growing-grid-only,
         // the captures fixed-grid-only), and all are pure functions of
         // the job start.
-        let spf = if let Some(chain) = &self.ldm_chain {
+        let spf = if let Some(gate) = row_gate {
+            JobSpfStream::RowShared(gate)
+        } else if let Some(chain) = &self.ldm_chain {
             // The windowed capture band's schedule: below-boundary jobs
             // keep the stock whole-prefix fill (job zero's whole window
             // is a frame prefix); adopters take the covering publish the
@@ -5264,6 +5608,9 @@ impl MtEncoderCore {
         if !self.shared.poisoned.load(Ordering::Acquire) {
             return;
         }
+        if self.shared_row.is_some() {
+            self.retire_shared_row_build(None);
+        }
         let payload = {
             let mut inner = self.shared.inner.lock().unwrap();
             match inner.poison.take() {
@@ -5303,6 +5650,9 @@ impl MtEncoderCore {
 
 impl Drop for MtEncoderCore {
     fn drop(&mut self) {
+        if let Some(build) = &self.shared_row {
+            build.gate.abort();
+        }
         if !self.pool_threads.is_empty() {
             // The leases run their queues out (workers claim until the
             // queue drains) and leave at the shutdown flag; the per-slot
@@ -6132,6 +6482,74 @@ mod tests {
             let n = decoder.decode_all(&undelivered(&core), &mut out).unwrap();
             assert_eq!((n, &out[..n]), (data.len(), &data[..]), "total {total}");
         }
+    }
+
+    /// Open row-twin tail fixture: 64 printable symbols in a 256 KiB block
+    /// repeated over the frame, so the balanced head resolves RowHead, the
+    /// reach probe keeps the stock reach (the period sits past the shrink
+    /// reach) and the far screen caps the strip (every repeat inside the
+    /// 4 MiB reach).
+    fn row_tail_fixture(len: usize) -> Vec<u8> {
+        let mut block = vec![0u8; 256 * 1024];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for b in &mut block {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = b'a' + ((state >> 33) % 64) as u8;
+        }
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            let take = (len - out.len()).min(block.len());
+            out.extend_from_slice(&block[..take]);
+        }
+        out
+    }
+
+    /// The open row twin's finish tail arms the shared row-strip build and
+    /// every adopter roundtrips: fail here if the demand gate, the snapshot
+    /// ownership transfer or the pooled builder spill leaves a frame
+    /// unbuildable or run-dependent. Same-worker runs repeat in one process
+    /// so pooled table and spare residue is an input dimension.
+    #[test]
+    fn open_row_tail_shared_strip_is_pooled_deterministic() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mib = 1024 * 1024usize;
+        let data = row_tail_fixture(16 * mib);
+        let mut reference = Vec::new();
+        for workers in [4u32, 8] {
+            let mut frames = Vec::new();
+            for _ in 0..2 {
+                let mut core =
+                    MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(workers));
+                core.write(&data).unwrap();
+                core.finish_begin().unwrap();
+                assert!(
+                    core.shared_row.is_some(),
+                    "the open row tail arms the shared build at {workers} workers"
+                );
+                while !core.finished {
+                    core.finish_step(false).unwrap();
+                }
+                let frame = undelivered(&core);
+                let mut out = vec![0u8; data.len()];
+                let mut decoder = FrameDecoder::new();
+                let n = decoder.decode_all(&frame, &mut out).unwrap();
+                assert_eq!((n, &out[..n]), (data.len(), &data[..]));
+                frames.push(frame);
+            }
+            assert_eq!(
+                frames[0], frames[1],
+                "pooled runs must encode the same frame at {workers} workers"
+            );
+            if workers == 8 {
+                reference = frames.pop().unwrap();
+            }
+        }
+        // A warm pooled pass on the eight-worker grid matches the reference
+        // after the four-worker frame left its own table geometry behind.
+        let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Balanced).workers(8));
+        core.write(&data).unwrap();
+        core.finish().unwrap();
+        assert_eq!(undelivered(&core), reference);
     }
 
     /// The finish tail's shared prefix fill stands down (see

@@ -318,10 +318,16 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
         d
     };
     let mut stock = fresh();
-    stock.row_grid_fill_shared(&data, 0, 0, data.len() - super::HASH_READ);
+    stock.row_grid_fill_shared(
+        &data,
+        0,
+        0,
+        data.len() - super::HASH_READ,
+        super::SHARED_PREFILL_STRIDE,
+    );
 
     let mut build = fresh();
-    build.fill_row_strip_shared_build(&data, 0);
+    build.fill_row_strip_shared_build(&data, 0, super::SHARED_PREFILL_STRIDE);
 
     assert_eq!(
         stock.tables.buf(),
@@ -357,7 +363,7 @@ fn incremental_shared_row_fill_matches_from_scratch_prefixes() {
         d.reset(crate::Level::from_zstd(9));
         d.consider_balanced_store(&wide, crate::Level::from_zstd(9));
         assert!(matches!(d.params.strategy, super::Strategy::Row(_)));
-        d.fill_row_strip_shared_build(frame, 0);
+        d.fill_row_strip_shared_build(frame, 0, super::SHARED_PREFILL_STRIDE);
         d
     };
     let mut inc = MatchGeneratorDriver::new_direct();
@@ -367,9 +373,14 @@ fn incremental_shared_row_fill_matches_from_scratch_prefixes() {
     let mut prev = 0usize;
     for &cut in &cuts {
         if prev == 0 {
-            inc.fill_row_strip_shared_build(&data[..cut], 0);
+            inc.fill_row_strip_shared_build(&data[..cut], 0, super::SHARED_PREFILL_STRIDE);
         } else {
-            inc.fill_row_strip_shared_segment(&data[..cut], 0, prev as u64);
+            inc.fill_row_strip_shared_segment(
+                &data[..cut],
+                0,
+                prev as u64,
+                super::SHARED_PREFILL_STRIDE,
+            );
         }
         prev = cut;
         let stock = fresh(&data[..cut]);
@@ -519,6 +530,43 @@ fn ldm_arming_bars() {
         assert_eq!(ldm_min_window(LdmArming::FarDead), None);
     }
     assert_eq!(ldm_min_window(LdmArming::ProbeKeep), None);
+}
+
+/// The shared prefix walk's adopted arm keeps the gate replay but skips
+/// the job-start seed scan: the walk's LDM table already indexes the armed
+/// far class. The tiled fixture's boundary word repeats at an 8 KiB period,
+/// so the stock windowed prefill installs a seed offset while the adopted
+/// arm leaves it unset and both land the same gate probe.
+#[cfg(feature = "std")]
+#[test]
+fn adopted_prefix_skips_the_seed_scan() {
+    let motif: Vec<u8> = (0..8192).map(|i| (i * 37 + 11) as u8).collect();
+    let data: Vec<u8> = (0..4).flat_map(|_| motif.iter().copied()).collect();
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::JobPrefix);
+        d.set_ldm_mode(crate::LdmMode::Enable);
+        d.set_input_shape(crate::InputShape {
+            len: Some(data.len() as u64),
+            window_log: None,
+        });
+        d.reset(crate::Level::Fast);
+        assert!(d.ldm.is_some(), "the fixture must arm LDM");
+        d
+    };
+    let mut stock = fresh();
+    stock.windowed_ldm_prefill(&data, 0, data.len() as u64, None, 0);
+    let mut adopted = fresh();
+    adopted.windowed_ldm_adopted(&data);
+    assert_ne!(stock.seed_offset, 0, "the stock screen seeds the fixture");
+    assert_eq!(
+        adopted.seed_offset, 0,
+        "the adopted arm skips the seed scan"
+    );
+    assert_eq!(
+        adopted.probe, stock.probe,
+        "the gate replay still runs on the adopted arm"
+    );
 }
 
 /// The alphabet gate samples the job's whole fed window, not the committed

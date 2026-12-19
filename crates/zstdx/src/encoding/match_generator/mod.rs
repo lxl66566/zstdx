@@ -53,9 +53,9 @@ const HASH_LOG: u32 = 15;
 /// positions link to the previous same-hash grid position) while unwritten
 /// chain slots simply read as dead or stale entries, which the walk's
 /// domain check already discards.
-const PREFILL_STRIDE: usize = 3;
+pub(crate) const PREFILL_STRIDE: usize = 3;
 /// Shared row-strip builder's grid spacing (see `row_fill_grid`).
-const SHARED_PREFILL_STRIDE: usize = 4;
+pub(crate) const SHARED_PREFILL_STRIDE: usize = 4;
 /// Tail fraction of a [`Strategy::Fast`] strip that the grid fill covers, in
 /// units of `slots * PREFILL_STRIDE` bytes. The strategy's table holds one
 /// candidate per slot, newest-wins, and a full-window strip contributes
@@ -2948,7 +2948,13 @@ impl MatchGeneratorDriver {
         // libzstd fills dictionary content more densely than an mt strip
         // (see FillGrid::Dictionary) — small payloads parse against this
         // window, so candidate coverage dominates.
-        self.fill_window_grid(content, 0, FillGrid::Dictionary, StripFill::Job);
+        self.fill_window_grid(
+            content,
+            0,
+            FillGrid::Dictionary,
+            StripFill::Job,
+            SHARED_PREFILL_STRIDE,
+        );
         self.dict_prefix = true;
     }
 
@@ -3082,7 +3088,7 @@ impl MatchGeneratorDriver {
     #[cfg(feature = "std")]
     fn prefill_job_strip_fill(&mut self, data: &[u8], base: u64, fill: StripFill) {
         self.defer_job_strip_prefill(data, base);
-        self.fill_window_grid(data, base, FillGrid::Strip, fill);
+        self.fill_window_grid(data, base, FillGrid::Strip, fill, SHARED_PREFILL_STRIDE);
         if matches!(self.params.strategy, Strategy::Opt(_)) {
             let tree_back = Self::opt_tree_strip(&self.params, self.opt_strip_fill);
             let bound = base + (data.len() as u64).saturating_sub(tree_back);
@@ -3212,8 +3218,9 @@ impl MatchGeneratorDriver {
     /// state, gate replay and seed scan, so the builder's copies of all
     /// three are discarded work (see [`RowSharedStrip`]'s fields).
     #[cfg(feature = "std")]
-    pub(crate) fn fill_row_strip_shared_build(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Snapshot);
+    pub(crate) fn fill_row_strip_shared_build(&mut self, data: &[u8], base: u64, stride: usize) {
+        debug_assert!(matches!(stride, PREFILL_STRIDE | SHARED_PREFILL_STRIDE));
+        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Snapshot, stride);
     }
 
     /// Continue the shared strip's build grid from the prefix `[base, base +
@@ -3222,22 +3229,33 @@ impl MatchGeneratorDriver {
     /// would next take, so incremental boundary snapshots match the
     /// from-scratch fills at every cut.
     #[cfg(feature = "std")]
-    pub(crate) fn fill_row_strip_shared_segment(&mut self, data: &[u8], base: u64, from: u64) {
+    pub(crate) fn fill_row_strip_shared_segment(
+        &mut self,
+        data: &[u8],
+        base: u64,
+        from: u64,
+        stride: usize,
+    ) {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        debug_assert!(matches!(stride, PREFILL_STRIDE | SHARED_PREFILL_STRIDE));
         if data.len() < HASH_READ {
             return;
         }
         let last = data.len() - HASH_READ;
-        self.row_grid_fill_shared(data, base, from, last);
+        self.row_grid_fill_shared(data, base, from, last, stride);
     }
 
     /// [`Self::row_grid_fill`] at the shared builder's grid spacing.
     #[cfg(feature = "std")]
-    fn row_grid_fill_shared(&mut self, data: &[u8], base: u64, from: u64, last: usize) {
-        let idx = (from as usize)
-            .saturating_sub(HASH_READ)
-            .div_ceil(SHARED_PREFILL_STRIDE)
-            * SHARED_PREFILL_STRIDE;
+    fn row_grid_fill_shared(
+        &mut self,
+        data: &[u8],
+        base: u64,
+        from: u64,
+        last: usize,
+        stride: usize,
+    ) {
+        let idx = (from as usize).saturating_sub(HASH_READ).div_ceil(stride) * stride;
         let hash_log = self.params.hash_log;
         let width = ChainHashWidth::of(self.dict_row);
         let tables = RowHandle::at(
@@ -3249,36 +3267,9 @@ impl MatchGeneratorDriver {
             unreachable!();
         };
         match row_log {
-            4 => row_fill_grid::<4>(
-                tables,
-                data,
-                hash_log,
-                width,
-                idx,
-                last,
-                SHARED_PREFILL_STRIDE,
-                base,
-            ),
-            5 => row_fill_grid::<5>(
-                tables,
-                data,
-                hash_log,
-                width,
-                idx,
-                last,
-                SHARED_PREFILL_STRIDE,
-                base,
-            ),
-            _ => row_fill_grid::<6>(
-                tables,
-                data,
-                hash_log,
-                width,
-                idx,
-                last,
-                SHARED_PREFILL_STRIDE,
-                base,
-            ),
+            4 => row_fill_grid::<4>(tables, data, hash_log, width, idx, last, stride, base),
+            5 => row_fill_grid::<5>(tables, data, hash_log, width, idx, last, stride, base),
+            _ => row_fill_grid::<6>(tables, data, hash_log, width, idx, last, stride, base),
         }
     }
 
@@ -3809,7 +3800,13 @@ impl MatchGeneratorDriver {
     }
 
     pub fn prefill_window(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Job);
+        self.fill_window_grid(
+            data,
+            base,
+            FillGrid::Strip,
+            StripFill::Job,
+            SHARED_PREFILL_STRIDE,
+        );
     }
 
     /// The windowed capture band's job prefill, chain side only: exactly
@@ -3819,7 +3816,13 @@ impl MatchGeneratorDriver {
     /// it, filling the whole window span instead of the strip.
     #[cfg(feature = "std")]
     pub(crate) fn prefill_job_strip_chain(&mut self, data: &[u8], base: u64) {
-        self.fill_window_grid(data, base, FillGrid::Strip, StripFill::DeferredLdm);
+        self.fill_window_grid(
+            data,
+            base,
+            FillGrid::Strip,
+            StripFill::DeferredLdm,
+            SHARED_PREFILL_STRIDE,
+        );
     }
 
     /// The windowed capture band's LDM half (see
@@ -3876,20 +3879,13 @@ impl MatchGeneratorDriver {
         self.windowed_ldm_scans(ldm_win);
     }
 
-    /// The job-start screens of [`Self::windowed_ldm_prefill`], split out
-    /// for the stream core's shared prefix walk whose worker half adopts
-    /// the walk's LDM state in place (see [`Self::adopt_ldm_from`]).
+    /// The job-start gate replay of [`Self::windowed_ldm_scans`]: the
+    /// incompressibility probe must see the history the LDM serves, not
+    /// just the chain's reach tail, so a fresh worker does not gate
+    /// far-only blocks raw before LDM sees them.
     #[cfg(feature = "std")]
-    fn windowed_ldm_scans(&mut self, ldm_win: &[u8]) {
+    fn windowed_ldm_gate(&mut self, ldm_win: &[u8]) {
         debug_assert!(self.ldm.is_some());
-        // The job-start screens must see the history the LDM serves, not
-        // just the chain's reach tail: the incompressibility gate's probe
-        // replay and the periodic seed scan run over the window span
-        // (replacing the tail replay the chain prefill did — the same
-        // whole-strip seeding the mid-size capture's jobs get, and
-        // load-bearing for exactly its reason: a fresh worker's gate
-        // otherwise kills far-only blocks before LDM sees them, and a
-        // repeat period between the reach and the window loses its seed).
         self.ldm_quiet = 0;
         self.ldm_dead = false;
         self.ldm_canary = 0;
@@ -3900,9 +3896,16 @@ impl MatchGeneratorDriver {
         #[cfg(feature = "job_trace")]
         super::job_trace::add_uniform(trace_uniform);
         self.seed_gate_probe(ldm_win, uniform);
-        // The seed scan serves the parses that probe the job-start seed
-        // offset; the tree rows' parses never read it, so their window span
-        // skips the backward walk.
+    }
+
+    /// The job-start screens of [`Self::windowed_ldm_prefill`]: the gate
+    /// replay plus the periodic seed scan over the window span. The seed
+    /// scan serves the parses that probe the job-start seed offset; the
+    /// tree rows' parses never read it, so their window span skips the
+    /// backward walk.
+    #[cfg(feature = "std")]
+    fn windowed_ldm_scans(&mut self, ldm_win: &[u8]) {
+        self.windowed_ldm_gate(ldm_win);
         if ldm_win.len() >= HASH_READ
             && matches!(
                 self.params.strategy,
@@ -3928,12 +3931,16 @@ impl MatchGeneratorDriver {
     }
 
     /// The job-start screens for a job whose LDM state
-    /// [`Self::adopt_ldm_from`] already placed at its start: the
-    /// snapshot-free half of [`Self::windowed_ldm_prefill`].
+    /// [`Self::adopt_ldm_from`] already placed at its start: the gate
+    /// replay alone. The shared prefix walk's LDM table already indexes
+    /// the frame's far repeats, so the adopted arm skips the O(window)
+    /// seed scan; the gate replay stays because the incompressibility
+    /// gate still needs the window's history to keep far-only blocks
+    /// matchable.
     #[cfg(feature = "std")]
     pub(crate) fn windowed_ldm_adopted(&mut self, ldm_win: &[u8]) {
         if self.ldm.is_some() {
-            self.windowed_ldm_scans(ldm_win);
+            self.windowed_ldm_gate(ldm_win);
         }
     }
 
@@ -4053,7 +4060,14 @@ impl MatchGeneratorDriver {
     /// dispatch of [`Self::prefill_window`] and the dictionary load.
     /// `fill` names which of the state-writing phases this caller's
     /// consumer reads (see [`StripFill`]).
-    fn fill_window_grid(&mut self, data: &[u8], base: u64, grid: FillGrid, fill: StripFill) {
+    fn fill_window_grid(
+        &mut self,
+        data: &[u8],
+        base: u64,
+        grid: FillGrid,
+        fill: StripFill,
+        snapshot_stride: usize,
+    ) {
         // A job strip's table half waits for the first table-touching block
         // (see [`DeferredStrip`]); every other caller fills here.
         let deferred =
@@ -4409,7 +4423,7 @@ impl MatchGeneratorDriver {
                 // two thirds of it unreachable).
                 let stride = if grid == FillGrid::Strip {
                     if fill == StripFill::Snapshot {
-                        SHARED_PREFILL_STRIDE
+                        snapshot_stride
                     } else {
                         PREFILL_STRIDE
                     }
@@ -6536,7 +6550,7 @@ mod row_strip_spare_tests {
 
     fn stock_tables(frame: &[u8], cut: usize, head: &[u8]) -> (Vec<u32>, Vec<u8>) {
         let mut stock = row_driver(head);
-        stock.row_grid_fill_shared(&frame[..cut], 0, 0, cut - HASH_READ);
+        stock.row_grid_fill_shared(&frame[..cut], 0, 0, cut - HASH_READ, SHARED_PREFILL_STRIDE);
         (stock.tables.buf().to_vec(), stock.row_heads)
     }
 
@@ -6548,7 +6562,7 @@ mod row_strip_spare_tests {
         let cut2 = 768 * 1024usize;
 
         let mut builder = row_driver(&head);
-        builder.fill_row_strip_shared_build(&data[..cut1], 0);
+        builder.fill_row_strip_shared_build(&data[..cut1], 0, SHARED_PREFILL_STRIDE);
         let snap1 = builder.row_strip_snapshot(cut1 as u64, None);
         assert_eq!(snap1.upto, cut1 as u64);
 
@@ -6570,7 +6584,7 @@ mod row_strip_spare_tests {
         // buffer.
         let spare_ptr = spare.tables.buf().as_ptr();
         let mut builder2 = row_driver(&head);
-        builder2.fill_row_strip_shared_build(&data[..cut2], 0);
+        builder2.fill_row_strip_shared_build(&data[..cut2], 0, SHARED_PREFILL_STRIDE);
         let snap2 = builder2.row_strip_snapshot(cut2 as u64, Some(spare));
         let (stock_tables2, stock_heads2) = stock_tables(&data, cut2, &head);
         assert_eq!(
@@ -6592,7 +6606,7 @@ mod row_strip_spare_tests {
         let head = data[..8192].to_vec();
         let cut = 512 * 1024usize;
         let mut builder = row_driver(&head);
-        builder.fill_row_strip_shared_build(&data[..cut], 0);
+        builder.fill_row_strip_shared_build(&data[..cut], 0, SHARED_PREFILL_STRIDE);
         let live_ptr = builder.tables.buf().as_ptr();
 
         let mut donor = row_driver(&head);
@@ -6633,7 +6647,7 @@ mod row_strip_spare_tests {
         let head = data[..8192].to_vec();
         let cut = 512 * 1024usize;
         let mut d = row_driver(&head);
-        d.fill_row_strip_shared_build(&data, 0);
+        d.fill_row_strip_shared_build(&data, 0, SHARED_PREFILL_STRIDE);
         assert!(
             d.row_heads.iter().any(|&h| h != 0),
             "the fixture must leave cycling heads behind"

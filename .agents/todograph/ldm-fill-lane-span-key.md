@@ -6,7 +6,7 @@ priority: 3
 type: task
 tags: [perf, encode, mt, stream, ldm]
 created_at: 2026-12-10T09:46:36.749069295Z
-updated_at: 2026-12-13T17:56:11.530263583Z
+updated_at: 2026-12-17T14:04:00.711481513Z
 ---
 The lane count now divides the machine's cores over the fills running concurrently (R135), which resolves the light rows' six-job burst to three lanes each. What it still cannot see is how long each fill will run: the burst's three eligible fills are 8, 20 and 28 MiB, and a 32-core box under a six-job burst has room for three lanes on more fills than the formula grants at higher concurrency.
 
@@ -35,3 +35,6 @@ The R142 reopen is answered on the field cell through the same-binary dev latch 
 ## The insert run is decomposed and its shortenings are priced (R143)
 
 The reopen above is answered for the joiner's serial insert run: it is two random streams over the same staged hit sequence, a read-modify-write of the byte round-robin cursor in a 64 KiB array plus one 8-byte store into the 8 MiB bucket table, and it covers the post-join tail only (a one-lane fill interleaves its inserts with its own scan and traces zero). Drop-one-stream arms read 310 ms for the cursor stream alone and 831 for the table stream alone against a stock 918 over the field cell's 48 jobs, so the two nearly add. Each table store costs 16.6 ns in-frame against the box's recorded 1.1 to 1.2 ns random-store rate at 16 threads, so the term is contention with the sixteen fills' scan lanes rather than the per-hit work. Five shortenings read flat to worse: round-robin dead stores trimmed 169 percent (each filtering pass costs the cursor stream's own 6.2 ns per hit), a cursor pass then a bare store pass 145, a bucket-range lane split 91 at three threads (byte-legal, because the cursors are per bucket, and it can only cover the post-join chunks), a cursor-line prefetch 98 and 101, and a non-temporal table store 102. Recorded in docs/src/dev/negative/mt-stream.md `### The l9 field fill's serial insert run (R143)`. Reopen on a machine with one hardware thread per core, or on a form that removes one of the two streams outright.
+## R155 lane A reading (2026-12-17)
+
+The fastest open capture's worker-ticketed prefix walk fill is not the seed/gate screen term: the walk fill lanes stay as landed, while `windowed_ldm_adopted` now skips the O(window) per-job seed scan (dll100 fastest stream-mt8 +5.35% w8, 1326 to 1401 MiB/s, -4.0% instructions, bytes +393 B). Moving all walk gap scans off the lock under a shared staged-scan form is refused (oversubscribes memory and cores beside the pump; docs/src/dev/negative/mt-stream.md). The span/lane key stays open as recorded.

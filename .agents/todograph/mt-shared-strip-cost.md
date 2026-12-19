@@ -6,7 +6,7 @@ priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-17T09:18:22.532186871Z
+updated_at: 2026-12-17T13:59:53.62957923Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -97,3 +97,7 @@ Strace over four jsonreal encodes reads the 8 MiB hugepage mappings 40 to 10 and
 Locked six-pair position-balanced A/B (`matrix --mode enc-mt --mt-grid --mt-workers 8 --workers 999 --parallel 1 --budget-ms 1000`): text.balanced.mt8 827.7 to 879.5 MiB/s (pair median +6.03 percent), jsonreal 667.5 to 761.0 (+14.24), textreal 231.8 to 239.7 (+3.68); controls text.fast.mt8 -0.13 paired and json.balanced.mt8 -0.42 paired. The 98-frame bulk w8 dump moves exactly jsonreal l9 2,835,507 to 2,842,022 B (+0.230 percent) and textreal l9 10,411,288 to 10,433,940 B (+0.218 percent); the 98-frame ST dump, the 28-frame stream l9 w4 and w8 dumps and the 120-cell core ratio sweep diff empty. Suites green at 660 debug, 655 release, 347 no-default-features and 660 paranoid.
 
 Residue: the serial 7.34M grid inserts (about 12 to 13 ms) and the six 8 MiB snapshot copies plus the last-boundary move (about 4 ms under concurrent parses). The parallel fill and row-order transpose stay refused; the stride-4 grid is a settled +0.230 and +0.218 percent size cost on the two armed real-axis frames for the wall gain.
+
+## R155 lane B: the open stream row tail arms a shared build (2026-12-17)
+
+The bulk reach-band shared strip is joined on the streaming side by the open far-dead row-twin finish tail (`StreamRowBuild` in `stream/encoder_mt.rs`): the caller posts tail jobs, the finish drain advances a demand-gated builder after the first adopter table touch and publishes per-job-start `RowSharedStrip` snapshots through the same `row_strip_snapshot`/`row_strip_snapshot_move`/spare machinery, at stream `PREFILL_STRIDE` 3 rather than bulk stride 4. It removes the 88 MiB per-job reach fills on the 32 MiB cells for a 20.8 ms serial `row build`: text l9 read w8 +12.9 percent, write w8 +10.9 percent, w16 +34.2 percent; textreal w8 +4.3 percent read and +3.0 percent write; jsonreal w8 -1.9 percent median (priced delay). Adopters parse in frame-absolute views; the level-9 w4/w8 stream dumps move three frames by at most +249 B and the bulk 98-frame dump and 120-cell sweep are unchanged. The serial fill remains the residue on both sides; see `docs/src/dev/perf/mt-stream.md` `## The open row twin tail shared strip (R155 lane B)`.

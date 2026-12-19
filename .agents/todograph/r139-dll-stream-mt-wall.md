@@ -6,7 +6,7 @@ priority: 2
 type: task
 tags: [perf, encode, mt, stream, wall]
 created_at: 2026-12-11T16:44:04.651228847Z
-updated_at: 2026-12-17T13:44:47.665378964Z
+updated_at: 2026-12-17T14:04:00.702380559Z
 ---
 State: target. The DLL payloads lose their lead on the streaming MT schedule while the same rows stay ahead single-threaded:
 
@@ -37,3 +37,7 @@ The remaining `dll100 fastest` stream scaling is not the LDM body. R151-AT price
 R151 closed the LDM body and raw-delivery halves; remaining dll stream scaling is the critical ticket schedule recorded in the body.
 
 R155 lane D (2026-12-17): the open best-row scheduler residue is closed. Open btlazy streams on a twin-dense Dense head now re-grid from Growing to the same pinned `Fixed(btlazy_job_size(strip))` grid bulk and pledged cut, and the open deep band resolves to that pinned grid too: the R141 `JobGrid::Deep` 17/16 body ramp is removed because the pinned payload (`dll100.raw` fingerprint `5ef484e5138aa800`) reads the uniform pin faster and denser (R150 measured 1468 ms pinned against 1524 ms ramped at w8, and R155 confirms it on the streaming cells). Locked position-balanced `prof enc-stream-read` A/B, base/final ratio: `text.best` w8 +18.5% median (1.11..1.22, n=8), w4 +12.3%, w16 +50.7%, l14 +11.1% and l15 +12.0%; `dll100.best` w8 +4.0% median / +3.5% mean (n=6), `dll32.best` w8 +69.1% median (n=6; w4 +62%, w16 +56.7% auxiliary), `dll400.best` w8 +7.3% (n=2). Bytes: `text` w8 620,928 to 620,812 (-116 B), `dll100` w8 19,585,695 to 19,565,943 (-19,752 B, -0.101%), `dll32` 4,229,585 to 4,230,551 (+966 B, +0.023%), `dll400` 73,140,835 to 73,056,824 (-0.115%); the open frames now equal the pledged/bulk frames apart from the header. Gates: 98-frame bulk dump diff-empty; `dump --stream --levels 13,14,15 --workers 4,8` 84 frames each move only `text.raw.stream-mt{4,8}.l{13,14,15}.zst`; w16 moved set and dll frames checked by emitframe; `mtcheck` corpus/big ALL OK; debug 669, release 664, no-default 352, paranoid 669 green (one recorded LDM sampler flake passed alone and rerun green); clippy and fmt clean. Record: docs/src/dev/perf/mt-stream.md `## The open btlazy stream's pinned grids (R155 lane D)`. Remaining on this item: the dll best body compare volume (`r146-dll100-best-body-wall`) and the fastest-row critical ticket.
+
+## R155 lane A state (2026-12-17)
+
+Fastest-row dll stream cell gained without a schedule change: `windowed_ldm_adopted` skips the per-job O(window) seed scan on the armed open capture (the shared LDM prefix walk already indexes the far class). Locked A/B: dll100 fastest stream-mt8 +5.35% (1326 to 1401 MiB/s, range 1.048..1.058; matrix x medians 1.478 to 1.418), w4 +4.02%, dll400 w8 +7.55%, dll32 w8 +2.13%, dll100 l3 w8 +4.07%; bytes +0.0016% dll100, +0.00065% dll400, +0.0072% dll32; corpus bulk/stream dump ladders diff empty. The remaining fastest-row capture residue is the gate replay (~1.15 ms/job; skipping it breaks far-only fixtures) plus the R141/R151 lattice reopen. Record in docs/src/dev/perf/mt-stream.md.

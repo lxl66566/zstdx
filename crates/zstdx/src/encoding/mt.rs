@@ -41,10 +41,10 @@ use super::{
     match_generator::{
         BALANCED_ROW_REACH, BALANCED_STORE_HEAD_SPAN, BT_DOMAIN_DENSE_SPAN, BalancedStore,
         BtDomain, LDM_FULL_WINDOW, LdmArming, LdmPrefixSnapshot, MatchGeneratorDriver,
-        OptStripFill, RowStripTables, SPF_MIN_PREFIX, SPF_SEG, SharedRowStripGate,
-        SharedStripEntry, SharedStripPublish, StripSnapshot, await_shared_strip_demand,
-        balanced_store, bt_domain_class_frame, ldm_head_parses, publish_row_strip_snapshot,
-        publish_row_strip_snapshot_move,
+        OptStripFill, RowStripTables, SHARED_PREFILL_STRIDE, SPF_MIN_PREFIX, SPF_SEG,
+        SharedRowStripGate, SharedStripEntry, SharedStripPublish, StripSnapshot,
+        await_shared_strip_demand, balanced_store, bt_domain_class_frame, ldm_head_parses,
+        publish_row_strip_snapshot, publish_row_strip_snapshot_move,
     },
     reach_probe,
 };
@@ -63,6 +63,18 @@ const MIN_MT_INPUT: usize = 2 * 1024 * 1024;
 std::thread_local! {
     static SHARED_ROW_SPARE: core::cell::RefCell<Option<RowStripTables>> =
         const { core::cell::RefCell::new(None) };
+}
+
+/// Take the calling thread's resident snapshot spare, when a previous armed
+/// frame left one.
+pub(crate) fn take_shared_row_spare() -> Option<RowStripTables> {
+    SHARED_ROW_SPARE.with(|s| s.borrow_mut().take())
+}
+
+/// Keep the calling thread's resident snapshot spare for the next armed
+/// frame's first boundary.
+pub(crate) fn put_shared_row_spare(spare: RowStripTables) {
+    SHARED_ROW_SPARE.with(|s| *s.borrow_mut() = Some(spare));
 }
 
 /// Release the calling thread's resident snapshot spare (test pool gate).
@@ -1002,14 +1014,17 @@ pub fn compress_slice_mt(
                     for k in 1..n_jobs {
                         let upto = (k * job_size) as u64;
                         if k == 1 {
-                            bstate
-                                .matcher
-                                .fill_row_strip_shared_build(&src[..upto as usize], 0);
+                            bstate.matcher.fill_row_strip_shared_build(
+                                &src[..upto as usize],
+                                0,
+                                SHARED_PREFILL_STRIDE,
+                            );
                         } else {
                             bstate.matcher.fill_row_strip_shared_segment(
                                 &src[..upto as usize],
                                 0,
                                 filled,
+                                SHARED_PREFILL_STRIDE,
                             );
                         }
                         filled = upto;
