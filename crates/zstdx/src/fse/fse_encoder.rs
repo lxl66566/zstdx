@@ -264,6 +264,11 @@ pub struct FSETable {
     /// smallest state value possible" — its decode entry always consumes
     /// >= 1 bit).
     tab: Vec<u64>,
+    /// Precomputed [`Self::symbol_bit_cost`] per symbol for tables built from
+    /// fixed probabilities (dictionary tables and the predefined defaults),
+    /// which serve as repeat candidates on every block; fresh per-block
+    /// tables leave this `None` and compute the cost on demand.
+    bit_cost: Option<Box<[f64; 256]>>,
 }
 
 /// The fixed per-symbol regions of [`FSETable::tab`], in build order.
@@ -387,9 +392,27 @@ impl FSETable {
         if p == 0 {
             return None;
         }
+        if let Some(costs) = &self.bit_cost {
+            return Some(costs[symbol as usize]);
+        }
         Some(approx_log2(
             self.table_size as f64 / p.unsigned_abs() as f64,
         ))
+    }
+
+    /// Fill [`Self::bit_cost`] with the exact per-symbol repeat costs (same
+    /// expression as [`Self::symbol_bit_cost`]).
+    fn precompute_bit_cost(mut self) -> Self {
+        let mut costs = Box::new([0.0f64; 256]);
+        let probs = &self.head().probs;
+        for s in 0..self.nsym as usize {
+            let p = probs[s];
+            if p != 0 {
+                costs[s] = approx_log2(self.table_size as f64 / p.unsigned_abs() as f64);
+            }
+        }
+        self.bit_cost = Some(costs);
+        self
     }
 
     /// libzstd's `FSE_getMaxNbBits`: the widest bit draw decoding `symbol`
@@ -967,7 +990,7 @@ pub(crate) fn build_table_from_probabilities(probs: &[i32], acc_log: u8) -> FSET
     let mut owner = alloc::vec![0u8; table_size];
     let mut spread = alloc::vec![0u8; table_size + 8];
     let mut tab = alloc::vec![0u64; tab_len(table_size)];
-    build_table_body(probs, acc_log, &mut owner, &mut spread, &mut tab)
+    build_table_body(probs, acc_log, &mut owner, &mut spread, &mut tab).precompute_bit_cost()
 }
 
 /// u64 length of a tab buffer covering the [`FseHead`] regions plus the
@@ -1217,6 +1240,7 @@ fn build_table_body(
         table_size,
         nsym: probs.len() as u16,
         tab: core::mem::take(tab),
+        bit_cost: None,
     }
 }
 

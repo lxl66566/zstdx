@@ -151,19 +151,22 @@ pub(crate) const LONG_COMPARE_ML: u32 = 64;
 const LONG_MATCH_FILL_SKIP: usize = 1024;
 
 /// Compile-time profile ids for the stock Best rows (levels 13-15) across
-/// the three tree-domain classes: each row's hash log and search log with the
-/// class's ring log (`Far` 23, `Dense` 22, `Near` 12).
+/// the four tree-domain classes: each row's hash log and search log with the
+/// class's ring log (`Far` 23, `Dense` 22, `DenseCompare` 21, `Near` 12).
 mod bt_profile {
     pub(super) const RUNTIME: u32 = 0;
     pub(super) const R13_FAR: u32 = 1;
     pub(super) const R13_DENSE: u32 = 2;
-    pub(super) const R13_NEAR: u32 = 3;
-    pub(super) const R14_FAR: u32 = 4;
-    pub(super) const R14_DENSE: u32 = 5;
-    pub(super) const R14_NEAR: u32 = 6;
-    pub(super) const R15_FAR: u32 = 7;
-    pub(super) const R15_DENSE: u32 = 8;
-    pub(super) const R15_NEAR: u32 = 9;
+    pub(super) const R13_DENSE_COMPARE: u32 = 3;
+    pub(super) const R13_NEAR: u32 = 4;
+    pub(super) const R14_FAR: u32 = 5;
+    pub(super) const R14_DENSE: u32 = 6;
+    pub(super) const R14_DENSE_COMPARE: u32 = 7;
+    pub(super) const R14_NEAR: u32 = 8;
+    pub(super) const R15_FAR: u32 = 9;
+    pub(super) const R15_DENSE: u32 = 10;
+    pub(super) const R15_DENSE_COMPARE: u32 = 11;
+    pub(super) const R15_NEAR: u32 = 12;
 }
 
 /// One full block parsed with the btlazy2 strategy. Selection is libzstd's
@@ -228,12 +231,15 @@ pub(crate) fn run_block_lazy(
         match (table_log, knobs.bt_log, knobs.search_log) {
             (22, 23, 4) => bt_profile::R13_FAR,
             (22, 22, 4) => bt_profile::R13_DENSE,
+            (22, 21, 4) => bt_profile::R13_DENSE_COMPARE,
             (22, 12, 4) => bt_profile::R13_NEAR,
             (23, 23, 5) => bt_profile::R14_FAR,
             (23, 22, 5) => bt_profile::R14_DENSE,
+            (23, 21, 5) => bt_profile::R14_DENSE_COMPARE,
             (23, 12, 5) => bt_profile::R14_NEAR,
             (23, 23, 6) => bt_profile::R15_FAR,
             (23, 22, 6) => bt_profile::R15_DENSE,
+            (23, 21, 6) => bt_profile::R15_DENSE_COMPARE,
             (23, 12, 6) => bt_profile::R15_NEAR,
             _ => bt_profile::RUNTIME,
         }
@@ -274,12 +280,15 @@ pub(crate) fn run_block_lazy(
     match profile {
         bt_profile::R13_FAR => go_profile!(22, 23, 4),
         bt_profile::R13_DENSE => go_profile!(22, 22, 4),
+        bt_profile::R13_DENSE_COMPARE => go_profile!(22, 21, 4),
         bt_profile::R13_NEAR => go_profile!(22, 12, 4),
         bt_profile::R14_FAR => go_profile!(23, 23, 5),
         bt_profile::R14_DENSE => go_profile!(23, 22, 5),
+        bt_profile::R14_DENSE_COMPARE => go_profile!(23, 21, 5),
         bt_profile::R14_NEAR => go_profile!(23, 12, 5),
         bt_profile::R15_FAR => go_profile!(23, 23, 6),
         bt_profile::R15_DENSE => go_profile!(23, 22, 6),
+        bt_profile::R15_DENSE_COMPARE => go_profile!(23, 21, 6),
         bt_profile::R15_NEAR => go_profile!(23, 12, 6),
         _ => {},
     }

@@ -138,8 +138,24 @@ pub(crate) fn write_table_desc(
     scratch: &mut HuffScratch,
 ) {
     table.write_weights_into(&mut scratch.wire_weights);
-    let weights = &scratch.wire_weights[..scratch.wire_weights.len() - 1]; // dont encode last weight
-    let desc = &mut scratch.desc;
+    let n = scratch.wire_weights.len() - 1; // dont encode last weight
+    write_weights_desc_from(
+        &scratch.wire_weights[..n],
+        fse,
+        &mut scratch.desc,
+        &mut scratch.desc_fse,
+    );
+}
+
+/// [`write_table_desc`] over weights already in the caller's buffers
+/// (`weights` excludes the last symbol's weight, which the decoder derives
+/// from the Kraft sum).
+fn write_weights_desc_from(
+    weights: &[u8],
+    fse: &mut fse_encoder::FseBuildScratch,
+    desc: &mut Vec<u8>,
+    desc_fse: &mut Vec<u8>,
+) {
     desc.clear();
     let n = weights.len();
     if n >= 4 {
@@ -168,8 +184,8 @@ pub(crate) fn write_table_desc(
             let table_log = fse_encoder::optimal_table_log(6, n, max_w);
             let fse_table =
                 fse_encoder::build_table_from_probabilities_into(&norm[..=max_w], table_log, fse);
-            if write_fse_weights(fse_table, weights, &mut scratch.desc_fse, fse) {
-                let fse_len = scratch.desc_fse.len();
+            if write_fse_weights(fse_table, weights, desc_fse, fse) {
+                let fse_len = desc_fse.len();
                 // libzstd's FSE-vs-raw gate in HUF_writeCTable_wksp. The raw
                 // form's header cannot count past 128 weights, so wider
                 // alphabets keep the FSE form unconditionally. fse_len < 128
@@ -179,7 +195,7 @@ pub(crate) fn write_table_desc(
                 // means an invariant broke.
                 if fse_len > 1 && fse_len < 128 && (fse_len < n / 2 || n > 128) {
                     desc.push(fse_len as u8);
-                    desc.extend_from_slice(&scratch.desc_fse);
+                    desc.extend_from_slice(desc_fse);
                     return;
                 }
             }
@@ -205,11 +221,11 @@ pub(crate) fn write_table_desc(
                 5,
                 fse,
             );
-            if write_fse_weights(fse_table, weights, &mut scratch.desc_fse, fse) {
-                let fse_len = scratch.desc_fse.len();
+            if write_fse_weights(fse_table, weights, desc_fse, fse) {
+                let fse_len = desc_fse.len();
                 if fse_len < 128 {
                     desc.push(fse_len as u8);
-                    desc.extend_from_slice(&scratch.desc_fse);
+                    desc.extend_from_slice(desc_fse);
                     return;
                 }
             }
@@ -228,6 +244,75 @@ pub(crate) fn write_table_desc(
     if !remainder.is_empty() {
         desc.push(remainder[0] << 4);
     }
+}
+
+/// Build the Huffman table from counts without its canonical encoding form:
+/// fills the scratch code lengths and wire weights and returns the alphabet
+/// length (`counts.len()`). Pair with [`estimate_compressed_size_from_lengths`]
+/// and [`can_encode_lengths`] to price a fresh candidate, and with
+/// [`write_weights_desc_scratch`] + [`finish_table_from_scratch`] only when
+/// it is actually adopted.
+pub(crate) fn build_lengths_weights_into(counts: &[usize], scratch: &mut HuffScratch) -> usize {
+    assert!(counts.len() <= 256);
+    build_lengths_into(counts, optimal_literal_log(counts), scratch);
+    let n = counts.len();
+    let max_len = scratch.lengths[..n].iter().copied().max().unwrap_or(1) as usize;
+    for i in 0..n {
+        let len = scratch.lengths[i] as usize;
+        scratch.weights[i] = if len == 0 {
+            0
+        } else {
+            (max_len - len + 1) as u8
+        };
+    }
+    n
+}
+
+/// Serialize the weight description of the plan left in `scratch` by
+/// [`build_lengths_weights_into`] (the last symbol's weight is not written).
+pub(crate) fn write_weights_desc_scratch(
+    n: usize,
+    fse: &mut fse_encoder::FseBuildScratch,
+    scratch: &mut HuffScratch,
+) {
+    let weights = &scratch.weights[..n - 1];
+    write_weights_desc_from(weights, fse, &mut scratch.desc, &mut scratch.desc_fse);
+}
+
+/// Compressed size estimate in bytes for a candidate whose code lengths sit
+/// in `scratch.lengths`.
+pub(crate) fn estimate_compressed_size_from_lengths(
+    counts: &[usize],
+    scratch: &HuffScratch,
+) -> usize {
+    counts
+        .iter()
+        .enumerate()
+        .map(|(s, &c)| c * scratch.lengths[s] as usize)
+        .sum::<usize>()
+        .div_ceil(8)
+}
+
+/// Whether `table` can encode every symbol the candidate (`n` symbols,
+/// lengths in `scratch.lengths`) uses.
+pub(crate) fn can_encode_lengths(table: &HuffmanTable, scratch: &HuffScratch, n: usize) -> bool {
+    if n > table.nsym as usize {
+        return false;
+    }
+    for s in 0..n {
+        let new_nb = scratch.lengths[s];
+        if new_nb != 0 && (table.packed[s] & 0xf) as u8 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Finish the candidate plan in `scratch` as an encoding table (its aligned
+/// form box comes from the scratch pool).
+pub(crate) fn finish_table_from_scratch(n: usize, scratch: &mut HuffScratch) -> HuffmanTable {
+    let aligned = scratch.take_aligned();
+    build_from_weights_slice(&scratch.weights[..n], aligned)
 }
 
 /// FSE-encode `weights` with `table` into `out` (cleared first). Returns
@@ -317,20 +402,8 @@ impl HuffmanTable {
     /// The pooled [`Self::build_from_counts`]: the tree-walk scratch and
     /// the aligned-form box are recycled through `scratch`.
     pub(crate) fn build_from_counts_into(counts: &[usize], scratch: &mut HuffScratch) -> Self {
-        assert!(counts.len() <= 256);
-        build_lengths_into(counts, optimal_literal_log(counts), scratch);
-        let n = counts.len();
-        let max_len = scratch.lengths[..n].iter().copied().max().unwrap_or(1) as usize;
-        let weights = &mut scratch.weights;
-        for (w, &len) in weights[..n].iter_mut().zip(scratch.lengths[..n].iter()) {
-            *w = if len == 0 {
-                0
-            } else {
-                (max_len - len as usize + 1) as u8
-            };
-        }
-        let aligned = scratch.take_aligned();
-        build_from_weights_slice(&scratch.weights[..n], aligned)
+        let n = build_lengths_weights_into(counts, scratch);
+        finish_table_from_scratch(n, scratch)
     }
 
     /// Return the aligned-form buffer to a build pool (see

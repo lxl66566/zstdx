@@ -71,13 +71,34 @@ pub struct FrameCompressor<R: Read, W: Write, M: Matcher> {
     hasher: FrameHasher,
 }
 
+/// A remembered entropy table: owned by the frame, or shared read-only from
+/// the seed image's dictionary tables (see `dictionary::SeedCache`). The
+/// shared form keeps a restore to a refcount bump instead of a table copy;
+/// a replaced shared table is dropped back to the image rather than recycled
+/// into the frame scratch.
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) enum PrevEntropy<T> {
+    Owned(T),
+    Shared(Arc<T>),
+}
+
+impl<T> PrevEntropy<T> {
+    #[inline]
+    pub(crate) fn get(&self) -> &T {
+        match self {
+            Self::Owned(t) => t,
+            Self::Shared(t) => t,
+        }
+    }
+}
+
 pub(crate) struct FseTables {
     pub(crate) ll_default: FSETable,
-    pub(crate) ll_previous: Option<FSETable>,
+    pub(crate) ll_previous: Option<PrevEntropy<FSETable>>,
     pub(crate) ml_default: FSETable,
-    pub(crate) ml_previous: Option<FSETable>,
+    pub(crate) ml_previous: Option<PrevEntropy<FSETable>>,
     pub(crate) of_default: FSETable,
-    pub(crate) of_previous: Option<FSETable>,
+    pub(crate) of_previous: Option<PrevEntropy<FSETable>>,
 }
 
 impl FseTables {
@@ -95,7 +116,7 @@ impl FseTables {
 
 pub(crate) struct CompressState<M: Matcher> {
     pub(crate) matcher: M,
-    pub(crate) last_huff_table: Option<crate::huff0::huff0_encoder::HuffmanTable>,
+    pub(crate) last_huff_table: Option<PrevEntropy<crate::huff0::huff0_encoder::HuffmanTable>>,
     pub(crate) fse_tables: FseTables,
     /// Which reusable tables still carry dictionary statistics (see
     /// `DictEntropy`).
@@ -268,20 +289,20 @@ pub(crate) fn reset_slice_state_mode_bal(
 pub(crate) fn reset_entropy_state<M: Matcher>(state: &mut CompressState<M>) {
     state.split = pre_split::FrameSavings::new();
     state.scratch.literals_gate_hold = false;
-    if let Some(table) = state.last_huff_table.take() {
+    if let Some(PrevEntropy::Owned(table)) = state.last_huff_table.take() {
         table.recycle_aligned(&mut state.scratch.huff);
     }
     // Retired tables return their transition buffers to the block scratch.
     // (Three statements, not an array: FSETable is ~1.5 KB inline, so
     // materializing an array would memcpy even the empty slots.)
     let fse = &mut state.scratch.fse;
-    if let Some(table) = state.fse_tables.ll_previous.take() {
+    if let Some(PrevEntropy::Owned(table)) = state.fse_tables.ll_previous.take() {
         table.recycle(fse);
     }
-    if let Some(table) = state.fse_tables.ml_previous.take() {
+    if let Some(PrevEntropy::Owned(table)) = state.fse_tables.ml_previous.take() {
         table.recycle(fse);
     }
-    if let Some(table) = state.fse_tables.of_previous.take() {
+    if let Some(PrevEntropy::Owned(table)) = state.fse_tables.of_previous.take() {
         table.recycle(fse);
     }
 }

@@ -1,12 +1,12 @@
 ---
 id: r139-dll-stream-mt-wall
-description: "R139: dll100 stream-MT reads x1.49-1.85 at fastest and 1.30-1.63 at best against 0.92 bulk-st"
+description: "R156: the 2 MiB compare-volume domain closes the dll best stream-MT wall; the remaining dll stream residue is fastest"
 status: open
 priority: 2
 type: task
 tags: [perf, encode, mt, stream, wall]
 created_at: 2026-12-11T16:44:04.651228847Z
-updated_at: 2026-12-18T06:02:48.000000000Z
+updated_at: 2026-12-18T08:03:07.957305712Z
 ---
 State: target. The DLL payloads lose their lead on the streaming MT schedule while the same rows stay ahead single-threaded:
 
@@ -49,3 +49,5 @@ R155 lane L post-merge census (2026-12-18): base `e1cb1c68`, merged `f58e66fd`, 
 R155 lane M (2026-12-18): the open Best-row deep band arms the serial LDM feed on the dense-long binary head class (`bt_domain_class` Dense non-sparse, dll class). Job zero keeps the cold windowed start; later jobs take the published frame-continuous spans; pledged/bulk keep the per-job windowed fill. Locked position-balanced A/B base/final with a same-binary latch: dll100 l13 w8 +5.3% median (latch +4.7%, 6/6 pairs positive), w4 +3.5%, w16 +3.1%, l14 +3.8%, l15 +3.3%; dll32 l13 w8 +4.3% (latch +1.0%), w4 +1.4%, w16 +1.8%; dll400 l13 +3.8% at -64,780 B (-0.089%), l14 +2.9%/-68,387 B, l15 +1.1%/-65,674 B. Bytes: dll100 +18,833/+18,098/+19,254 B (+0.09-0.10% at l13-15), dll32 +178/+108/+224 B, worker-independent at w4/w8/w16; controls byte-identical. Gates: debug 679, release 674, no-default 352, paranoid 679, fmt clean, bulk dump 98 diff empty, stream dump levels 13-15 w4/w8/16 diff empty, emitframe/CLI roundtrip of all nine dll cells, mtcheck corpus/big ALL OK. Record: docs/src/dev/perf/mt-stream.md. Matrix same-session w8 dll100.best.stream-mt8 moved x1.096 to 1.063; w16 x1.025 to 0.973 across sessions; body residue stays this item/r146.
 
 R156 lane C (2026-12-18): the fastest-row open capture's shared gate probe and 4 MiB walk split landed on base `b39e9c2a`. The ticketed prefix walk accumulates the gate-probe table across block-aligned prefix-window gaps (`SharedGatePrefix`/`SharedGateGap`, installed by `windowed_ldm_adopted_shared`; the strip gate is skipped by `prefill_job_strip_chain_shared_gate`), with a single scan permit keeping the scans off the pump's posting cadence; sliding windows past the 64 MiB window keep the stock early-stopped replay (filtering the accumulated table measured 1.1 percent slower). `LdmState::fill_walk` honors the walk's lanes down to `WALK_PARALLEL_MIN = 4 MiB` without changing the stock `fill` dispatch. Locked position-balanced `prof enc-stream-read` A/B (10 pairs): `dll32` fastest stream-mt8 +12.3% median/+12.4% mean (1.096..1.155, 1220 to 1369 MiB/s), `dll100` fastest stream-mt8 +3.37%/+7.31% (one 1.51 co-tenant outlier; earlier 12-pair run 1.0316/1.0347, 1376 to 1421); controls inside the 2 percent bar (`json` 0.9803, `text` 0.9870, `skewed` 1.0060, `json` ST 0.9979, `text` ST 1.0021). Every frame is byte-identical (`emitframe --stream` dll32/dll100/dll400 l1/l3 w4/w8; full 98-frame bulk and 392-frame stream dumps diff empty). Gates: `mtcheck` corpus/big ALL OK, debug 692, release 687, no-default-features 354, paranoid 692, fmt clean. Record: docs/src/dev/perf/mt-stream.md `## The fast open capture's shared gate probe and 4 MiB walk split (R156 lane C)`.
+
+R156 lane E (2026-12-18): the best-row dll stream-MT half closes. The compare-volume `DenseCompare` class takes a 2 MiB tree domain (16 MiB ring) with its own rows-13-15 DUBT profiles and 8 MiB worker-independent jobs; `dll100.best.stream-mt8` drops 2.419 to 1.636 s (cand/base median 0.6763 over eight position-balanced pairs), stream-mt4 0.878, pledged stream-mt8 0.689, and `dll32.best.stream-mt8` 0.682; dll100 bulk-st 0.850. Bytes move +1.07 to +1.73 percent on the dll cells while staying 15 to 18 percent denser than libzstd, and sparse-wide textreal/text/random stay byte-identical. The remaining dll stream residue on this item is the fastest-row cell (`fastest-open-capture-grid` and the R156 lane C gate-probe landing).

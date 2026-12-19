@@ -560,6 +560,74 @@ fn seed_cache_fixtures() -> Option<SeedCacheFixtures> {
     })
 }
 
+/// A dictionary seed-image hit shares its remembered entropy tables with
+/// the image instead of cloning them into the frame, and the shared tables
+/// still encode byte-identically to a fresh seeding.
+#[cfg(feature = "std")]
+#[test]
+fn dict_seed_cache_shares_entropy_tables() {
+    use crate::encoding::frame_compressor::PrevEntropy;
+    let Some(f) = seed_cache_fixtures() else {
+        return;
+    };
+    let parsed = crate::EncoderDictionary::parse(&f.formatted).unwrap();
+    let shared = parsed.shared();
+    let level = crate::Level::from_zstd(1);
+    let payload = &f.payloads[0];
+    let shape = crate::InputShape {
+        len: Some((payload.len() + shared.content.len()) as u64),
+        window_log: None,
+    };
+    let mut state = crate::encoding::frame_compressor::new_owned_state();
+    crate::encoding::dictionary::seed_with_cache(
+        &mut state,
+        &shared,
+        level,
+        shape,
+        crate::LdmMode::Auto,
+    );
+    let expected = seed_cache_fresh_frame(&parsed, level, payload);
+    let first = crate::encoding::frame_compressor::compress_with_state_dictionary(
+        &mut state,
+        payload,
+        parsed.header_id(),
+        false,
+        None,
+    );
+    assert_eq!(first, expected, "fresh capture frame");
+    crate::encoding::dictionary::seed_with_cache(
+        &mut state,
+        &shared,
+        level,
+        shape,
+        crate::LdmMode::Auto,
+    );
+    assert!(matches!(
+        state.last_huff_table,
+        Some(PrevEntropy::Shared(_))
+    ));
+    assert!(matches!(
+        state.fse_tables.ll_previous,
+        Some(PrevEntropy::Shared(_))
+    ));
+    assert!(matches!(
+        state.fse_tables.ml_previous,
+        Some(PrevEntropy::Shared(_))
+    ));
+    assert!(matches!(
+        state.fse_tables.of_previous,
+        Some(PrevEntropy::Shared(_))
+    ));
+    let restored = crate::encoding::frame_compressor::compress_with_state_dictionary(
+        &mut state,
+        payload,
+        parsed.header_id(),
+        false,
+        None,
+    );
+    assert_eq!(restored, expected, "restored frame with shared tables");
+}
+
 /// The uncached fresh-seed reference for a (dict, level, payload): the
 /// mt-fallback slice entry builds a fresh owned state per call.
 #[cfg(all(test, feature = "std"))]

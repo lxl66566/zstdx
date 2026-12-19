@@ -111,9 +111,10 @@ pub(crate) fn job_size_for(len: u64, workers: u32, strip: usize) -> usize {
 }
 
 /// The btlazy rows' (the Best family, levels 13-15) MT job size, R85:
-/// pinned at four of the row's search domains — 16 MiB at the stock 4 MiB
-/// chain reach — worker-independent like the capture grids, so the frame
-/// bytes no longer key on the worker count. The worker-scaled ladder ran
+/// pinned at four of the row's search domains — 16 MiB at the sparse wide
+/// 4 MiB chain reach and 8 MiB at the compare-volume class's 2 MiB reach
+/// — worker-independent like the capture grids, so the frame bytes no
+/// longer key on the worker count. The worker-scaled ladder ran
 /// dll100 best bulk-mt8 as a two-wave 16x6.25 MiB grid; the pinned
 /// 7x16 MiB one-wave grid reads 2516-2932 ms against its 4023 at 1.3%
 /// smaller size, and dll32 best (with the job LDM bar fixed, see
@@ -168,7 +169,8 @@ pub(crate) fn btlazy_job_size_for(
     let head = &head[..head.len().min(far_screen::SCREEN_SPAN)];
     if deep_ldm
         || len < far_screen::SCREEN_SPAN as u64
-        || (domain == BtDomain::Dense && far_screen::far_twin_density(head))
+        || (matches!(domain, BtDomain::Dense | BtDomain::DenseCompare)
+            && far_screen::far_twin_density(head))
     {
         return pin;
     }
@@ -3719,6 +3721,11 @@ mod tests {
         );
         assert_eq!(
             btlazy_job_size_for(len, 8, strip, BtDomain::Dense, &tiled, false),
+            pin
+        );
+        // The compare-volume class holds the same density guard.
+        assert_eq!(
+            btlazy_job_size_for(len, 8, strip, BtDomain::DenseCompare, &tiled, false),
             pin
         );
         // The far and near classes take the equal grid even on a tiled

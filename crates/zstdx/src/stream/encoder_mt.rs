@@ -2180,8 +2180,9 @@ impl MtEncoderCore {
     /// Re-derive the domain-keyed schedule at the class's resolution
     /// (see [`Self::bt_domain`]): the strip each job borrows and the
     /// pledged grid's job size both scale with the class's search domain
-    /// (a Dense frame runs the stock 4 MiB domain where the default row
-    /// carries 16 MiB, and the grid with it). The btlazy rows' grid also
+    /// (a sparse wide Dense frame runs the stock 4 MiB domain and the
+    /// compare-volume class 2 MiB where the default row carries 8 MiB,
+    /// and the grid with it). The btlazy rows' grid also
     /// reads the far screen's 4 MiB head-density verdict (see
     /// `mt::btlazy_job_size_for`), so this frame waits for that sample.
     /// Runs before any post even so — the btlazy rows' first posting gate
@@ -2231,7 +2232,7 @@ impl MtEncoderCore {
             // to that pin before the first post; the deep band's later
             // resolve overrides it on its own class.
             JobGrid::Growing
-                if domain == BtDomain::Dense
+                if matches!(domain, BtDomain::Dense | BtDomain::DenseCompare)
                     && far_screen::far_twin_density(head)
                     && deep_ldm_band(self.level, self.shape, self.choice, head, self.ldm_mode)
                         .is_none()
@@ -3654,7 +3655,7 @@ impl MtEncoderCore {
     /// frame re-grids from offset zero (nothing had posted) onto the
     /// pinned bulk job size, so the armed open bytes are worker- and
     /// length-independent. The dense-long binary head class
-    /// (`bt_domain_class`'s compare-volume `Dense` branch) arms the open
+    /// (`bt_domain_class`'s `BtDomain::DenseCompare` class) arms the open
     /// serial LDM feed instead of per-job windowed fills; the other deep
     /// classes and the pledged arm keep the per-job windowed schedule and
     /// the bulk frame.
@@ -3674,7 +3675,7 @@ impl MtEncoderCore {
         else {
             return;
         };
-        let dense_binary = bt_domain_class(head) == BtDomain::Dense && !bt_domain_sparse_wide(head);
+        let dense_binary = bt_domain_class(head) == BtDomain::DenseCompare;
         if self.pledged.is_some() {
             if !matches!(self.grid, JobGrid::Fixed(_)) {
                 return;
@@ -3699,7 +3700,7 @@ impl MtEncoderCore {
                 self.level,
                 self.shape,
                 self.choice,
-                BtDomain::Dense,
+                BtDomain::DenseCompare,
             );
             self.feed = Some(SerialLdmFeed::new_open(window, reach));
         }
@@ -3742,7 +3743,7 @@ impl MtEncoderCore {
     /// fit the accumulate buffer's cap (the walk's span is the buffer, and
     /// the decided reserve then holds the whole stream); the open arm's
     /// content key admits only the dense-long binary head class (the
-    /// compare-volume `BtDomain::Dense` branch, not the sparse-wide tiled
+    /// `BtDomain::DenseCompare` class, not the sparse-wide tiled
     /// prose class and not the Far repeat class, which keeps its per-job
     /// LDM for the within-reach mass the feed's beyond-reach filter
     /// drops), and its wrapped buffer carries the feed's full window
@@ -3783,14 +3784,14 @@ impl MtEncoderCore {
                 return;
             }
             // Length-free content key for the open arm: only the dense-long
-            // binary head class arms (the compare-volume `BtDomain::Dense`
-            // branch with `bt_domain_sparse_wide` false — dll-class heads).
+            // binary head class arms (the `BtDomain::DenseCompare` class —
+            // dll-class heads).
             // The sparse-wide tiled prose class takes the grid pin instead,
             // and the Far repeat class keeps its per-job LDM, which serves
             // the within-reach match mass the feed's beyond-reach filter
             // drops.
             let head = &self.input()[..self.input_len().min(BT_DOMAIN_DENSE_SPAN)];
-            if bt_domain_class(head) != BtDomain::Dense || bt_domain_sparse_wide(head) {
+            if bt_domain_class(head) != BtDomain::DenseCompare {
                 self.opt_feed = OptFeed::Off;
                 return;
             }
@@ -6489,8 +6490,8 @@ mod tests {
 
     /// Dense-long binary head for the open feed arming test: 1 KiB
     /// pseudo-random blocks cycled so the head's sampled twins carry
-    /// common lengths past the dense-class bar (the `BtDomain::Dense`
-    /// non-sparse branch the open feed key reads).
+    /// common lengths past the dense-class bar (the
+    /// `BtDomain::DenseCompare` class the open feed key reads).
     fn feed_dense_head(len: usize) -> Vec<u8> {
         let mut blocks = Vec::new();
         let mut state = 0x243f_6a88_85a3_08d3u64;
@@ -6783,7 +6784,7 @@ mod tests {
         let mut core = MtEncoderCore::new(&EncoderOptions::new(Level::Best).workers(4));
         core.write(&data).unwrap();
         core.resolve_bt_domain();
-        assert_eq!(core.bt_domain, Some(BtDomain::Dense));
+        assert_eq!(core.bt_domain, Some(BtDomain::DenseCompare));
         assert!(
             matches!(core.grid, JobGrid::Fixed(size) if size == 4 * core.overlap),
             "the open grid must take the four-strip pin"
@@ -6819,7 +6820,7 @@ mod tests {
         core.pos = data.len() as u64;
         core.resolve_bt_domain();
         assert!(
-            matches!(core.bt_domain, Some(BtDomain::Dense)),
+            matches!(core.bt_domain, Some(BtDomain::DenseCompare)),
             "the fixture head must resolve the dense twin class"
         );
         assert!(
@@ -6868,16 +6869,16 @@ mod tests {
     }
 
     /// The open deep band arms the serial LDM feed only on the dense-long
-    /// binary head class (`BtDomain::Dense`, non-sparse compare-volume
-    /// heads): both the dense fixture and a wide sparse head pass the deep
-    /// band's alphabet/repeat screen, and only the dense head arms `feed`;
-    /// job zero keeps the cold windowed start either way.
+    /// binary head class (`BtDomain::DenseCompare`): both the dense fixture
+    /// and a wide sparse head pass the deep band's alphabet/repeat screen,
+    /// and only the dense head arms `feed`; job zero keeps the cold
+    /// windowed start either way.
     #[test]
     fn open_dense_binary_deep_band_arms_the_serial_ldm_feed() {
         let dense = feed_dense_head(MAX_BLOCK_SIZE as usize);
         assert_eq!(
             bt_domain_class(&dense[..MAX_BLOCK_SIZE as usize]),
-            BtDomain::Dense
+            BtDomain::DenseCompare
         );
         assert!(!bt_domain_sparse_wide(&dense[..MAX_BLOCK_SIZE as usize]));
         assert!(ldm_head_parses(&dense[..MAX_BLOCK_SIZE as usize]));
@@ -6885,14 +6886,11 @@ mod tests {
         core.write(&dense).unwrap();
         core.pos = DEEP_LDM_STAGE_SPAN;
         core.resolve_bt_domain();
+        let strip = core.overlap;
+        assert_eq!(strip, 1 << 21, "the compare-volume class takes 2 MiB");
         core.resolve_deep_ldm();
-        let strip = MatchGeneratorDriver::strip_for_choice(
-            Level::Best,
-            core.shape,
-            core.choice,
-            BtDomain::Dense,
-        ) as usize;
         assert!(matches!(core.deep_ldm, DeepLdm::Engaged));
+        assert_eq!(btlazy_job_size(strip), 8 << 20);
         assert!(matches!(core.grid, JobGrid::Fixed(size) if size == btlazy_job_size(strip)));
         assert_eq!(core.overlap, 1 << 26);
         assert_eq!(
@@ -6922,6 +6920,8 @@ mod tests {
         core.write(&sparse).unwrap();
         core.pos = DEEP_LDM_STAGE_SPAN;
         core.resolve_bt_domain();
+        let strip = core.overlap;
+        assert_eq!(strip, 1 << 22, "the sparse wide class keeps 4 MiB");
         core.resolve_deep_ldm();
         assert!(matches!(core.deep_ldm, DeepLdm::Engaged));
         assert!(core.feed.is_none());

@@ -14,6 +14,41 @@ use crate::{
 /// The 64 KiB unit both LDM far-class tests duplicate.
 const UNIT: usize = 64 * 1024;
 
+/// The dictionary-prefix screen cache must reproduce the stock strided scan
+/// exactly for every split of a window into dictionary prefix and payload
+/// tail, including windows shorter than the sample counts.
+#[test]
+fn dictionary_screen_cache_matches_stock_scan() {
+    let mut x = 0x9e37_79b9u32;
+    let mut next = move || {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    };
+    for &dict_len in &[0usize, 1, 17, 1000, 110_000] {
+        for &payload_len in &[0usize, 13, 1024, 4096, 70_000] {
+            let win_len = dict_len + payload_len;
+            for alphabet in [4usize, 30, 256] {
+                let mut win = Vec::with_capacity(win_len);
+                for i in 0..dict_len {
+                    win.push(((i * 7 + 13) % alphabet) as u8 ^ (next() & 3));
+                }
+                for i in 0..payload_len {
+                    win.push((i % alphabet) as u8 ^ (next() & 0x0f));
+                }
+                let mut prefix128 = [0u64; 4];
+                let mut prefix512 = [0u64; 4];
+                super::prefix_sample_words(&win, dict_len, 128, &mut prefix128);
+                super::prefix_sample_words(&win, dict_len, 512, &mut prefix512);
+                assert_eq!(
+                    super::small_dense_wide(&win),
+                    super::small_dense_wide_with_prefix(&win, dict_len, &prefix128, &prefix512),
+                    "dict_len={dict_len} payload_len={payload_len} alphabet={alphabet}"
+                );
+            }
+        }
+    }
+}
+
 /// The shared prefix fill (the streaming finish tail's strip-fill
 /// share) must reproduce the stock per-job strip fill bit for bit: a
 /// driver that adopts a snapshot of a shorter prefix fill and
@@ -977,9 +1012,10 @@ fn ldm_dll_roundtrip() {
 /// The btlazy domain verdict's class scan separates the head classes: a
 /// narrow sampled alphabet takes Near (the alphabet bar first, so a
 /// twin-dense narrow head never reaches the twin scan), a wide head over the
-/// compare-volume bar takes Dense, a wide head whose mid-length twins clear
-/// the far-repeat bar keeps Far (the jsonreal class), and a wide head with no
-/// repeat mass keeps the 4 MiB domain.
+/// compare-volume bar takes DenseCompare (the 2 MiB domain), a wide head
+/// whose mid-length twins clear the far-repeat bar keeps Far (the jsonreal
+/// class), and a wide head with no repeat mass keeps the sparse wide Dense
+/// 4 MiB domain.
 #[test]
 fn bt_domain_class_separates_head_classes() {
     use super::bt_domain_class;
@@ -1011,7 +1047,7 @@ fn bt_domain_class_separates_head_classes() {
         let to = at + 4 * 1024 + (k as usize) * 8 * 1024;
         dense[to..to + 1024].copy_from_slice(&twin);
     }
-    assert_eq!(bt_domain_class(&dense), BtDomain::Dense);
+    assert_eq!(bt_domain_class(&dense), BtDomain::DenseCompare);
 
     // Mid-length twins over the far-repeat bar (the jsonreal class): 64
     // twins of 96 bytes stay under the compare-volume bar and clear the
@@ -1227,6 +1263,11 @@ fn bt_row_domain_geometry_pins_the_ring() {
     assert_eq!(knobs(&row(BtDomain::Dense), "dense").bt_log, 22);
     assert_eq!(row(BtDomain::Dense).chain_reach, Some(1 << 22));
     assert_eq!(
+        knobs(&row(BtDomain::DenseCompare), "dense compare").bt_log,
+        21
+    );
+    assert_eq!(row(BtDomain::DenseCompare).chain_reach, Some(1 << 21));
+    assert_eq!(
         knobs(&row(BtDomain::Near), "near").bt_log,
         SHRINK_REACH.trailing_zeros()
     );
@@ -1247,6 +1288,15 @@ fn bt_row_domain_geometry_pins_the_ring() {
                 BtDomain::Dense,
             ),
             1 << 22,
+        );
+        assert_eq!(
+            MatchGeneratorDriver::strip_for_choice(
+                level,
+                shape,
+                ReachChoice::Keep,
+                BtDomain::DenseCompare,
+            ),
+            1 << 21,
         );
     }
     // The opt row shares the ring knobs without being a domain subject.
@@ -3757,8 +3807,8 @@ fn bt_domain_class_reads_the_real_heads() {
         ("bench/corpus/textreal.raw", BtDomain::Dense),
         ("bench/corpus/text.raw", BtDomain::Dense),
         ("bench/corpus/jsonreal.raw", BtDomain::Far),
-        ("bench/big/dll100.raw", BtDomain::Dense),
-        ("bench/big/dll32.raw", BtDomain::Dense),
+        ("bench/big/dll100.raw", BtDomain::DenseCompare),
+        ("bench/big/dll32.raw", BtDomain::DenseCompare),
         // The record shape's alphabet takes the shrunk reach first, so the
         // twin scan never decides it.
         ("bench/corpus/json.raw", BtDomain::Near),

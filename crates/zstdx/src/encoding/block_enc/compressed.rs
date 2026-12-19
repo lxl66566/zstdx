@@ -286,7 +286,7 @@ pub(crate) fn compress_block<M: Matcher>(
     matcher: &mut M,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     default_tables: (&FSETable, &FSETable, &FSETable),
-    previous_tables: (&Option<FSETable>, &Option<FSETable>, &Option<FSETable>),
+    previous_tables: (Option<&FSETable>, Option<&FSETable>, Option<&FSETable>),
     dict_entropy: DictEntropy,
     output: &mut Vec<u8>,
     scratch: &mut BlockScratch,
@@ -333,11 +333,7 @@ pub(crate) fn compress_block<M: Matcher>(
         staged,
         last_huff_table,
         default_tables,
-        (
-            previous_tables.0.as_ref(),
-            previous_tables.1.as_ref(),
-            previous_tables.2.as_ref(),
-        ),
+        previous_tables,
         dict_entropy,
         output,
         literals_gate_hold,
@@ -1992,32 +1988,37 @@ fn compress_literals(
         }
     }
 
-    let new_encoder_table =
-        huff0_encoder::HuffmanTable::build_from_counts_into(&counts[..=max_symbol], huff);
+    // Build the code lengths and wire weights first; the canonical encoding
+    // form is built only when this fresh table wins, so a treeless block
+    // skips it.
+    let n = huff0_encoder::build_lengths_weights_into(&counts[..=max_symbol], huff);
 
     // The fresh table's description, needed on the wire when it wins and for
     // the reuse decision itself (libzstd compares exact coding costs — the
     // dictionary-seeded table enters through the same `last_table` slot).
-    huff0_encoder::write_table_desc(&new_encoder_table, fse, huff);
+    huff0_encoder::write_weights_desc_scratch(n, fse, huff);
     let desc_len = huff.desc.len();
 
-    let (encoder_table, new_table) = if let Some(table) = last_table
-        && table.can_encode(&new_encoder_table).is_some()
-    {
-        // libzstd's decision in HUF_compress_internal: keep the previous
-        // table when its exact cost beats the fresh table's cost plus the
-        // description, or the description cannot pay for itself at this
-        // literals size.
-        let costs = &counts[..=max_symbol];
-        let old_cost = table.estimate_compressed_size(costs);
-        let new_cost = new_encoder_table.estimate_compressed_size(costs);
-        if desc_len + 12 >= literals.len() || old_cost <= desc_len + new_cost {
-            (table, false)
-        } else {
-            (&new_encoder_table, true)
-        }
-    } else {
-        (&new_encoder_table, true)
+    let new_table = match last_table {
+        Some(table) if huff0_encoder::can_encode_lengths(table, huff, n) => {
+            // libzstd's decision in HUF_compress_internal: keep the previous
+            // table when its exact cost beats the fresh table's cost plus the
+            // description, or the description cannot pay for itself at this
+            // literals size.
+            let costs = &counts[..=max_symbol];
+            let old_cost = table.estimate_compressed_size(costs);
+            let new_cost = huff0_encoder::estimate_compressed_size_from_lengths(costs, huff);
+            !(desc_len + 12 >= literals.len() || old_cost <= desc_len + new_cost)
+        },
+        _ => true,
+    };
+    let fresh_table = new_table.then(|| huff0_encoder::finish_table_from_scratch(n, huff));
+    let (encoder_table, new_table) = match &fresh_table {
+        Some(table) => (table, true),
+        None => (
+            last_table.expect("treeless candidate requires a previous table"),
+            false,
+        ),
     };
 
     if new_table {
@@ -2120,7 +2121,7 @@ fn compress_literals(
             crate::encoding::match_generator::census::Ev::LitSecCompressed,
             1,
         );
-        LitOutcome::NewTable(new_encoder_table)
+        LitOutcome::NewTable(fresh_table.expect("fresh table chosen"))
     } else {
         #[cfg(feature = "scan_census")]
         crate::encoding::match_generator::census::add(

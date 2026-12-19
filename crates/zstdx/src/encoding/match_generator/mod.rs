@@ -214,6 +214,13 @@ pub struct MatchGeneratorDriver {
     /// window coordinates); `u64::MAX` outside dictionary frames.
     #[cfg(feature = "std")]
     dict_keep: u64,
+    /// Dictionary-prefix alphabet-screen bitmaps, keyed by the full window
+    /// length the sample grid depends on; cleared by any window-content
+    /// reset (see [`Self::clear_dict_screen`]).
+    #[cfg(feature = "std")]
+    dict_screen: [DictScreenEntry; DICT_SCREEN_SLOTS],
+    #[cfg(feature = "std")]
+    dict_screen_next: usize,
     /// Debug poison wall over `win`'s slack: the staged length whose
     /// [`poison::MARGIN`]-wide past-the-end span is walled (see
     /// [`Self::win_poison_fill`]); `usize::MAX` while no wall is up
@@ -284,6 +291,10 @@ pub struct MatchGeneratorDriver {
     gate_hold: bool,
     /// Price statistics for the opt strategies, persisting across blocks.
     opt_state: OptState,
+    /// Whether `opt_state` may carry residue that differs from the seed
+    /// image's canonical copy; a clean non-opt restore skips the 7.6 KiB
+    /// overwrite (see [`MatchGeneratorDriver::restore_seed_image`]).
+    opt_state_dirty: bool,
     /// DP scratch for the opt strategies (~130 KiB; allocated on demand).
     opt_scratch: Option<OptScratch>,
     /// Candidate scratch for the btlazy2 strategy (~32 KiB; on demand).
@@ -465,7 +476,8 @@ pub struct MatchGeneratorDriver {
     /// The btlazy2 ladder rows' domain verdict (rows 13-15, see
     /// [`BtDomain`]): every frame starts at [`BtDomain::Far`], and the
     /// first matching entry's head sample may flip it to
-    /// [`BtDomain::Near`] or [`BtDomain::Dense`] (see
+    /// [`BtDomain::Near`], [`BtDomain::Dense`] or
+    /// [`BtDomain::DenseCompare`] (see
     /// [`Self::resolve_bt_domain`]). MT jobs and dictionary frames never
     /// resolve one, so they keep the default class and cannot inherit
     /// another frame's parse.
@@ -975,6 +987,30 @@ impl BtlazyDictFill {
             && self.bt.len() == bt_len
     }
 }
+
+/// Cached dictionary-prefix sample bitmaps for the small-band alphabet
+/// screen (see [`MatchGeneratorDriver::win_small_wide`]): the two strided
+/// scans over the dictionary content are computed once per window length
+/// and frame calls fold only the payload tail's samples onto them.
+#[cfg(feature = "std")]
+#[derive(Clone, Copy)]
+struct DictScreenEntry {
+    win_len: usize,
+    words128: [u64; 4],
+    words512: [u64; 4],
+}
+
+#[cfg(feature = "std")]
+impl DictScreenEntry {
+    const EMPTY: Self = Self {
+        win_len: usize::MAX,
+        words128: [0; 4],
+        words512: [0; 4],
+    };
+}
+
+#[cfg(feature = "std")]
+const DICT_SCREEN_SLOTS: usize = 4;
 
 /// Captured post-seed state of a [`MatchGeneratorDriver`] for the
 /// dictionary re-seed image cache (see `super::dictionary`): everything a
@@ -1801,6 +1837,10 @@ impl MatchGeneratorDriver {
             dict_btlazy_allowed: false,
             #[cfg(feature = "std")]
             dict_keep: u64::MAX,
+            #[cfg(feature = "std")]
+            dict_screen: [DictScreenEntry::EMPTY; DICT_SCREEN_SLOTS],
+            #[cfg(feature = "std")]
+            dict_screen_next: 0,
             #[cfg(debug_assertions)]
             win_poison_at: usize::MAX,
             ext: None,
@@ -1819,6 +1859,7 @@ impl MatchGeneratorDriver {
             probe: Vec::new(),
             gate_hold: false,
             opt_state: OptState::new(),
+            opt_state_dirty: false,
             opt_scratch: None,
             lazy_scratch: None,
             next_update: 0,
@@ -1904,6 +1945,10 @@ impl MatchGeneratorDriver {
             dict_btlazy_allowed: false,
             #[cfg(feature = "std")]
             dict_keep: u64::MAX,
+            #[cfg(feature = "std")]
+            dict_screen: [DictScreenEntry::EMPTY; DICT_SCREEN_SLOTS],
+            #[cfg(feature = "std")]
+            dict_screen_next: 0,
             #[cfg(debug_assertions)]
             win_poison_at: usize::MAX,
             ext: None,
@@ -1922,6 +1967,7 @@ impl MatchGeneratorDriver {
             probe: Vec::new(),
             gate_hold: false,
             opt_state: OptState::new(),
+            opt_state_dirty: false,
             opt_scratch: None,
             lazy_scratch: None,
             next_update: 0,
@@ -1990,11 +2036,52 @@ impl MatchGeneratorDriver {
     /// The small-band alphabet screen over the adopted window (see
     /// [`small_dense_wide`]), cached by window identity (the field's
     /// contract). True only for wide-alphabet (text-class) frames.
+    #[cfg(feature = "std")]
+    fn clear_dict_screen(&mut self) {
+        for entry in &mut self.dict_screen {
+            entry.win_len = usize::MAX;
+        }
+        self.dict_screen_next = 0;
+    }
+
     fn win_small_wide(&mut self) -> bool {
         let win = window_slice(&self.win, self.ext.as_ref());
         let key = (win.as_ptr() as usize, win.len());
         if self.small_wide.is_none() || self.small_wide_key != key {
-            self.small_wide = Some(small_dense_wide(win));
+            #[cfg(feature = "std")]
+            let verdict = if self.ext.is_none()
+                && self.win_base == 0
+                && self.dict_keep != u64::MAX
+                && self.dict_keep > 0
+                && self.dict_keep as usize <= win.len()
+            {
+                let dict_len = self.dict_keep as usize;
+                let win_len = win.len();
+                let entry = match self.dict_screen.iter().find(|e| e.win_len == win_len) {
+                    Some(e) => *e,
+                    None => {
+                        let mut words128 = [0u64; 4];
+                        let mut words512 = [0u64; 4];
+                        prefix_sample_words(win, dict_len, 128, &mut words128);
+                        prefix_sample_words(win, dict_len, 512, &mut words512);
+                        let entry = DictScreenEntry {
+                            win_len,
+                            words128,
+                            words512,
+                        };
+                        let slot = self.dict_screen_next % DICT_SCREEN_SLOTS;
+                        self.dict_screen_next = (slot + 1) % DICT_SCREEN_SLOTS;
+                        self.dict_screen[slot] = entry;
+                        entry
+                    },
+                };
+                small_dense_wide_with_prefix(win, dict_len, &entry.words128, &entry.words512)
+            } else {
+                small_dense_wide(win)
+            };
+            #[cfg(not(feature = "std"))]
+            let verdict = small_dense_wide(win);
+            self.small_wide = Some(verdict);
             self.small_wide_key = key;
         }
         self.small_wide.unwrap()
@@ -2721,6 +2808,7 @@ impl MatchGeneratorDriver {
     /// The frame reset shared by `reset` and `reset_balanced`; `verdict`
     /// pre-resolves the balanced-row storage and attempt budget.
     fn reset_frame(&mut self, level: Level, verdict: Option<(BalancedStore, RowAttempts)>) {
+        self.opt_state_dirty = true;
         // The attached dictionary frame's payload table is only half of the
         // single-tree table a plain frame inherits as residue: merge the
         // read-only dictionary half back in before the reset overwrites the
@@ -2739,6 +2827,7 @@ impl MatchGeneratorDriver {
             self.dict_btlazy_allowed = false;
             self.dict_keep = u64::MAX;
             self.dict_full_len = 0;
+            self.clear_dict_screen();
         }
         // The cleared backing's wall span is stale; the frame's first
         // staging re-establishes it.
@@ -2924,6 +3013,7 @@ impl MatchGeneratorDriver {
             self.dict_btlazy_fill = None;
             self.dict_btlazy_allowed = false;
             self.dict_keep = keep as u64;
+            self.clear_dict_screen();
             // The full dictionary length (before the window trim): the
             // attached-table payload gate keys on the seeding's
             // `dict + payload` shape against it.
@@ -4726,6 +4816,7 @@ impl MatchGeneratorDriver {
         self.small_wide = None;
         self.small_wide_key = (0, 0);
         self.opt_state = OptState::new();
+        self.opt_state_dirty = true;
         // The small-src BtLazy skip shape (see `dict_tree_filled`) builds
         // and caches its dictionary prefix fill inside the first frame (the
         // width is screened over dictionary plus block); every other shape
@@ -5306,7 +5397,15 @@ impl MatchGeneratorDriver {
         self.gate_hold = image.gate_hold;
         self.ramp = image.ramp;
         self.chain_filled = image.chain_filled;
-        self.opt_state = image.opt_state.clone();
+        // Non-opt images carry the canonical zero copy: only an opt frame
+        // (or an uncanonicalized reset) can leave live residue to clear.
+        if matches!(image.params.strategy, Strategy::Opt(_)) {
+            self.opt_state = image.opt_state.clone();
+            self.opt_state_dirty = true;
+        } else if self.opt_state_dirty {
+            self.opt_state = image.opt_state.clone();
+            self.opt_state_dirty = false;
+        }
         // The image's seeded position is the dictionary length; the small-src
         // BtLazy skip shape rebuilds and reuses its cached tree fill (see
         // `adopt_dict_btlazy_fill`), every other shape either carries its

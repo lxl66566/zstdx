@@ -981,7 +981,11 @@ pub(crate) enum OptStripFill {
 /// (text, json, skewed, random) is equal or denser at 4 MiB. Only the far
 /// repeat class pays for a wide ring; a narrow head's repeats are
 /// near-local, where a wide domain only feeds the selection far candidates
-/// whose offsets cost more than the literals they displace. Every frame and
+/// whose offsets cost more than the literals they displace. The
+/// compare-volume head class takes a 2 MiB domain: its twin-dense buckets
+/// make the ring's working set the parse's latency term, and the lighter
+/// class measured 1.1 to 1.6 percent sparser on the dll cells while still
+/// 15 to 18 percent denser than zstd-13 (R156 lane E). Every frame and
 /// every MT job starts at [`BtDomain::Far`]; the verdict is per-frame state
 /// resolved once from the frame head (the single-threaded entries at their
 /// first matching entry, the job paths from the caller's resolved class —
@@ -1001,11 +1005,14 @@ pub(crate) enum BtDomain {
     /// shrink reach ([`SHRINK_REACH`], measured optimal for the json
     /// class), with the tree ring sized to it.
     Near,
-    /// The stock ladder domain — a 4 MiB ring and reach: every wide head
-    /// the far repeat class does not claim, including the compare-volume
-    /// class ([`BT_DENSE_COMMON`]) whose twins make a wide ring's compare
-    /// volume the parse's own wall.
+    /// The stock ladder domain — a 4 MiB ring and reach: the sparse wide
+    /// heads the far repeat class does not claim, whose far-probe body
+    /// promotion ([`bt_domain_class_frame`]) can widen to [`BtDomain::Far`].
     Dense,
+    /// The compare-volume wide class ([`BT_DENSE_COMMON`]): a 2 MiB ring
+    /// and reach, the narrowest tree domain that keeps the dll cells'
+    /// byte lead while fitting the per-worker working set.
+    DenseCompare,
 }
 
 /// Head sample the domain verdict reads: the same 8 KiB span the
@@ -1136,11 +1143,11 @@ pub(super) fn head_twins(head: &[u8]) -> HeadTwins {
 /// The frame head's domain class (see [`BtDomain`]): the narrow-alphabet
 /// bar first, then the head's sampled twin reading on the wide remainder.
 /// The two wide classes split on repeat length: a head whose twins reach
-/// [`BT_DENSE_COMMON`] pays a wide ring's compare volume in full and keeps
-/// the 4 MiB domain, one whose twins reach only [`BT_DOMAIN_FAR_COMMON`]
-/// in enough places keeps the far repeat class's 8 MiB reach, and a head
-/// without that repeat mass keeps the 4 MiB domain (see the frontier on
-/// [`BtDomain::Dense`]). A pure function
+/// [`BT_DENSE_COMMON`] takes the compare-volume class's 2 MiB domain, one
+/// whose twins reach only [`BT_DOMAIN_FAR_COMMON`] in enough places keeps
+/// the far repeat class's 8 MiB reach, and a head without that repeat mass
+/// keeps the sparse wide class's 4 MiB domain (see the frontier on
+/// [`BtDomain::Dense`] and [`BtDomain::DenseCompare`]). A pure function
 /// of the head bytes; every resolution path feeds it the same head span
 /// (see [`BT_DOMAIN_DENSE_SPAN`]).
 pub(crate) fn bt_domain_class(head: &[u8]) -> BtDomain {
@@ -1155,7 +1162,7 @@ fn bt_domain_class_parts(head: &[u8]) -> (BtDomain, bool) {
     }
     let twins = head_twins(head);
     if twins.dense() {
-        (BtDomain::Dense, false)
+        (BtDomain::DenseCompare, false)
     } else if twins.far() || twins.samples == 0 {
         (BtDomain::Far, false)
     } else {
@@ -1577,11 +1584,11 @@ pub(super) const fn params_for_row(
     }
     // The btlazy rows' domain class (see [`BtDomain`]): a near-local head
     // shrinks the tree ring and search domain to the chain row's probe
-    // shrink reach, and both wide classes that do not need the far reach
-    // keep the stock ladder domain. Only the ladder rows 13-15 reach here
-    // as btlazy2 — the small-src swap rows returned above, and the level
-    // guard keeps a future btlazy row out of the substitution until its
-    // class is measured.
+    // shrink reach, the compare-volume class to 2 MiB and the sparse wide
+    // class keeps 4 MiB. Only the ladder rows 13-15 reach here as btlazy2
+    // — the small-src swap rows returned above, and the level guard keeps
+    // a future btlazy row out of the substitution until its class is
+    // measured.
     if matches!(level.as_i32(), 13..=15)
         && let Strategy::BtLazy(knobs) = p.strategy
     {
@@ -1599,6 +1606,13 @@ pub(super) const fn params_for_row(
                     ..knobs
                 });
                 p.chain_reach = Some(1 << 22);
+            },
+            BtDomain::DenseCompare => {
+                p.strategy = Strategy::BtLazy(OptKnobs {
+                    bt_log: 21,
+                    ..knobs
+                });
+                p.chain_reach = Some(1 << 21);
             },
             BtDomain::Far => {},
         }
@@ -1823,7 +1837,7 @@ fn small_dict_opt_row(level: i32, window: usize, shape: InputShape) -> Option<Le
 /// forces a re-verification of the lockstep branch.
 #[allow(clippy::too_many_lines)]
 const fn prove_ladder_geometry() -> usize {
-    const VARIANTS: [(SmallSrcRow, RowAttempts, BalancedStore, BtDomain); 30] = [
+    const VARIANTS: [(SmallSrcRow, RowAttempts, BalancedStore, BtDomain); 40] = [
         (
             SmallSrcRow::Btlazy,
             RowAttempts::Stock,
@@ -2003,6 +2017,66 @@ const fn prove_ladder_geometry() -> usize {
             RowAttempts::Stock,
             BalancedStore::RowHead,
             BtDomain::Dense,
+        ),
+        (
+            SmallSrcRow::Btlazy,
+            RowAttempts::Stock,
+            BalancedStore::Chain,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Stock,
+            RowAttempts::Stock,
+            BalancedStore::Chain,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Btlazy,
+            RowAttempts::Light,
+            BalancedStore::Chain,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Stock,
+            RowAttempts::Light,
+            BalancedStore::Chain,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Btlazy,
+            RowAttempts::Stock,
+            BalancedStore::Row,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Stock,
+            RowAttempts::Stock,
+            BalancedStore::Row,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Btlazy,
+            RowAttempts::Light,
+            BalancedStore::Row,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Stock,
+            RowAttempts::Light,
+            BalancedStore::Row,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Btlazy,
+            RowAttempts::Stock,
+            BalancedStore::RowHead,
+            BtDomain::DenseCompare,
+        ),
+        (
+            SmallSrcRow::Stock,
+            RowAttempts::Stock,
+            BalancedStore::RowHead,
+            BtDomain::DenseCompare,
         ),
     ];
     // Source-length axis: `params_for_row` reads the length only through
@@ -2136,20 +2210,20 @@ const fn prove_ladder_geometry() -> usize {
 /// rehead branch. A ladder edit that moves this number fails the build —
 /// re-verify the lockstep branch in `resize_tables` (the R68 bug #3
 /// precondition: same row count at different hash logs).
-// The verdict axes are thirty cells (the btlazy domain verdict's dense
-// class tripled them; BtDomain cannot change row-strategy geometry — the
-// Near and Dense substitutions only touch Strategy::BtLazy rows — so the
-// count tripled exactly, 3 x 1280, from 3 x 840 before rows 10-12 moved
-// their head table one log down and added same-row-count pairs at
-// different head spans). The walk is 30 x 53 x 23 cells: one
-// representative per source-length class times the windows that class can
-// clamp, so every cell with distinct geometry is walked once. The undeduped
-// 30 x 361 x 23 grid is what overran the const evaluator's
-// long_running_const_eval budget. The rows 5-8 Light class's two head-log
-// steps moved the count 3 x 1280 to 3 x 936: a narrower head span leaves
-// fewer row-level pairs sharing a row count.
+// The verdict axes are forty cells (the btlazy domain verdict's dense
+// classes tripled them and the compare-volume class added a fourth
+// repetition; BtDomain cannot change row-strategy geometry — the Near,
+// Dense and DenseCompare substitutions only touch Strategy::BtLazy rows —
+// so the count quadrupled exactly, 4 x 936, from the three-domain 3 x 936
+// and before rows 10-12 moved their head table one log down). The walk is
+// 40 x 53 x 23 cells: one representative per source-length class times the
+// windows that class can clamp, so every cell with distinct geometry is
+// walked once. The undeduped 40 x 361 x 23 grid is what overran the const
+// evaluator's long_running_const_eval budget. The rows 5-8 Light class's
+// two head-log steps moved the count 3 x 1280 to 3 x 936: a narrower head
+// span leaves fewer row-level pairs sharing a row count.
 const LADDER_ROW_COLLISIONS: usize = prove_ladder_geometry();
 const _: () = assert!(
-    LADDER_ROW_COLLISIONS == 2808,
+    LADDER_ROW_COLLISIONS == 3744,
     "row-geometry collision count moved: re-verify resize_tables' rows-kept lockstep branch"
 );

@@ -89,7 +89,7 @@ pub(crate) fn compress_split_block<M: Matcher>(
     output: &mut Vec<u8>,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     default_tables: (&FSETable, &FSETable, &FSETable),
-    previous_tables: (&Option<FSETable>, &Option<FSETable>, &Option<FSETable>),
+    previous_tables: (Option<&FSETable>, Option<&FSETable>, Option<&FSETable>),
     dict_entropy: DictEntropy,
     scratch: &mut BlockScratch,
 ) -> SplitOutcome {
@@ -199,7 +199,7 @@ fn single_block<'l, M: Matcher>(
     seqs: &'l Vec<SeqWord>,
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     default_tables: (&FSETable, &FSETable, &FSETable),
-    previous_tables: (&Option<FSETable>, &Option<FSETable>, &Option<FSETable>),
+    previous_tables: (Option<&FSETable>, Option<&FSETable>, Option<&FSETable>),
     dict_entropy: DictEntropy,
     output: &mut Vec<u8>,
     literals_gate_hold: &mut bool,
@@ -219,11 +219,7 @@ fn single_block<'l, M: Matcher>(
         staged,
         last_huff_table,
         default_tables,
-        (
-            previous_tables.0.as_ref(),
-            previous_tables.1.as_ref(),
-            previous_tables.2.as_ref(),
-        ),
+        previous_tables,
         dict_entropy,
         output,
         literals_gate_hold,
@@ -357,7 +353,7 @@ fn emit_partitions<M: Matcher>(
     partitions: &[u32],
     last_huff_table: Option<&huff0_encoder::HuffmanTable>,
     default_tables: (&FSETable, &FSETable, &FSETable),
-    previous_tables: (&Option<FSETable>, &Option<FSETable>, &Option<FSETable>),
+    previous_tables: (Option<&FSETable>, Option<&FSETable>, Option<&FSETable>),
     dict_entropy: DictEntropy,
     output: &mut Vec<u8>,
     literals_gate_hold: &mut bool,
@@ -369,9 +365,9 @@ fn emit_partitions<M: Matcher>(
     let header_base = output.len() - 3;
     let mut cur_huff: Rolling<'_, huff0_encoder::HuffmanTable> = Rolling::Borrowed(last_huff_table);
     let mut huff_written = false;
-    let mut roll_ll = Rolling::Borrowed(previous_tables.0.as_ref());
-    let mut roll_ml = Rolling::Borrowed(previous_tables.1.as_ref());
-    let mut roll_of = Rolling::Borrowed(previous_tables.2.as_ref());
+    let mut roll_ll = Rolling::Borrowed(previous_tables.0);
+    let mut roll_ml = Rolling::Borrowed(previous_tables.1);
+    let mut roll_of = Rolling::Borrowed(previous_tables.2);
     let mut dict = dict_entropy;
     let mut lit_base = 0usize;
     let mut src_base = 0usize;
@@ -464,11 +460,7 @@ fn emit_partitions<M: Matcher>(
                 },
                 last_huff_table,
                 default_tables,
-                (
-                    previous_tables.0.as_ref(),
-                    previous_tables.1.as_ref(),
-                    previous_tables.2.as_ref(),
-                ),
+                previous_tables,
                 dict_entropy,
                 output,
                 literals_gate_hold,
@@ -560,9 +552,9 @@ struct Estimator<'a> {
     seqs: &'a [SeqWord],
     last_huff: Option<&'a huff0_encoder::HuffmanTable>,
     prev: (
-        &'a Option<FSETable>,
-        &'a Option<FSETable>,
-        &'a Option<FSETable>,
+        Option<&'a FSETable>,
+        Option<&'a FSETable>,
+        Option<&'a FSETable>,
     ),
     defaults: (&'a FSETable, &'a FSETable, &'a FSETable),
     dict: DictEntropy,
@@ -708,7 +700,7 @@ impl Estimator<'_> {
             first as u8,
             last as u8,
             self.defaults.0,
-            self.prev.0.as_ref(),
+            self.prev.0,
             self.dict.ll,
             9,
         );
@@ -718,7 +710,7 @@ impl Estimator<'_> {
             (first >> 8) as u8,
             (last >> 8) as u8,
             self.defaults.1,
-            self.prev.1.as_ref(),
+            self.prev.1,
             self.dict.ml,
             9,
         );
@@ -728,7 +720,7 @@ impl Estimator<'_> {
             (first >> 16) as u8,
             (last >> 16) as u8,
             self.defaults.2,
-            self.prev.2.as_ref(),
+            self.prev.2,
             self.dict.of,
             8,
         );

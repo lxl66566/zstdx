@@ -11,7 +11,7 @@ use crate::{
     encoding::{
         Matcher,
         block_enc::compressed::{DictEntropy, LitStreams, SeqCostMode},
-        frame_compressor::CompressState,
+        frame_compressor::{CompressState, PrevEntropy},
     },
     fse::fse_encoder::{FSETable, build_table_from_probabilities},
     huff0::huff0_encoder::HuffmanTable,
@@ -168,10 +168,10 @@ pub(crate) fn reset_with_dictionary_mode<M: Matcher>(
     super::frame_compressor::reset_entropy_state(state);
     state.dict_entropy = DictEntropy::default();
     if dict.id != 0 {
-        state.last_huff_table.clone_from(&dict.huff);
-        state.fse_tables.ll_previous.clone_from(&dict.ll);
-        state.fse_tables.ml_previous.clone_from(&dict.ml);
-        state.fse_tables.of_previous.clone_from(&dict.of);
+        state.last_huff_table = dict.huff.clone().map(PrevEntropy::Owned);
+        state.fse_tables.ll_previous = dict.ll.clone().map(PrevEntropy::Owned);
+        state.fse_tables.ml_previous = dict.ml.clone().map(PrevEntropy::Owned);
+        state.fse_tables.of_previous = dict.of.clone().map(PrevEntropy::Owned);
         state.dict_entropy = DictEntropy::ALL;
     }
     // Sequence-table selection semantics: mirror which arm of libzstd's
@@ -230,10 +230,10 @@ pub(crate) struct SeedCache {
     shape_key: super::match_generator::DictSeedKey,
     ldm: crate::LdmMode,
     driver: super::match_generator::DriverSeedImage,
-    last_huff_table: Option<HuffmanTable>,
-    ll_previous: Option<FSETable>,
-    ml_previous: Option<FSETable>,
-    of_previous: Option<FSETable>,
+    last_huff_table: Option<alloc::sync::Arc<HuffmanTable>>,
+    ll_previous: Option<alloc::sync::Arc<FSETable>>,
+    ml_previous: Option<alloc::sync::Arc<FSETable>>,
+    of_previous: Option<alloc::sync::Arc<FSETable>>,
     dict_entropy: DictEntropy,
 }
 
@@ -254,10 +254,10 @@ impl SeedCache {
 
     fn restore_into<M: Matcher>(&self, state: &mut CompressState<M>) {
         state.matcher.restore_seed_image(&self.driver);
-        state.last_huff_table.clone_from(&self.last_huff_table);
-        state.fse_tables.ll_previous.clone_from(&self.ll_previous);
-        state.fse_tables.ml_previous.clone_from(&self.ml_previous);
-        state.fse_tables.of_previous.clone_from(&self.of_previous);
+        state.last_huff_table = self.last_huff_table.clone().map(PrevEntropy::Shared);
+        state.fse_tables.ll_previous = self.ll_previous.clone().map(PrevEntropy::Shared);
+        state.fse_tables.ml_previous = self.ml_previous.clone().map(PrevEntropy::Shared);
+        state.fse_tables.of_previous = self.of_previous.clone().map(PrevEntropy::Shared);
         state.dict_entropy = self.dict_entropy;
         state.split = super::pre_split::FrameSavings::new();
     }
@@ -317,10 +317,25 @@ pub(crate) fn seed_with_cache<M: Matcher>(
     if let Some(driver) = state.matcher.capture_seed_image() {
         state.seed_cache = Some(alloc::boxed::Box::new(SeedCache {
             driver,
-            last_huff_table: state.last_huff_table.clone(),
-            ll_previous: state.fse_tables.ll_previous.clone(),
-            ml_previous: state.fse_tables.ml_previous.clone(),
-            of_previous: state.fse_tables.of_previous.clone(),
+            last_huff_table: state
+                .last_huff_table
+                .as_ref()
+                .map(|t| alloc::sync::Arc::new(t.get().clone())),
+            ll_previous: state
+                .fse_tables
+                .ll_previous
+                .as_ref()
+                .map(|t| alloc::sync::Arc::new(t.get().clone())),
+            ml_previous: state
+                .fse_tables
+                .ml_previous
+                .as_ref()
+                .map(|t| alloc::sync::Arc::new(t.get().clone())),
+            of_previous: state
+                .fse_tables
+                .of_previous
+                .as_ref()
+                .map(|t| alloc::sync::Arc::new(t.get().clone())),
             dict_entropy: state.dict_entropy,
             dict: alloc::sync::Arc::clone(dict),
             level,

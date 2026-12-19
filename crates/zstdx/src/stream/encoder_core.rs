@@ -380,7 +380,9 @@ impl FrameEncoderCoreSt {
         dict: Option<&alloc::sync::Arc<crate::encoding::dictionary::EncDictionary>>,
     ) {
         self.state.dict_entropy = DictEntropy::default();
-        if let Some(table) = self.state.last_huff_table.take() {
+        if let Some(crate::encoding::frame_compressor::PrevEntropy::Owned(table)) =
+            self.state.last_huff_table.take()
+        {
             table.recycle_aligned(&mut self.state.scratch.huff);
         }
         // Retired tables return their transition buffers to the block
@@ -388,13 +390,19 @@ impl FrameEncoderCoreSt {
         // `reset_slice_state`: materializing an array would memcpy even
         // the empty slots).
         let fse = &mut self.state.scratch.fse;
-        if let Some(table) = self.state.fse_tables.ll_previous.take() {
+        if let Some(crate::encoding::frame_compressor::PrevEntropy::Owned(table)) =
+            self.state.fse_tables.ll_previous.take()
+        {
             table.recycle(fse);
         }
-        if let Some(table) = self.state.fse_tables.ml_previous.take() {
+        if let Some(crate::encoding::frame_compressor::PrevEntropy::Owned(table)) =
+            self.state.fse_tables.ml_previous.take()
+        {
             table.recycle(fse);
         }
-        if let Some(table) = self.state.fse_tables.of_previous.take() {
+        if let Some(crate::encoding::frame_compressor::PrevEntropy::Owned(table)) =
+            self.state.fse_tables.of_previous.take()
+        {
             table.recycle(fse);
         }
         self.configure(options, dict);

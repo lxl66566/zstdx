@@ -9,7 +9,7 @@ use crate::{
         },
         block_header::BlockHeader,
         checksum::BlockChecksum,
-        frame_compressor::CompressState,
+        frame_compressor::{CompressState, PrevEntropy},
     },
     fse::fse_encoder::FSETable,
 };
@@ -120,13 +120,17 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum, S: BlockSink>(
                 &mut state.matcher,
                 last_block,
                 output.inline(),
-                old_huff.as_ref(),
+                old_huff.as_ref().map(PrevEntropy::get),
                 (
                     &state.fse_tables.ll_default,
                     &state.fse_tables.ml_default,
                     &state.fse_tables.of_default,
                 ),
-                (&old_tables[0], &old_tables[1], &old_tables[2]),
+                (
+                    old_tables[0].as_ref().map(PrevEntropy::get),
+                    old_tables[1].as_ref().map(PrevEntropy::get),
+                    old_tables[2].as_ref().map(PrevEntropy::get),
+                ),
                 dict_entropy,
                 &mut state.scratch,
             ) {
@@ -140,13 +144,17 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum, S: BlockSink>(
             (
                 compress_block(
                     &mut state.matcher,
-                    old_huff.as_ref(),
+                    old_huff.as_ref().map(PrevEntropy::get),
                     (
                         &state.fse_tables.ll_default,
                         &state.fse_tables.ml_default,
                         &state.fse_tables.of_default,
                     ),
-                    (&old_tables[0], &old_tables[1], &old_tables[2]),
+                    (
+                        old_tables[0].as_ref().map(PrevEntropy::get),
+                        old_tables[1].as_ref().map(PrevEntropy::get),
+                        old_tables[2].as_ref().map(PrevEntropy::get),
+                    ),
                     dict_entropy,
                     output.inline(),
                     &mut state.scratch,
@@ -177,10 +185,10 @@ pub fn compress_fastest<M: Matcher, C: BlockChecksum, S: BlockSink>(
             state.last_huff_table = match tables.huff {
                 Some(new) => {
                     state.dict_entropy.huff = false;
-                    if let Some(old) = old_huff {
+                    if let Some(PrevEntropy::Owned(old)) = old_huff {
                         old.recycle_aligned(&mut state.scratch.huff);
                     }
-                    Some(new)
+                    Some(PrevEntropy::Owned(new))
                 },
                 None => old_huff,
             };
@@ -257,20 +265,20 @@ fn discard_prev(table: PrevTable, fse: &mut crate::fse::fse_encoder::FseBuildScr
 /// (predefined/RLE took over the decoder) and any replaced table return
 /// their transition buffer to the pool.
 fn replace_previous(
-    old: Option<FSETable>,
+    old: Option<PrevEntropy<FSETable>>,
     new: PrevTable,
     fse: &mut crate::fse::fse_encoder::FseBuildScratch,
-) -> Option<FSETable> {
+) -> Option<PrevEntropy<FSETable>> {
     match new {
         PrevTable::New(new) => {
-            if let Some(old) = old {
+            if let Some(PrevEntropy::Owned(old)) = old {
                 old.recycle(fse);
             }
-            Some(new)
+            Some(PrevEntropy::Owned(new))
         },
         PrevTable::Keep => old,
         PrevTable::Clear => {
-            if let Some(old) = old {
+            if let Some(PrevEntropy::Owned(old)) = old {
                 old.recycle(fse);
             }
             None

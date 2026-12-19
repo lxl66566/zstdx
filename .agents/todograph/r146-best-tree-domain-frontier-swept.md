@@ -6,7 +6,7 @@ priority: 2
 type: decision
 tags: [encode, matchers, tree-rows, ratio, decision]
 created_at: 2026-12-14T11:04:33.464902825Z
-updated_at: 2026-12-14T19:08:02.109496798Z
+updated_at: 2026-12-18T08:03:07.966389237Z
 done_at: 2026-12-14T19:08:02.109496798Z
 ---
 ## Current state
@@ -46,3 +46,6 @@ Seven levels (1, 3, 6, 9, 13, 17, 19) x five payloads (textreal, text, jsonreal,
 At fixed ratio the shipped ladder is 1.8x faster than the arm's point (3.28:1 interpolates to 28 MiB/s between l9 3.23:1 at 61 MiB/s and l13 3.33:1 at 13 MiB/s); at fixed speed 16 MiB/s the ladder reads 3.32:1, 1.2 percent denser than the arm. The knee after the cap sits on the l9 to l13 step on every payload (0.0 to 3.5 points for 1.9x to 4.8x, negative on jsonreal) and the arm moves the endpoint only; the 48-cell `ratio` geo-mean reads +2.62 percent shipped against +2.58 percent at the arm.
 
 Status: the operator prices the row-level exchange (+1.68 points of frame for 13 to 16 MiB/s on `textreal` alone) against the ladder-level reading above. Nothing landed.
+## R156 lane E: the 2 MiB point lands behind the compare-volume discriminator (2026-12-18)
+
+The frontier's 2 MiB `Dense` point was vetoed only by the prose/tiled pair `text`/`textreal`, and the existing head twin scan already separates the compare-volume (dll) class from both. R156 lane E split that class into `BtDomain::DenseCompare` at `bt_log` 21 / reach 2 MiB (rows 13-15 profiles with `BT_LOG` 21) and left sparse-wide `Dense` at 4 MiB. `dll100` l13 stream-mt8 moves 2.419 to 1.636 s (cand/base median 0.6763, 8 pairs), `dll32` stream-mt8 0.682, `dll100` bulk-st 0.850, at +0.95 to +1.73 percent bytes on the dll cells (still 15 to 18 percent denser than libzstd); textreal/text/random are byte-identical. The operator approved the class trade; records in docs/src/dev/perf/matchers.md ("The compare-volume Dense class's 2 MiB tree domain (R156 lane E)") and docs/src/dev/perf/mt-stream.md.
