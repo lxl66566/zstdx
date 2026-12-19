@@ -4238,15 +4238,15 @@ mod mt_dict {
         data
     }
 
-    /// The deep band's open schedule (`JobGrid::Deep`) is per-frame state
-    /// resolved from the frame head, while the worker state pool carries the
-    /// previous frame's driver. A fresh process sees one verdict, so the
-    /// pooled contract needs an in-process sequence: an armed deep-row frame
-    /// and a non-armed frame alternate through the stream-mt entry, and every
-    /// frame must equal the frame the same entry produces as its first frame
-    /// on a fresh thread. The armed frame's bytes are also identical at two
-    /// worker counts, the offset-keyed property the ramp shares with the
-    /// pinned lattice.
+    /// The deep band's open schedule (`JobGrid::Fixed` at the pinned bulk
+    /// job size) is per-frame state resolved from the frame head, while the
+    /// worker state pool carries the previous frame's driver. A fresh
+    /// process sees one verdict, so the pooled contract needs an in-process
+    /// sequence: an armed deep-row frame and a non-armed frame alternate
+    /// through the stream-mt entry, and every frame must equal the frame
+    /// the same entry produces as its first frame on a fresh thread. The
+    /// armed frame's bytes are also identical at two worker counts, the
+    /// offset-keyed property of the pinned lattice.
     #[test]
     fn pooled_deep_head_ramp_is_per_frame() {
         let _mem = heavy_mem(HeavyMem::Mid);

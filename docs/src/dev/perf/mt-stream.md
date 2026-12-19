@@ -1693,3 +1693,46 @@ Controls, same protocol: `text.fast.mt8` 1905.0 to 1904.2 MiB/s (pair mean -0.04
 **Suites.** `cargo test -p zstdx` (660), `cargo test --release -p zstdx` (655), `cargo test -p zstdx --no-default-features` (347) and `cargo test --profile paranoid -p zstdx` (660) are green; `cargo fmt --all -- --check` is clean. New pins: `reset_balanced_keeps_the_row_tables_across_frames` and `row_strip_snapshot_move_swaps_the_live_and_spare_pairs`; `row_strip_build_fills_the_snapshot_tables_only` now checks the shared-grid from-scratch fill and the unchanged seed and probe state.
 
 The residual is the serial 7.34M grid inserts (about 12 to 13 ms of fill) and the six snapshot copies plus the last-boundary move (about 4 ms under the concurrent parses). The parallel fill and the row-order transpose remain refused in [negative MT](../negative/mt-stream.md), and the two armed frames carry a settled +0.230 and +0.218 percent size cost for the wall gain.
+
+## The open btlazy stream's pinned grids (R155 lane D)
+
+Recorded 2026-12-17 (R155 lane D). Base `e1cb1c68`; the measured binary pair is `zstdx-targets/r155-d/zstdx-bench-base` and `zstdx-bench-final` (artifacts and raw logs under the same directory). Two planner rules in `MtEncoderCore` put the open Best-row stream on the grids bulk and pledged already cut:
+
+- **The twin-dense Dense pin on the growing grid.** `resolve_bt_domain` re-grids an open `Growing` stream to `Fixed(btlazy_job_size(strip))` when the resolved class is `Dense` and the 4 MiB head sample fills the far screen's twin bar, the same pin `btlazy_job_size_for` applies to bulk and pledged. Before, a 32 MiB `text.best` open stream cut one strip-sized job per worker (8 x 4 MiB at w8, 16 x 2 MiB at w16), so each job replayed the DUBT cold sort over the tile-dense head. After, it cuts the pinned 16 MiB lattice (2 jobs), and the open frame is worker-independent and equal to the pledged/bulk frame apart from the open header's content-size field.
+- **The deep band's open grid returns to the pin.** `resolve_deep_ldm` now sets `Fixed(btlazy_job_size(overlap))` for the open arm, and the R141 `JobGrid::Deep` doubling-head lattice (`deep_body_step` 17/16, `deep_head_end`) is removed. R141 measured the ramp on the legacy live `dll100.raw`; the pinned payload (`dll100.raw` fingerprint `5ef484e5138aa800`) reads the uniform pin faster and denser: R150 measured 1468 ms pinned against 1524 ms ramped at w8, and this lane confirms it on the streaming cells. The open deep frame matches the pledged/bulk frame apart from the open header.
+
+**Wall.** Locked position-balanced interleaved A/B under `/tmp/myflock.lock` exclusive mode, `prof enc-stream-read` (the matrix enc-stream cell shape, checksums off), alternating base and final; `ratio = base elapsed / final elapsed`, above 1 means the final binary is faster. The final session ran at a co-tenant load average of 9 to 12:
+
+| cell | n | mean | median | pair range |
+|---|---:|---:|---:|---|
+| text l13 w8 | 8 | 1.172 | 1.185 | 1.111..1.218 |
+| text l14 w8 | 6 | 1.103 | 1.111 | 1.021..1.176 |
+| text l15 w8 | 6 | 1.121 | 1.120 | 1.078..1.163 |
+| text l13 w4 | 6 | 1.120 | 1.123 | 1.051..1.191 |
+| text l13 w16 | 6 | 1.534 | 1.507 | 1.471..1.648 |
+| text l13 w8 write (`prof enc-stream`) | 4 | 1.343 | 1.340 | 1.267..1.426 |
+| text l13 w8 owned (`owned`) | 4 | 1.350 | 1.352 | 1.207..1.488 |
+| dll100 l13 w8 | 6 | 1.035 | 1.040 | 0.954..1.113 |
+| dll32 l13 w8 | 6 | 1.722 | 1.691 | 1.545..1.990 |
+| dll400 l13 w8 | 2 | 1.073 | 1.073 | 1.062..1.083 |
+
+Auxiliary sessions of the same change: `dll32` l13 w4 1.710 mean / 1.620 median over six pairs and w16 1.570 / 1.567 over four; `dll100` l13 w16 1.029 mean / 1.024 median over four; the final session's `dll100` w16 reads 0.993 median over six pairs at 1.3 to 1.4 s cells, inside that cell's co-tenant spread. `perf stat -e instructions:u,cycles:u` confirms the work cut: `dll100` l13 w8 21.19G to 18.81G instructions (-11.2 percent), `dll32` l13 w8 12.79G to 6.79G (-46.9 percent), `text` l13 w8 two-frame pass 3.03G to 2.47G (-18.4 percent); the byte-identical `textreal` l13 w8 control reads 12.174G to 12.218G (+0.36 percent layout roll).
+
+Controls, same protocol, byte-identical frames on every row: `textreal` l13 w8 1.000 median (range 0.979..1.013, n=4), `jsonreal` l13 w8 1.002 (0.950..1.011), `json` l13 w8 0.998 (0.939..1.068), `text` l13 w8 pledged 1.020 (0.962..1.069), `dll100` l13 w8 pledged 1.005 (0.845..1.023), and `text` l9 w8 1.019 (0.995..1.066). All sit inside the session's 2 to 3 percent co-tenant and layout spread.
+
+**Bytes.** `prof enc-stream-read` output sizes (checksums off); the checksummed `emitframe` frames differ by the 4-byte checksum and read the same deltas:
+
+| cell | base B | final B | delta | delta % |
+|---|---:|---:|---:|---:|
+| text l13 w4 | 620,925 | 620,812 | -113 | -0.018 |
+| text l13 w8 | 620,928 | 620,812 | -116 | -0.019 |
+| text l13 w16 | 623,310 | 620,812 | -2,498 | -0.401 |
+| dll100 l13 w8 | 19,585,695 | 19,565,943 | -19,752 | -0.101 |
+| dll32 l13 w8 | 4,229,585 | 4,230,551 | +966 | +0.023 |
+| dll400 l13 w8 | 73,140,835 | 73,056,824 | -84,011 | -0.115 |
+
+Levels 14 and 15 move the same set: `text` l14/l15 shrink 162/136 B, `dll100` l14/l15 shrink 20,493/21,275 B (-0.105/-0.109 percent), and `dll32` l14/l15 grow 965/956 B (+0.023 percent). Every moved open frame is now identical across worker counts and equals the pledged frame minus its content-size field: `dll100` open 19,565,943 against pledged 19,565,947, `text` open 620,812 against pledged 620,813.
+
+**Gates.** `dump --all-levels` (98 bulk frames) diffs empty. `dump --stream --levels 13,14,15 --workers 4` and `--workers 8` (84 frames each) move exactly `text.raw.stream-mt{4,8}.l{13,14,15}.zst` and nothing else; the full w16 grid did not complete under co-tenant load, so its moved set was diffed by `emitframe --stream` on `text` l13-15 w16, `dll32`/`dll100` l13-15 at w4/w8/w16, `dll400` l13 w8, and the pledged/bulk controls, which moves only the same open cells. `mtcheck --workers 2,8 bench/corpus` and `bench/big` read ALL OK. Suites: debug 669, release 664, no-default-features 352, paranoid 669 lib tests green (the first paranoid pass hit the recorded `the_fill_registration_spans_the_scan` scheduler flake, which passes alone and the full rerun green), clippy clean, `cargo fmt --all -- --check` clean. New pins: `open_btlazy_twin_dense_dense_head_pins_the_grid` and `open_deep_band_regrids_to_the_pinned_bulk_grid`; the removed ramp's `deep_grid_anchors_its_body_step_at_the_pinned_size` is gone with it.
+
+The remaining dll streaming deficit is the deep body's compare volume at the pinned job grid, the `r139-dll-stream-mt-wall` and `r146-dll100-best-body-wall` rows; the open best-row scheduler residue is closed.

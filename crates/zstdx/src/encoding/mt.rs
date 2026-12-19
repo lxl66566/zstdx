@@ -130,7 +130,9 @@ pub(crate) fn btlazy_job_size(strip: usize) -> usize {
 ///
 /// `head` is a frame prefix at least the far screen's sample span (the
 /// screen clamps inside); `deep_ldm` is [`deep_ldm_band`]'s verdict for
-/// the frame.
+/// the frame. The open stream's growing grid takes the same pin on the
+/// twin-dense `Dense` class (see `encoder_mt`'s `resolve_bt_domain`), and
+/// its deep band resolves onto this pin (see `resolve_deep_ldm`).
 pub(crate) fn btlazy_job_size_for(
     len: u64,
     workers: u32,
