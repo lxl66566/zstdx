@@ -1,4 +1,4 @@
-use alloc::vec::Vec;
+use alloc::{format, vec::Vec};
 
 #[cfg(feature = "std")]
 use super::OptStripFill;
@@ -407,6 +407,132 @@ fn cached_strip_prefill_matches_stock_and_clears() {
             .same_as(&stock2.ldm.as_ref().unwrap().snapshot()),
         "pooled reuse LDM diverges from fresh"
     );
+}
+
+/// The cached windowed prefill equals the stock prefill on a pledged
+/// capture job: a frame-absolute snapshot shifted into the job's view, the
+/// remainder filled from the snapshot freeze point at the view's absolute
+/// base, and a cold windowed fill with the view base passed only through
+/// the split cache. The job's gate probe and seed offset stay identical.
+#[cfg(feature = "std")]
+#[test]
+fn cached_windowed_prefill_matches_stock_and_clears() {
+    fn lcg(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(len);
+        let mut x = seed;
+        while out.len() < len {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+    let chunk = crate::encoding::ldm::LdmSplitCache::CHUNK;
+    let mut frame = lcg(2500 * 1024, 0x571c_0c0d);
+    let tail = frame[..96 * 1024].to_vec();
+    frame.extend_from_slice(&tail);
+    let fresh = || {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.set_ldm_arming(LdmArming::JobPrefix);
+        d.set_ldm_mode(crate::LdmMode::Enable);
+        d.set_input_shape(crate::InputShape {
+            len: Some(frame.len() as u64),
+            window_log: None,
+        });
+        d.reset(crate::Level::Balanced);
+        assert!(d.ldm.is_some(), "the fixture must arm LDM");
+        d
+    };
+    let cache = alloc::sync::Arc::new(crate::encoding::ldm::LdmSplitCache::new(Some(
+        frame.len() as u64
+    )));
+    let snapshot_at = |snap_fed: usize| {
+        let mut builder = fresh();
+        builder.prefill_window(&frame[..snap_fed], 0);
+        builder.ldm_snapshot(snap_fed as u64)
+    };
+    let ldm_same = |got: &MatchGeneratorDriver, want: &MatchGeneratorDriver, ctx: &str| {
+        assert!(
+            got.ldm
+                .as_ref()
+                .unwrap()
+                .snapshot()
+                .same_as(&want.ldm.as_ref().unwrap().snapshot()),
+            "LDM diverges: {ctx}"
+        );
+        assert_eq!(got.probe, want.probe, "gate probe diverges: {ctx}");
+        assert_eq!(
+            got.seed_offset, want.seed_offset,
+            "seed offset diverges: {ctx}"
+        );
+    };
+    let snap_feds = [512 * 1024usize, 1024 * 1024, 1500 * 1024];
+    let cases = [
+        (0usize, 0usize, 1800 * 1024),
+        (12_345, 1, (2 * 1024 * 1024) + 77),
+        (chunk + 7, 1, 2200 * 1024),
+        (chunk - 100, 1, (1500 * 1024) + chunk + 63),
+        (chunk, 0, (1024 * 1024) + chunk),
+        (1 << 20, 0, (1800 * 1024) + 17),
+    ];
+    for &(origin, snap_idx, job_end) in &cases {
+        assert!(job_end > origin && job_end <= frame.len());
+        let view = &frame[origin..job_end];
+        let end = (job_end - origin) as u64;
+        let snap = snapshot_at(snap_feds[snap_idx]);
+        let mut stock = fresh();
+        stock.windowed_ldm_prefill(view, 0, end, Some(&snap), origin as u64);
+        let mut cached = fresh();
+        cached.set_ldm_split_cache(Some(&cache), origin as u64);
+        cached.windowed_ldm_prefill(view, 0, end, Some(&snap), origin as u64);
+        cached.set_ldm_split_cache(None, 0);
+        ldm_same(&cached, &stock, &format!("origin {origin} end {end}"));
+    }
+    // A snapshot taken below the view base saturates its shifted fed to 0;
+    // the cached cold-start continuation still equals the stock one.
+    let snap = snapshot_at(512 * 1024);
+    let origin = 1024 * 1024usize;
+    let view = &frame[origin..];
+    let end = view.len() as u64;
+    let mut stock = fresh();
+    stock.windowed_ldm_prefill(view, 0, end, Some(&snap), origin as u64);
+    let mut cached = fresh();
+    cached.set_ldm_split_cache(Some(&cache), origin as u64);
+    cached.windowed_ldm_prefill(view, 0, end, Some(&snap), origin as u64);
+    cached.set_ldm_split_cache(None, 0);
+    ldm_same(&cached, &stock, "below-base snapshot");
+    // Cold windowed fills carry the view base only through the cache.
+    for &(origin, job_end) in &[
+        (0usize, (2 << 20) + 19),
+        (12_345, (2 << 20) + 12_345),
+        (chunk - 7, (2 << 20) + chunk + 5),
+    ] {
+        let view = &frame[origin..job_end];
+        let end = view.len() as u64;
+        let mut stock = fresh();
+        stock.windowed_ldm_prefill(view, 0, end, None, 0);
+        let mut cached = fresh();
+        cached.set_ldm_split_cache(Some(&cache), origin as u64);
+        cached.windowed_ldm_prefill(view, 0, end, None, 0);
+        cached.set_ldm_split_cache(None, 0);
+        ldm_same(&cached, &stock, &format!("cold origin {origin} end {end}"));
+    }
+    // A cleared cache leaves a pooled driver equal to the same reuse on the
+    // stock path.
+    let first_end = (chunk + 64) as u64;
+    let mut reused_stock = fresh();
+    reused_stock.windowed_ldm_prefill(&frame[..chunk + 64], 0, first_end, None, 0);
+    reused_stock.reset(crate::Level::Balanced);
+    reused_stock.windowed_ldm_prefill(&frame[1024..2048], 0, 1024, None, 1024);
+    let mut reused = fresh();
+    reused.set_ldm_split_cache(Some(&cache), 0);
+    reused.windowed_ldm_prefill(&frame[..chunk + 64], 0, first_end, None, 0);
+    reused.set_ldm_split_cache(None, 0);
+    reused.reset(crate::Level::Balanced);
+    reused.windowed_ldm_prefill(&frame[1024..2048], 0, 1024, None, 1024);
+    ldm_same(&reused, &reused_stock, "pooled after clear");
 }
 
 /// The shared row-strip build fills the snapshot's two fields and nothing

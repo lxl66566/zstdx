@@ -1448,25 +1448,32 @@ fn run_claimed_job(
                     // publish (the post gate's covering pick) continues its
                     // LDM fill from the snapshot's freeze point — the bulk
                     // `wait_ldm_snapshot` adopter's exact arm.
-                    JobSpfStream::WindowedSnap(snap) => deferred(run_job_with::<JobOut>(
-                        state,
-                        src,
-                        *first..frozen.end,
-                        *overlap,
-                        *last_frame_block,
-                        job.level,
-                        job.shape,
-                        job.choice,
-                        *ldm,
-                        JobSpf::Windowed(Some(snap.as_ref())),
-                        job.ldm_mode,
-                        // The capture lattices keep the stock chain jobs
-                        // (see `plain_job_balanced_store`).
-                        &[],
-                        job.bt_domain,
-                        job.opt_fill,
-                        *view_base,
-                    )),
+                    JobSpfStream::WindowedSnap(snap) => {
+                        state
+                            .matcher
+                            .set_ldm_split_cache(ldm_splits.as_ref(), *view_base);
+                        let out = run_job_with::<JobOut>(
+                            state,
+                            src,
+                            *first..frozen.end,
+                            *overlap,
+                            *last_frame_block,
+                            job.level,
+                            job.shape,
+                            job.choice,
+                            *ldm,
+                            JobSpf::Windowed(Some(snap.as_ref())),
+                            job.ldm_mode,
+                            // The capture lattices keep the stock chain jobs
+                            // (see `plain_job_balanced_store`).
+                            &[],
+                            job.bt_domain,
+                            job.opt_fill,
+                            *view_base,
+                        );
+                        state.matcher.set_ldm_split_cache(None, 0);
+                        deferred(out)
+                    },
                     // The fast rows' engaged capture prefix walk: advance
                     // the shared LDM fill to this job's start and adopt it
                     // in place, or cold-fill when the walk's resume point
@@ -2201,19 +2208,30 @@ impl MtEncoderCore {
         self.bal_store.head()
     }
 
-    /// Whether the frame's stock jobs share the frame-level LDM split cache
+    /// Whether the frame's job fills share the frame-level LDM split cache
     /// (see [`LdmSplitCache`]): an unpledged, dictionary-free, far-alive
-    /// balanced-row frame whose strip spans at least 32 MiB, with no shared
-    /// prefix fill or feed schedule owning its prefill.
+    /// balanced-row frame whose strip spans at least 32 MiB with no shared
+    /// prefix fill or feed owning its prefill, or a pledged chain capture
+    /// whose jobs fill frame-continuous windows from their own `JobPrefix`
+    /// view base.
     fn ldm_splits_subject(&self) -> bool {
-        self.pledged.is_none()
-            && self.dict.is_none()
-            && self.ldm_mode != crate::LdmMode::Disable
+        if self.dict.is_some()
+            || self.ldm_mode == crate::LdmMode::Disable
+            || self.strip_span() < 32 * 1024 * 1024
+            || self.feed.is_some()
+        {
+            return false;
+        }
+        let unpledged_row = self.pledged.is_none()
             && self.job_ldm == LdmArming::Job
             && matches!(self.bal_store, FrameBalStore::Row(_))
-            && self.strip_span() >= 32 * 1024 * 1024
-            && self.ldm_chain.is_none()
-            && self.feed.is_none()
+            && self.ldm_chain.is_none();
+        let pledged_capture = self.pledged.is_some()
+            && self.job_ldm == LdmArming::JobPrefix
+            && matches!(self.bal_store, FrameBalStore::Chain)
+            && matches!(self.fast_capture, FastCapture::Stock)
+            && !matches!(self.deep_ldm, DeepLdm::Engaged);
+        unpledged_row || pledged_capture
     }
 
     /// The frame's shared LDM split cache, created at the first eligible
@@ -5663,7 +5681,11 @@ impl MtEncoderCore {
             }
         };
         let bal_head = self.frame_bal_head();
-        let ldm_splits = if matches!(&spf, JobSpfStream::None) && self.ldm_splits_subject() {
+        let ldm_splits = if matches!(
+            &spf,
+            JobSpfStream::None | JobSpfStream::Windowed | JobSpfStream::WindowedSnap(_)
+        ) && self.ldm_splits_subject()
+        {
             Some(self.job_ldm_splits())
         } else {
             None
@@ -7075,6 +7097,91 @@ mod tests {
         assert!(!core.ldm_splits_subject());
         core.ldm_chain = None;
         assert!(core.ldm_splits_subject());
+
+        // Pledged chain capture: the mid-size and windowed capture lattices
+        // arm on their JobPrefix chain jobs, while fast capture, deep LDM,
+        // other stores and short strips decline.
+        core.pledged = Some(1 << 30);
+        core.bal_store = FrameBalStore::Chain;
+        core.far_class = FarClass::Alive;
+        core.job_ldm = LdmArming::JobPrefix;
+        core.overlap = 64 * 1024 * 1024;
+        assert!(core.ldm_splits_subject());
+        core.overlap = 32 * 1024 * 1024 - 1;
+        assert!(!core.ldm_splits_subject());
+        core.overlap = 64 * 1024 * 1024;
+        core.ldm_chain = Some(LdmChain {
+            state: take_pooled_state(),
+            med: 0,
+            stop: 0,
+            cadence: 0,
+            publishes: Vec::new(),
+            upto: 0,
+            next_pub: 0,
+            done: true,
+            parked: None,
+            staged: Vec::new(),
+        });
+        assert!(core.ldm_splits_subject());
+        core.ldm_chain = None;
+        core.fast_capture = FastCapture::Engaged { med: 0 };
+        assert!(!core.ldm_splits_subject());
+        core.fast_capture = FastCapture::Stock;
+        core.deep_ldm = DeepLdm::Engaged;
+        assert!(!core.ldm_splits_subject());
+        core.deep_ldm = DeepLdm::Off;
+        core.bal_store = FrameBalStore::Row(Arc::from(vec![0u8; 16].into_boxed_slice()));
+        assert!(!core.ldm_splits_subject());
+        core.bal_store = FrameBalStore::Chain;
+        core.ldm_mode = crate::LdmMode::Disable;
+        assert!(!core.ldm_splits_subject());
+        core.ldm_mode = crate::LdmMode::Auto;
+        core.feed = Some(SerialLdmFeed::new_open(1 << 26, 64 << 10));
+        assert!(!core.ldm_splits_subject());
+        core.feed = None;
+        assert!(core.ldm_splits_subject());
+    }
+
+    /// A pledged chain capture arms the shared split cache and keeps the
+    /// bulk frame byte for byte at two worker counts: the cached fills run
+    /// in the capture path, so the pin covers the full write/finish flow
+    /// through the capture lattice and its snapshot adopters.
+    #[test]
+    fn pledged_capture_arms_split_cache_and_keeps_bulk_bytes() {
+        let _mem = heavy_mem(HeavyMem::Mid);
+        let mib = 1024 * 1024;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut data: Vec<u8> = (0..33 * mib)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((state >> 33) as u8) % 220
+            })
+            .collect();
+        // One repeated 8-byte window on the 128 KiB capture screen's stride
+        // multiple; the 220 symbols clear its sampled alphabet bar.
+        let head = data[..8].to_vec();
+        data[13325..13333].copy_from_slice(&head);
+        let options = |workers| {
+            EncoderOptions::new(Level::Balanced)
+                .workers(workers)
+                .checksum(false)
+                .pledged_size(Some(data.len() as u64))
+        };
+        let bulk = crate::bulk::compress_with(&data, &options(4)).unwrap();
+        for workers in [4u32, 8] {
+            let mut core = MtEncoderCore::new(&options(workers));
+            core.write(&data).unwrap();
+            assert!(
+                core.ldm_splits.is_some(),
+                "pledged capture must arm the split cache at w{workers}"
+            );
+            core.finish().unwrap();
+            assert_eq!(
+                undelivered(&core),
+                bulk,
+                "pledged capture frame moved at w{workers}"
+            );
+        }
     }
 
     /// The unpledged schedule keeps a burst's jobs equal while a pledged one

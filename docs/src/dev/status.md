@@ -2,7 +2,7 @@
 
 This page states what the implementation can do today, how far it is from libzstd, and where the detail lives. It carries the capability table, the level ladder, code layout, and verification discipline. Detailed measurements stay on the [benchmark pages](bench/snapshot.md), the [perf pages](perf/matchers.md), and the negative records.
 
-The snapshot covers the 2026-12-09 release pass for v0.8.0 plus the recorded R135-R157 landings. The branch goal from `AGENTS.md` is feature parity with upstream zstd and performance beyond it. Upstreaming is out of scope. Unsafe code, SIMD, and new instruction sets are allowed.
+The snapshot covers the 2026-12-09 release pass for v0.8.0 plus the recorded R135-R158 landings. The branch goal from `AGENTS.md` is feature parity with upstream zstd and performance beyond it. Upstreaming is out of scope. Unsafe code, SIMD, and new instruction sets are allowed.
 
 ## Capability table
 
@@ -60,6 +60,8 @@ Two inversions are known. Our deep-chain rows 10-12 sit between our opt rows 13-
 ## Codec paths
 
 ### Bulk and streaming codecs
+
+The uniform literal decode lane decodes length-4 uniform literals through an AVX2 nibble kernel on x86_64 with a scalar fallback; R158 moved `skewed.zst1` decode +44 percent bulk and +103 percent stream at byte-identical output. Small-payload encode gained small-dictionary opt/btlazy profiles and screen early exits, and the shared sequence, literal and entropy writers carry the R158 folds. See [decoding](perf/decoding.md), [encoding](perf/encoding.md) and [research](research.md).
 
 Bulk encoding is zero-copy and uses state pools, thread-local for ST and cross-thread shared through stream leases for MT jobs. Decoding writes directly into the flat output. `compress_with` declares a `pledged_size` in the frame header, validated and byte-identical to the pledged stream, measured 2026-10-16, and the FFI one-shots ride it. Streaming output is byte-identical to bulk when no flush is issued. A forced window log through `InputShape::with_window_log` works on all paths, and blocks cap at the window per RFC 8878 Block_Maximum_Size. See [encoding](perf/encoding.md).
 

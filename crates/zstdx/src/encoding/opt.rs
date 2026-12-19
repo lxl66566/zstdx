@@ -2072,7 +2072,20 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
 
     /// Fill the tree with every position in `[next_update, target)`.
     pub(crate) fn update_tree(&mut self, target_idx: usize) {
-        self.fill_sweep::<false>(target_idx);
+        let _ = self.fill_sweep::<false>(target_idx);
+    }
+
+    /// [`Self::update_tree`] for the dictionary seed fill: returns the fill
+    /// loop's next insert position and leaves `next_update` there. A long
+    /// match's skip can carry the loop past `target`, and a deferred fill
+    /// must resume on that skip lattice instead of re-inserting a match
+    /// interior below the resumed cursor.
+    #[cfg(feature = "std")]
+    fn update_tree_seed(&mut self, target_idx: usize) -> usize {
+        let cursor = self.fill_sweep::<false>(target_idx);
+        debug_assert!(cursor >= target_idx);
+        *self.next_update = self.win_base + cursor as u64;
+        cursor
     }
 
     /// The strip parse's crossing sweep, run ahead of the parse loop (see
@@ -2086,7 +2099,7 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
     /// admission floor and count caps, and both compare forms are pure
     /// window functions.
     pub(crate) fn update_tree_strip(&mut self, target_idx: usize) {
-        self.fill_sweep::<true>(target_idx);
+        let _ = self.fill_sweep::<true>(target_idx);
     }
 
     /// Head-slot-only fill over the adopted strip's older reach
@@ -2144,7 +2157,7 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
     /// ring and the prefix carries require the sweep to finish before the
     /// parse's own inserts begin. `LONG` selects the insert descents'
     /// compare form (see [`count_from_long`]).
-    fn fill_sweep<const LONG: bool>(&mut self, target_idx: usize) {
+    fn fill_sweep<const LONG: bool>(&mut self, target_idx: usize) -> usize {
         debug_assert!(target_idx + HASH_READ <= self.block_end_idx);
         let target_abs = self.win_base + target_idx as u64;
         let fill_floor = target_abs.saturating_sub(self.max_window);
@@ -2189,6 +2202,7 @@ impl<const PROFILE: u32> Finder<'_, '_, PROFILE> {
             super::job_trace::add_fill(start, at_base, bytes);
         }
         *self.next_update = self.win_base + target_idx as u64;
+        idx
     }
 
     /// Fill `hash3` up to `idx` and return its newest occupant
@@ -2910,8 +2924,10 @@ pub(crate) fn run_block<const ULTRA: bool>(
 ///   a candidate matches its whole remaining dictionary suffix, which requires that suffix to occur
 ///   earlier in the dictionary; the last `HASH_READ` positions read payload bytes in their hashes.
 ///   The fill therefore stops at `len - min(OPT_NUM, max(suffix_repeat_len, HASH_READ))`, all
-///   earlier positions diverge inside the dictionary and fill identically, and the first block's
-///   `update_tree` fills the remaining tail with the true frame caps over the same prefix tree.
+///   earlier positions diverge inside the dictionary and fill identically. The cursor keeps the
+///   last insert's match skip, which can land past that bound while staying below the dictionary
+///   end minus `HASH_READ`; the first block's `update_tree` resumes from the same cursor a lazy
+///   full sweep reaches, with the true frame caps, and the hash3 prefill covers the same prefix.
 /// - The fill starts from the canonical zero tables, which thread exactly like the residue the lazy
 ///   fill starts from on a pooled state (stale entries resolve to `None` and end the walk, zero
 ///   entries are `EMPTY` and end the walk).
@@ -3010,14 +3026,21 @@ fn seed_dict_tree_impl<const PROFILE: u32>(
     let tail_repeat = suffix_repeat_len(win, OPT_NUM.min(win.len()));
     let tail = tail_repeat.max(HASH_READ).min(OPT_NUM).min(win.len());
     let fill_target = win.len() - tail;
-    finder.update_tree(fill_target);
+    // A dictionary shorter than `HASH_READ` leaves the whole content to the
+    // frame: `update_tree(0)`'s own `HASH_READ` margin would name the empty
+    // dictionary as too short for the fill.
+    let fill_cursor = if fill_target > 0 {
+        finder.update_tree_seed(fill_target)
+    } else {
+        0
+    };
     // hash3's per-block cursor derives from `next_update`
     // (`nextToUpdate3 = nextToUpdate`, zstd_opt.c:1098), which the fill
-    // above advanced to the fill target. The lazy dict flow fills from
+    // above advanced to its cursor. The lazy dict flow fills from
     // cursor 0, so prefill the same prefix (the rewrite of the fill's own
     // span is idempotent: same positions into the same slots, ascending
     // order).
-    finder.prefill_hash3(fill_target);
+    finder.prefill_hash3(fill_cursor);
 }
 
 /// Longest suffix of `win` (capped at `limit`) that also occurs at an
@@ -5061,6 +5084,197 @@ mod tests {
         compare(15, 15, 7, profile::DICT15_S7);
     }
 
+    /// Every dictionary-row profile leaves the same search state as the
+    /// runtime walk across all eight rows and the runtime hash3 geometries.
+    #[test]
+    fn dict_profiles_match_runtime_search_state_all_rows() {
+        let win_len = 6000usize;
+        let mut win = test_window(win_len, 29);
+        let src: Vec<u8> = win[200..1100].to_vec();
+        win[2600..3500].copy_from_slice(&src);
+        let head: Vec<u8> = win[100..400].to_vec();
+        win[4300..4600].copy_from_slice(&head);
+        let rows = [
+            (profile::DICT14_S4, 14u32, 4u32),
+            (profile::DICT14_S5, 14, 5),
+            (profile::DICT15_S5, 15, 5),
+            (profile::DICT15_S6, 15, 6),
+            (profile::DICT15_S7, 15, 7),
+            (profile::DICT15_S8, 15, 8),
+            (profile::DICT15_S9, 15, 9),
+            (profile::DICT15_S10, 15, 10),
+        ];
+        let compare = |table_log: u32, search_log: u32, hash3_log: u32, dict_profile: u32| {
+            let r = opt_dict_state(profile::RUNTIME, &win, table_log, 15, hash3_log, search_log);
+            let o = opt_dict_state(dict_profile, &win, table_log, 15, hash3_log, search_log);
+            let (r_table, r_bt, r_hash3, r_next, r_next3, r_matches) = r;
+            let (o_table, o_bt, o_hash3, o_next, o_next3, o_matches) = o;
+            assert_eq!(r_table, o_table, "table differs");
+            let mask = (1usize << 15) - 1;
+            for slot in 0..(1usize << 15) {
+                let o_slot = slot.wrapping_add(POS_BIAS as usize) & mask;
+                assert_eq!(
+                    &o_bt[2 * o_slot..2 * o_slot + 2],
+                    &r_bt[2 * slot..2 * slot + 2],
+                    "ring slot {slot}"
+                );
+            }
+            assert_eq!(r_hash3, o_hash3, "hash3 differs");
+            assert_eq!(r_next, o_next);
+            assert_eq!(r_next3, o_next3);
+            assert_eq!(r_matches, o_matches);
+        };
+        for &(id, table_log, search_log) in &rows {
+            compare(table_log, search_log, 17, id);
+        }
+        // The dictionary rows keep the hash3 geometry runtime: the same
+        // profile at logs below the 17-bit default.
+        compare(15, 10, 15, profile::DICT15_S10);
+        compare(15, 10, 16, profile::DICT15_S10);
+        compare(14, 4, 15, profile::DICT14_S4);
+    }
+
+    /// The dictionary row knobs and geometry select their profile; every
+    /// other knob tuple or mismatched table geometry falls back to RUNTIME.
+    #[test]
+    fn dict_profiles_track_the_dict_rows_and_fallbacks() {
+        let rows = [
+            (profile::DICT14_S4, 4u32, 14u32),
+            (profile::DICT14_S5, 5, 14),
+            (profile::DICT15_S5, 5, 15),
+            (profile::DICT15_S6, 6, 15),
+            (profile::DICT15_S7, 7, 15),
+            (profile::DICT15_S8, 8, 15),
+            (profile::DICT15_S9, 9, 15),
+            (profile::DICT15_S10, 10, 15),
+        ];
+        for (id, search, table_log) in rows {
+            let knobs = OptKnobs {
+                search_log: search,
+                insert_log: search,
+                sufficient_len: 999,
+                min_match: 3,
+                mls: 3,
+                bt_log: 15,
+                hash3_log: 16,
+                ultra: true,
+                pays_gate: false,
+            };
+            let table_len = 1usize << table_log;
+            let bt_len = 2usize << 15;
+            let hash3_len = 1usize << knobs.hash3_log;
+            assert_eq!(dict_profile(&knobs, table_len, bt_len, hash3_len), id);
+            assert_eq!(
+                select_profile::<true>(&knobs, 0, 0, true, table_len, bt_len, hash3_len),
+                id
+            );
+            assert_eq!(profile::table_log(id), table_log);
+            assert_eq!(profile::bt_log(id), 15);
+            assert_eq!(profile::mls(id), 3);
+            assert_eq!(profile::min_match(id), 3);
+            assert_eq!(profile::sufficient_len(id), 999);
+            assert_eq!(profile::search_log(id), search);
+            assert_eq!(profile::insert_log(id), search);
+            assert!(profile::distance_tree(id));
+            assert!(profile::dict_row(id));
+            for h3 in [10u32, 11, 15, 16, 17] {
+                let mut k = knobs;
+                k.hash3_log = h3;
+                assert_eq!(
+                    dict_profile(&k, table_len, bt_len, 1usize << h3),
+                    id,
+                    "hash3 log {h3}"
+                );
+            }
+            let mut bad = knobs;
+            bad.ultra = false;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.pays_gate = true;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.insert_log = if search > 4 {
+                search - 1
+            } else {
+                search + 1
+            };
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.sufficient_len = 998;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.min_match = 4;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.mls = 4;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.bt_log = 14;
+            assert_eq!(
+                dict_profile(&bad, table_len, 2usize << 14, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.bt_log = 16;
+            assert_eq!(
+                dict_profile(&bad, table_len, 2usize << 16, hash3_len),
+                profile::RUNTIME
+            );
+            bad = knobs;
+            bad.hash3_log = 0;
+            assert_eq!(dict_profile(&bad, table_len, bt_len, 0), profile::RUNTIME);
+            bad = knobs;
+            bad.search_log = 11;
+            bad.insert_log = 11;
+            assert_eq!(
+                dict_profile(&bad, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                dict_profile(&knobs, table_len * 4, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                dict_profile(&knobs, table_len, 2usize << 14, hash3_len),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                dict_profile(&knobs, table_len, bt_len, hash3_len * 2),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                select_profile::<true>(&knobs, 1, 0, true, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                select_profile::<true>(&knobs, 0, 1, true, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+            assert_eq!(
+                select_profile::<true>(&knobs, 0, 0, false, table_len, bt_len, hash3_len),
+                profile::RUNTIME
+            );
+        }
+    }
+
     fn opt_dict_state(
         profile_id: u32,
         win: &[u8],
@@ -5076,8 +5290,14 @@ mod tests {
         }
         match profile_id {
             profile::RUNTIME => go!({ profile::RUNTIME }),
+            profile::DICT14_S4 => go!({ profile::DICT14_S4 }),
             profile::DICT14_S5 => go!({ profile::DICT14_S5 }),
+            profile::DICT15_S5 => go!({ profile::DICT15_S5 }),
+            profile::DICT15_S6 => go!({ profile::DICT15_S6 }),
             profile::DICT15_S7 => go!({ profile::DICT15_S7 }),
+            profile::DICT15_S8 => go!({ profile::DICT15_S8 }),
+            profile::DICT15_S9 => go!({ profile::DICT15_S9 }),
+            profile::DICT15_S10 => go!({ profile::DICT15_S10 }),
             _ => unreachable!("test profile"),
         }
     }
@@ -5132,9 +5352,9 @@ mod tests {
     }
 
     /// The dictionary seed image's tail fill (the cached dictionary-only
-    /// fill past `keep - OPT_NUM`, bounded by the longest repeating suffix)
-    /// leaves exactly the tree, hash3 and cursor a full frame-cap fill from
-    /// `keep - OPT_NUM` produces, including payloads that continue the
+    /// fill bounded by the longest repeating suffix) plus the frame's first
+    /// fill leaves exactly the tree, hash3 and cursor a lazy full-window
+    /// fill from cursor 0 produces, including payloads that continue the
     /// dictionary suffix across its end.
     #[cfg(feature = "std")]
     #[test]
@@ -5250,31 +5470,6 @@ mod tests {
                 &mut hash3,
                 &mut next_update,
             );
-        } else {
-            let mut f = Finder::<PROFILE> {
-                win: dict,
-                win_base: 0,
-                block_end_idx: keep,
-                origin: 0,
-                max_window,
-                table: &mut table,
-                table_log,
-                bt: &mut bt,
-                bt_mask: (1usize << bt_log) - 1,
-                hash3: &mut hash3,
-                hash3_log,
-                min_match: knobs.min_match as usize,
-                mls: knobs.mls as usize,
-                nb_compares: 1usize << knobs.search_log,
-                insert_compares: 1usize << knobs.insert_log,
-                sufficient_len: knobs.sufficient_len as usize,
-                next_update: &mut next_update,
-                strip_base: 0,
-                strip_lo: 0,
-            };
-            let target = keep.saturating_sub(OPT_NUM);
-            f.update_tree(target);
-            f.prefill_hash3(target);
         }
         let mut full = Vec::with_capacity(keep + payload.len());
         full.extend_from_slice(dict);
@@ -5307,7 +5502,7 @@ mod tests {
         let mnum = f.get_all_matches(
             &mut matches,
             keep,
-            &[1, 4, 8],
+            &[u32::MAX, u32::MAX - 1, u32::MAX - 2],
             0,
             3,
             &mut next_update3,
@@ -5419,5 +5614,345 @@ mod tests {
             false,
         );
         assert!(literals.capacity() >= strip + 8);
+    }
+
+    fn brute_longest_repeating_suffix(win: &[u8], limit: usize) -> usize {
+        let keep = win.len();
+        let max_r = limit.min(keep.saturating_sub(1));
+        for r in (1..=max_r).rev() {
+            let pat = &win[keep - r..];
+            if (0..keep - r).any(|ca| &win[ca..ca + r] == pat) {
+                return r;
+            }
+        }
+        0
+    }
+
+    /// `suffix_repeat_len` equals the brute-force longest repeating suffix
+    /// over random windows, copied-tail spans (including the `HASH_READ + 1`
+    /// probe boundary) and periodic windows, with limits above and below the
+    /// window length.
+    #[cfg(feature = "std")]
+    #[test]
+    fn suffix_repeat_len_matches_bruteforce_windows() {
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for len in [
+            2usize, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 64, 127, 128, 129, 257,
+        ] {
+            cases.push(test_window(len, 0x9e37_79b9_7f4a_7c15u64 ^ len as u64));
+        }
+        for (len, tail, src) in [
+            (300usize, 9usize, 100usize),
+            (300, 10, 100),
+            (300, 64, 100),
+            (300, 100, 100),
+            (300, 120, 40),
+            (420, 200, 10),
+        ] {
+            let mut w = test_window(len, 0x1234_5678_9abc_def0u64 ^ (tail * 131 + src) as u64);
+            let src_bytes = w[src..src + tail].to_vec();
+            w[len - tail..].copy_from_slice(&src_bytes);
+            cases.push(w);
+        }
+        cases.push((0..300u32).map(|i| b'a' + (i % 7) as u8).collect());
+        cases.push((0..600u32).map(|i| b'a' + (i % 13) as u8).collect());
+        cases.push(alloc::vec![b'z'; 300]);
+        for win in &cases {
+            let keep = win.len();
+            for limit in [
+                0usize,
+                1,
+                8,
+                9,
+                10,
+                63,
+                64,
+                128,
+                keep - 1,
+                keep,
+                keep + 50,
+                4096,
+            ] {
+                let want = brute_longest_repeating_suffix(win, limit);
+                let got = suffix_repeat_len(win, limit);
+                let expect = if want > HASH_READ {
+                    want
+                } else {
+                    0
+                };
+                assert_eq!(got, expect, "limit {limit} keep {keep} want {want}");
+            }
+        }
+    }
+
+    /// Cached dictionary seed fill + the frame's first `update_tree` against
+    /// a true lazy fill from `next_update = 0` over the full dict+payload
+    /// window: returns the post-fill/search state and the seed cursor.
+    #[cfg(feature = "std")]
+    fn dict_tail_frame_state<const PROFILE: u32>(
+        knobs: &OptKnobs,
+        win: &[u8],
+        keep: usize,
+        table_log: u32,
+        bt_log: u32,
+        hash3_log: u32,
+        cached: bool,
+    ) -> (
+        (Vec<u32>, Vec<u32>, Vec<u32>, u64, u64, Vec<(u32, u32)>),
+        u64,
+    ) {
+        let mut table = alloc::vec![0u32; 1usize << table_log];
+        let mut bt = alloc::vec![0u32; 2usize << bt_log];
+        let mut hash3 = alloc::vec![0u32; 1usize << hash3_log];
+        let mut next_update = 0u64;
+        let max_window = 1u64 << 17;
+        if cached {
+            seed_dict_tree(
+                knobs,
+                &win[..keep],
+                max_window,
+                0,
+                &mut table,
+                &mut bt,
+                &mut hash3,
+                &mut next_update,
+            );
+        }
+        let seed_cursor = next_update;
+        let mut next_update3 = next_update;
+        let mut finder: Finder<'_, '_, PROFILE> = Finder {
+            win,
+            win_base: 0,
+            block_end_idx: win.len(),
+            origin: 0,
+            max_window,
+            table: &mut table,
+            table_log,
+            bt: &mut bt,
+            bt_mask: (1usize << bt_log) - 1,
+            hash3: &mut hash3,
+            hash3_log,
+            min_match: knobs.min_match as usize,
+            mls: knobs.mls as usize,
+            nb_compares: 1usize << knobs.search_log,
+            insert_compares: 1usize << knobs.insert_log,
+            sufficient_len: knobs.sufficient_len as usize,
+            next_update: &mut next_update,
+            strip_base: 0,
+            strip_lo: 0,
+        };
+        finder.update_tree(keep);
+        let mut matches = alloc::vec![Match { off: 0, len: 0 }; OPT_SIZE];
+        // Non-matching repcodes keep the call off the rep early exit so the
+        // hash3 fill runs and both paths resolve from the same cursor.
+        let mnum = finder.get_all_matches(
+            &mut matches,
+            keep,
+            &[u32::MAX, u32::MAX - 1, u32::MAX - 2],
+            0,
+            3,
+            &mut next_update3,
+            false,
+        );
+        let out = matches[..mnum].iter().map(|m| (m.off, m.len)).collect();
+        (
+            (table, bt, hash3, next_update, next_update3, out),
+            seed_cursor,
+        )
+    }
+
+    /// The cached seed fill plus the frame's first fill equals a lazy fill
+    /// over the full dict+payload window for empty, short (< `HASH_READ`),
+    /// random, repeating-suffix, all-same and large dictionaries, all three
+    /// profile families, and 1 KiB to 64 KiB payloads.
+    #[cfg(feature = "std")]
+    #[test]
+    fn dict_seed_tail_fill_matches_lazy_fill_across_dictionaries() {
+        let knobs14 = OptKnobs {
+            search_log: 5,
+            insert_log: 5,
+            sufficient_len: 999,
+            min_match: 3,
+            mls: 3,
+            bt_log: 15,
+            hash3_log: 16,
+            ultra: true,
+            pays_gate: false,
+        };
+        let knobs15 = OptKnobs {
+            search_log: 7,
+            insert_log: 7,
+            sufficient_len: 999,
+            min_match: 3,
+            mls: 3,
+            bt_log: 15,
+            hash3_log: 17,
+            ultra: true,
+            pays_gate: false,
+        };
+        let knobs_rt = OptKnobs {
+            sufficient_len: 512,
+            ..knobs14
+        };
+        macro_rules! check_tail_pair {
+            (
+                $label:expr,
+                $profile:expr,
+                $knobs:expr,
+                $table_log:expr,
+                $bt_log:expr,
+                $hash3_log:expr,
+                $dict:expr,
+                $payload:expr
+            ) => {{
+                let dict: &[u8] = $dict;
+                let payload: &[u8] = $payload;
+                let keep = dict.len();
+                assert_eq!(
+                    dict_profile(
+                        &$knobs,
+                        1usize << $table_log,
+                        2usize << $bt_log,
+                        1usize << $hash3_log
+                    ),
+                    $profile,
+                    "fixture profile keep {keep}"
+                );
+                let mut full = Vec::with_capacity(keep + payload.len());
+                full.extend_from_slice(dict);
+                full.extend_from_slice(payload);
+                let (cached, seed_cursor) = dict_tail_frame_state::<{ $profile }>(
+                    &$knobs, &full, keep, $table_log, $bt_log, $hash3_log, true,
+                );
+                let (lazy, lazy_cursor) = dict_tail_frame_state::<{ $profile }>(
+                    &$knobs, &full, keep, $table_log, $bt_log, $hash3_log, false,
+                );
+                let tail = suffix_repeat_len(dict, OPT_NUM.min(keep))
+                    .max(HASH_READ)
+                    .min(OPT_NUM)
+                    .min(keep);
+                let fill_target = keep - tail;
+                assert_eq!(lazy_cursor, 0);
+                assert!(
+                    seed_cursor as usize >= fill_target,
+                    "seed cursor {seed_cursor} below fill target {fill_target} keep {keep}"
+                );
+                if keep >= HASH_READ {
+                    assert!(
+                        seed_cursor as usize + HASH_READ <= keep,
+                        "seed cursor {seed_cursor} crosses the dictionary end keep {keep}"
+                    );
+                }
+                let first_diff = |a: &[u32], b: &[u32]| {
+                    a.iter()
+                        .zip(b)
+                        .position(|(x, y)| x != y)
+                        .map(|i| (i, a[i], b[i]))
+                };
+                assert_eq!(
+                    cached.0.len(),
+                    lazy.0.len(),
+                    "table len {} keep {keep}",
+                    $label
+                );
+                assert!(
+                    cached.0 == lazy.0,
+                    "table differs {} keep {keep} at {:?}",
+                    $label,
+                    first_diff(&cached.0, &lazy.0)
+                );
+                assert!(
+                    cached.1 == lazy.1,
+                    "ring differs {} keep {keep} at {:?}",
+                    $label,
+                    first_diff(&cached.1, &lazy.1)
+                );
+                assert!(
+                    cached.2 == lazy.2,
+                    "hash3 differs {} keep {keep} at {:?}",
+                    $label,
+                    first_diff(&cached.2, &lazy.2)
+                );
+                assert_eq!(cached.3, lazy.3, "next_update {} keep {keep}", $label);
+                assert_eq!(cached.4, lazy.4, "next_update3 {} keep {keep}", $label);
+                assert_eq!(cached.5, lazy.5, "matches {} keep {keep}", $label);
+            }};
+        }
+        let mut cases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (i, keep_len) in [0usize, 1, 7, 8, 9, 16, 64].into_iter().enumerate() {
+            cases.push((
+                test_window(keep_len, 0x1111_2222_3333_4444u64 ^ i as u64),
+                test_window(1024, 0x5555_6666_7777_8888u64 ^ i as u64),
+            ));
+        }
+        cases.push((test_window(300, 41), test_window(16, 43)));
+        let mut copied_tail = test_window(9000, 31);
+        let tail_src: Vec<u8> = copied_tail[1000..1400].to_vec();
+        copied_tail[8600..9000].copy_from_slice(&tail_src);
+        let mut payload = copied_tail[1400..1900].to_vec();
+        payload.extend_from_slice(&test_window(1024, 43));
+        cases.push((copied_tail, payload));
+        cases.push((alloc::vec![b'A'; 600], alloc::vec![b'A'; 64]));
+        cases.push((
+            (0..600u32).map(|i| b'a' + (i % 7) as u8).collect(),
+            test_window(1024, 47),
+        ));
+        cases.push((alloc::vec![b'b'; 9000], test_window(1024, 53)));
+        for (i, (dict, payload)) in cases.iter().enumerate() {
+            check_tail_pair!(
+                alloc::format!("DICT14_S5/{i}"),
+                profile::DICT14_S5,
+                knobs14,
+                14,
+                15,
+                16,
+                dict.as_slice(),
+                payload.as_slice()
+            );
+            check_tail_pair!(
+                alloc::format!("DICT15_S7/{i}"),
+                profile::DICT15_S7,
+                knobs15,
+                15,
+                15,
+                17,
+                dict.as_slice(),
+                payload.as_slice()
+            );
+            check_tail_pair!(
+                alloc::format!("RUNTIME/{i}"),
+                profile::RUNTIME,
+                knobs_rt,
+                14,
+                15,
+                16,
+                dict.as_slice(),
+                payload.as_slice()
+            );
+        }
+        let d52 = test_window(52 * 1024, 0x0bad_f00d_1234_5678);
+        let p52 = test_window(1024, 0xfeed_beef_8765_4321);
+        check_tail_pair!(
+            "DICT15_S7/d52",
+            profile::DICT15_S7,
+            knobs15,
+            15,
+            15,
+            17,
+            d52.as_slice(),
+            p52.as_slice()
+        );
+        let d64 = test_window(9000, 91);
+        let p64 = test_window(64 * 1024, 93);
+        check_tail_pair!(
+            "DICT15_S7/d64",
+            profile::DICT15_S7,
+            knobs15,
+            15,
+            15,
+            17,
+            d64.as_slice(),
+            p64.as_slice()
+        );
     }
 }

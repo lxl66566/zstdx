@@ -1405,4 +1405,263 @@ mod tests {
             }
         }
     }
+
+    /// The dictionary small-src profile matches the runtime path at every
+    /// clamped window log (10-16 ring-equal, 17 wider than the ring), and
+    /// falls back to the runtime path for non-zero window bases, other
+    /// table geometries, unmatched window logs and other tree hash widths.
+    #[test]
+    fn dict_profile_matches_runtime_window_logs_and_exclusions() {
+        let run = |knobs: &OptKnobs,
+                   tree_mls: usize,
+                   win: &[u8],
+                   win_base: u64,
+                   block_start: u64,
+                   block_end: u64,
+                   max_window: u64,
+                   table_log: u32,
+                   bt_log: u32,
+                   long_compare: bool,
+                   full_reps: bool| {
+            let mut table = alloc::vec![0u32; 1usize << table_log];
+            let mut bt = alloc::vec![0u32; 2usize << bt_log];
+            let mut next_update = 0u64;
+            let mut scratch = LazyScratch::new();
+            let lit_lens = [4u8; 256];
+            let mut rep = [1u32, 4, 8];
+            let mut rep_pending = 0u8;
+            let mut literals = Vec::new();
+            let mut seqs = Vec::new();
+            run_block_lazy(
+                knobs,
+                tree_mls,
+                LazyStep::Dense,
+                long_compare,
+                full_reps,
+                win,
+                win_base,
+                block_start,
+                block_end,
+                max_window,
+                &[],
+                &mut table,
+                &mut bt,
+                &mut next_update,
+                &mut scratch,
+                &lit_lens,
+                &mut rep,
+                &mut rep_pending,
+                &mut literals,
+                &mut seqs,
+            );
+            (
+                next_update,
+                literals,
+                seqs.iter()
+                    .map(|s| (s.codes, s.add, s.add_nb))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for bt_log in 10..=16u32 {
+            let table_log = bt_log + 1;
+            let len = 1usize << bt_log;
+            let mut win = alloc::vec![0u8; len];
+            let mut x = 0x1357_9bdf_2468_ace0u64 ^ u64::from(bt_log);
+            for b in &mut win {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                *b = b'a' + ((x >> 33) % 71) as u8;
+            }
+            let take = (len / 8).max(16);
+            for offset in [len / 2, len * 3 / 4] {
+                let (src, dst) = win.split_at_mut(offset);
+                let n = take.min(offset).min(dst.len());
+                dst[..n].copy_from_slice(&src[..n]);
+            }
+            let profile = OptKnobs {
+                search_log: 5,
+                sufficient_len: 32,
+                min_match: 4,
+                mls: 5,
+                insert_log: 5,
+                bt_log,
+                hash3_log: 0,
+                ultra: false,
+                pays_gate: false,
+            };
+            let runtime = OptKnobs { mls: 6, ..profile };
+            for (long_compare, full_reps) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let a = run(
+                    &profile,
+                    5,
+                    &win,
+                    0,
+                    0,
+                    len as u64,
+                    1u64 << bt_log,
+                    table_log,
+                    bt_log,
+                    long_compare,
+                    full_reps,
+                );
+                let b = run(
+                    &runtime,
+                    5,
+                    &win,
+                    0,
+                    0,
+                    len as u64,
+                    1u64 << bt_log,
+                    table_log,
+                    bt_log,
+                    long_compare,
+                    full_reps,
+                );
+                assert!(!a.2.is_empty(), "fixture emits sequences (bt_log {bt_log})");
+                assert_eq!(
+                    a, b,
+                    "dict profile diverged (bt_log {bt_log} long={long_compare} reps={full_reps})"
+                );
+            }
+        }
+        let len = 4096usize;
+        let mut win = alloc::vec![0u8; len];
+        fill_bytes(&mut win, 0x2468_ace0_1357_9bdf);
+        for offset in [len / 2, len * 3 / 4] {
+            let (src, dst) = win.split_at_mut(offset);
+            let n = 512.min(dst.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        let profile = OptKnobs {
+            search_log: 5,
+            sufficient_len: 32,
+            min_match: 4,
+            mls: 5,
+            insert_log: 5,
+            bt_log: 12,
+            hash3_log: 0,
+            ultra: false,
+            pays_gate: false,
+        };
+        let runtime = OptKnobs { mls: 6, ..profile };
+        // Non-zero window base (MT job / sliding window): the profile branch
+        // requires zero base, so both calls take the runtime finder.
+        let a = run(
+            &profile,
+            5,
+            &win,
+            4096,
+            4096 + 1024,
+            4096 + len as u64,
+            1u64 << 12,
+            13,
+            12,
+            false,
+            false,
+        );
+        let b = run(
+            &runtime,
+            5,
+            &win,
+            4096,
+            4096 + 1024,
+            4096 + len as u64,
+            1u64 << 12,
+            13,
+            12,
+            false,
+            false,
+        );
+        assert_eq!(a, b, "non-zero win_base exclusion");
+        // Unmatched window geometry: max_window wider than the ring but not
+        // the profiled (17, 16, 5) row.
+        let a = run(
+            &profile,
+            5,
+            &win,
+            0,
+            0,
+            len as u64,
+            1u64 << 13,
+            13,
+            12,
+            false,
+            false,
+        );
+        let b = run(
+            &runtime,
+            5,
+            &win,
+            0,
+            0,
+            len as u64,
+            1u64 << 13,
+            13,
+            12,
+            false,
+            false,
+        );
+        assert_eq!(a, b, "unmatched max_window fallback");
+        // Unmatched table log for the ring: falls back to runtime.
+        let a = run(
+            &profile,
+            5,
+            &win,
+            0,
+            0,
+            len as u64,
+            1u64 << 12,
+            15,
+            12,
+            false,
+            false,
+        );
+        let b = run(
+            &runtime,
+            5,
+            &win,
+            0,
+            0,
+            len as u64,
+            1u64 << 12,
+            15,
+            12,
+            false,
+            false,
+        );
+        assert_eq!(a, b, "unmatched table log fallback");
+        // Other tree hash widths never enter the width-5 dictionary branch.
+        for tree_mls in [3usize, 4usize] {
+            let a = run(
+                &profile,
+                tree_mls,
+                &win,
+                0,
+                0,
+                len as u64,
+                1u64 << 12,
+                13,
+                12,
+                false,
+                false,
+            );
+            let b = run(
+                &runtime,
+                tree_mls,
+                &win,
+                0,
+                0,
+                len as u64,
+                1u64 << 12,
+                13,
+                12,
+                false,
+                false,
+            );
+            assert_eq!(a, b, "tree hash width {tree_mls} fallback");
+        }
+    }
 }

@@ -1961,3 +1961,72 @@ fn dict_small_call_attach_and_floor_pooled_sequence() {
         assert_eq!(&back[..], payload, "{what}: roundtrip differs");
     }
 }
+
+/// The eager dictionary seed fill (the pooled cache path through
+/// `bulk::compress_with`) and the uncached lazy fill (`compress_slice_with_dictionary`)
+/// produce identical frames over skip-crossing seed boundaries and short
+/// dictionaries: a long dictionary match whose insert skip carries the seed
+/// fill past its tail boundary must not re-insert match interiors on the
+/// deferred first-block fill, and a dictionary shorter than `HASH_READ`
+/// leaves the whole content to the frame.
+#[cfg(feature = "std")]
+#[test]
+fn dict_seed_tail_skip_cursor_matches_lazy_frame_bytes() {
+    use alloc::vec::Vec;
+    let mut copied = lcg_bytes(9000, 0x51a2_b3c4_d5e6_f708);
+    let src: Vec<u8> = copied[1000..1400].to_vec();
+    copied[8600..9000].copy_from_slice(&src);
+    let dicts: Vec<(&str, Vec<u8>)> = alloc::vec![
+        ("all-same 9000", alloc::vec![b'A'; 9000]),
+        ("short 4", alloc::vec![0x31, 0x32, 0x33, 0x34]),
+        ("short 7", lcg_bytes(7, 0x1234_5678_9abc_def0)),
+        ("copied tail 9000", copied),
+        ("52 KiB repeat", {
+            let mut d = lcg_bytes(52 * 1024, 0x2468_ace0_1357_9bdf);
+            let block: Vec<u8> = d[100..3600].to_vec();
+            d[48 * 1024..48 * 1024 + block.len()].copy_from_slice(&block);
+            d
+        },),
+    ];
+    let payloads: Vec<(&str, Vec<u8>)> = alloc::vec![
+        ("all-A 1024", alloc::vec![b'A'; 1024]),
+        ("random 1024", lcg_bytes(1024, 0x0f1e_2d3c_4b5a_6978)),
+        ("random 4096", lcg_bytes(4096, 0x8899_aabb_ccdd_eeff)),
+    ];
+    for (dict_label, dict) in &dicts {
+        let parsed = crate::EncoderDictionary::raw_content(dict);
+        let shared = parsed.shared();
+        for level in [
+            crate::Level::from_zstd(13),
+            crate::Level::from_zstd(19),
+            crate::Level::from_zstd(22),
+        ] {
+            for (payload_label, payload) in &payloads {
+                let cached = crate::bulk::compress_with(
+                    payload,
+                    &crate::EncoderOptions::new(level)
+                        .checksum(false)
+                        .parsed_dictionary(&parsed),
+                )
+                .unwrap();
+                let lazy = crate::encoding::compress_slice_with_dictionary(
+                    payload,
+                    level,
+                    false,
+                    crate::InputShape {
+                        len: Some(payload.len() as u64),
+                        window_log: None,
+                    },
+                    &shared,
+                    None,
+                );
+                assert_eq!(
+                    cached,
+                    lazy,
+                    "cached vs lazy frame ({dict_label}, {payload_label}, L{})",
+                    level.as_i32()
+                );
+            }
+        }
+    }
+}

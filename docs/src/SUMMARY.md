@@ -84,6 +84,7 @@
 - [R158 lane V audit: the shared entropy table-build fold](dev/review/r158-v-entropy-audit.md)
 - [R158 LDM split audit: the shared per-frame split cache](dev/review/r158-ldm-split-audit.md)
 - [R158 lane AD audit: the AVX2 length-4 uniform literal lane kernel](dev/review/r158-simd-flat-audit.md)
+- [R158 dictionary profile audit: the seed tail cache, small-dict opt rows and level 9 BtLazy](dev/review/r158-dict-profile-audit.md)
 
 ## Falsified Directions
 

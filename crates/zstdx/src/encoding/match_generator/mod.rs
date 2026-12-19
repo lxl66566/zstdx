@@ -3474,10 +3474,11 @@ impl MatchGeneratorDriver {
     }
 
     /// Install or clear the frame-level LDM split cache for the next stock
-    /// strip prefill (see [`super::ldm::LdmSplitCache`]): `abs_base` is the
-    /// absolute frame offset of the prefill window's index 0. The stream
-    /// core sets it around one armed job's parse and clears it before the
-    /// driver returns to its pool.
+    /// strip fill (see [`super::ldm::LdmSplitCache`]): `abs_base` is the
+    /// absolute frame offset of the job view's index 0, and the cached
+    /// fills' window view starts there. The stream core sets it around one
+    /// armed job's parse and clears it before the driver returns to its
+    /// pool.
     #[cfg(feature = "std")]
     pub(crate) fn set_ldm_split_cache(
         &mut self,
@@ -4173,11 +4174,22 @@ impl MatchGeneratorDriver {
             Some(s) => ldm.restore_shifted(&s.ldm, origin),
             None => ldm.restart(ldm_base),
         }
+        let cached = self.ldm_splits.as_deref();
+        let abs_base = self.ldm_splits_abs_base;
         #[cfg(feature = "job_trace")]
         let trace_ldm = std::time::Instant::now();
         let from = ldm.fed().max(ldm_base);
         if from < job_start {
-            ldm.fill(ldm_win, ldm_base, from, job_start);
+            // The cache holds frame-absolute splits while the job view's
+            // positions are view-relative: the window must start at the
+            // view's own base for the cached fill's mapping.
+            if ldm_base == 0
+                && let Some(cache) = cached
+            {
+                ldm.fill_cached(ldm_win, from, job_start, cache, abs_base);
+            } else {
+                ldm.fill(ldm_win, ldm_base, from, job_start);
+            }
         }
         #[cfg(feature = "job_trace")]
         super::job_trace::add_ldm_fill(trace_ldm);
@@ -4938,9 +4950,10 @@ impl MatchGeneratorDriver {
     /// arguments in `opt::seed_dict_tree` and `dubt::fill_dict_range`):
     /// the opt fill's count caps are `min(keep, idx + OPT_NUM)`, equal to
     /// the frame's `min(keep + first_block_len, idx + OPT_NUM)` for every
-    /// position below the `keep - OPT_NUM` bound the eager fill stops at,
-    /// so the first block's `update_tree` completes only the tail with the
-    /// true frame caps over the same prefix tree; the DUBT fill is
+    /// position the eager fill threads (it stops at the suffix-repeat bound
+    /// and carries the loop cursor past it), so the first block's
+    /// `update_tree` resumes from the same cursor with the true frame caps
+    /// over the same prefix tree and skip lattice; the DUBT fill is
     /// block-boundary-independent. The tables are canonicalized to zero
     /// first (and the opt coordinate origin to 0 -- zeroed tables carry no
     /// residue to invalidate, and `resolve`/the DUBT range checks read a

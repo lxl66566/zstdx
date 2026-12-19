@@ -1559,14 +1559,17 @@ impl LdmState {
         self.fill_serial(win, win_base, base, end);
     }
 
-    /// Cached strip fill: [`Self::fill`]'s job geometry (`base == 0`, a
-    /// window view starting at absolute frame offset `abs_base`) with the
-    /// position-pure split scan shared through `cache` (see
-    /// [`LdmSplitCache`]). Chunks whose trailing window this view does not
-    /// hold, or that lie past the cache's extent, run the stock scan over
-    /// their clipped split range; every split is inserted in ascending
-    /// position order with this state's own restart clear, so the table,
-    /// `rolling`, `fed` and `arm` equal the stock fill's.
+    /// Cached fill of `[base, end)` from a view whose index 0 sits at absolute
+    /// frame offset `abs_base` (the caller holds the view through `end`):
+    /// [`Self::fill`]'s geometry with the position-pure split scan shared
+    /// through `cache` (see [`LdmSplitCache`]). The view-relative position of
+    /// every split is its absolute offset minus `abs_base`. Chunks whose
+    /// trailing window this view does not hold, or that lie past the cache's
+    /// extent, run the stock scan over their clipped split range; every split
+    /// is inserted in ascending position order with this state's own restart
+    /// clear, so the table, `rolling`, `fed` and `arm` equal the stock fill's.
+    /// A `base` past 0 continues a seeded state (the windowed snapshot
+    /// adopters), whose rolling hash is already exact at `base`.
     #[cfg(feature = "std")]
     pub(super) fn fill_cached(
         &mut self,
@@ -1576,12 +1579,34 @@ impl LdmState {
         cache: &LdmSplitCache,
         abs_base: u64,
     ) {
-        debug_assert_eq!(base, 0);
         debug_assert_eq!(end as usize, win.len());
-        debug_assert!(win.len() >= MIN_MATCH_LENGTH);
-        if self.hash_mask > SPLIT_CACHE_MAX_MASK {
-            // A bucket mask wider than the packed fingerprint field: stock
-            // fill.
+        debug_assert!(base <= end);
+        if self.hash_mask > SPLIT_CACHE_MAX_MASK || end < MIN_MATCH_LENGTH as u64 {
+            // A bucket mask wider than the packed fingerprint field, or a
+            // span too short for the exit fold: stock fill.
+            return self.fill(win, 0, base, end);
+        }
+        self.ensure_fresh();
+        if self.fed < base {
+            if base >= MIN_MATCH_LENGTH as u64 {
+                self.gear_rearm(win, 0, base);
+            } else {
+                self.fed = base;
+                self.arm = base;
+            }
+        }
+        if base >= end {
+            return;
+        }
+        let floor = self.arm;
+        let split_lo = abs_base + floor.max(base.saturating_sub(MIN_MATCH_LENGTH as u64 - 1));
+        let split_hi = abs_base + (end - MIN_MATCH_LENGTH as u64) + 1;
+        let stop_mask = self.stop_mask;
+        let hash_mask = self.hash_mask;
+        if split_lo >= split_hi {
+            // No split can fire in this span: keep the stock rolling fold
+            // (a short or re-armed span is not the position-pure last-64
+            // fold).
             return self.fill(win, 0, base, end);
         }
         // Count this fill against the concurrent-fill budget so its build
@@ -1589,14 +1614,9 @@ impl LdmState {
         let _inflight = FillInFlight::new();
         let inflight = FILLS_IN_FLIGHT.load(Ordering::Relaxed).max(1);
         let lanes = (machine_cores() / inflight).clamp(1, 4);
-        self.ensure_fresh();
-        let stop_mask = self.stop_mask;
-        let hash_mask = self.hash_mask;
-        let last_split = end - MIN_MATCH_LENGTH as u64;
-        let split_hi = abs_base + last_split + 1;
         let view_end_abs = abs_base + end;
         let chunk = LdmSplitCache::CHUNK as u64;
-        let first_chunk = abs_base / chunk;
+        let first_chunk = split_lo / chunk;
         let last_chunk = split_hi.div_ceil(chunk).saturating_sub(1);
         let chunk_count = cache.chunks.len() as u64;
         let buildable = |cstart: u64| {
@@ -1656,7 +1676,7 @@ impl LdmState {
             let mut ci = first_chunk;
             while ci <= last_chunk {
                 let cstart = ci * chunk;
-                let need_lo = abs_base.max(cstart);
+                let need_lo = split_lo.max(cstart);
                 let need_hi = split_hi.min(cstart + chunk);
                 let idx = ci as usize;
                 let mut cached = false;
@@ -3041,6 +3061,69 @@ mod tests {
         stock.restart(0);
         stock.fill(&data[chunk..chunk + len], 0, 0, len as u64);
         assert_same(&cand, &stock, "hint past allocation");
+    }
+
+    /// A cached fill continuing a seeded state from a non-zero fill start
+    /// equals the stock fill: a windowed snapshot adopter restores a
+    /// frame-absolute snapshot shifted into its view, then fills the
+    /// remainder from the snapshot's freeze point. Covers covering,
+    /// exactly-at-base and below-base snapshots, aligned and unaligned view
+    /// bases, short tails and a shared cache built by different views.
+    #[cfg(feature = "std")]
+    #[test]
+    fn cached_fill_continuation_matches_stock_fill() {
+        let chunk = LdmSplitCache::CHUNK;
+        let data = rand_bytes(3 << 20, 0x571c_e5a5);
+        let cache = LdmSplitCache::new(None);
+        let fresh = || {
+            let mut s = LdmState::new(20, 1 << 20);
+            s.restart(0);
+            s
+        };
+        let cases = [
+            (0usize, 1usize << 19, 2usize << 20),
+            (12_345, (1 << 19) + 12_345, (2 << 20) + 999),
+            (chunk + 7, (1 << 19) + chunk + 7, (2 << 20) + chunk + 19),
+            (chunk - 100, (1 << 20) + chunk - 100, (2 << 20) + chunk + 63),
+            (chunk, chunk, (1 << 20) + chunk),
+            (1 << 20, 1 << 19, (2 << 20) + 17),
+            (0, (1 << 20) - 20, 1 << 20),
+            (2 * chunk + 3, (2 * chunk) + (1 << 18), (3 << 20) - 5),
+        ];
+        for &(origin, snap_fed, job_end) in &cases {
+            assert!(job_end > origin && job_end <= data.len());
+            let view = &data[origin..job_end];
+            let end = (job_end - origin) as u64;
+            let mut frame = fresh();
+            frame.fill(&data[..snap_fed], 0, 0, snap_fed as u64);
+            let snap = frame.snapshot();
+            let mut stock = fresh();
+            stock.restore_shifted(&snap, origin as u64);
+            let from = stock.fed();
+            stock.fill(view, 0, from, end);
+            let mut cand = fresh();
+            cand.restore_shifted(&snap, origin as u64);
+            let from_c = cand.fed();
+            cand.fill_cached(view, from_c, end, &cache, origin as u64);
+            assert!(
+                cand.snapshot().same_as(&stock.snapshot()),
+                "table diverged: origin {origin} snap_fed {snap_fed} job_end {job_end}"
+            );
+            assert_eq!(cand.fed, stock.fed, "fed: origin {origin}");
+            assert_eq!(cand.arm, stock.arm, "arm: origin {origin}");
+            assert_eq!(cand.rolling, stock.rolling, "rolling: origin {origin}");
+            // Cold restart with the same view base and abs base.
+            let mut stock_cold = fresh();
+            stock_cold.fill(view, 0, 0, end);
+            let mut cand_cold = fresh();
+            cand_cold.fill_cached(view, 0, end, &cache, origin as u64);
+            assert!(
+                cand_cold.snapshot().same_as(&stock_cold.snapshot()),
+                "cold table diverged: origin {origin} job_end {job_end}"
+            );
+            assert_eq!(cand_cold.rolling, stock_cold.rolling);
+            assert_eq!(cand_cold.fed, stock_cold.fed);
+        }
     }
 
     /// Concurrent jobs over one shared cache, with overlapping aligned and
