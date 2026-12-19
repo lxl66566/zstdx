@@ -1065,10 +1065,11 @@ fn build_table_body(
 
     // Spread the symbols over the table. The fast path (no -1 weights — the
     // small-payload norm for sequence and weight tables) lays the symbol runs
-    // down contiguously — eight bytes per store — then scatters with a
-    // fixed-step, two-way unrolled loop of constant trip count, exactly
-    // libzstd's `FSE_buildCTable_wksp` fast branch. `step` is odd for every
-    // table_log >= 4, so the walk covers each position exactly once.
+    // down contiguously — eight bytes per store — then reads them through the
+    // inverse fixed-step permutation on the state-table pass. `step` is odd for
+    // every table_log >= 4, so `j -> (j * step) mod table_size` is a bijection;
+    // the classic tiny-table case keeps the materialized scatter.
+    let mut inv_step = 0usize;
     if high_threshold == table_size as i32 - 1 && table_size > 1 {
         let step = (table_size >> 1) + (table_size >> 3) + 3;
         let base = spread.as_mut_ptr();
@@ -1091,16 +1092,27 @@ fn build_table_body(
             }
             sv = sv.wrapping_add(0x0101_0101_0101_0101);
         }
-        let mask = table_size - 1;
-        let mut position = 0usize;
-        let mut k = 0usize;
-        while k < table_size {
-            owner[position] = spread[k];
-            owner[(position + step) & mask] = spread[k + 1];
-            position = (position + 2 * step) & mask;
-            k += 2;
+        if step & 1 == 1 {
+            // Newton iteration for the inverse of an odd step modulo a power
+            // of two: 3 correct low bits -> 6 -> 12 -> 24 -> 48, covering the
+            // builder's 12-bit maximum table log.
+            let mut inv = step;
+            for _ in 0..4 {
+                inv = inv.wrapping_mul(2usize.wrapping_sub(step.wrapping_mul(inv)));
+            }
+            inv_step = inv;
+        } else {
+            let mask = table_size - 1;
+            let mut position = 0usize;
+            let mut k = 0usize;
+            while k < table_size {
+                owner[position] = spread[k];
+                owner[(position + step) & mask] = spread[k + 1];
+                position = (position + 2 * step) & mask;
+                k += 2;
+            }
+            debug_assert_eq!(position, 0, "the spread walk must return to 0");
         }
-        debug_assert_eq!(position, 0, "the spread walk must return to 0");
     } else {
         // Classic per-occurrence walk: positive symbols spread through the
         // remaining space, skipping the low-probability area at the top.
@@ -1123,10 +1135,35 @@ fn build_table_body(
     // k-th state of a symbol is its k-th smallest spread position. The walk
     // consumes `start` as its per-symbol cursor (libzstd mutates `cumul`
     // in place the same way).
-    for (u, &symbol) in owner.iter().enumerate() {
-        let s = symbol as usize;
-        st[start[s] as usize] = (table_size + u) as u16;
-        start[s] += 1;
+    if inv_step != 0 {
+        // The scatter owner[(j * step) & mask] = spread[j] is read back in
+        // position order: owner[u] = spread[(u * inv_step) & mask].
+        let mask = table_size - 1;
+        let mut j = 0usize;
+        for u in 0..table_size {
+            let symbol = spread[j] as usize;
+            // SAFETY: every symbol has probability < table_size and the
+            // per-symbol cursors in `start` advance exactly through each
+            // symbol's row inside `st` (rows tile 0..table_size).
+            unsafe {
+                let cursor = start.get_unchecked_mut(symbol);
+                let slot = *cursor as usize;
+                *st.get_unchecked_mut(slot) = (table_size + u) as u16;
+                *cursor = (slot + 1) as u16;
+            }
+            j = (j + inv_step) & mask;
+        }
+    } else {
+        for (u, &symbol) in owner.iter().enumerate() {
+            let s = symbol as usize;
+            // SAFETY: same row-cursor invariant as the permuted path.
+            unsafe {
+                let cursor = start.get_unchecked_mut(s);
+                let slot = *cursor as usize;
+                *st.get_unchecked_mut(slot) = (table_size + u) as u16;
+                *cursor = (slot + 1) as u16;
+            }
+        }
     }
 
     // Transform entries and start states (port of libzstd's "Build Symbol

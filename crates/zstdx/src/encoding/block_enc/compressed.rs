@@ -1216,6 +1216,41 @@ fn encode_sequences(
     ml_table: &FSETable,
     of_table: &FSETable,
 ) {
+    #[cfg(all(target_arch = "x86_64", feature = "std"))]
+    {
+        if std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: bmi2 was just detected at runtime.
+            unsafe {
+                encode_sequences_bmi2(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+            }
+            return;
+        }
+    }
+    encode_sequences_impl(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "std"))]
+#[target_feature(enable = "bmi2")]
+unsafe fn encode_sequences_bmi2(
+    nb_seq: usize,
+    seqs: &[crate::encoding::SeqWord],
+    writer: &mut BitWriter<&mut Vec<u8>>,
+    ll_table: &FSETable,
+    ml_table: &FSETable,
+    of_table: &FSETable,
+) {
+    encode_sequences_impl(nb_seq, seqs, writer, ll_table, ml_table, of_table);
+}
+
+#[inline(always)]
+fn encode_sequences_impl(
+    nb_seq: usize,
+    seqs: &[crate::encoding::SeqWord],
+    writer: &mut BitWriter<&mut Vec<u8>>,
+    ll_table: &FSETable,
+    ml_table: &FSETable,
+    of_table: &FSETable,
+) {
     // The codes and pre-merged add-bit payloads arrive precomputed. The
     // tANS transitions run in libzstd's arithmetic form (see `FSETable`'s
     // `tab`): per channel one u64 tt entry yields the emitted bit count and
@@ -1560,22 +1595,31 @@ pub(super) fn histogram_literals(literals: &[u8], counts: &mut [usize; 256]) -> 
             }
         }
     }
-    let mut c0 = [0usize; 256];
-    let mut c1 = [0usize; 256];
-    let mut c2 = [0usize; 256];
-    let mut c3 = [0usize; 256];
-    let (chunks, remainder) = literals.as_chunks::<4>();
-    for chunk in chunks {
-        c0[chunk[0] as usize] += 1;
-        c1[chunk[1] as usize] += 1;
-        c2[chunk[2] as usize] += 1;
-        c3[chunk[3] as usize] += 1;
-    }
-    for &b in remainder {
-        c0[b as usize] += 1;
-    }
-    for i in 0..256 {
-        counts[i] = c0[i] + c1[i] + c2[i] + c3[i];
+    // Small literal runs fill the caller's zeroed histogram directly: the
+    // four-lane sub-histograms cost 8 KB of zeroing plus the 256-entry merge,
+    // which outweighs their store-forward relief below this cutoff.
+    if literals.len() <= 4096 {
+        for &b in literals {
+            counts[b as usize] += 1;
+        }
+    } else {
+        let mut c0 = [0usize; 256];
+        let mut c1 = [0usize; 256];
+        let mut c2 = [0usize; 256];
+        let mut c3 = [0usize; 256];
+        let (chunks, remainder) = literals.as_chunks::<4>();
+        for chunk in chunks {
+            c0[chunk[0] as usize] += 1;
+            c1[chunk[1] as usize] += 1;
+            c2[chunk[2] as usize] += 1;
+            c3[chunk[3] as usize] += 1;
+        }
+        for &b in remainder {
+            c0[b as usize] += 1;
+        }
+        for i in 0..256 {
+            counts[i] = c0[i] + c1[i] + c2[i] + c3[i];
+        }
     }
     let mut max_symbol = 255;
     while counts[max_symbol] == 0 {

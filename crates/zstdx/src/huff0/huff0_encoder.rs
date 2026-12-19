@@ -148,11 +148,16 @@ pub(crate) fn write_table_desc(
         let mut counts = [0u32; MAX_CODE_LENGTH + 1];
         let mut max_w = 0usize;
         let mut max_count = 0u32;
+        // SAFETY: every weight comes from a HuffmanTable code length, capped
+        // at MAX_CODE_LENGTH by the table builders.
         for &w in weights {
             let w = w as usize;
-            counts[w] += 1;
+            unsafe {
+                let c = counts.get_unchecked_mut(w);
+                *c += 1;
+                max_count = max_count.max(*c);
+            }
             max_w = max_w.max(w);
-            max_count = max_count.max(counts[w]);
         }
         let mut norm = [0i32; MAX_CODE_LENGTH + 1];
         let normalized = max_count != n as u32 && max_count > 1 && {
@@ -335,7 +340,8 @@ impl HuffmanTable {
     }
 
     pub fn build_from_weights(weights: &[usize]) -> Self {
-        debug_assert!(weights.iter().all(|&w| w <= MAX_CODE_LENGTH));
+        assert!(weights.len() <= 256);
+        assert!(weights.iter().all(|&w| w <= MAX_CODE_LENGTH));
         let mut narrow = [0u8; 256];
         for (dst, &w) in narrow.iter_mut().zip(weights.iter()) {
             *dst = w as u8;
@@ -377,12 +383,10 @@ impl HuffmanTable {
     /// weight form; see [`write_table_desc`]).
     pub(crate) fn write_weights_into(&self, out: &mut Vec<u8>) {
         out.clear();
-        let max = (0..self.nsym as usize)
-            .map(|s| (self.packed[s] & 0xf) as u8)
-            .max()
-            .unwrap();
-        out.extend((0..self.nsym as usize).map(|s| {
-            let nb = (self.packed[s] & 0xf) as u8;
+        let packed = &self.packed[..self.nsym as usize];
+        let max = packed.iter().map(|p| (p & 0xf) as u8).max().unwrap();
+        out.extend(packed.iter().map(|p| {
+            let nb = (p & 0xf) as u8;
             if nb == 0 {
                 0
             } else {
@@ -411,9 +415,12 @@ impl HuffmanTable {
 /// caller-owned aligned-form buffer (pooled by the `scratch` variants).
 fn build_from_weights_slice(weights: &[u8], aligned: Box<[u64; 256]>) -> HuffmanTable {
     debug_assert!(weights.iter().all(|&w| w <= MAX_CODE_LENGTH as u8));
+    debug_assert!(weights.len() <= 256);
     let mut bucket_counts = [0u16; MAX_CODE_LENGTH + 1];
     for &weight in weights {
-        bucket_counts[weight as usize] += 1;
+        // SAFETY: the public entry and every internal builder cap weights at
+        // MAX_CODE_LENGTH; the slice length fits the 256-symbol table.
+        unsafe { *bucket_counts.get_unchecked_mut(weight as usize) += 1 };
     }
     let mut bucket_start = [0u16; MAX_CODE_LENGTH + 1];
     let mut total = 0u16;
@@ -438,8 +445,14 @@ fn build_from_weights_slice(weights: &[u8], aligned: Box<[u64; 256]>) -> Huffman
     let mut cursor = bucket_start;
     for (symbol, &weight) in weights.iter().enumerate() {
         if weight != 0 {
-            sorted[cursor[weight as usize] as usize] = symbol as u8;
-            cursor[weight as usize] += 1;
+            // SAFETY: weights stay under MAX_CODE_LENGTH, live symbols tile
+            // sorted[0..live_count] and live_count never exceeds 256.
+            let w = weight as usize;
+            unsafe {
+                let pos = *cursor.get_unchecked(w) as usize;
+                *cursor.get_unchecked_mut(w) = (pos + 1) as u16;
+                *sorted.get_unchecked_mut(pos) = symbol as u8;
+            }
         }
     }
 
@@ -698,30 +711,44 @@ fn build_lengths_into(counts: &[usize], max_nb_bits: u8, scratch: &mut HuffScrat
 /// order, log2 buckets get a descending count sort. Returns the table
 /// index of the last used symbol.
 fn huf_sort(counts: &[usize], nodes: &mut [NodeElt], rank_pos: &mut [(u16, u16)]) -> usize {
+    // build_lengths_into debug-asserts the count bound this cast relies on.
+    debug_assert!(counts.iter().all(|&c| c < (1 << 30)));
     rank_pos.fill((0, 0));
     let mut used = 0usize;
     for &c in counts {
         if c > 0 {
             used += 1;
         }
-        rank_pos[rank_of(u32::try_from(c).expect("literal count exceeds u32"))].0 += 1;
+        // SAFETY: rank_of returns at most 158 + 31 = 189 < RANK_TABLE for
+        // every u32 count.
+        unsafe { rank_pos.get_unchecked_mut(rank_of(c as u32)).0 += 1 };
     }
+    // Suffix-sum in one descending pass, seeding each finished slot's
+    // scatter cursor with its prefix sum.
     for r in (1..RANK_TABLE).rev() {
-        rank_pos[r - 1].0 += rank_pos[r].0;
+        // SAFETY: r stays inside the RANK_TABLE-entry array.
+        unsafe {
+            let slot = rank_pos.get_unchecked_mut(r);
+            slot.1 = slot.0;
+            rank_pos.get_unchecked_mut(r - 1).0 += slot.0;
+        }
     }
-    for slot in rank_pos.iter_mut() {
-        slot.1 = slot.0;
-    }
+    rank_pos[0].1 = rank_pos[0].0;
     for (sym, &c) in counts.iter().enumerate() {
-        let r = rank_of(u32::try_from(c).expect("literal count exceeds u32")) + 1;
-        let pos = rank_pos[r].1 as usize;
-        rank_pos[r].1 += 1;
-        nodes[pos + 1] = NodeElt {
-            count: c as u32,
-            parent: 0,
-            byte: sym as u8,
-            nb_bits: 0,
-        };
+        let r = rank_of(c as u32) + 1;
+        // SAFETY: r stays in 1..RANK_TABLE and the scatter cursor stays
+        // within the used prefix of nodes[1..], never past 256.
+        unsafe {
+            let slot = rank_pos.get_unchecked_mut(r);
+            let pos = slot.1 as usize;
+            slot.1 += 1;
+            *nodes.get_unchecked_mut(pos + 1) = NodeElt {
+                count: c as u32,
+                parent: 0,
+                byte: sym as u8,
+                nb_bits: 0,
+            };
+        }
     }
     for slot in &rank_pos[RANK_DISTINCT_CUTOFF as usize..RANK_TABLE - 1] {
         let (base, curr) = (slot.0 as usize, slot.1 as usize);
@@ -754,38 +781,54 @@ fn build_tree(nodes: &mut [NodeElt], last_leaf: usize) {
         node.count = 1 << 30;
     }
     nodes[0].count = u32::MAX;
+    // Counts stay under 2^30 (block and dictionary literal totals), so the
+    // barrier at 0 and the not-yet-created markers can never be picked.
+    #[inline(always)]
+    fn take_lowest(nodes: &[NodeElt], low_s: &mut usize, low_n: &mut usize) -> usize {
+        let leaf = *low_s;
+        let internal = *low_n;
+        // SAFETY: leaf stays in 0..=last_leaf, internal in
+        // START_NODE..node_root, both inside the 513-entry node table.
+        let take_leaf = unsafe { nodes.get_unchecked(leaf) }.count
+            < unsafe { nodes.get_unchecked(internal) }.count;
+        *low_s = leaf - take_leaf as usize;
+        *low_n = internal + (!take_leaf) as usize;
+        core::hint::select_unpredictable(take_leaf, leaf, internal)
+    }
     while node_nb <= node_root {
-        // Counts stay under 2^30 (block and dictionary literal totals), so
-        // the barrier and the not-yet-created markers can never be picked.
-        let n1 = if nodes[low_s].count < nodes[low_n].count {
-            let picked = low_s;
-            low_s -= 1;
-            picked
-        } else {
-            let picked = low_n;
-            low_n += 1;
-            picked
-        };
-        let n2 = if nodes[low_s].count < nodes[low_n].count {
-            let picked = low_s;
-            low_s -= 1;
-            picked
-        } else {
-            let picked = low_n;
-            low_n += 1;
-            picked
-        };
-        nodes[node_nb].count = nodes[n1].count + nodes[n2].count;
-        nodes[n1].parent = node_nb as u16;
-        nodes[n2].parent = node_nb as u16;
+        let n1 = take_lowest(nodes, &mut low_s, &mut low_n);
+        let n2 = take_lowest(nodes, &mut low_s, &mut low_n);
+        // SAFETY: node_nb stays in START_NODE..=node_root <= 511 and
+        // n1/n2 are earlier nodes in the same 513-entry table.
+        unsafe {
+            *nodes.get_unchecked_mut(node_nb) = NodeElt {
+                count: nodes.get_unchecked(n1).count + nodes.get_unchecked(n2).count,
+                parent: 0,
+                byte: 0,
+                nb_bits: 0,
+            };
+            nodes.get_unchecked_mut(n1).parent = node_nb as u16;
+            nodes.get_unchecked_mut(n2).parent = node_nb as u16;
+        }
         node_nb += 1;
     }
     nodes[node_root].nb_bits = 0;
     for n in (START_NODE..node_root).rev() {
-        nodes[n].nb_bits = nodes[nodes[n].parent as usize].nb_bits + 1;
+        // SAFETY: parents of created nodes stay in START_NODE..=node_root and
+        // nodes 1..=last_leaf point there, all inside the 513-entry table.
+        unsafe {
+            let parent = nodes.get_unchecked(n).parent as usize;
+            let bits = nodes.get_unchecked(parent).nb_bits + 1;
+            nodes.get_unchecked_mut(n).nb_bits = bits;
+        }
     }
     for n in 1..=last_leaf {
-        nodes[n].nb_bits = nodes[nodes[n].parent as usize].nb_bits + 1;
+        // SAFETY: same parent invariant for the leaf range.
+        unsafe {
+            let parent = nodes.get_unchecked(n).parent as usize;
+            let bits = nodes.get_unchecked(parent).nb_bits + 1;
+            nodes.get_unchecked_mut(n).nb_bits = bits;
+        }
     }
 }
 
