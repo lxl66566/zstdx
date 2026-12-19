@@ -67,7 +67,6 @@ impl DecoderScratch {
         self.fse.ll_cache.reset_frame_state();
         self.fse.ml_cache.reset_frame_state();
         self.fse.of_cache.reset_frame_state();
-        self.huf.cache.reset_frame_state();
     }
 
     pub fn init_from_dict(&mut self, dict: &Dictionary) {
@@ -208,18 +207,26 @@ impl Default for FSEScratch {
 /// description the decoder accepts fits well inside this cap; a longer
 /// candidate stays on the parse path.
 const CACHE_KEY_MAX: usize = 256;
-/// Prefix window hashed before the description length is known. A cache
-/// slot only indexes with this hint; every candidate is checked against the
-/// exact stored description bytes.
-const CACHE_HASH_PREFIX: usize = 64;
-/// Promoted-table open-addressing slot count per table kind.
-const CACHE_SLOTS: usize = 1024;
-/// Promoted tables retained per kind. Covers every jsonreal and textreal
-/// stream (at most 343 distinct descriptions per kind); a frame with more
-/// distinct descriptions per kind is marked oversized for the frame and
-/// stays uncached, so larger streams never promote a partial set.
-const CACHE_MAX_LIVE: usize = 384;
-/// Seen-key state starts at this slot count and grows to `SEEN_MAX_LIVE`
+/// Probe hash window. Every admitted key is at least this long, so the
+/// hash covers key bytes only and the same description maps to the same
+/// probe start wherever it occurs; exact stored bytes resolve collisions.
+const CACHE_PROBE_PREFIX: usize = 4;
+/// Shortest description key the cache admits, so the probe window fits
+/// inside every stored key.
+const CACHE_MIN_KEY: usize = CACHE_PROBE_PREFIX;
+/// Promoted-table open-addressing slot count per table kind, and the
+/// starting allocation that grows by doubling while the promoted count
+/// stays above half load. A fresh frame with one or two in-frame repeats
+/// pays only the small start; a full `dll100` working set reaches the cap.
+const CACHE_INITIAL_SLOTS: usize = 64;
+const CACHE_SLOTS: usize = 4096;
+/// Promoted tables retained per kind. Covers the jsonreal and textreal
+/// streams (at most 343 distinct descriptions per kind) and `dll100`'s
+/// working set at every level (up to 1775 distinct descriptions per
+/// kind). Promotions past the cap are dropped, so the cache stays bounded
+/// and a larger stream caches only its first admitted entries.
+const CACHE_MAX_LIVE: usize = 2048;
+/// Seen-hash state starts at this slot count and grows to `SEEN_MAX_LIVE`
 /// entries before clearing; a decoder reused over many distinct frames
 /// stays bounded.
 const SEEN_INITIAL_SLOTS: usize = 64;
@@ -241,132 +248,162 @@ pub(crate) fn cache_poison_assert<T: Copy>(v: &Vec<T>, ctx: &str) {
     let _ = (v, ctx);
 }
 
-fn cache_hash(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
+const CACHE_HASH_P1: u64 = 0x9e37_79b1_85eb_ca87;
+const CACHE_HASH_P2: u64 = 0xc2b2_ae3d_27d4_eb4f;
+
+#[inline]
+fn cache_hash_word(mut h: u64, w: u64) -> u64 {
+    h ^= w.wrapping_mul(CACHE_HASH_P2);
     h
 }
 
-fn cache_prefix_hash(source: &[u8]) -> u64 {
-    cache_hash(&source[..source.len().min(CACHE_HASH_PREFIX)])
+#[inline]
+fn cache_avalanche(mut h: u64) -> u64 {
+    h ^= h >> 33;
+    h = h.wrapping_mul(CACHE_HASH_P2);
+    h ^= h >> 29;
+    h = h.wrapping_mul(CACHE_HASH_P1);
+    h ^= h >> 32;
+    if h == 0 {
+        CACHE_HASH_P1
+    } else {
+        h
+    }
 }
 
-/// Open-addressed set of description keys seen once, storing only the key
-/// bytes; a second sight promotes the built table into the cache proper.
-/// Keyed on the exact description bytes, so a collision falls through to the
-/// byte comparison and never changes decode semantics.
-struct SeenKeys {
-    slots: Vec<SeenSlot>,
+/// Word-wise key hash: u64 words, with the tail assembled little-endian and
+/// the length mixed in, then a final avalanche. Low bits drive the
+/// open-addressing probe start.
+#[inline(never)]
+fn cache_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64 ^ (bytes.len() as u64);
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = cache_hash_word(h, w)
+            .rotate_left(31)
+            .wrapping_mul(CACHE_HASH_P1);
+        i += 8;
+    }
+    if i < bytes.len() {
+        let rem = &bytes[i..];
+        let mut w = 0u64;
+        let mut shift = 0;
+        for &b in rem {
+            w |= u64::from(b) << shift;
+            shift += 8;
+        }
+        h = cache_hash_word(h, w | ((rem.len() as u64) << 56))
+            .rotate_left(31)
+            .wrapping_mul(CACHE_HASH_P1);
+    }
+    cache_avalanche(h)
+}
+
+/// Probe hash over the four-byte description prefix. Admitted keys are at
+/// least four bytes, so the probe input is key bytes wherever the key sits.
+#[inline(never)]
+fn cache_probe_hash(source: &[u8]) -> u64 {
+    if source.len() < CACHE_PROBE_PREFIX {
+        return cache_hash(source);
+    }
+    let w = u32::from_le_bytes([source[0], source[1], source[2], source[3]]) as u64;
+    let h = 0x9e37_79b9_7f4a_7c15u64 ^ (CACHE_PROBE_PREFIX as u64);
+    let h = cache_hash_word(h, w | ((CACHE_PROBE_PREFIX as u64) << 56))
+        .rotate_left(31)
+        .wrapping_mul(CACHE_HASH_P1);
+    cache_avalanche(h)
+}
+
+/// Open-addressed set of description-key hashes, holding no key bytes; a
+/// repeat promotes the table the current description just built. A hash
+/// collision only promotes an extra table whose slot is keyed on the exact
+/// description bytes, so decode semantics stay exact while single-use
+/// descriptions pay no key copy.
+struct SeenHashes {
+    slots: Vec<u64>,
     live: usize,
-    arena: Vec<u8>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct SeenSlot {
-    hash: u64,
-    off: u32,
-    len: u16,
-}
-
-impl SeenKeys {
+impl SeenHashes {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
             live: 0,
-            arena: Vec::new(),
         }
     }
 
-    fn alloc_slots(n: usize) -> Vec<SeenSlot> {
-        let mut slots = Vec::with_capacity(n);
-        slots.resize(n, SeenSlot::default());
-        slots
+    fn alloc_slots(n: usize) -> Vec<u64> {
+        alloc::vec![0u64; n]
     }
 
-    fn grow_or_reset(&mut self) {
-        if self.live >= SEEN_MAX_LIVE || self.slots.len() >= 2 * SEEN_MAX_LIVE {
-            self.clear();
-            self.slots = Self::alloc_slots(SEEN_INITIAL_SLOTS);
-            return;
-        }
-        let new_len = if self.slots.is_empty() {
-            SEEN_INITIAL_SLOTS
-        } else {
-            self.slots.len() * 2
-        };
+    fn grow(&mut self, new_len: usize) {
         let mut new_slots = Self::alloc_slots(new_len);
         let mask = new_len - 1;
-        for slot in &self.slots {
-            if slot.len == 0 {
+        for &hash in &self.slots {
+            if hash == 0 {
                 continue;
             }
-            let mut idx = slot.hash as usize & mask;
-            while new_slots[idx].len != 0 {
+            let mut idx = hash as usize & mask;
+            while new_slots[idx] != 0 {
                 idx = (idx + 1) & mask;
             }
-            new_slots[idx] = *slot;
+            new_slots[idx] = hash;
         }
         self.slots = new_slots;
     }
 
     fn clear(&mut self) {
-        for slot in &mut self.slots {
-            *slot = SeenSlot::default();
-        }
+        self.slots.fill(0);
         self.live = 0;
-        cache_poison_assert(&self.arena, "table cache seen arena (clear)");
-        self.arena.clear();
-        cache_poison_fill(&mut self.arena);
     }
 
-    /// Returns true when `key` was already recorded, false after inserting it.
-    fn contains_or_insert(&mut self, key: &[u8]) -> bool {
-        if key.is_empty() || key.len() > CACHE_KEY_MAX {
-            return false;
-        }
-        cache_poison_assert(&self.arena, "table cache seen arena");
+    /// Returns true when `hash` was already recorded, false after inserting it.
+    fn contains_or_insert(&mut self, hash: u64) -> bool {
         if self.slots.is_empty() {
             self.slots = Self::alloc_slots(SEEN_INITIAL_SLOTS);
         }
-        let hash = cache_hash(key);
         let mask = self.slots.len() - 1;
         let mut idx = hash as usize & mask;
         loop {
-            let slot = self.slots[idx];
-            if slot.len == 0 {
+            let cur = self.slots[idx];
+            if cur == 0 {
                 break;
             }
-            if slot.hash == hash {
-                let start = slot.off as usize;
-                let end = start + slot.len as usize;
-                if self.arena.get(start..end) == Some(key) {
-                    return true;
-                }
+            if cur == hash {
+                return true;
             }
             idx = (idx + 1) & mask;
+        }
+        if self.live >= SEEN_MAX_LIVE {
+            self.clear();
+            self.slots = Self::alloc_slots(SEEN_INITIAL_SLOTS);
+            self.slots[hash as usize & (SEEN_INITIAL_SLOTS - 1)] = hash;
+            self.live = 1;
+            return false;
         }
         if (self.live + 1) * 10 >= self.slots.len() * 7 {
-            self.grow_or_reset();
-        }
-        let mask = self.slots.len() - 1;
-        let mut idx = hash as usize & mask;
-        loop {
-            if self.slots[idx].len == 0 {
-                break;
+            let new_len = self.slots.len() * 2;
+            self.grow(new_len);
+            let mask = new_len - 1;
+            idx = hash as usize & mask;
+            while self.slots[idx] != 0 {
+                if self.slots[idx] == hash {
+                    return true;
+                }
+                idx = (idx + 1) & mask;
             }
-            idx = (idx + 1) & mask;
         }
-        let off = self.arena.len() as u32;
-        self.arena.extend_from_slice(key);
-        cache_poison_fill(&mut self.arena);
-        self.slots[idx] = SeenSlot {
-            hash,
-            off,
-            len: key.len() as u16,
-        };
+        self.slots[idx] = hash;
         self.live += 1;
         false
     }
@@ -389,32 +426,27 @@ struct SeqCacheSlot {
 }
 
 /// Two-stage description cache for one sequence stream kind. The first sight
-/// of a description records only its bytes; the second builds the table and
+/// of a description records only its hash; the second builds the table and
 /// promotes it; later sights restore the packed slots and distribution
 /// without parsing or spreading.
 pub(crate) struct SeqTableCache {
-    seen: SeenKeys,
+    seen: SeenHashes,
     pending_key: Vec<u8>,
     pending_hash: u64,
     pending: bool,
     slots: Vec<SeqCacheSlot>,
     live: usize,
-    /// Set when this frame's distinct descriptions exceed the cache's
-    /// admitted working set; a kind that size stays uncached for the frame
-    /// instead of promoting a partial set and faulting its payload pages.
-    oversized: bool,
 }
 
 impl SeqTableCache {
     pub(crate) fn new() -> Self {
         Self {
-            seen: SeenKeys::new(),
+            seen: SeenHashes::new(),
             pending_key: Vec::new(),
             pending_hash: 0,
             pending: false,
             slots: Vec::new(),
             live: 0,
-            oversized: false,
         }
     }
 
@@ -422,19 +454,19 @@ impl SeqTableCache {
         self.pending = false;
     }
 
-    /// Clear the per-frame admission state at a frame boundary; the seen
-    /// keys and promoted tables persist across frames.
+    /// Clear the promotion marker at a frame boundary; the seen hashes and
+    /// promoted tables persist across frames.
     pub(crate) fn reset_frame_state(&mut self) {
         self.pending = false;
-        self.oversized = false;
     }
 
+    #[inline(never)]
     pub(crate) fn lookup(&mut self, source: &[u8]) -> Option<SeqCacheHit> {
         self.pending = false;
-        if self.oversized || self.slots.is_empty() {
+        if self.slots.is_empty() {
             return None;
         }
-        let hash = cache_prefix_hash(source);
+        let hash = cache_probe_hash(source);
         let mask = self.slots.len() - 1;
         let mut idx = hash as usize & mask;
         for _ in 0..self.slots.len() {
@@ -458,6 +490,7 @@ impl SeqTableCache {
 
     /// Restore the cached distribution and packed slot region; returns the
     /// description bytes consumed.
+    #[inline(never)]
     pub(crate) fn restore(
         &self,
         hit: SeqCacheHit,
@@ -469,8 +502,10 @@ impl SeqTableCache {
         cache_poison_assert(&slot.key, "seq table cache key");
         cache_poison_assert(&slot.packed, "seq table cache packed");
         cache_poison_assert(&slot.probabilities, "seq table cache probabilities");
-        debug_assert_eq!(slot.packed.len(), packed_slot.len());
-        packed_slot.copy_from_slice(&slot.packed);
+        let table_size = 1usize << slot.accuracy_log;
+        debug_assert_eq!(slot.packed.len(), table_size);
+        debug_assert!(table_size <= packed_slot.len());
+        packed_slot[..table_size].copy_from_slice(&slot.packed);
         table.symbol_probabilities.clear();
         table
             .symbol_probabilities
@@ -481,46 +516,65 @@ impl SeqTableCache {
 
     /// Record a successfully parsed description; a repeated key marks the
     /// table for promotion once `pack_tables` has built its packed slots.
+    #[inline(never)]
     pub(crate) fn record(&mut self, source: &[u8], bytes_read: usize) {
         self.pending = false;
-        if self.oversized
-            || bytes_read == 0
-            || bytes_read > CACHE_KEY_MAX
-            || bytes_read > source.len()
-        {
+        if bytes_read < CACHE_MIN_KEY || bytes_read > CACHE_KEY_MAX || bytes_read > source.len() {
             return;
         }
         let key = &source[..bytes_read];
-        if !self.seen.contains_or_insert(key) {
-            if self.seen.live > CACHE_MAX_LIVE {
-                self.oversized = true;
-                self.seen.clear();
-            }
+        if !self.seen.contains_or_insert(cache_hash(key)) {
             return;
         }
         cache_poison_assert(&self.pending_key, "seq table cache pending key");
         self.pending_key.clear();
         self.pending_key.extend_from_slice(key);
         cache_poison_fill(&mut self.pending_key);
-        self.pending_hash = cache_prefix_hash(source);
+        self.pending_hash = cache_probe_hash(source);
         self.pending = true;
     }
 
+    #[inline(never)]
+    fn grow_slots(&mut self, new_len: usize) {
+        let mut new_slots = Vec::with_capacity(new_len);
+        for _ in 0..new_len {
+            new_slots.push(SeqCacheSlot::default());
+        }
+        let mask = new_len - 1;
+        for slot in core::mem::take(&mut self.slots) {
+            if !slot.live {
+                continue;
+            }
+            let mut idx = slot.hash as usize & mask;
+            while new_slots[idx].live {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+    }
+
+    #[inline(never)]
     pub(crate) fn promote(&mut self, table: &FSETable, packed_slot: &[u64]) {
         if !self.pending {
             return;
         }
         self.pending = false;
         cache_poison_assert(&self.pending_key, "seq table cache pending key");
-        if self.slots.is_empty() {
-            let mut slots = Vec::with_capacity(CACHE_SLOTS);
-            for _ in 0..CACHE_SLOTS {
-                slots.push(SeqCacheSlot::default());
-            }
-            self.slots = slots;
-        }
         if self.live >= CACHE_MAX_LIVE {
             return;
+        }
+        let table_size = 1usize << table.accuracy_log;
+        debug_assert!(table_size <= packed_slot.len());
+        let target_slots = if self.slots.is_empty() {
+            CACHE_INITIAL_SLOTS
+        } else if (self.live + 1) * 2 > self.slots.len() {
+            self.slots.len() * 2
+        } else {
+            self.slots.len()
+        };
+        if target_slots != self.slots.len() {
+            self.grow_slots(target_slots);
         }
         let hash = self.pending_hash;
         let mask = self.slots.len() - 1;
@@ -536,7 +590,7 @@ impl SeqTableCache {
                 slot.key.extend_from_slice(key);
                 cache_poison_fill(&mut slot.key);
                 slot.packed.clear();
-                slot.packed.extend_from_slice(packed_slot);
+                slot.packed.extend_from_slice(&packed_slot[..table_size]);
                 cache_poison_fill(&mut slot.packed);
                 slot.probabilities.clear();
                 slot.probabilities
@@ -573,31 +627,26 @@ struct HuffmanCacheSlot {
 /// Two-stage description cache for Huffman decode tables, keyed by the exact
 /// description bytes plus the cost model's X1/X2 selection.
 pub(crate) struct HuffmanTableCache {
-    seen: SeenKeys,
+    seen: SeenHashes,
     slots: Vec<HuffmanCacheSlot>,
     live: usize,
-    oversized: bool,
 }
 
 impl HuffmanTableCache {
     pub(crate) fn new() -> Self {
         Self {
-            seen: SeenKeys::new(),
+            seen: SeenHashes::new(),
             slots: Vec::new(),
             live: 0,
-            oversized: false,
         }
     }
 
-    pub(crate) fn reset_frame_state(&mut self) {
-        self.oversized = false;
-    }
-
+    #[inline(never)]
     pub(crate) fn lookup(&self, source: &[u8], use_x2: bool) -> Option<HuffmanCacheHit> {
-        if self.oversized || self.slots.is_empty() {
+        if self.slots.is_empty() {
             return None;
         }
-        let hash = cache_prefix_hash(source);
+        let hash = cache_probe_hash(source);
         let mask = self.slots.len() - 1;
         let mut idx = hash as usize & mask;
         for _ in 0..self.slots.len() {
@@ -619,6 +668,7 @@ impl HuffmanTableCache {
         None
     }
 
+    #[inline(never)]
     pub(crate) fn restore(&self, hit: HuffmanCacheHit, table: &mut HuffmanTable) -> u32 {
         let slot = &self.slots[hit.slot];
         debug_assert!(slot.live);
@@ -627,8 +677,29 @@ impl HuffmanTableCache {
         hit.bytes_read
     }
 
+    #[inline(never)]
+    fn grow_slots(&mut self, new_len: usize) {
+        let mut new_slots = Vec::with_capacity(new_len);
+        for _ in 0..new_len {
+            new_slots.push(HuffmanCacheSlot::default());
+        }
+        let mask = new_len - 1;
+        for slot in core::mem::take(&mut self.slots) {
+            if !slot.live {
+                continue;
+            }
+            let mut idx = slot.hash as usize & mask;
+            while new_slots[idx].live {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = slot;
+        }
+        self.slots = new_slots;
+    }
+
     /// Record a built table: first sight only stores the key, a repeated key
     /// promotes the built table into the cache.
+    #[inline(never)]
     pub(crate) fn record_and_promote(
         &mut self,
         source: &[u8],
@@ -636,32 +707,27 @@ impl HuffmanTableCache {
         use_x2: bool,
         table: &HuffmanTable,
     ) {
-        if self.oversized
-            || bytes_read == 0
-            || bytes_read > CACHE_KEY_MAX
-            || bytes_read > source.len()
-        {
+        if bytes_read < CACHE_MIN_KEY || bytes_read > CACHE_KEY_MAX || bytes_read > source.len() {
             return;
         }
         let key = &source[..bytes_read];
-        if !self.seen.contains_or_insert(key) {
-            if self.seen.live > CACHE_MAX_LIVE {
-                self.oversized = true;
-                self.seen.clear();
-            }
+        if !self.seen.contains_or_insert(cache_hash(key)) {
             return;
-        }
-        if self.slots.is_empty() {
-            let mut slots = Vec::with_capacity(CACHE_SLOTS);
-            for _ in 0..CACHE_SLOTS {
-                slots.push(HuffmanCacheSlot::default());
-            }
-            self.slots = slots;
         }
         if self.live >= CACHE_MAX_LIVE {
             return;
         }
-        let hash = cache_prefix_hash(source);
+        let target_slots = if self.slots.is_empty() {
+            CACHE_INITIAL_SLOTS
+        } else if (self.live + 1) * 2 > self.slots.len() {
+            self.slots.len() * 2
+        } else {
+            self.slots.len()
+        };
+        if target_slots != self.slots.len() {
+            self.grow_slots(target_slots);
+        }
+        let hash = cache_probe_hash(source);
         let mask = self.slots.len() - 1;
         let slots = &mut self.slots;
         let mut idx = hash as usize & mask;
@@ -716,10 +782,13 @@ mod tests {
         cache.promote(&table, &packed);
         let hit = cache.lookup(&bytes).expect("promoted key hits");
         let mut restored_table = FSETable::new(255);
-        let mut restored_packed = vec![0u64; 512];
+        let mut restored_packed = vec![u64::MAX; 512];
         let consumed = cache.restore(hit, &mut restored_table, &mut restored_packed);
         assert_eq!(consumed as usize, used);
-        assert_eq!(restored_packed, packed);
+        let table_size = 1 << table.accuracy_log;
+        assert_eq!(&restored_packed[..table_size], &packed[..table_size]);
+        // Entries past the table size are unreachable; restore leaves them.
+        assert!(restored_packed[table_size..].iter().all(|&v| v == u64::MAX));
         assert_eq!(restored_table.accuracy_log, table.accuracy_log);
         assert_eq!(
             restored_table.symbol_probabilities,
@@ -734,9 +803,9 @@ mod tests {
 
     #[test]
     fn huffman_cache_promotes_then_restores_by_selection() {
-        // Direct weights [0x81, 0x21]: one 1-bit code and the inferred
-        // second symbol.
-        let bytes = [0x81u8, 0x21];
+        // Direct weights [2, 2, 1, 1, 1] with the inferred last weight 1:
+        // a complete six-symbol tree whose key is four bytes.
+        let bytes = [0x84u8, 0x22, 0x11, 0x10];
         let mut cache = HuffmanTableCache::new();
         let mut table = HuffmanTable::new();
         assert!(cache.lookup(&bytes, false).is_none());
@@ -784,17 +853,18 @@ mod tests {
     }
 
     #[test]
-    fn seen_keys_grow_and_reset_under_load() {
-        let mut seen = SeenKeys::new();
+    fn seen_hashes_grow_and_reset_under_load() {
+        let mut seen = SeenHashes::new();
         for i in 0..(SEEN_MAX_LIVE + 128) {
-            let key = i.to_le_bytes();
-            assert!(!seen.contains_or_insert(&key));
-            assert!(seen.contains_or_insert(&key));
+            let hash = cache_hash(&i.to_le_bytes());
+            assert!(!seen.contains_or_insert(hash));
+            assert!(seen.contains_or_insert(hash));
         }
+        assert!(seen.live <= SEEN_MAX_LIVE);
         assert!(seen.slots.len() <= 2 * SEEN_MAX_LIVE);
-        // A fresh key stays findable after the reset boundary.
-        let fresh = u32::MAX.to_le_bytes();
-        assert!(!seen.contains_or_insert(&fresh));
-        assert!(seen.contains_or_insert(&fresh));
+        // A fresh hash stays findable after the reset boundary.
+        let fresh = cache_hash(&u32::MAX.to_le_bytes());
+        assert!(!seen.contains_or_insert(fresh));
+        assert!(seen.contains_or_insert(fresh));
     }
 }

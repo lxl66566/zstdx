@@ -1,6 +1,6 @@
 ---
 id: r153-opt-const-profiles
-description: "R153: the opt/ultra rows' stock scan profiles land as const-generic Finder/run_once bodies; rows 17 and 19 clear the wall bar, ultra textreal.l19 residue stays under it"
+description: "R153: opt/ultra stock scan const profiles land; rows 17 and 19 clear the wall bar, ultra textreal.l19 residue stays under it"
 status: done
 priority: 2
 type: task
