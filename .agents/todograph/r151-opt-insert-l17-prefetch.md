@@ -1,12 +1,13 @@
 ---
 id: r151-opt-insert-l17-prefetch
-description: The opt insert-side child prefetch cuts l17 fills 16 to 30 percent, but the R152 l17 wall A/B reads at most 1.1 percent, below the 2 percent bar
-status: open
+description: "R152 refused the opt insert prefetch on l17: fills cut 16-30 percent but wall reads at most 1.1 percent"
+status: done
 priority: 2
 type: task
 tags: [perf, encode, matchers]
 created_at: 2026-12-15T18:58:02.062338976Z
-updated_at: 2026-12-16T14:23:00Z
+updated_at: 2026-12-16T10:35:00Z
+done_at: 2026-12-16T10:35:00Z
 ---
 # r151-opt-insert-l17-prefetch
 

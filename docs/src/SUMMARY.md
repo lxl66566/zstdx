@@ -74,6 +74,7 @@
 - [R135 audit: the round's perf landings against the invariants](dev/review/r135-audit.md)
 - [R150 audit: decode-side poison coverage](dev/review/r150-audit.md)
 - [R152 audit: dfast selectAddr admission and compare-step census](dev/review/r152-audit.md)
+- [R152 audit lane 18: reach-band shared row strip prefix snapshots](dev/review/r152-audit2.md)
 
 ## Falsified Directions
 

@@ -1,12 +1,12 @@
 ---
 id: mt-shared-strip-cost
-description: "Shared strip build on the balanced row's MT jobs: the pre-wait split landed, the build's serialization is the residue"
+description: "Shared row strip: prefix snapshots landed; parallel fill refused; build serialization is the residue"
 status: open
 priority: 1
 type: task
 tags: [perf, encode, mt, ldm, lever]
 created_at: 2026-11-29T18:17:50.314395105Z
-updated_at: 2026-12-13T10:46:45.007846734Z
+updated_at: 2026-12-16T10:35:00Z
 ---
 Commit 1f524b03 arms the reach-band shared strip build on the balanced row's plain-lattice MT jobs, where the storage substitution arms on wide-head row-9 frames with more than two jobs. It moved jsonreal.balanced.bulk-mt from +5.00% to +10.91% and textreal.balanced.bulk-mt from -0.27% to +0.18%, and it costs 22 percent on text.balanced.mt8: 1260 MiB/s at 869ecf05 against 978 at 1f524b03, then flat at 976 to 980 through every later commit. The commit's gate accepted a wall cost on jsonreal and textreal alone.
 
@@ -68,3 +68,11 @@ Two six-round position-balanced `matrix --mode enc-mt --shape text --level balan
 The landing's `jobdecomp` spans do not reproduce either. Under `--features job_trace` at `--level balanced --workers 8 --modes bulk-mt --iters 2`, the base build's `row build` reads 20.75 and 23.33 ms against head's 20.19 to 25.88, and the adopters' summed `row adopt: replay` 35.15 and 51.22 against 34.22 and 46.77, so the recorded 24.0 to 32.6 ms base span is not reproducible here and every pair overlaps.
 
 The frames are byte-identical, so the form stays landed; what it does not carry is a measured wall gain. The cell also wanders between sessions without code changes (R136's gate read the same cell x1.085 to x1.052 on the snapshot-only landing), so a re-price wants a placement-controlled form (one binary with an env latch) instead of a cross-binary A/B.
+
+## Landed 2026-12-16: prefix-snapshot publication (R152 lane 15)
+
+The union build now fills in job-boundary segments and publishes a prefix snapshot at each job's own start (`SharedStripPublish::snapshots`, `RowSharedStrip::upto`, `MatchGeneratorDriver::fill_row_strip_shared_segment`); each adopter waits for the snapshot whose `upto` equals its job start and takes it with no stock-strip replay, keeping only the seed scan over its own strip span. The arming class, 16 MiB reach, grid, job size, demand-driven build and poison/panic walls are unchanged. The moved frames are the two armed real-axis level-9 frames, both smaller: jsonreal 2,853,976 to 2,835,507 B (-0.65 percent) and textreal 10,442,324 to 10,411,288 B (-0.30 percent); text, random, skewed, zeros and json stay byte-identical, matching the R138-g stream port's per-start publication. Six-pair locked position-balanced A/B on the 32 MiB cells (`matrix --mode enc-mt --mt-grid --mt-workers 8 --workers 999 --budget-ms 1000`): `text.balanced.mt8` 718.5 to 752.5 MiB/s (medians +4.73, paired median +5.69, zstd-normalized +6.62), `jsonreal.balanced.mt8` 539.5 to 593.0 (+9.92, paired +8.51, zstd-normalized +8.47); controls `text.fast.mt8` paired -1.11 and `json.balanced.mt8` paired -0.12, the binary-layout class. `jobdecomp` moves the text w8 wall 47.4 to 40.7-44.9 ms and moves the critical path from the build to job zero's cold 4 MiB parse (40-45 ms, sharing the 64 MiB L3 with the adopters' 8 MiB row tables); the build's remaining 25.1 ms is the serial fill plus seven boundary snapshot clones. The count-prefix-store parallel fill was tried and refused (byte-identical on the 98-frame w8 dump and clean on the current tree, but text flat and jsonreal +13 percent); its patch and numbers are in `docs/src/dev/negative/mt-stream.md` and `/root/programs/fork/zstdx-targets/r152-stripbuild/count-prefix-store.patch`. Residual directions: a parallel fill that cuts the prefix builder's 25 ms for the jsonreal late-job wait without adding job-zero contention, and a table working-set cut for the 8 x 8 MiB row-table footprint. Gates: 648 debug / 341 no-default-features / 648 paranoid tests green, 98-frame bulk ST diff empty, 98-frame bulk w8 moves the same two frames, 392-frame stream diff empty, 120-cell ratio sweep diff empty.
+
+## R152 lane 17: the prefix-schedule parallel fill refused
+
+Recorded 2026-12-16. The count-prefix-store parallel fill was integrated with this prefix-snapshot build in job-boundary segments and measured byte-identical to the landed form on every gate (98-frame bulk ST and bulk w8, 392-frame stream, 120-cell ratio) but refused: each 4 MiB segment averages 10.7 inserts per row against the balanced row's cap 16, so the ring filter cannot cut the ~9.8M random row stores, and spreading them over lanes hits R133's concurrent-store ceiling. `jobdecomp` jsonreal `row build` reads 25.1-30.5 ms at lanes 1 against 35.6-37.8 at 4-8 and 53.9-57.1 at 16; the locked six-pair same-binary A/B (lanes 1 against 8) reads `text.balanced.mt8` 756.0 to 717.5 MiB/s (paired -5.11 percent) and `jsonreal.balanced.mt8` 596.5 to 534.0 (paired -10.78), controls inside 2 percent. The record, patch and reopen direction (row-order transpose or a table working-set cut for job zero's contended parse) are in `docs/src/dev/negative/mt-stream.md` and `mt-shared-strip-parallel-fill`.

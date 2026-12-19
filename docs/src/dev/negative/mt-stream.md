@@ -827,7 +827,6 @@ The pledged cell's walk (item 43) is priced the same way: 283.7 ms caller-side o
 Splitting the open deep band's pinned 16 MiB body jobs uniformly in half was measured on 2026-12-13 against the landed widened step on the same binary (`ZSTDX_DEEP_STEP` latch, `prof enc-stream-read 13 2 bench/big/dll100.raw <workers>`, dll100 md5 `153849be1a1a8863bd59683835330fd9`). Twelve 8 MiB body jobs read 31 MiB/s at eight workers and 25 at four against the pinned 16 MiB step's 52 and 43, and against the landed 17/16 step's 71 and 66. The job sums move the same way: 5.8 s at the landed step, 8.3 s pinned and 13.7 s at the 8 MiB split, so every extra boundary pays the per-job strip index and the head seed again.
 
 The split is not additive, because the job's own span sets how much of the strip the parse consumes. Splitting `[80,96)` at 88 MiB reads 1.56 and 2.81 s for the halves against 2.05 s for the whole job, and `[40,48)` alone costs 3.25 s as an 8 MiB job. The content discontinuities that make the estimation hard are the same ones `mt-job-grid-work-estimator` records: the pinned lattice's boundaries at 48 and 80 MiB already sit on the cheap side of the expensive bands, so the body step widens rather than splits. The unanchored step family is refused too: a 17 MiB step measured from offset zero splits `dll32`'s `[16,32)` job at 17 MiB and cost the 32 MiB class 8 to 14 percent of its wall, which the anchored step avoids by construction.
-||||||| parent of 60d99864 (perf(mt-stream): split the finish tail four ways above the strip scale)
 ### The light rows' finish tail at the field shape (R141)
 
 The light rows' field cell (`matrix --mode enc-feed --file bench/big/dll400.raw --level 1,3 --workers 8,16`) carries 40 to 80 jobs over 400 MiB, and its summed job time is 2.5 to 6 times the wall, so each epoch's own straggler is the last term its schedule can remove. The epoch lattice and the pool's occupancy are in [mt-stream](../perf/mt-stream.md#the-light-rows-job-grid-and-the-finish-tail-r141).
@@ -1348,3 +1347,152 @@ The `HugeBuf` map counter reads 328.0 MiB at l9 w16 and 168.0 MiB at l9 w8 for m
 **Form 4: finish-begin above-live release and wrap pre-copy head release.** Releasing the accumulate pages above the live extent at `finish_begin` (R133 form b) and moving the wrap's uncovered head release ahead of the copy were re-tested inside the same arms: the finish-begin release adds only the in-place-arm pages and spends the same pool warm extent as Form 2, and the pre-copy head release moves no median peak because the wrap copy transient stays below the final drain peak. Both stay unlanded on the R133 warm-extent refusal.
 
 **Verdict: refused, no code lands.** The re-derived peak is the working set the Growing schedule holds at the finish drain: the cap-scale live buffer, one retired generation's reader span, the tail's assembled output and, at l9, the per-worker tables. Every measured byte-preserving cut recovers those bytes by either re-faulting pooled pages (Forms 2 and 4) or placing delivery writes under the workers' parse or ahead of the tail posts (Forms 1 and 3), and each fails the 2 percent wall bar on the field cells. The reopened form needs a schedule with a smaller live extent at identical frame bytes, which changes the grid and the frame bytes, or a reader/delivery arrangement that neither holds pages in the retired generation nor serializes delivery on the caller's critical path; the paired `memat` ledger, the `prof enc-stream` wall protocol and the dump ladders remain the gates.
+
+## The reach-band build's count-prefix-store parallel fill (R152)
+
+Recorded 2026-12-16 (R152). The R132 probe (`r132-stripbuild`, `7b10fb26`) is the only recorded form with a measured move on `mt-shared-strip-cost`, and its w8 `malloc(): invalid size` crash was read as the row fill's cross-chunk sharing. That attribution does not hold on the current tree: the probe's design is a count-prefix-store, not a shared-table chunk fill — each lane counts its position segment's inserts per row, a serial prefix sums the segments, and each lane stores only the ordinals that survive its row's ring (`ordinal + cap >= total`) at the slot the cycling head assigns, so the writes are disjoint by construction and the result is byte-identical to the serial fill. A debug test caught `(cap - 1 - ordinal)` underflowing past a row's ring capacity (the release build wrapped it correctly); `wrapping_sub` fixes it. Rebuilt on the current tree (`count-prefix-store.patch`, binary `zstdx-bench-count-prefix-store`), the form is byte-identical to base on the 98-frame bulk w8 dump (diff empty) and the w8 crash does not reproduce; the R132 dump's `malloc(): invalid size (unsorted)` matches the ultra seed-parse literal reserve overrun fixed later by `7c8659eb` (reachable on `json.raw` at workers 5 to 8, the same all-levels w8 dump class).
+
+The build span divides (`jobdecomp` on the 32 MiB frames: `row build` text 19.1 ms at lanes 1 to 11.0 at 8, jsonreal 19.1 to 9.1; lane sweep text 14.1 at 4, 11.3 at 16), but the cell does not. On the shared whole-union snapshot form the text wall is job zero's cold parse, contended by the adopter replay and clone traffic: the timeline puts job zero at 45 to 47 ms against adopters at 32 to 34 ms armed, and the parallel build only advances the adopters (24 to 28 ms) while 8 lanes slow job zero to 49 to 50 ms; `NO_SHARED` reads wall 47.8 ms with job zero 43 to 46 ms, so the build is not text's critical path. The drift-controlled same-binary lanes-1-vs-8 A/B reads `text.balanced.mt8` 714.0 to 718.5 MiB/s (paired median 1.0021) against the unarmed `text.fast.mt8` control 1909.0 to 1886.5 (median ratio 0.9882, paired median 0.9804). The locked cross-binary A/B (4 pairs, 800 ms budget) reads `text.balanced.mt8` 716.0 to 724.0 MiB/s (+1.1 percent, paired 1.0118), `jsonreal.balanced.mt8` 552.0 to 625.5 (+13.3, paired 1.1492) and `text.fast.mt8` 1931.0 to 1877.0 (-2.8 raw, paired 0.9718, drift-normalized 0.9796). The form is not landed: it misses the text bar and its control drift sits at the binary-layout noise the R141 re-price warned about. Reopen with a disjoint fill that also cuts the prefix-snapshot builder's remaining span for the jsonreal late-job wait, or with a table working-set cut that moves job zero's contended parse.
+
+## The light rows' tail split depth at the field shape (R152)
+
+Recorded 2026-12-16 (R152 lane 16). The R141 form cuts each worker's tail slice `TAIL_SPLIT` = 4 ways while the finer slice stays `TAIL_SPLIT_COVER` = 2 strips wide in `build_bounds`' Growing arm. A deeper tail split moves no epoch boundary, so the sweep priced literal depths 8 and 16 and the adaptive finer-slice families on the FFI field cell (`memat`/`enc-feed` shape, 128 KiB continues, payload length as a `srcSizeHint`, no pledge, checksums off): `bench/big/dll400.raw` (419,430,400 B, fingerprint `8a69a56fa017a9d5`) at levels 1 and 3 and workers 8 and 16, plus the 32 MiB corpus controls. Every arm is refused: the wall movement sits inside the same-geometry noise floor and the literal depths erase the landed w16 and l3 w8 splits.
+
+**The arms and their geometry.** `fixed:<depth>:<cover>` keeps the stock guard `tail / n0 >= depth * cover * strip`; `max:<depth>:<cover>` chooses the largest power-of-two `d <= depth` with `tail / (n0 * d) >= cover * strip` and falls back to the stock `n0` jobs otherwise. The strip is `max(overlap, MIN_JOB_SIZE)` = 1 MiB at l1 and 2 MiB at l3. `max:16:2` produces the same geometry and bytes as `max:8:2` on every cell, so its rows are omitted. Tail-slice counts and sizes in MiB:
+
+| arm | l1 w8 | l3 w8 | l1 w16 | l3 w16 |
+|---|---|---|---|---|
+| stock (4, 2) | 32 x 4.75 | 32 x 5 | 64 x 2.5 | 16 x 11 |
+| fixed:8:2 | 64 x 2.375 | 8 x 20 | 16 x 10 | 16 x 11 |
+| fixed:16:2 | 8 x 19 | 8 x 20 | 16 x 10 | 16 x 11 |
+| max:4:1 | 32 x 4.75 | 32 x 5 | 64 x 2.5 | 64 x 2.75 |
+| max:8:2 | 64 x 2.375 | 32 x 5 | 64 x 2.5 | 32 x 5.5 |
+| max:8:1 | 64 x 2.375 | 64 x 2.5 | 128 x 1.25 | 64 x 2.75 |
+| max:16:1 | 128 x 1.1875 | 64 x 2.5 | 128 x 1.25 | 64 x 2.75 |
+
+The stock guard multiplies depth by cover, so `fixed:8:2` rejects the landed l1 w16 and l3 w8 splits (10 and 11 MiB slices against an 8 MiB threshold at l1 and 16 at l3), and `fixed:16:2` rejects every split and lands on the pre-R141 schedule. The adaptive arms state the guard on the finer slice instead; `max:8:2` adds the l1 w8 eight-way and l3 w16 two-way splits, `max:4:1` splits only l3 w16 four ways, and the `cover` = 1 arms also admit the l1 w16 eight-way and l3 w8 eight-way slices.
+
+**Bytes.** Field frame sizes and the delta against stock, from the enc-feed frames:
+
+| arm | l1 w8 | l3 w8 | l1 w16 | l3 w16 |
+|---|---:|---:|---:|---:|
+| stock | 195,866,804 | 120,272,216 | 196,140,353 | 120,330,316 |
+| fixed:8:2 | 195,890,714 (+0.0122%) | 120,236,764 (-0.0295%) | 195,911,725 (-0.1166%) | 120,330,316 (+0.0000%) |
+| fixed:16:2 | 195,773,696 (-0.0475%) | 120,236,764 (-0.0295%) | 195,911,725 (-0.1166%) | 120,330,316 (+0.0000%) |
+| max:4:1 | 195,866,804 (+0.0000%) | 120,272,216 (+0.0000%) | 196,140,353 (+0.0000%) | 120,145,628 (-0.1535%) |
+| max:8:2 | 195,890,714 (+0.0122%) | 120,272,216 (+0.0000%) | 196,140,353 (+0.0000%) | 120,208,832 (-0.1010%) |
+| max:8:1 | 195,890,714 (+0.0122%) | 120,162,416 (-0.0913%) | 196,360,455 (+0.1122%) | 120,145,628 (-0.1535%) |
+| max:16:1 | 196,298,157 (+0.2202%) | 120,162,416 (-0.0913%) | 196,360,455 (+0.1122%) | 120,145,628 (-0.1535%) |
+
+Every arm stays inside the recorded byte class; the largest field delta is `max:16:1` at l1 w8, +0.220 percent against stock (+0.268 against the pre-R141 frame), and the l3 cells are denser by up to 0.154 percent. The 32 MiB corpus cells sit at the strip floor with 1 to 2 MiB tail slices, so every guard of at least one strip keeps the stock geometry: `dump --stream --levels fastest,fast --workers 4,8,16` gives 56 frames per worker count and diffs empty against the base binary at all three counts for `max:8:2`, `max:8:1` and `max:16:1`. The 120-cell `ratio --no-ref --parallel 4 --mt-workers 4` sweep is identical on every cell between the base binary and `max:16:1`, the most aggressive arm.
+
+**Wall.** Locked position-balanced same-binary A/B under `/tmp/myflock.lock`, one exclusive hold, one process, the FFI write-feed shape with the output dropped: 12 symmetric ABBA samples per arm and cell (two encodes of each arm in mirrored order per sample, order rotated across arms), paired speedup against stock in percent, median (mean), positive = arm faster:
+
+| arm | l1 w8 | l3 w8 | l1 w16 | l3 w16 |
+|---|---:|---:|---:|---:|
+| fixed:8:2 | -1.87 (-1.25) | -6.74 (-5.59) | -0.52 (-0.43) | +0.93 (+0.80) |
+| fixed:16:2 | -4.80 (-4.85) | -0.60 (+0.41) | -1.49 (-0.59) | +0.75 (+1.88) |
+| max:4:1 | +4.19 (+3.03) | -1.83 (-0.63) | +1.15 (+1.06) | -1.46 (-0.72) |
+| max:8:2 | +2.22 (+0.08) | -1.56 (-0.73) | +0.37 (+0.62) | -2.74 (+1.18) |
+| max:8:1 | +3.62 (+2.22) | -3.03 (-3.28) | +0.68 (+0.81) | +1.20 (+2.70) |
+| max:16:1 | -0.80 (-0.09) | +0.38 (-1.12) | +0.38 (+0.54) | +4.23 (+6.52) |
+
+The same-geometry arms expose the noise floor. On l1 w8 the three eight-way arms (`fixed:8:2`, `max:8:2`, `max:8:1`) read -1.87, +2.22 and +3.62 percent while `max:4:1` is the stock geometry and reads +4.19; on l3 w8 the two no-split arms (`fixed:8:2`, `fixed:16:2`) read -6.74 and -0.60 percent while both stock-geometry arms read -1.83 and -1.56; on l3 w16 the three four-way arms read -1.46, +1.20 and +4.23 percent. A first 12-pair session on the same cells repeated the spread (the two identical l1 w8 eight-way arms read +9.63 against +1.24 percent in that session, then -1.87 against +2.22 in this one). Only l1 w16 has a tight floor, about 0.8 percentage points between its stock-geometry arms, and there every arm reads -1.49 to +1.15 percent. No arm delivers a reproducible cut clear of the floor on any field cell.
+
+**Per-wave occupancy and tail wall.** One `jobdecomp` `job_trace` pass per arm and cell (`--modes stream-mt --hint --iters 1`, `ZSTDX_TRACE_TIMELINE`), tail span from `TL FINISH begin` to the last tail completion, tail occupancy from the tail jobs' claim-to-done concurrency over the tail span, and cell occupancy from the reported job sum over wall times workers:
+
+| cell | arm | jobs | tail jobs | slice MiB | tail ms | tail occ | cell occ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| l1 w8 | stock | 72 | 32 | 4.750 | 52.2 | 82.8% | 61.6% |
+| l1 w8 | max:4:1 | 72 | 32 | 4.750 | 46.8 | 87.8% | 55.0% |
+| l1 w8 | max:8:2 | 104 | 64 | 2.375 | 43.8 | 93.2% | 57.9% |
+| l1 w8 | max:8:1 | 104 | 64 | 2.375 | 46.4 | 90.9% | 48.9% |
+| l1 w8 | max:16:1 | 168 | 128 | 1.188 | 44.9 | 95.6% | 55.3% |
+| l3 w8 | stock | 64 | 32 | 5.000 | 66.8 | 87.9% | 44.6% |
+| l3 w8 | max:4:1 | 64 | 32 | 5.000 | 67.3 | 88.1% | 56.7% |
+| l3 w8 | max:8:2 | 64 | 32 | 5.000 | 65.8 | 86.7% | 42.7% |
+| l3 w8 | max:8:1 | 96 | 64 | 2.500 | 63.9 | 91.9% | 42.9% |
+| l3 w8 | max:16:1 | 96 | 64 | 2.500 | 67.3 | 92.7% | 42.3% |
+| l1 w16 | stock | 128 | 64 | 2.500 | 28.4 | 87.5% | 38.7% |
+| l1 w16 | max:4:1 | 128 | 64 | 2.500 | 28.5 | 87.4% | 35.3% |
+| l1 w16 | max:8:2 | 128 | 64 | 2.500 | 28.3 | 84.6% | 36.9% |
+| l1 w16 | max:8:1 | 192 | 128 | 1.250 | 30.8 | 91.4% | 40.1% |
+| l1 w16 | max:16:1 | 192 | 128 | 1.250 | 30.2 | 91.1% | 38.1% |
+| l3 w16 | stock | 64 | 16 | 11.000 | 44.0 | 72.6% | 46.6% |
+| l3 w16 | max:4:1 | 112 | 64 | 2.750 | 42.5 | 82.6% | 28.3% |
+| l3 w16 | max:8:2 | 80 | 32 | 5.500 | 47.3 | 78.0% | 33.6% |
+| l3 w16 | max:8:1 | 112 | 64 | 2.750 | 46.7 | 88.0% | 28.4% |
+| l3 w16 | max:16:1 | 112 | 64 | 2.750 | 43.5 | 84.7% | 39.6% |
+
+The deeper slices add tail jobs without moving the tail wall: l1 w8 goes from 32 to 64 and 128 tail jobs while the sampled tail span falls 52.2 to 43.8-46.8 ms at a rising tail occupancy (82.8 to 93.2-95.6 percent), and l1 w16 and l3 w8 keep their tail spans flat at 63.9-67.3 and 28.3-30.8 ms while the job count doubles. l3 w16 reads 44.0 ms at stock's 16 x 11 MiB and 42.5-47.3 ms at 32 x 5.5 or 64 x 2.75 MiB. The harness's single trace pass is rough on cell occupancy, so the mechanism carries the reading: the tail is already at 73 to 88 percent occupancy and the finer slices only add per-job fixed cost (about 0.23 ms at l1 and 1.2 to 2.6 ms at l3 per job) across the doubled boundaries.
+
+**Verdict: refused, no code lands.** The measured form stays as `/root/programs/fork/zstdx-targets/r152-tail/r152-tail-sweep.patch` with binaries `zstdx-bench-latch`, `zstdx-bench-latch-trace` and `tailsweep-latch` and the sweep logs in the same directory; the patch holds the `ZSTDX_TAIL_SPLIT` env latch and the pairwise driver. Reopening needs a lower-noise measurement protocol that can resolve a sub-2 percent cut on these cells, such as a fixed physical-core mask or enough samples to separate it from the same-geometry spread, or a per-job fixed-cost cut (reset, gate replay, seed scan, strip fill) that lets the finer slices amortize. A future depth rule must gate on the finer slice; the stock `depth * cover` guard turns the literal depths 8 and 16 into the removal of the landed splits.
+
+## The reach-band build's count-prefix-store fill on the prefix-snapshot schedule (R152)
+
+Recorded 2026-12-16 (R152 lane 17). The landed prefix-snapshot schedule (`8b79b450`) fills the union in job-boundary segments on the calling thread and clones a `RowSharedStrip` at each boundary. The count-prefix-store fill was integrated with it: `fill_row_strip_shared_build(..., lanes)` and `fill_row_strip_shared_segment(..., lanes)` spread each boundary segment's grid positions over lanes, each lane counts its slice's inserts per row, a serial prefix over the lanes gives each lane's ordinal base and the segment's totals, and each lane stores only the ordinals surviving its row's ring (`total - ordinal <= cap`) at the slot the prefix head assigns (`head - 1 - ordinal`); the heads advance by the segment totals. The contract is exact: the extended `incremental_shared_row_fill_matches_from_scratch_prefixes` pins every cut and lanes 2/3/5/8 against the from-scratch fill; `dump --levels balanced --workers 8` is byte-identical to the landed prefix form (jsonreal 2,835,507 B, textreal 10,411,288 B, json 4,664,200, skewed 16,785,658, text 642,473, random 33,555,210, zeros 1,034); the 98-frame single-threaded bulk dump, the 98-frame bulk w8 dump against the landed form, the 392-frame stream dump and the 120-cell ratio sweep all diff empty. Patch and measured binaries: `/root/programs/fork/zstdx-targets/r152-stripbuild2/prefix-snapshot-count-fill.patch`, `zstdx-bench-cand` and `zstdx-bench-cand-jt`.
+
+The build span does not shrink because the prefix snapshots remove the count-prefix store filter. The balanced row is `row(21, 4)`: 131,072 rows of 16 u32 entries (cap 16, one 64-byte line, 8 MiB) over a 9.79M-position union (about 1.40M positions per 4 MiB job segment, mean 10.7 inserts per row per segment). The whole-union count-prefix form won at 2.1M surviving stores of 9.8M because only each row's last 16 inserts over the whole union survive the final table. Under prefix snapshots every boundary needs that segment's inserts in the snapshot taken right after it; with the segment mean 10.7 below cap 16, the survival filter drops only each row's excess inside its own segment, so the fill still issues nearly all 9.8M row stores and the R133 concurrent-random-store ceiling applies (two lanes were pathological there, 36.0 against 16.3 ms, and eight lanes 68.5 ms). The integration adds the per-segment count pass, the per-segment lane prefix and two thread-scope spawns per boundary on top, and the lanes also contend with job zero's parse and the adopters' table clones.
+
+`jobdecomp --level balanced --workers 8 --modes bulk-mt --iters 2` on the two 32 MiB frames (locked, alternating lane sweep): jsonreal `row build` reads 25.1-30.5 ms at lanes 1 (landed base 25.3-29.1), 39.0-39.6 at 2, 35.6-36.8 at 4, 37.4-37.8 at 8 and 53.9-57.1 at 16, with the wall 51.4-55.6 ms at lanes 1 against 61.0-63.3 at 2/4/8 and 76.7-78.1 at 16; text `row build` reads 23.8-25.8 ms at lanes 1 (base 22.4-24.5), 42.7-44.1 at 2, 33.7-34.4 at 4/8 and 51.6-53.1 at 16, with the wall 43.3-44.0 ms at lanes 1 against 45.3-46.7 at 2/4/8 and 53.6-55.7 at 16. The locked position-balanced same-binary A/B (lanes 1 against lanes 8, six pairs per cell, 1000 ms budget, `matrix --mode enc-mt --mt-grid --mt-workers 8 --workers 999 --parallel 1`) reads `text.balanced.mt8` 756.0 to 717.5 MiB/s (medians -5.08 percent, paired -5.11, zstd-normalized 0.9365), `jsonreal.balanced.mt8` 596.5 to 534.0 (-10.48, paired -10.78, normalized 0.9025), with the unarmed controls inside the bar: `text.fast.mt8` 1906.5 to 1886.0 (paired -1.63) and `json.balanced.mt8` 429.5 to 431.0 (paired 0.00). The lanes-1 arm matches the landed form's jobdecomp spans, so the A/B isolates the parallel fill and its contention.
+
+**Verdict: refused, no code lands.** The prefix-snapshot byte contract is preserved, but the segmented parallel fill lengthens the build span and regresses both armed cells: the count-prefix store filter cannot reduce writes when the snapshot boundaries sit inside every row's ring capacity, and spreading the remaining ~9.8M random row stores over lanes hits R133's aggregate-store ceiling. Reopening needs a fill that reduces the random row stores themselves, such as a row-order transpose (count-sort or radix bucketing the segment's entries by row, then writing each row's last ring entries as one sequential cache-line update into the live table and snapshot) or a table working-set cut that moves job zero's contended parse. The extended exact-prefix test and the four dump/ratio gates above remain the contract.
+## The opt rows' reach head fill refused on its wall (R152)
+
+Recorded 2026-12-16 (R152). [R140](../perf/mt-stream.md#the-opt-rows-strip-density-and-job-head-price-seed-r140) left the opt rows' MT job-head residue at 44,059 B on `jsonreal.opt` w8 and 43,394 on `textreal.opt` w8, and row 17's geometry exposes the reach below its fill bound: the job strip is the row's 8 MiB chain reach while `opt_tree_strip` fills only the tail 4 MiB ring (`1 << bt_log`), so the older 4 MiB is swept at `FAR_ADMIT_STRIDE` 256 and its head slots stay sparse against the tail's dense fill. This pass added a stride-4 head fill over `[strip_lo, strip_base)` that writes the head slots alone, without the insert descents a dense tree fill pays, and priced it on bytes and wall. It is refused on the wall.
+
+**The form.** `MatchGeneratorDriver` gains `opt_strip_lo` (the adopted strip base, zero off the opt rows' MT job prefill), and `Finder::fill_sweep` routes the reach `[strip_lo, strip_base)` to `fill_reach_heads` at `OPT_REACH_HEAD_STRIDE` 4, with the stock far-tier sweep kept below `strip_lo` and the dense sweep above `strip_base`. The head write packs the position with the current origin and the `mls` 3/4/5 hash, matching `hash_main`, and touches no ring slot; the ring slots of reach positions are overwritten by the dense tail fill before any parse search runs. The geometry confines the form to the non-ultra opt rows: row 17's reach is 4 MiB (8 MiB strip minus the 4 MiB ring), row 16's `HalfReach` head keeps a 2 MiB reach, and the ultra rows 18 to 22 set `strip_base == strip_lo` and change no byte. The reach head fill costs 1,048,576 random table writes per 4 MiB reach and, for buckets the 4 MiB tail does not hit, adds one far-candidate compare to every parse descent's root; on `textreal` the byte recovery is small, so that work is nearly all tax.
+
+**Bytes.** `emitframe` (checksum on, roundtrip-gated by the harness) on clean base (`c33f2135`) and candidate builds. Single-threaded frames are identical on every measured cell. Stream-MT `opt` frames move toward the single-threaded frame, with every moved cell negative except the two dll/l16 cells below:
+
+| cell | base B | cand B | delta B | delta % |
+|---|---:|---:|---:|---:|
+| jsonreal l17 w1 stream (ST) | 2,758,690 | 2,758,690 | 0 | 0 |
+| jsonreal l17 w4 stream | 2,779,685 | 2,762,934 | -16,751 | -0.603 |
+| jsonreal l17 w8 stream | 2,802,746 | 2,768,638 | -34,108 | -1.217 |
+| jsonreal l17 w4/w8 bulk | 2,779,686 | 2,762,935 | -16,751 | -0.603 |
+| textreal l17 w1 stream (ST) | 9,410,396 | 9,410,396 | 0 | 0 |
+| textreal l17 w4 stream | 9,432,531 | 9,427,848 | -4,683 | -0.050 |
+| textreal l17 w8 stream | 9,453,787 | 9,444,298 | -9,489 | -0.100 |
+| textreal l17 w4/w8 bulk | 9,432,532 | 9,427,849 | -4,683 | -0.050 |
+| json l17 w4 / w8 stream | 4,482,338 / 4,479,184 | 4,482,338 / 4,479,129 | 0 / -55 | 0 / -0.001 |
+| text l17 w4 / w8 stream | 575,972 / 576,176 | 575,857 / 575,964 | -115 / -212 | -0.020 / -0.037 |
+| skewed l17 w4 / w8 stream | 16,782,239 / 16,782,294 | 16,782,239 / 16,782,294 | 0 | 0 |
+| jsonreal l16 w4 / w8 stream | 2,969,309 / 2,969,312 | 2,969,309 / 2,969,312 | 0 | 0 |
+| textreal l16 w4 / w8 stream | 9,551,886 / 9,551,889 | 9,543,744 / 9,543,747 | -8,142 | -0.085 |
+| json l16 w8 stream | 4,582,308 | 4,582,650 | +342 | +0.007 |
+| text l16 w8 stream | 5,766,674 | 5,766,674 | 0 | 0 |
+| jsonreal l18 / l19 w8 stream | 2,723,780 / 2,633,215 | same | 0 | 0 |
+| textreal l18 / l19 w8 stream | 9,121,396 / 9,115,425 | same | 0 | 0 |
+| jsonreal l19 w4 stream | 2,632,013 | 2,632,013 | 0 | 0 |
+| textreal l19 w4 stream | 9,113,716 | 9,113,716 | 0 | 0 |
+| json / text / skewed l19 w4 / w8 stream | 4,521,538 / 4,509,273 / 566,513 / 566,542 / 16,782,239 / 16,782,294 | same | 0 | 0 |
+| dll32 l17 w4 / w8 bulk | 3,892,441 | 3,889,121 | -3,320 | -0.085 |
+| dll100 l17 w4 / w8 bulk | 17,481,642 / 17,483,814 | 17,483,357 / 17,482,587 | +1,715 / -1,227 | +0.010 / -0.007 |
+| random / zeros l17 w8 stream | 33,555,210 / 1,034 | same | 0 | 0 |
+
+On the 120-cell `ratio --mt-workers 4` sweep, candidate against clean base moves exactly two cells, both -115 B: `text.opt.bulk-mt` 575,969 to 575,854 and `text.opt.stream-mt` 575,968 to 575,853. The geo-mean stays +4.03 percent with the worst cell `text.opt.stream-mt` at -0.69 against -0.71, and every zstdx cell roundtrips through both decoders in both runs.
+
+The residue against the single-threaded frame closes 77 percent on `jsonreal.opt` w8 (44,056 to 9,948 B) and 85 percent at w4 (20,995 to 3,244), while `textreal.opt` w8 closes 22 percent (43,391 to 33,902) and 21 percent at w4 (22,135 to 17,452). The largest growth anywhere in the measured cells is `dll100.l17.w4.bulk` at +0.010 percent and `json.l16.w8` at +0.007 percent. The lane's saved gate artifact from the same candidate build (`out/gate`, whose moved-cell frames match `cand5` byte for byte) holds the 98-frame `dump --all-levels` ladder diff-empty and moves 10 of 392 `dump --stream --all-levels --workers 4` frames, all of them the row-16/17 opt stream-MT open and pledged frames measured here.
+
+**Wall.** Locked exclusive `/tmp/myflock.lock`, one process at a time, position-balanced alternating pairs of clean base (`zstdx-bench-base2`, rebuilt from `c33f2135` and byte-identical to the saved base on the moved cells) against the candidate (`zstdx-bench-cand5`), commands `prof enc-stream-read` as recorded below, process wall timed inside the lock. Session 1 ran 8 pairs on the full set; session 2 ran 12 pairs on the two w8 targets and the byte-identical ultra control:
+
+| cell | command | session | base median s | cand median s | pair median | pair mean | ratios spread |
+|---|---|---:|---:|---:|---:|---:|---|
+| jsonreal.opt w8 | `17 2 jsonreal.raw 8` | 8 | 1.3613 | 1.3964 | 1.0215 | 1.0213 | 0.962-1.092 |
+| jsonreal.opt w8 | same | 12 | 1.4137 | 1.4264 | 1.0188 | 1.0117 | 0.896-1.138 |
+| textreal.opt w8 | `17 1 textreal.raw 8` | 8 | 2.2779 | 2.3318 | 1.0337 | 1.0316 | 0.902-1.166 |
+| textreal.opt w8 | same | 12 | 2.3210 | 2.3812 | 1.0217 | 1.0309 | 0.921-1.193 |
+| jsonreal.opt w4 | `17 2 jsonreal.raw 4` | 8 | 1.7699 | 1.7717 | 0.9998 | 1.0037 | 0.986-1.035 |
+| textreal.opt w4 | `17 1 textreal.raw 4` | 8 | 2.8073 | 2.8355 | 1.0122 | 1.0146 | 0.980-1.059 |
+| jsonreal.ultra w8 (inert) | `19 1 jsonreal.raw 8` | 8 | 1.7655 | 1.7726 | 1.0099 | 1.0010 | 0.913-1.059 |
+| jsonreal.ultra w8 (inert) | same | 12 | 1.8573 | 1.8821 | 1.0032 | 1.0076 | 0.915-1.130 |
+| text.fast w8 control | `3 80 text.raw 8` | 8 | 1.3764 | 1.3504 | 0.9836 | 0.9822 | 0.931-1.017 |
+| json.balanced w8 control | `9 20 json.raw 8` | 8 | 1.6040 | 1.5920 | 1.0024 | 0.9938 | 0.919-1.111 |
+| textreal l19 ST control | `19 1 textreal.raw 1` | 8 | 8.4529 | 8.5021 | 1.0028 | 0.9951 | 0.949-1.021 |
+
+The byte-identical ultra control and the three non-opt controls sit in a 0.98 to 1.01 placement and noise band, while both w8 opt targets read slower across sessions: `textreal.opt` w8 at +2.2 to +3.4 percent pair median (+3.1 to +3.2 mean) and `jsonreal.opt` w8 at +1.9 to +2.2 percent pair median (+1.2 to +2.1 mean), with `textreal.opt` w4 at +1.2 percent and `jsonreal.opt` w4 flat. The 2 percent bar fails on `textreal.opt` w8 in both sessions and is breached on the median in `jsonreal.opt` w8, and the wall premium lands wherever the form runs, including the corpus shapes whose bytes move barely or grow (+342 B on `json.l16`).
+
+The serial LDM fixture also had to move: `opt_serial_ldm_feed_carries_far_repeats`' period-5 MiB tiling falls inside row 17's head-filled 8 MiB reach, where the stock arm now finds the twin itself and the feed's byte advantage disappears (`assert_ne!` read equal), so the candidate set the period to 9 MiB to put it past the reach. That fixture edit is part of this refused patch and is dropped with the code.
+
+**Verdict: refused, no code lands.** The candidate recovers 77 to 85 percent of `jsonreal.opt`'s residue but only 21 to 22 percent of `textreal.opt`'s, at a wall cost of +2 to +3 percent on the w8 opt targets against a 0.98 to 1.01 control band; the 2 percent flat-wall bar fails. The full patch is saved as `/root/programs/fork/zstdx-targets/r152-opthead/r152-opthead-headfill-refused.patch`, the measured binaries as `zstdx-bench-cand5` and `zstdx-bench-base2`, and the raw logs as `out/ab_final.log`, `out/ab_final_12.log`, `out/bytes2.txt` and `out/bytes2b.txt` beside it. Reopening needs a form that supplies the reach head candidates without a per-job 1M-write sweep and the added far-candidate compare on every unhit bucket's root, and it must land `textreal.opt` w8 inside the 2 percent bar alongside the byte axis; a coarser stride or a partial reach is priced on bytes in the saved mode sweep but not yet on wall.

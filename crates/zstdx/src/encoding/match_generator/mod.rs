@@ -133,8 +133,8 @@ enum DeferredKind {
     /// The stock per-job strip fill: clear, own grid fill and seed scan.
     Own,
     /// The reach-band shared row strip: the build is demanded on the first
-    /// table-touching block of any adopter, and this job then clones the
-    /// published tables, replays its own strip grid and seeds.
+    /// table-touching block of any adopter, and this job then takes the
+    /// prefix snapshot ending at its start and seeds.
     #[cfg(feature = "std")]
     Shared {
         share: *const crate::common::monitor::Monitor<SharedStripPublish>,
@@ -636,20 +636,31 @@ pub(crate) struct StripSnapshot {
 /// rejects or accepts as real matches, the same class the
 /// frame-continuous row parse runs under past 2^24. A whole-table clone
 /// is therefore a legal strip adoption without origin-carrying entries.
+///
+/// A prefix snapshot ending at a job's start holds that job's near
+/// history as its newest entries per row, so the adopter takes the table
+/// as it stands: the stock-strip replay the whole-union snapshot needed
+/// has nothing to repair.
 #[cfg(feature = "std")]
 pub(crate) struct RowSharedStrip {
     tables: HeadTables,
     row_heads: Vec<u8>,
+    /// Absolute prefix length the fill covered (a job-boundary start).
+    upto: u64,
 }
 
 /// Pool for the shared row strip's publication: the calling thread runs the
 /// union build only once an adopter reaches its first table-touching block,
-/// so an all-gated frame pays neither the build nor the per-adopter clone,
-/// replay and LDM ingest.
+/// so an all-gated frame pays neither the build nor the per-adopter clone
+/// and LDM ingest. The build fills in job-boundary segments and publishes a
+/// prefix snapshot at each boundary, so each adopter starts as soon as its
+/// own prefix is indexed instead of waiting for the whole union.
 #[cfg(feature = "std")]
 pub(crate) struct SharedStripPublish {
-    /// The published build; `None` until the calling thread fills it.
-    pub(crate) shared: Option<alloc::sync::Arc<RowSharedStrip>>,
+    /// Prefix snapshots published so far, looked up by `upto` (removal by
+    /// `swap_remove` leaves no order to rely on). Each boundary serves one
+    /// job and is removed when that adopter takes it.
+    pub(crate) snapshots: Vec<alloc::sync::Arc<RowSharedStrip>>,
     /// Set by the first adopter that reaches a table-touching block.
     pub(crate) demanded: bool,
     /// Set when the build panicked or the pool is unwinding: adopters run the
@@ -676,14 +687,16 @@ pub(crate) struct SharedRowStripGate<'a> {
 
 #[cfg(feature = "std")]
 impl SharedRowStripGate<'_> {
-    /// Demand the build and wait for it. `None` when the frame is already
-    /// unwinding: the caller then runs the stock strip fill, whose bytes are
-    /// discarded with the frame while the ordered assembly drains.
-    fn demand(&self) -> Option<alloc::sync::Arc<RowSharedStrip>> {
+    /// Demand the build and wait for the prefix snapshot covering `upto`
+    /// (the job's own start). `None` when the frame is already unwinding:
+    /// the caller then runs the stock strip fill, whose bytes are discarded
+    /// with the frame while the ordered assembly drains.
+    fn demand(&self, upto: u64) -> Option<alloc::sync::Arc<RowSharedStrip>> {
         let mut g = self.share.lock();
         loop {
-            if let Some(shared) = &g.shared {
-                return Some(alloc::sync::Arc::clone(shared));
+            if let Some(i) = g.snapshots.iter().position(|s| s.upto == upto) {
+                let shared = g.snapshots.swap_remove(i);
+                return Some(shared);
             }
             if g.aborted {
                 #[cfg(test)]
@@ -2789,13 +2802,13 @@ impl MatchGeneratorDriver {
                     // same scope.
                     poison: unsafe { &*poison },
                 };
-                match gate.demand() {
+                match gate.demand(p.base + p.len as u64) {
                     Some(shared) => {
                         // SAFETY: the job view outlives the job (the
                         // `adopt_window` contract), and the prefill handed
                         // this driver that strip.
                         let data = unsafe { core::slice::from_raw_parts(p.data, p.len) };
-                        self.adopt_row_strip_shared(&shared, data, p.base);
+                        self.adopt_row_strip_shared(&shared, data);
                     },
                     None => self.flush_own_strip(p.data, p.len, p.base),
                 }
@@ -2865,25 +2878,40 @@ impl MatchGeneratorDriver {
         self.fill_window_grid(data, base, FillGrid::Strip, StripFill::Snapshot);
     }
 
+    /// Continue the shared strip's build grid from the prefix `[base, base +
+    /// from)` to `[base, base + data.len())`: the row grid's cycling heads
+    /// resume at the aligned cut a from-scratch fill of the longer prefix
+    /// would next take, so incremental boundary snapshots match the
+    /// from-scratch fills at every cut.
+    #[cfg(feature = "std")]
+    pub(crate) fn fill_row_strip_shared_segment(&mut self, data: &[u8], base: u64, from: u64) {
+        debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
+        if data.len() < HASH_READ {
+            return;
+        }
+        let last = data.len() - HASH_READ;
+        self.row_grid_fill(data, base, from, last);
+    }
+
     /// The shared strip's build capture: the row family's whole entry
     /// table plus the cycling heads (the pair a per-job fill clears
-    /// together).
+    /// together) after the fill covered `[0, upto)`.
     #[cfg(feature = "std")]
-    pub(crate) fn row_strip_snapshot(&self) -> RowSharedStrip {
+    pub(crate) fn row_strip_snapshot(&self, upto: u64) -> RowSharedStrip {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
         RowSharedStrip {
             tables: self.tables.clone(),
             row_heads: self.row_heads.clone(),
+            upto,
         }
     }
 
     /// Arm one shared-strip adopter: the table-independent half runs now (the
     /// gap and latch flags, the LDM restart with its strip fill deferred to
     /// the next consumer, the uniform scan and the gate replay), while the
-    /// table half (the shared clone, this job's grid replay and the seed
-    /// scan) waits for the job's first table-touching block (see
-    /// [`Self::flush_deferred_strip`]). An all-gated job therefore reads
-    /// neither the build nor the tables.
+    /// table half (the shared prefix clone and the seed scan) waits for the
+    /// job's first table-touching block (see [`Self::flush_deferred_strip`]).
+    /// An all-gated job therefore reads neither the build nor the tables.
     #[cfg(feature = "std")]
     pub(crate) fn arm_job_strip_shared(
         &mut self,
@@ -2921,19 +2949,13 @@ impl MatchGeneratorDriver {
         });
     }
 
-    /// The shared strip's adopter, table half: take the shared build's
-    /// tables in place of the per-job clear-plus-fill and replay the job's
-    /// own stock strip span's grid inserts on top (the shared table's
-    /// newest-16 per row are tail-dominated, so without the replay a job's
-    /// near history is evicted — the single-snapshot form's textreal
-    /// inversion), so the table state matches a stock job bit for bit.
+    /// The shared strip's adopter, table half: take the prefix snapshot
+    /// ending at this job's start in place of the per-job clear-plus-fill.
+    /// The snapshot's newest entries per row are the job's own near history,
+    /// so no stock-strip replay follows (see [`RowSharedStrip`]); the seed
+    /// scan still reads the job's stock strip span.
     #[cfg(feature = "std")]
-    pub(crate) fn adopt_row_strip_shared(
-        &mut self,
-        shared: &RowSharedStrip,
-        strip_win: &[u8],
-        strip_base: u64,
-    ) {
+    pub(crate) fn adopt_row_strip_shared(&mut self, shared: &RowSharedStrip, strip_win: &[u8]) {
         debug_assert!(matches!(self.params.strategy, Strategy::Row(_)));
         debug_assert_eq!(self.tables.len(), shared.tables.len());
         #[cfg(feature = "job_trace")]
@@ -2945,60 +2967,10 @@ impl MatchGeneratorDriver {
         self.row_heads.clone_from_slice(&shared.row_heads);
         #[cfg(feature = "job_trace")]
         super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Clone, trace_clone);
-        #[cfg(feature = "job_trace")]
-        let trace_replay = std::time::Instant::now();
         if strip_win.len() >= HASH_READ {
-            // The replay: the stock Row fill's insert loop over the same
-            // stride grid, continuing the build's cycling heads (any
-            // stride-aligned cut resumes exactly; re-inserted positions
-            // merely claim the next slot).
-            let Strategy::Row(row_log) = self.params.strategy else {
-                unreachable!();
-            };
-            let hash_log = self.params.hash_log;
-            let width = ChainHashWidth::of(self.dict_row);
-            let tables = RowHandle::at(
-                self.tables.buf_mut().as_mut_ptr(),
-                self.row_heads.as_mut_ptr(),
-                self.row_heads.len(),
-            );
             let last = strip_win.len() - HASH_READ;
-            match row_log {
-                4 => row_fill_grid::<4>(
-                    tables,
-                    strip_win,
-                    hash_log,
-                    width,
-                    0,
-                    last,
-                    PREFILL_STRIDE,
-                    strip_base,
-                ),
-                5 => row_fill_grid::<5>(
-                    tables,
-                    strip_win,
-                    hash_log,
-                    width,
-                    0,
-                    last,
-                    PREFILL_STRIDE,
-                    strip_base,
-                ),
-                _ => row_fill_grid::<6>(
-                    tables,
-                    strip_win,
-                    hash_log,
-                    width,
-                    0,
-                    last,
-                    PREFILL_STRIDE,
-                    strip_base,
-                ),
-            }
             self.acquire_seed(strip_win, last);
         }
-        #[cfg(feature = "job_trace")]
-        super::job_trace::add_row_adopt(super::job_trace::RowAdoptPhase::Replay, trace_replay);
     }
 
     /// Continue this driver's own strip fill from `[base, base + from)`

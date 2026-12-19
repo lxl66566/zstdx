@@ -201,6 +201,42 @@ fn row_strip_build_fills_the_snapshot_tables_only() {
     );
 }
 
+/// The shared build's incremental boundary fill is exact: a snapshot taken
+/// at any cut must equal a from-scratch fill of the same prefix, tables
+/// and cycling heads. The periodic fixture drives rows past their ring
+/// capacity so the heads' cycling is exercised across cuts.
+#[cfg(feature = "std")]
+#[test]
+fn incremental_shared_row_fill_matches_from_scratch_prefixes() {
+    let (_, _, wide) = balanced_store_heads();
+    let mut data = wide.clone();
+    data.extend((0..256 * 1024).map(|i| [0u8, 1, 2, 3][i & 3]));
+    let fresh = |frame: &[u8]| {
+        let mut d = MatchGeneratorDriver::new_direct();
+        d.reset(crate::Level::from_zstd(9));
+        d.consider_balanced_store(&wide, crate::Level::from_zstd(9));
+        assert!(matches!(d.params.strategy, super::Strategy::Row(_)));
+        d.fill_row_strip_shared_build(frame, 0);
+        d
+    };
+    let mut inc = MatchGeneratorDriver::new_direct();
+    inc.reset(crate::Level::from_zstd(9));
+    inc.consider_balanced_store(&wide, crate::Level::from_zstd(9));
+    let cuts = [64 * 1024, 131_072, 200_001, data.len()];
+    let mut prev = 0usize;
+    for &cut in &cuts {
+        if prev == 0 {
+            inc.fill_row_strip_shared_build(&data[..cut], 0);
+        } else {
+            inc.fill_row_strip_shared_segment(&data[..cut], 0, prev as u64);
+        }
+        prev = cut;
+        let stock = fresh(&data[..cut]);
+        assert_eq!(inc.tables.buf(), stock.tables.buf(), "cut {cut} tables");
+        assert_eq!(inc.row_heads, stock.row_heads, "cut {cut} heads");
+    }
+}
+
 /// A job strip's deferred prefill (see [`super::DeferredStrip`]) holds a
 /// borrowed span in place of the job's tables: it is pending state on the
 /// pooled matcher, and a job whose blocks all gate never flushes it, so the

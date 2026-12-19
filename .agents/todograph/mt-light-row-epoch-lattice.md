@@ -1,12 +1,13 @@
 ---
 id: mt-light-row-epoch-lattice
-description: "The light rows' open field cell: the epoch lattice above the finish tail is still one wave per epoch at 16-19 MiB jobs"
-status: open
+description: "R152 refused the light rows' finish tail split depth; the epoch lattice and its tail are priced and closed"
+status: done
 priority: 2
 type: task
 tags: [perf, encode, mt, stream, lever]
 created_at: 2026-12-13T09:25:00.541042188Z
-updated_at: 2026-12-13T11:25:32.604852468Z
+updated_at: 2026-12-16T18:05:00.000000000Z
+done_at: 2026-12-16T18:05:00.000000000Z
 ---
 Item: the light rows' open field cell (enc-feed dll400 at l1/l3, w8/w16) after the R141 finish-tail split.
 
@@ -36,4 +37,12 @@ The only faster cell is l1 w8 at 2x, and its lattice is the one whose tail lands
 
 ## Next slice
 
-The epoch width joins the closed job-grid signals. The reopen condition is a schedule that backfills the pool without staging a wider epoch, since the whole-epoch post is a byte contract with the stream-end re-slice. The light rows' remaining lattice lever is the tail split depth: `TAIL_SPLIT` = 4 with its 2-strip cover leaves the l1 and l3 w8 tail slices at 4.8 and 5 MiB, and a deeper split there moves no epoch boundary.
+The epoch width joins the closed job-grid signals. The reopen condition is a schedule that backfills the pool without staging a wider epoch, since the whole-epoch post is a byte contract with the stream-end re-slice. The light rows' remaining lattice lever, the tail split depth, was priced and refused in R152 (below); the item closes with both reopen conditions recorded.
+
+## Priced: the tail split depth (lane 16, R152)
+
+Refused with no code landed. A same-binary `ZSTDX_TAIL_SPLIT` latch swept literal depths 8 and 16 and adaptive finer-slice families (`max:<depth>:<cover>`) on the FFI field cell on `bench/big/dll400.raw` at l1/l3 w8/w16, with a one-process ABBA driver at 12 symmetric samples per arm and cell. Field frame bytes stay inside the recorded class, the largest delta at `max:16:1` l1 w8, +0.220 percent against stock; `max:8:2` moves +0.012 at l1 w8 and -0.101 at l3 w16, and the l3 cells are denser by up to 0.154 percent. The 32 MiB corpus keeps the stock grid: `dump --stream --levels fastest,fast --workers 4,8,16` diffs empty and the 120-cell `ratio --no-ref` sweep is cell-identical to the base binary.
+
+The wall deltas sit inside the same-geometry noise floor: at l1 w8 the three eight-way arms read -1.87, +2.22 and +3.62 percent while the stock-geometry `max:4:1` reads +4.19; at l3 w8 the two no-split arms read -6.74 and -0.60; at l3 w16 the three four-way arms read -1.46, +1.20 and +4.23. The trace shows the tail job count doubling or quadrupling (l1 w8 32 to 64 and 128, l1 w16 64 to 128, l3 w8 32 to 64, l3 w16 16 to 32 and 64) while the tail span stays flat within its noise, and the tail occupancy is already 73 to 88 percent at stock. Reopen on a lower-noise measurement that can resolve a sub-2 percent cut, or on a per-job fixed-cost cut (reset, gate replay, seed scan, strip fill) that lets the finer slices amortize; a future depth guard must gate on the finer slice rather than `depth * cover`, which makes the literal depths erase the landed splits.
+
+Patch `r152-tail-sweep.patch` with binaries `zstdx-bench-latch`, `zstdx-bench-latch-trace` and `tailsweep-latch` and the sweep logs stay in `/root/programs/fork/zstdx-targets/r152-tail/`. Full record: `docs/src/dev/negative/mt-stream.md` `### The light rows' tail split depth at the field shape (R152)` and `docs/src/dev/perf/mt-stream.md` `## The finish tail's split depth at the field shape (R152)`.

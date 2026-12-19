@@ -1001,13 +1001,13 @@ pub(crate) enum JobSpf<'a> {
     /// which generation verified over the whole input).
     Feed(&'a [LdmSeq], u64),
     /// The reach-band shared row-strip adoption: the row family's entry
-    /// table comes from the shared build's whole-span clone plus a replay
-    /// of the job's own stock strip span's grid inserts. The table half
-    /// waits for the job's first table-touching block (see
+    /// table comes from the shared build's prefix snapshot ending at the
+    /// job's own start (see `RowSharedStrip`), with no stock-strip replay.
+    /// The table half waits for the job's first table-touching block (see
     /// `MatchGeneratorDriver::arm_job_strip_shared`), so an all-gated job
     /// demands no build and clones nothing; the LDM strip ingest, gate
     /// replay and seed scan still match a stock job exactly over the same
-    /// span.
+    /// strip span.
     Shared(SharedRowStripGate<'a>, usize),
 }
 
@@ -1179,9 +1179,9 @@ pub(crate) fn compress_job_blocks_with<S: BlockSink>(
         JobSpf::Shared(gate, ldm_span) => {
             if start_cursor <= job.start {
                 let ldm_base = job.start.saturating_sub(ldm_span);
-                // The table-independent half runs now; the shared clone, this
-                // job's grid replay and the seed scan wait for the first
-                // table-touching block (see `DeferredKind::Shared`).
+                // The table-independent half runs now; the shared prefix
+                // clone and the seed scan wait for the first table-touching
+                // block (see `DeferredKind::Shared`).
                 state.matcher.arm_job_strip_shared(
                     &src[ldm_base..job.start],
                     ldm_base as u64,
